@@ -1,0 +1,70 @@
+"""Exception hierarchy.
+
+Everything raised on purpose by LECTURETRON inherits from :class:`LectureTronError`
+so the CLI can render a clean message instead of a traceback.
+"""
+
+from __future__ import annotations
+
+__all__ = [
+    "AudioError",
+    "BackendError",
+    "ChunkPlanError",
+    "ConfigError",
+    "ExportError",
+    "LectureTronError",
+    "ModelCatalogError",
+    "ModelLoadError",
+    "OutOfMemoryError",
+    "ProjectNotFoundError",
+    "ResumeMismatchError",
+    "UnsupportedModelError",
+]
+
+
+class LectureTronError(Exception):
+    """Base class for all expected failures."""
+
+
+class ConfigError(LectureTronError):
+    """Invalid or contradictory configuration."""
+
+
+class AudioError(LectureTronError):
+    """Audio could not be decoded, resampled, or written."""
+
+
+class ChunkPlanError(LectureTronError):
+    """The chunk planner could not produce a usable plan."""
+
+
+class ModelCatalogError(LectureTronError):
+    """Unknown model id, or a catalog entry that is not usable yet."""
+
+
+class UnsupportedModelError(ModelCatalogError):
+    """Requested model exists but is not supported on this machine."""
+
+
+class ModelLoadError(LectureTronError):
+    """Weights could not be fetched or loaded."""
+
+
+class BackendError(LectureTronError):
+    """The inference backend failed while transcribing."""
+
+
+class OutOfMemoryError(BackendError):
+    """CUDA/VRAM exhaustion. Callers may retry with a degraded profile."""
+
+
+class ProjectNotFoundError(LectureTronError):
+    """No project directory at the requested location."""
+
+
+class ResumeMismatchError(LectureTronError):
+    """Cached work cannot be reused because inputs or settings changed."""
+
+
+class ExportError(LectureTronError):
+    """Failed to serialize the transcript to the requested format."""

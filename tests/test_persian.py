@@ -1,0 +1,135 @@
+"""Persian normalization: correctness, idempotence, and non-regression."""
+
+from __future__ import annotations
+
+from lecturetron.config import PostprocessConfig
+from lecturetron.postprocess import PersianNormalizer
+from lecturetron.postprocess.persian import (
+    fix_half_space,
+    is_persian,
+    normalize_digits,
+    normalize_letters,
+    persian_ratio,
+    reflow_segments,
+    split_sentences,
+    strip_tatweel,
+)
+from lecturetron.types import Segment
+
+ZWNJ = "\u200c"
+
+
+def _norm(text: str) -> str:
+    return PersianNormalizer(PostprocessConfig()).normalize(text)
+
+
+def test_arabic_letters_become_persian() -> None:
+    assert normalize_letters("كتاب كبير") == "کتاب کبیر"
+    assert normalize_letters("مكة") == "مکه"
+    assert normalize_letters("أحمد") == "احمد"
+    assert normalize_letters("ة") == "ه"
+
+
+def test_digits_become_persian() -> None:
+    assert normalize_digits("سال ۱۴۰۳ و 2024") == "سال ۱۴۰۳ و ۲۰۲۴"
+    assert normalize_digits("0 1 9") == "۰ ۱ ۹"
+
+
+def test_tatweel_is_removed() -> None:
+    assert strip_tatweel("مــدرسه") == "مدرسه"
+    assert "\u0640" not in _norm("کــتاب")
+
+
+def test_half_space_is_rebuilt() -> None:
+    assert fix_half_space("میرود") == f"می{ZWNJ}رود"
+    assert fix_half_space("کتابها") == f"کتاب{ZWNJ}ها"
+    assert fix_half_space("normal_word") == "normal_word"
+    assert fix_half_space("و") == "و"
+
+
+def test_idempotent_samples() -> None:
+    normalizer = PersianNormalizer(PostprocessConfig())
+    samples = [
+        "مي روم به خانة ك",
+        "سال 2024 يكnumber 12",
+        "كــتاب هاي من",
+        "سلام  دنيا",
+        "اِ یه اممم",
+    ]
+    for sample in samples:
+        once = normalizer.normalize(sample)
+        twice = normalizer.normalize(once)
+        assert once == twice, f"not idempotent for {sample!r}: {once!r} != {twice!r}"
+
+
+def test_invisible_and_control_characters_are_dropped() -> None:
+    out = _norm("سلام\u200b دنیا\u202e")
+    assert "\u200b" not in out
+    assert "\u202e" not in out
+
+
+def test_repeated_characters_collapse() -> None:
+    assert _norm("موووود") == "مود"
+    assert _norm("بللللل") == "بل"
+    assert _norm("خوب خوب خوب خوب") == "خوب"
+
+
+def test_punctuation_is_persianised() -> None:
+    out = _norm("سلام, خوب؟")
+    assert "،" in out
+    assert "؟" in out
+    assert "," not in out
+
+
+def test_script_detection() -> None:
+    assert is_persian("این یک متن فارسی است")
+    assert not is_persian("this is english")
+    assert 0.0 <= persian_ratio("سلام") <= 1.0
+
+
+def test_noise_segments_are_dropped() -> None:
+    normalizer = PersianNormalizer(PostprocessConfig())
+    for text in ("[Music]", "(موسیقی)", "...", "  ", "!!!", "،،،"):
+        segment = Segment(start=0.0, end=1.0, text=text)
+        assert normalizer.process([segment]) == []
+
+
+def test_fillers_are_removed() -> None:
+    assert "یه" not in _norm("یه این کتاب را خواندم").split()
+    assert "اممم" not in _norm("اممم این کتاب را خواندم").split()
+
+
+def test_process_keeps_good_segments() -> None:
+    normalizer = PersianNormalizer(PostprocessConfig())
+    segments = [
+        Segment(start=0.0, end=2.0, text="كـتاب ي خوب است"),
+        Segment(start=2.0, end=3.0, text="[Music]"),
+    ]
+    out = normalizer.process(segments)
+    assert len(out) == 1
+    assert "کتاب" in out[0].text
+
+
+def test_disabled_config_is_a_noop() -> None:
+    cfg = PostprocessConfig(
+        strip_tatweel=False,
+        normalize_arabic_letters=False,
+        persian_digits=False,
+        fix_half_space=False,
+        remove_fillers=False,
+        collapse_repeats=False,
+        persian_normalize=False,
+    )
+    assert PersianNormalizer(cfg).normalize("كتاب") == "كتاب"
+
+
+def test_sentence_splitting() -> None:
+    parts = split_sentences("سلام. خوبی؟ بله.", max_chars=100)
+    assert parts == ["سلام.", "خوبی؟", "بله."]
+
+
+def test_reflow_merges_close_segments(fake_segments) -> None:
+    segments = fake_segments(count=3, step=0.5)
+    reflowed = reflow_segments(segments, max_chars=500)
+    assert len(reflowed) < len(segments)
+    assert reflowed[0].end >= segments[-1].start

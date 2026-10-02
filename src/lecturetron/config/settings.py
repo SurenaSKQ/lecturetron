@@ -1,0 +1,495 @@
+"""Configuration objects.
+
+Resolution order (later wins):
+
+1. dataclass defaults
+2. user config file: ``<platformdirs user_config>/lecturetron/config.toml``
+3. project config file: ``<project>/lecturetron.toml``
+4. ``LECTURETRON_*`` environment variables
+5. explicit CLI flags
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+from platformdirs import user_cache_dir, user_config_dir, user_data_dir
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from lecturetron.errors import ConfigError
+
+__all__ = [
+    "AudioConfig",
+    "ChunkingConfig",
+    "DenoiseConfig",
+    "ExportConfig",
+    "LLMConfig",
+    "ModelConfig",
+    "Paths",
+    "PostprocessConfig",
+    "RuntimeConfig",
+    "Settings",
+    "config_file_path",
+    "dump_toml",
+    "load_settings",
+    "user_config_dir_path",
+]
+
+ENV_PREFIX = "LECTURETRON_"
+
+
+class _Base(BaseModel):
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+
+# ---------------------------------------------------------------------------
+# paths
+# ---------------------------------------------------------------------------
+class Paths(_Base):
+    """Where LECTURETRON reads and writes."""
+
+    data_dir: Path = Field(default_factory=lambda: Path(user_data_dir("lecturetron")))
+    cache_dir: Path = Field(default_factory=lambda: Path(user_cache_dir("lecturetron")))
+    config_dir: Path = Field(default_factory=lambda: Path(user_config_dir("lecturetron")))
+    projects_dirname: str = "projects"
+    models_dirname: str = "models"
+    tmp_dirname: str = "tmp"
+
+    @property
+    def projects_dir(self) -> Path:
+        return self.data_dir / self.projects_dirname
+
+    @property
+    def models_dir(self) -> Path:
+        """Where HF snapshots are pinned so weights survive cache cleanup."""
+        return self.data_dir / self.models_dirname
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.cache_dir / self.tmp_dirname
+
+    def ensure(self) -> None:
+        for path in (self.data_dir, self.cache_dir, self.config_dir, self.projects_dir):
+            path.mkdir(parents=True, exist_ok=True)
+
+
+def user_config_dir_path() -> Path:
+    return Path(user_config_dir("lecturetron"))
+
+
+def config_file_path() -> Path:
+    return user_config_dir_path() / "config.toml"
+
+
+# ---------------------------------------------------------------------------
+# audio
+# ---------------------------------------------------------------------------
+class AudioConfig(_Base):
+    """Decode / resample policy. Whisper-family models want 16 kHz mono float32."""
+
+    target_sample_rate: int = Field(default=16_000, ge=8_000, le=48_000)
+    channels: Literal[1, 2] = 1
+    max_input_channels: int = Field(default=2, ge=1, le=8)
+    ffmpeg_binary: str = "ffmpeg"
+    ffprobe_binary: str = "ffprobe"
+    keep_wav: bool = True
+    wav_subtype: Literal["PCM_16", "PCM_24", "FLOAT"] = "PCM_16"
+    peak_guard: float = Field(
+        default=0.98, gt=0, le=1.0, description="clip guard after gain staging"
+    )
+
+
+class DenoiseConfig(_Base):
+    """Recording-noise handling. Every stage is individually switchable."""
+
+    enabled: bool = True
+    method: Literal["none", "spectral_gate", "noisereduce", "afftdn"] = "spectral_gate"
+    highpass_hz: float = Field(default=65.0, ge=0.0)
+    lowpass_hz: float | None = Field(default=None, gt=0.0)
+    preemphasis: float = Field(default=0.97, ge=0.0, le=1.0)
+    spectral_floor: float = Field(default=0.06, ge=0.0, le=1.0)
+    noise_percentile: float = Field(default=15.0, gt=0.0, lt=100.0)
+    noise_sample_seconds: float = Field(default=1.5, gt=0.0, le=30.0)
+    loudness: Literal["none", "peak", "rms", "ebu"] = "rms"
+    target_dbfs: float = Field(default=-20.0, ge=-60.0, le=0.0)
+    max_gain_db: float = Field(default=18.0, ge=0.0, le=60.0)
+    noise_reduction_strength: float = Field(default=0.8, ge=0.0, le=1.0)
+    denoise_only_speech: bool = True
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and self.method != "none"
+
+
+# ---------------------------------------------------------------------------
+# chunking
+# ---------------------------------------------------------------------------
+class VADConfig(_Base):
+    """Voice-activity detection used to find speech regions and pick cut points."""
+
+    backend: Literal["energy", "silero", "none"] = "energy"
+    threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    min_speech_ms: int = Field(default=250, ge=0)
+    min_silence_ms: int = Field(default=300, ge=0)
+    speech_pad_ms: int = Field(default=200, ge=0)
+    max_speech_s: float = Field(default=29.0, gt=0.0)
+    window_ms: int = Field(default=30, ge=10)
+    energy_floor_db: float = Field(default=-45.0, ge=-120.0, le=0.0)
+    energy_rel_db: float = Field(default=8.0, ge=0.0, le=60.0)
+    max_silence_ratio: float = Field(default=0.92, ge=0.0, le=1.0)
+
+
+class ChunkingConfig(_Base):
+    """The heart of hour-long-input support.
+
+    ``target_seconds`` is the *goal* length of a chunk. The planner grows and
+    shrinks it around silence so that cuts land between words, then pads each
+    chunk with ``context_before/after`` seconds of audio for acoustic warm-up.
+    """
+
+    target_seconds: float = Field(default=30.0, gt=1.0, le=1800.0)
+    min_seconds: float = Field(default=8.0, gt=0.0)
+    max_seconds: float = Field(default=45.0, gt=0.0)
+    context_before: float = Field(default=2.0, ge=0.0, le=30.0)
+    context_after: float = Field(default=2.0, ge=0.0, le=30.0)
+    max_gap_seconds: float = Field(
+        default=6.0, gt=0.0, description="max silence tolerated inside one chunk"
+    )
+    align_to_silence: bool = True
+    keep_silence_chunks: bool = False
+    overlap_dedup_tokens: int = Field(
+        default=24, ge=0, description="max tokens matched when removing chunk overlap"
+    )
+    parallel_chunks: int = Field(
+        default=1, ge=1, le=16, description="concurrent workers (CPU/offload mode)"
+    )
+    vad: VADConfig = Field(default_factory=VADConfig)
+
+    def validate_span(self) -> None:
+        if self.min_seconds > self.target_seconds:
+            msg = "min_seconds must be <= target_seconds"
+            raise ConfigError(msg)
+        if self.max_seconds < self.target_seconds:
+            msg = "max_seconds must be >= target_seconds"
+            raise ConfigError(msg)
+
+
+# ---------------------------------------------------------------------------
+# model / inference
+# ---------------------------------------------------------------------------
+class ModelConfig(_Base):
+    """Which engine to run and how hard to push it."""
+
+    backend: str = "auto"
+    model_id: str | None = None
+    size: str | None = Field(default=None, description="large-v3, turbo, ...")
+    quantization: Literal["none", "int8", "int8_float16", "float16", "auto"] = "auto"
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+    dtype: Literal["auto", "float32", "float16", "bfloat16"] = "auto"
+    batch_size: int = Field(default=1, ge=1, le=64)
+    beam_size: int = Field(default=5, ge=1, le=20)
+    best_of: int = Field(default=5, ge=1, le=20)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    fallback_temperatures: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0)
+    condition_on_previous_text: bool = False
+    word_timestamps: bool = True
+    vad_filter: bool = True
+    language: str | None = "fa"
+    task: Literal["transcribe", "translate"] = "transcribe"
+    offload_folder: Path | None = None
+    max_vram_gb: float | None = Field(
+        default=None, description="artificial VRAM ceiling; None = real value"
+    )
+    compile_model: bool = False
+    retries: int = Field(default=2, ge=0, le=10)
+    retry_backoff_s: float = Field(default=5.0, ge=0.0)
+
+
+class LLMConfig(_Base):
+    """Optional post-processing / correction pass.
+
+    Two roles: ``corrector`` (text only) and ``multimodal`` (audio + transcript,
+    used by the omni/LLM backends). The HTTP client is OpenAI-compatible so it
+    works against llama.cpp's server, vLLM, Ollama's compat endpoint, LM Studio
+    and the hosted APIs alike.
+    """
+
+    enabled: bool = False
+    role: Literal["none", "corrector", "multimodal"] = "none"
+    base_url: str = "http://127.0.0.1:8080/v1"
+    model: str | None = None
+    api_key_env: str = "LECTURETRON_LLM_API_KEY"
+    temperature: float = Field(default=0.1, ge=0.0, le=2.0)
+    max_context_chars: int = Field(default=24_000, ge=500)
+    chunk_overlap_sentences: int = Field(default=1, ge=0, le=10)
+    request_timeout_s: float = Field(default=120.0, gt=0.0)
+    max_retries: int = Field(default=3, ge=0, le=10)
+    preserve_word_timestamps: bool = True
+    glossary_path: Path | None = None
+
+    @property
+    def active(self) -> bool:
+        return self.enabled and self.role != "none"
+
+
+# ---------------------------------------------------------------------------
+# post-processing
+# ---------------------------------------------------------------------------
+class PostprocessConfig(_Base):
+    """Text cleanup. Defaults are tuned for Persian lecture audio."""
+
+    enabled: bool = True
+    persian_normalize: bool = True
+    persian_digits: bool = True
+    fix_half_space: bool = True
+    strip_tatweel: bool = True
+    normalize_arabic_letters: bool = True
+    remove_fillers: bool = True
+    filler_words: tuple[str, ...] = ("یه", "اِ", "امم", "，嗯", "اکه", "اگه")
+    collapse_repeats: bool = True
+    max_word_repeat: int = Field(default=3, ge=2)
+    drop_bracket_noise: bool = True
+    drop_music_tags: bool = True
+    music_tag_patterns: tuple[str, ...] = (
+        r"^\s*[\(\[]\s*(music|موسیقی|آهنگ|instrumental|applause|تشویق)\s*[\)\]]\s*$",
+    )
+    drop_hallucinations: bool = True
+    hallucination_patterns: tuple[str, ...] = (
+        r"^\s*[\[\(](?:music|موسیقی|آهنگ|درگوشی|silence|سکوت)[\]\)]\s*$",
+        r"^[\s\.\!\?\,\u060c\u061b\u061f\:\;\-–—…]+$",
+        r"^\s*(?:music|applause|instrumental|background noise)\s*$",
+    )
+    min_segment_chars: int = Field(default=1, ge=0)
+    sentence_split: bool = True
+    sentence_max_chars: int = Field(default=180, ge=20)
+
+
+class ExportConfig(_Base):
+    default_formats: tuple[str, ...] = ("txt", "srt", "vtt", "md", "json")
+    write_both_ends: bool = False
+    max_chars_per_line: int = Field(default=42, ge=10, le=200)
+    max_lines_per_caption: int = Field(default=2, ge=1, le=8)
+    min_caption_duration_s: float = Field(default=0.8, gt=0.0)
+    gap_s: float = Field(default=0.0, ge=0.0)
+    filename_template: str = "{project}"
+
+    def formats(self) -> tuple[str, ...]:
+        return self.default_formats
+
+
+class RuntimeConfig(_Base):
+    jobs: int = Field(default=1, ge=1, le=8, description="projects processed at once")
+    log_level: str = "INFO"
+    log_file: Path | None = None
+    keep_chunks: bool = False
+    resume: bool = True
+    use_cache: bool = True
+    checkpoint_every: int = Field(default=1, ge=1, description="chunks per DB commit")
+    progress: bool = True
+    no_color: bool = False
+    unicode: bool = True
+
+
+# ---------------------------------------------------------------------------
+# root
+# ---------------------------------------------------------------------------
+class Settings(_Base):
+    """The full configuration tree."""
+
+    paths: Paths = Field(default_factory=Paths)
+    audio: AudioConfig = Field(default_factory=AudioConfig)
+    denoise: DenoiseConfig = Field(default_factory=DenoiseConfig)
+    chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    postprocess: PostprocessConfig = Field(default_factory=PostprocessConfig)
+    export: ExportConfig = Field(default_factory=ExportConfig)
+    runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+
+    def validate_config(self) -> Settings:
+        self.chunking.validate_span()
+        if self.model.max_vram_gb is not None and self.model.max_vram_gb <= 0:
+            msg = "model.max_vram_gb must be positive"
+            raise ConfigError(msg)
+        return self
+
+    # -- convenience -------------------------------------------------------
+    def with_overrides(self, **sections: Any) -> Settings:
+        """Return a copy with top-level sections replaced."""
+        data = self.model_dump()
+        for key, value in sections.items():
+            if value is None:
+                continue
+            data[key] = value if isinstance(value, dict) else value.model_dump()
+        return Settings.model_validate(data).validate_config()
+
+    def fingerprint(self) -> dict[str, Any]:
+        """Settings subset that must invalidate cached chunk results."""
+        return {
+            "audio": self.audio.model_dump(mode="json"),
+            "denoise": self.denoise.model_dump(mode="json"),
+            "chunking": self.chunking.model_dump(mode="json"),
+            "model": self.model.model_dump(mode="json", exclude={"device", "dtype", "batch_size"}),
+            "llm": self.llm.model_dump(mode="json"),
+            "postprocess": self.postprocess.model_dump(mode="json"),
+        }
+
+
+def load_settings(
+    config_path: str | os.PathLike[str] | None = None,
+    project_dir: str | os.PathLike[str] | None = None,
+    overrides: dict[str, Any] | None = None,
+    use_env: bool = True,
+) -> Settings:
+    """Build :class:`Settings` from files, env vars and explicit overrides.
+
+    ``config_path`` points at the user config file; ``project_dir`` (a project
+    root) picks up its ``lecturetron.toml`` on top of that.
+    """
+    data: dict[str, Any] = {}
+
+    if config_path is not None:
+        explicit = Path(config_path).expanduser()
+        if explicit.is_file():
+            data = _deep_merge(data, _read_toml(explicit))
+    else:
+        default_file = config_file_path()
+        if default_file.is_file():
+            data = _deep_merge(data, _read_toml(default_file))
+
+    if project_dir is not None:
+        project_file = Path(project_dir).expanduser() / "lecturetron.toml"
+        if project_file.is_file():
+            data = _deep_merge(data, _read_toml(project_file))
+
+    if use_env:
+        data = _deep_merge(data, _env_overrides())
+    if overrides:
+        data = _deep_merge(data, _drop_none(overrides))
+
+    try:
+        settings = Settings.model_validate(data)
+    except ValidationError as exc:
+        msg = f"invalid configuration:\n{exc}"
+        raise ConfigError(msg) from exc
+    return settings.validate_config()
+
+
+def dump_toml(data: dict[str, Any]) -> str:
+    """Serialize a config tree to TOML.
+
+    Uses ``tomli_w`` when installed and falls back to a small writer that covers
+    the shapes this project produces (nested tables of scalars and lists).
+    """
+    try:
+        import tomli_w
+
+        return tomli_w.dumps(data)
+    except ImportError:
+        return _simple_toml(data)
+
+
+def _simple_toml(data: dict[str, Any]) -> str:
+    lines: list[str] = []
+    scalars = {k: v for k, v in data.items() if not isinstance(v, dict)}
+    for key, value in scalars.items():
+        lines.append(f"{key} = {_toml_value(value)}")
+    for key, value in data.items():
+        if not isinstance(value, dict):
+            continue
+        if lines:
+            lines.append("")
+        lines.append(f"[{key}]")
+        for sub_key, sub_value in value.items():
+            lines.append(f"{sub_key} = {_toml_value(sub_value)}")
+    return "\n".join(lines) + "\n"
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    return '"' + str(value).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    try:
+        if path.suffix == ".json":
+            import json
+
+            return json.loads(path.read_text(encoding="utf-8"))
+        if sys_version_at_least_311():
+            import tomllib
+        else:  # pragma: no cover - python 3.10
+            import tomli as tomllib  # type: ignore[no-redef]
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        msg = f"could not parse config file {path}: {exc}"
+        raise ConfigError(msg) from exc
+
+
+def sys_version_at_least_311() -> bool:
+    import sys
+
+    return sys.version_info >= (3, 11)
+
+
+_ENV_SECTIONS = {
+    "paths",
+    "audio",
+    "denoise",
+    "chunking",
+    "model",
+    "llm",
+    "postprocess",
+    "export",
+    "runtime",
+}
+
+
+def _env_overrides() -> dict[str, Any]:
+    """Translate ``LECTURETRON_MODEL__DEVICE=cuda`` style vars."""
+    out: dict[str, Any] = {}
+    for raw_key, raw_value in os.environ.items():
+        if not raw_key.startswith(ENV_PREFIX) or "__" not in raw_key:
+            continue
+        body = raw_key[len(ENV_PREFIX) :]
+        section, _, field = body.partition("__")
+        section = section.lower()
+        field = field.lower()
+        if section not in _ENV_SECTIONS or not field:
+            continue
+        out.setdefault(section, {})[field] = _coerce_env(raw_value)
+    return out
+
+
+def _coerce_env(value: str) -> Any:
+    lowered = value.strip().lower()
+    if lowered in {"true", "yes", "on"}:
+        return True
+    if lowered in {"false", "no", "off"}:
+        return False
+    if lowered in {"none", "null", ""}:
+        return None
+    if value.replace(".", "", 1).replace("-", "", 1).isdigit():
+        return int(value) if value.lstrip("-").isdigit() else float(value)
+    return value
+
+
+def _deep_merge(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in other.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _drop_none(data: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in data.items() if v is not None}

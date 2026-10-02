@@ -1,0 +1,19 @@
+# Keep repository diffs stable across platforms.
+* text=auto eol=lf
+
+*.py    text diff=python
+*.md    text diff=markdown
+*.toml  text
+*.json  text
+*.yml   text
+*.yaml  text
+
+# Audio and model artifacts are never text.
+*.wav   binary
+*.flac  binary
+*.mp3   binary
+*.m4a   binary
+*.onnx  binary
+*.safetensors binary
+*.pt    binary
+*.pth   binary

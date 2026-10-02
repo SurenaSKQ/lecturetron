@@ -1,0 +1,435 @@
+"""Audio I/O.
+
+Everything downstream assumes **mono, 16 kHz, float32** in ``[-1, 1]``. This
+module is the only place allowed to touch the filesystem for audio.
+
+Hour-long files are never loaded whole unless they are already 16 kHz mono wav;
+otherwise they are streamed and sliced, so peak memory stays in the tens of MB
+even for multi-hour lectures.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import wave
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from lecturetron.errors import AudioError
+from lecturetron.logging_setup import get_logger
+from lecturetron.types import MediaInfo, TimeSpan
+
+if TYPE_CHECKING:  # pragma: no cover
+    import numpy as np
+
+__all__ = [
+    "AudioStore",
+    "decode_to_wav",
+    "load_audio",
+    "probe",
+    "read_slice",
+    "to_mono_16k",
+    "write_wav",
+]
+
+log = get_logger(__name__)
+
+_FFMPEG_FORMATS = {
+    ".m4a",
+    ".mp4",
+    ".aac",
+    ".mp3",
+    ".mov",
+    ".mkv",
+    ".webm",
+    ".ogg",
+    ".opus",
+    ".flac",
+    ".wma",
+    ".avi",
+    ".amr",
+    ".3gp",
+    ".amr-wb",
+    ".caf",
+    ".au",
+}
+_STREAM_COPY_EXT = {".m4a": ".m4a", ".mp4": ".mp4", ".aac": ".aac", ".mp3": ".mp3"}
+
+
+# ---------------------------------------------------------------------------
+# probing
+# ---------------------------------------------------------------------------
+def probe(path: str | Path, ffprobe_binary: str = "ffprobe") -> MediaInfo:
+    """Read duration / rate / channels / codec without decoding the payload."""
+    p = Path(path)
+    if not p.is_file():
+        msg = f"audio file not found: {p}"
+        raise AudioError(msg)
+
+    if p.suffix.lower() in {".wav", ".wave"}:
+        try:
+            info = _probe_wav(p)
+            log.debug("probed %s via wave module", p.name)
+            return info
+        except wave.Error:
+            log.debug("%s is not a RIFF wav, falling back to ffprobe", p.name)
+
+    return _probe_ffprobe(p, ffprobe_binary)
+
+
+def _probe_wav(path: Path) -> MediaInfo:
+    with wave.open(str(path), "rb") as wf:
+        frames = wf.getnframes()
+        rate = wf.getframerate() or 1
+        return MediaInfo(
+            path=str(path),
+            duration=frames / float(rate),
+            sample_rate=rate,
+            channels=wf.getnchannels(),
+            codec=f"pcm_s{wf.getsampwidth() * 8}",
+            size_bytes=path.stat().st_size,
+            container="wav",
+        )
+
+
+def _probe_ffprobe(path: Path, ffprobe_binary: str) -> MediaInfo:
+    exe = shutil.which(ffprobe_binary)
+    if exe is None:
+        if path.suffix.lower() in _FFMPEG_FORMATS:
+            msg = (
+                f"cannot read {path.name}: {ffprobe_binary} is not on PATH. "
+                "Install ffmpeg, or use WAV/FLAC input."
+            )
+            raise AudioError(msg)
+        raise AudioError(f"cannot read {path.name}")
+
+    cmd = [
+        exe,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+    except subprocess.TimeoutExpired as exc:
+        msg = f"ffprobe timed out on {path.name}"
+        raise AudioError(msg) from exc
+    except OSError as exc:
+        raise AudioError(f"could not run ffprobe: {exc}") from exc
+
+    if proc.returncode != 0:
+        msg = f"ffprobe failed on {path.name}: {proc.stderr.strip()[:400]}"
+        raise AudioError(msg)
+
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        msg = f"ffprobe returned invalid JSON for {path.name}"
+        raise AudioError(msg) from exc
+
+    streams = payload.get("streams") or []
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if audio is None:
+        msg = f"{path.name} has no audio stream"
+        raise AudioError(msg)
+
+    fmt = payload.get("format") or {}
+    duration = _to_float(fmt.get("duration")) or _to_float(audio.get("duration")) or 0.0
+
+    return MediaInfo(
+        path=str(path),
+        duration=duration,
+        sample_rate=int(_to_float(audio.get("sample_rate")) or 0),
+        channels=int(audio.get("channels") or 0),
+        codec=str(audio.get("codec_name") or "unknown"),
+        size_bytes=int(_to_float(fmt.get("size")) or path.stat().st_size),
+        container=str(fmt.get("format_name") or path.suffix.lstrip(".")),
+    )
+
+
+def _to_float(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if out != out else out  # filter NaN
+
+
+# ---------------------------------------------------------------------------
+# decoding
+# ---------------------------------------------------------------------------
+def decode_to_wav(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    sample_rate: int = 16_000,
+    channels: int = 1,
+    ffmpeg_binary: str = "ffmpeg",
+    sample_fmt: str = "s16le",
+    extra_args: list[str] | None = None,
+    overwrite: bool = True,
+) -> Path:
+    """Normalize any input into a PCM wav usable by ``soundfile``."""
+    src_p, dst_p = Path(src), Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if dst_p.exists() and not overwrite:
+        log.debug("reusing existing decode %s", dst_p)
+        return dst_p
+
+    exe = shutil.which(ffmpeg_binary)
+    if exe is None:
+        if src_p.suffix.lower() == ".wav":
+            shutil.copy2(src_p, dst_p)
+            return dst_p
+        msg = f"{ffmpeg_binary} not found on PATH; cannot decode {src_p.name}"
+        raise AudioError(msg)
+
+    cmd = [
+        exe,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y" if overwrite else "-n",
+        "-i",
+        str(src_p),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-ac",
+        str(channels),
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_" + sample_fmt,
+        str(dst_p),
+    ]
+    if extra_args:
+        cmd[1:1] = extra_args
+
+    log.info("decoding %s -> %s (%s Hz, %s ch)", src_p.name, dst_p.name, sample_rate, channels)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3 * 3600, check=False)
+    except subprocess.TimeoutExpired as exc:
+        msg = f"ffmpeg timed out decoding {src_p.name}"
+        raise AudioError(msg) from exc
+
+    if proc.returncode != 0 or not dst_p.is_file():
+        msg = f"ffmpeg failed to decode {src_p.name}: {proc.stderr.strip()[:600]}"
+        raise AudioError(msg)
+    return dst_p
+
+
+def load_audio(
+    path: str | Path,
+    *,
+    sample_rate: int = 16_000,
+    mono: bool = True,
+    offset: float = 0.0,
+    duration: float | None = None,
+) -> np.ndarray:
+    """Load (a slice of) an audio file as float32.
+
+    ``offset``/``duration`` are in seconds. Slicing happens while decoding, so
+    asking for 30 s out of a 3 h file does not read 3 h into memory.
+    """
+    try:
+        import numpy as np
+        import soundfile as sf
+    except ImportError as exc:  # pragma: no cover - optional extra
+        msg = "audio support needs `pip install 'lecturetron[audio]'` (numpy + soundfile)"
+        raise AudioError(msg) from exc
+
+    p = Path(path)
+    if not p.is_file():
+        msg = f"audio file not found: {p}"
+        raise AudioError(msg)
+
+    frames = -1
+    start_frame = 0
+    if duration is not None:
+        frames = max(1, round(duration * sample_rate))
+    if offset:
+        start_frame = max(0, round(offset * sample_rate))
+
+    try:
+        data, rate = sf.read(
+            str(p),
+            dtype="float32",
+            always_2d=True,
+            start=int(start_frame),
+            frames=frames,
+        )
+    except Exception as exc:
+        msg = f"could not read audio from {p.name}: {exc}"
+        raise AudioError(msg) from exc
+
+    if rate != sample_rate:
+        data = _resample(data, rate, sample_rate)
+    if mono and data.shape[1] > 1:
+        data = data.mean(axis=1, keepdims=True)
+    return np.ascontiguousarray(data, dtype="float32").reshape(-1)
+
+
+def _resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Polyphase resample with a scipy kernel when available, else linear."""
+    import numpy as np
+
+    if src_rate == dst_rate or data.size == 0:
+        return data
+    try:
+        from math import gcd
+
+        from scipy.signal import resample_poly
+
+        g = gcd(int(src_rate), int(dst_rate))
+        return resample_poly(data, dst_rate // g, src_rate // g, axis=0).astype("float32")
+    except ImportError:
+        log.debug("scipy unavailable, using linear resampling %d -> %d", src_rate, dst_rate)
+        n_out = round(data.shape[0] * dst_rate / src_rate)
+        src_idx = np.linspace(0.0, data.shape[0] - 1.0, num=n_out, dtype="float64")
+        return np.interp(src_idx, np.arange(data.shape[0], dtype="float64"), data[:, 0]).astype(
+            "float32"
+        )[:, None]
+
+
+def to_mono_16k(
+    path: str | Path,
+    *,
+    sample_rate: int = 16_000,
+    target: str | Path | None = None,
+    ffmpeg_binary: str = "ffmpeg",
+) -> Path:
+    """Ensure a 16 kHz mono wav exists for ``path`` and return its path."""
+    src = Path(path)
+    if target is not None:
+        dst = Path(target)
+    elif src.suffix.lower() == ".wav":
+        dst = src.with_name(f"{src.stem}.16k-mono.wav")
+    else:
+        dst = src.with_name(f"{src.stem}.16k-mono.wav")
+
+    if dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime:
+        return dst
+
+    if src.suffix.lower() == ".wav":
+        info = probe(src)
+        if info.sample_rate == sample_rate and info.channels == 1:
+            if src != dst:
+                shutil.copy2(src, dst)
+            return dst
+
+    return decode_to_wav(src, dst, sample_rate=sample_rate, channels=1, ffmpeg_binary=ffmpeg_binary)
+
+
+def write_wav(
+    path: str | Path,
+    data: np.ndarray,
+    sample_rate: int = 16_000,
+    subtype: str = "PCM_16",
+) -> Path:
+    """Write float samples to disk, converting to mono float32 first."""
+    import numpy as np
+
+    try:
+        import soundfile as sf
+    except ImportError as exc:  # pragma: no cover - optional extra
+        msg = "writing audio needs `pip install 'lecturetron[audio]'`"
+        raise AudioError(msg) from exc
+
+    arr = np.asarray(data, dtype="float32")
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1) if arr.shape[1] <= 2 else arr[:, 0]
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(p), np.clip(arr, -1.0, 1.0), sample_rate, subtype=subtype)
+    return p
+
+
+def read_slice(
+    path: str | Path,
+    span: TimeSpan,
+    sample_rate: int = 16_000,
+) -> np.ndarray:
+    """Load exactly ``span`` from a wav, clamped to the file bounds."""
+    return load_audio(
+        path,
+        sample_rate=sample_rate,
+        mono=True,
+        offset=max(0.0, span.start),
+        duration=span.duration,
+    )
+
+
+# ---------------------------------------------------------------------------
+# streaming helpers
+# ---------------------------------------------------------------------------
+class AudioStore:
+    """Random access over a normalized wav, plus block iteration.
+
+    Used by the chunk planner and the runner. Keeps a decoded copy in memory
+    only when the file is small enough (see ``memory_threshold_s``), otherwise
+    reads slices on demand.
+    """
+
+    def __init__(
+        self,
+        wav_path: str | Path,
+        *,
+        sample_rate: int = 16_000,
+        memory_threshold_s: float = 900.0,
+    ) -> None:
+        self.path = Path(wav_path)
+        self.sample_rate = sample_rate
+        if not self.path.is_file():
+            msg = f"normalized audio not found: {self.path}"
+            raise AudioError(msg)
+        self.info = probe(self.path)
+        self.duration = self.info.duration
+        self._memory: np.ndarray | None = None
+        if self.duration <= memory_threshold_s:
+            self._memory = load_audio(self.path, sample_rate=sample_rate, mono=True)
+
+    def __len__(self) -> int:
+        return round(self.duration * self.sample_rate)
+
+    def slice(self, span: TimeSpan) -> np.ndarray:
+        if self._memory is not None:
+            import numpy as np
+
+            start = max(0, round(span.start * self.sample_rate))
+            end = min(len(self._memory), round(span.end * self.sample_rate))
+            return np.ascontiguousarray(self._memory[start:end])
+        return read_slice(self.path, span, self.sample_rate)
+
+    def iter_blocks(
+        self, block_seconds: float, *, start: float = 0.0
+    ) -> Iterator[tuple[float, np.ndarray]]:
+        """Yield ``(offset_seconds, block)`` for streaming stages such as VAD."""
+        step = max(1, round(block_seconds * self.sample_rate))
+        pos = 0
+        total = len(self)
+        while pos < total:
+            if self._memory is not None:
+                import numpy as np
+
+                block = np.ascontiguousarray(self._memory[pos : pos + step])
+            else:
+                block = load_audio(
+                    self.path,
+                    sample_rate=self.sample_rate,
+                    mono=True,
+                    offset=pos / self.sample_rate,
+                    duration=block_seconds,
+                )
+            if block.size == 0:
+                break
+            yield start + pos / self.sample_rate, block
+            pos += step

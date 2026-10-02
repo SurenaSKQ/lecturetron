@@ -1,0 +1,445 @@
+"""SQLite-backed chunk store.
+
+This is what makes a 3-hour job survive a crash, a Ctrl-C, or a laptop lid.
+
+Design:
+
+* ``chunks`` holds one row per chunk keyed by ``chunk_key`` - a digest of the
+  audio slice *and* the settings fingerprint. If any of that changes, the key
+  changes and the stale row is simply never read again.
+* WAL mode plus ``synchronous=NORMAL``: fast enough to commit after every chunk
+  without fsync storms, still crash-safe.
+* Results are stored as compressed JSON so a whole lecture's segments fit in a
+  few hundred KB.
+* ``runs`` is an append-only journal for ``lecturetron status`` and ``bench``.
+
+Nothing here is specific to a model, so switching engines simply misses the
+cache.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import time
+import zlib
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from lecturetron.logging_setup import get_logger
+from lecturetron.types import ChunkPlan, JobState, Segment, digest_of
+
+__all__ = ["ChunkResult", "ChunkStore", "StoredRun", "open_store"]
+
+log = get_logger(__name__)
+
+_SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    chunk_key      TEXT PRIMARY KEY,
+    chunk_id       TEXT NOT NULL,
+    project        TEXT NOT NULL DEFAULT '',
+    plan_fingerprint TEXT NOT NULL DEFAULT '',
+    audio_digest   TEXT NOT NULL DEFAULT '',
+    start_s        REAL NOT NULL,
+    end_s          REAL NOT NULL,
+    model_id       TEXT NOT NULL DEFAULT '',
+    device         TEXT NOT NULL DEFAULT '',
+    language       TEXT,
+    payload        BLOB NOT NULL,
+    segments       INTEGER NOT NULL DEFAULT 0,
+    words          INTEGER NOT NULL DEFAULT 0,
+    audio_seconds  REAL NOT NULL DEFAULT 0,
+    elapsed_s      REAL NOT NULL DEFAULT 0,
+    realtime_factor REAL,
+    attempts       INTEGER NOT NULL DEFAULT 1,
+    created_at     REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_plan ON chunks(plan_fingerprint, chunk_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_created ON chunks(created_at);
+
+CREATE TABLE IF NOT EXISTS runs (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at      REAL NOT NULL,
+    finished_at     REAL,
+    model_id        TEXT,
+    device          TEXT,
+    state           TEXT NOT NULL,
+    plan_fingerprint TEXT,
+    chunks_total    INTEGER NOT NULL DEFAULT 0,
+    chunks_cached   INTEGER NOT NULL DEFAULT 0,
+    chunks_done     INTEGER NOT NULL DEFAULT 0,
+    chunks_failed   INTEGER NOT NULL DEFAULT 0,
+    audio_seconds   REAL NOT NULL DEFAULT 0,
+    elapsed_s       REAL NOT NULL DEFAULT 0,
+    realtime_factor REAL,
+    notes           TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS exports (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at REAL NOT NULL,
+    format     TEXT NOT NULL,
+    path       TEXT NOT NULL,
+    bytes      INTEGER NOT NULL DEFAULT 0,
+    segments   INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+@dataclass(slots=True)
+class ChunkResult:
+    """One cached chunk transcription."""
+
+    chunk_id: str
+    segments: list[Segment]
+    model_id: str = ""
+    device: str = ""
+    language: str | None = None
+    elapsed_s: float = 0.0
+    realtime_factor: float | None = None
+    audio_seconds: float = 0.0
+    attempts: int = 1
+    cached: bool = False
+
+    @property
+    def segments_count(self) -> int:
+        return len(self.segments)
+
+    @property
+    def words_count(self) -> int:
+        return sum(len(s.words) for s in self.segments)
+
+
+@dataclass(slots=True)
+class StoredRun:
+    id: int
+    started_at: float
+    finished_at: float | None
+    model_id: str | None
+    device: str | None
+    state: JobState
+    chunks_total: int
+    chunks_cached: int
+    chunks_done: int
+    chunks_failed: int
+    audio_seconds: float
+    elapsed_s: float
+    realtime_factor: float | None
+    notes: str
+
+
+class ChunkStore:
+    """Thin, explicit wrapper around the SQLite state file."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._init()
+
+    # -- lifecycle ---------------------------------------------------------
+    def _init(self) -> None:
+        # executescript() issues its own COMMIT, so it must not run inside our
+        # explicit transaction.
+        self._conn.executescript(_SCHEMA)
+        self._conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+            (str(_SCHEMA_VERSION),),
+        )
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        if self._conn.in_transaction:
+            yield self._conn
+            return
+        self._conn.execute("BEGIN")
+        try:
+            yield self._conn
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.execute("COMMIT")
+
+    def close(self) -> None:
+        with contextlib.suppress(sqlite3.Error):  # pragma: no cover
+            self._conn.execute("PRAGMA optimize")
+        self._conn.close()
+
+    def __enter__(self) -> ChunkStore:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    # -- pragmas -----------------------------------------------------------
+    def _tune(self) -> None:
+        cur = self._conn
+        cur.execute("PRAGMA journal_mode=WAL")
+        cur.execute("PRAGMA synchronous=NORMAL")
+        cur.execute("PRAGMA temp_store=MEMORY")
+        cur.execute("PRAGMA cache_size=-32000")
+
+    # -- keys --------------------------------------------------------------
+    @staticmethod
+    def chunk_key(
+        *,
+        audio_digest: str,
+        chunk_id: str,
+        plan_fingerprint: str,
+        settings_fingerprint: str,
+        model_id: str,
+    ) -> str:
+        return digest_of(audio_digest, chunk_id, plan_fingerprint, settings_fingerprint, model_id)
+
+    # -- writes ------------------------------------------------------------
+    def put_chunk(
+        self,
+        *,
+        key: str,
+        chunk_id: str,
+        plan_fingerprint: str,
+        audio_digest: str,
+        start: float,
+        end: float,
+        result: ChunkResult,
+        project: str = "",
+    ) -> None:
+        payload = zlib.compress(
+            json.dumps(
+                [s.model_dump(mode="json", exclude_none=True) for s in result.segments],
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            level=6,
+        )
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO chunks(
+                chunk_key, chunk_id, project, plan_fingerprint, audio_digest,
+                start_s, end_s, model_id, device, language, payload,
+                segments, words, audio_seconds, elapsed_s, realtime_factor,
+                attempts, created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                key,
+                chunk_id,
+                project,
+                plan_fingerprint,
+                audio_digest,
+                start,
+                end,
+                result.model_id,
+                result.device,
+                result.language,
+                payload,
+                result.segments_count,
+                result.words_count,
+                result.audio_seconds,
+                result.elapsed_s,
+                result.realtime_factor,
+                result.attempts,
+                time.time(),
+            ),
+        )
+
+    def mark_failed(
+        self, *, key: str, chunk_id: str, attempts: int = 1
+    ) -> None:  # pragma: no cover
+        self._conn.execute(
+            "UPDATE chunks SET attempts = ? WHERE chunk_key = ? AND chunk_id = ?",
+            (attempts, key, chunk_id),
+        )
+
+    # -- reads -------------------------------------------------------------
+    def get_chunk(self, key: str) -> ChunkResult | None:
+        row = self._conn.execute("SELECT * FROM chunks WHERE chunk_key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        try:
+            raw = json.loads(zlib.decompress(row["payload"]).decode("utf-8"))
+        except (zlib.error, json.JSONDecodeError) as exc:
+            log.warning("corrupt chunk payload %s (%s); ignoring", row["chunk_id"], exc)
+            return None
+        return ChunkResult(
+            chunk_id=row["chunk_id"],
+            segments=[Segment.model_validate(item) for item in raw],
+            model_id=row["model_id"],
+            device=row["device"],
+            language=row["language"],
+            elapsed_s=row["elapsed_s"],
+            realtime_factor=row["realtime_factor"],
+            audio_seconds=row["audio_seconds"],
+            attempts=row["attempts"],
+            cached=True,
+        )
+
+    def has_plan(self, plan_fingerprint: str, model_id: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM chunks WHERE plan_fingerprint = ? AND model_id = ?",
+            (plan_fingerprint, model_id),
+        ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def cached_ids(self, plan_fingerprint: str, model_id: str) -> set[str]:
+        rows = self._conn.execute(
+            "SELECT chunk_id FROM chunks WHERE plan_fingerprint = ? AND model_id = ?",
+            (plan_fingerprint, model_id),
+        ).fetchall()
+        return {row["chunk_id"] for row in rows}
+
+    def collect(self, plan: ChunkPlan, keys: dict[str, str]) -> dict[str, ChunkResult]:
+        """Fetch every cached result for a plan, in one pass."""
+        out: dict[str, ChunkResult] = {}
+        for chunk in plan:
+            key = keys.get(chunk.id)
+            if not key:
+                continue
+            result = self.get_chunk(key)
+            if result is not None:
+                out[chunk.id] = result
+        return out
+
+    # -- run journal -------------------------------------------------------
+    def start_run(
+        self,
+        *,
+        model_id: str,
+        device: str,
+        state: JobState,
+        plan_fingerprint: str,
+        chunks_total: int,
+    ) -> int:
+        cursor = self._conn.execute(
+            """
+            INSERT INTO runs(started_at, model_id, device, state, plan_fingerprint, chunks_total)
+            VALUES(?,?,?,?,?,?)
+            """,
+            (time.time(), model_id, device, state.value, plan_fingerprint, chunks_total),
+        )
+        return int(cursor.lastrowid or 0)
+
+    def finish_run(self, run_id: int, *, state: JobState, **fields: Any) -> None:
+        allowed = {
+            "chunks_cached",
+            "chunks_done",
+            "chunks_failed",
+            "audio_seconds",
+            "elapsed_s",
+            "realtime_factor",
+            "notes",
+        }
+        sets = ["finished_at = ?", "state = ?"]
+        values: list[Any] = [time.time(), state.value]
+        for key, value in fields.items():
+            if key in allowed:
+                sets.append(f"{key} = ?")
+                values.append(value)
+        values.append(run_id)
+        self._conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", values)
+
+    def recent_runs(self, limit: int = 10) -> list[StoredRun]:
+        rows = self._conn.execute(
+            "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [
+            StoredRun(
+                id=row["id"],
+                started_at=row["started_at"],
+                finished_at=row["finished_at"],
+                model_id=row["model_id"],
+                device=row["device"],
+                state=JobState(row["state"]),
+                chunks_total=row["chunks_total"],
+                chunks_cached=row["chunks_cached"],
+                chunks_done=row["chunks_done"],
+                chunks_failed=row["chunks_failed"],
+                audio_seconds=row["audio_seconds"],
+                elapsed_s=row["elapsed_s"],
+                realtime_factor=row["realtime_factor"],
+                notes=row["notes"],
+            )
+            for row in rows
+        ]
+
+    # -- exports -----------------------------------------------------------
+    def record_export(self, path: str | Path, fmt: str, segments: int) -> None:
+        p = Path(path)
+        self._conn.execute(
+            "INSERT INTO exports(created_at, format, path, bytes, segments) VALUES(?,?,?,?,?)",
+            (time.time(), fmt, str(p), p.stat().st_size if p.is_file() else 0, segments),
+        )
+
+    # -- maintenance -------------------------------------------------------
+    def stats(self) -> dict[str, Any]:
+        chunks = self._conn.execute(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(SUM(audio_seconds), 0) AS audio,
+                   COALESCE(SUM(elapsed_s), 0) AS elapsed,
+                   COALESCE(SUM(segments), 0) AS segments
+            FROM chunks
+            """
+        ).fetchone()
+        runs = self._conn.execute("SELECT COUNT(*) AS n FROM runs").fetchone()
+        size = self.path.stat().st_size if self.path.is_file() else 0
+        elapsed = float(chunks["elapsed"]) or 0.0
+        return {
+            "path": str(self.path),
+            "size_bytes": size,
+            "chunks": int(chunks["n"]),
+            "segments": int(chunks["segments"]),
+            "audio_seconds": float(chunks["audio"]),
+            "elapsed_seconds": elapsed,
+            "realtime_factor": round(float(chunks["audio"]) / elapsed, 2) if elapsed else None,
+            "runs": int(runs["n"]),
+        }
+
+    def vacuum(self) -> None:  # pragma: no cover - manual maintenance
+        self._conn.execute("VACUUM")
+
+    def prune(self, *, keep_plan: str | None = None) -> int:
+        """Drop cached chunks that no longer belong to the current plan."""
+        with self.transaction():
+            if keep_plan:
+                cursor = self._conn.execute(
+                    "DELETE FROM chunks WHERE plan_fingerprint != ?", (keep_plan,)
+                )
+            else:
+                cursor = self._conn.execute("DELETE FROM chunks")
+        return cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+
+
+def open_store(path: str | Path) -> ChunkStore:
+    store = ChunkStore(path)
+    store._tune()
+    return store
+
+
+def iter_segments(results: Iterable[ChunkResult]) -> Iterator[Segment]:  # pragma: no cover
+    for result in results:
+        yield from result.segments
+
+
+def dump_segments(segments: Sequence[Segment]) -> str:  # pragma: no cover - debugging
+    return json.dumps(
+        [s.model_dump(mode="json", exclude_none=True) for s in segments],
+        ensure_ascii=False,
+        indent=2,
+    )

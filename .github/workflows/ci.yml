@@ -1,0 +1,89 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  FORCE_COLOR: "0"
+
+jobs:
+  fast:
+    name: lint + fast tests (py3.11, no weights)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[audio,dev]"
+      - name: Lint
+        run: |
+          python -m ruff check src tests
+          python -m ruff format --check src tests
+      - name: Typecheck
+        run: python -m mypy src/lecturetron
+      - name: Tests (no gpu / slow / network)
+        run: python -m pytest -m "not gpu and not slow and not network" -q
+      - name: Tests (everything)
+        run: python -m pytest -q
+      - name: CLI smoke test
+        run: |
+          python -m lecturetron --version
+          python -m lecturetron doctor --json
+          python -m lecturetron models --json
+          python -m lecturetron profiles
+          python -m lecturetron config show
+
+  gpu:
+    name: CUDA smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install torch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Install package
+        run: python -m pip install -e ".[audio,dev]"
+      # Real weights need ~500 MB of download and a 6 GB runner. Enable when the
+      # CI budget allows it; the point of the test is that it works at all.
+      - name: Backend registry smoke test
+        run: python -m pytest -m "gpu or not gpu" -q -k "registry or catalog or device"
+
+  build:
+    name: build wheel + sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/

@@ -1,0 +1,659 @@
+"""The pipeline runner.
+
+    source -> prepare audio (resample, denoise) -> VAD -> chunk plan
+           -> transcribe each chunk (cached, resumable)
+           -> merge chunks (overlap de-duplication)
+           -> post-process (Persian normalize, optional LLM)
+           -> export
+
+Everything expensive happens between ``prepare`` and ``transcribe_chunks`` and
+is checkpointed per chunk, so an interrupted run resumes rather than restarts.
+Progress is reported through :class:`ProgressReporter`, which the CLI renders with
+rich and the TUI renders in its own widget.
+"""
+
+from __future__ import annotations
+
+import abc
+import contextlib
+import json
+import time
+from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from lecturetron.audio.denoise import AudioProcessor
+from lecturetron.audio.io import AudioStore, decode_to_wav, probe
+from lecturetron.audio.plan import ChunkPlanner
+from lecturetron.audio.vad import detect_speech
+from lecturetron.config.settings import Settings
+from lecturetron.errors import LectureTronError
+from lecturetron.logging_setup import get_logger
+from lecturetron.pipeline.project import Project, SourceEntry, utcnow
+from lecturetron.pipeline.store import ChunkResult, ChunkStore, open_store
+from lecturetron.transcribe.merge import MergeReport, merge_chunk_results
+from lecturetron.types import (
+    ChunkPlan,
+    JobState,
+    PlannedChunk,
+    Segment,
+    TimeSpan,
+    digest_of,
+)
+
+__all__ = ["PipelineRunner", "ProgressReporter", "RunSummary"]
+
+log = get_logger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# progress
+# ---------------------------------------------------------------------------
+@dataclass(slots=True)
+class ProgressEvent:
+    phase: str
+    current: int = 0
+    total: int = 0
+    message: str = ""
+    elapsed_s: float = 0.0
+    realtime_factor: float | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class ProgressReporter(abc.ABC):
+    """Sink for pipeline progress. The CLI and TUI each implement one."""
+
+    @abc.abstractmethod
+    def on_start(self, plan: ChunkPlan, *, model_id: str, device: str) -> None: ...
+
+    @abc.abstractmethod
+    def on_chunk(self, chunk: PlannedChunk, result: ChunkResult) -> None: ...
+
+    @abc.abstractmethod
+    def on_phase(self, phase: str, message: str = "") -> None: ...
+
+    def on_finish(self, summary: RunSummary) -> None:  # noqa: B027 - optional hook
+        pass
+
+    def on_error(self, exc: BaseException) -> None:  # noqa: B027 - optional hook
+        pass
+
+    # A null reporter keeps the runner free of None checks.
+    @classmethod
+    def null(cls) -> ProgressReporter:
+        return _NullReporter()
+
+
+class _NullReporter(ProgressReporter):
+    def on_start(self, plan: ChunkPlan, *, model_id: str, device: str) -> None:
+        return None
+
+    def on_chunk(self, chunk: PlannedChunk, result: ChunkResult) -> None:
+        return None
+
+    def on_phase(self, phase: str, message: str = "") -> None:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# result
+# ---------------------------------------------------------------------------
+@dataclass(slots=True)
+class RunSummary:
+    project: str
+    state: JobState = JobState.PENDING
+    chunks_total: int = 0
+    chunks_done: int = 0
+    chunks_cached: int = 0
+    chunks_failed: int = 0
+    segments: int = 0
+    words: int = 0
+    audio_seconds: float = 0.0
+    elapsed_s: float = 0.0
+    realtime_factor: float | None = None
+    model_id: str = ""
+    device: str = ""
+    merge: MergeReport | None = None
+    exports: list[Path] = field(default_factory=list)
+    outputs: dict[str, Path] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+
+    def line(self) -> str:
+        rtf = f"{self.realtime_factor:.1f}x" if self.realtime_factor else "n/a"
+        return (
+            f"{self.project}: {self.chunks_done}/{self.chunks_total} chunks "
+            f"({self.chunks_cached} cached, {self.chunks_failed} failed), "
+            f"{self.segments} segments / {self.words} words, "
+            f"{self.audio_seconds / 3600:.2f} h audio in {self.elapsed_s / 60:.1f} min "
+            f"({rtf} realtime) on {self.device} [{self.model_id}]"
+        )
+
+
+# ---------------------------------------------------------------------------
+# runner
+# ---------------------------------------------------------------------------
+class PipelineRunner:
+    """Orchestrates one project end to end."""
+
+    def __init__(
+        self,
+        project: Project,
+        settings: Settings,
+        *,
+        reporter: ProgressReporter | None = None,
+        backend: Any = None,
+    ) -> None:
+        self.project = project
+        self.settings = settings
+        self.reporter = reporter or ProgressReporter.null()
+        self._backend = backend
+        self.store = open_store(project.db_path)
+        self._summary = RunSummary(project=project.name)
+        self._plan: ChunkPlan | None = None
+        self._store: AudioStore | None = None
+        self._run_id: int | None = None
+        self._run_record: Any = None
+
+    # -- public API --------------------------------------------------------
+    def run(
+        self,
+        *,
+        formats: Sequence[str] | None = None,
+        export: bool = True,
+        transcribe: bool = True,
+    ) -> RunSummary:
+        started = time.perf_counter()
+        try:
+            prepared = self.prepare()
+            plan = self.plan_chunks(prepared)
+            if transcribe:
+                segments, merge = self.transcribe(plan, prepared)
+            else:
+                segments, merge = [], MergeReport()
+            self.write_transcripts(segments)
+            if export and segments:
+                self._summary.exports = self.export(segments, formats)
+            self._summary.merge = merge
+            self._summary.state = JobState.DONE
+            self._summary.elapsed_s = time.perf_counter() - started
+            self._summary.segments = len(segments)
+            self.project.state = JobState.DONE
+            self.project.save()
+            self.reporter.on_finish(self._summary)
+            return self._summary
+        except KeyboardInterrupt:
+            self._mark(JobState.INTERRUPTED, "interrupted by user")
+            raise
+        except LectureTronError as exc:
+            self._mark(JobState.FAILED, str(exc))
+            self.reporter.on_error(exc)
+            raise
+        finally:
+            if self._run_id is not None:
+                self._finalize_run()
+            self.store.close()
+
+    # -- stages ------------------------------------------------------------
+    def prepare(self) -> AudioStore:
+        """Decode to 16 kHz mono, denoise, and return a readable store."""
+        self.reporter.on_phase("prepare", "normalising audio")
+        sources = self.project.sources
+        if not sources:
+            msg = "project has no audio sources; add one with `lecturetron add`"
+            raise LectureTronError(msg)
+
+        target = self.project.prepared_audio
+        duration = sum(s.duration for s in sources)
+
+        if target.is_file() and self._prepared_is_current(sources, target):
+            log.info("reusing prepared audio %s", target.name)
+            self.reporter.on_phase("prepare", "reusing prepared audio")
+            self._store = AudioStore(target, sample_rate=self.settings.audio.target_sample_rate)
+        elif len(sources) == 1 and not self.settings.denoise.active:
+            decoded = decode_to_wav(
+                sources[0].resolved,
+                target,
+                sample_rate=self.settings.audio.target_sample_rate,
+                channels=self.settings.audio.channels,
+                ffmpeg_binary=self.settings.audio.ffmpeg_binary,
+            )
+            self._store = AudioStore(decoded, sample_rate=self.settings.audio.target_sample_rate)
+        else:
+            self._store = self._prepare_with_denoise(sources, target, duration)
+
+        assert self._store is not None
+        self._summary.audio_seconds = self._store.duration
+        log.info(
+            "prepared %.1f min of %s Hz mono audio",
+            self._store.duration / 60.0,
+            self._store.sample_rate,
+        )
+        return self._store
+
+    def _prepare_with_denoise(
+        self, sources: Sequence[SourceEntry], target: Path, total_duration: float
+    ) -> AudioStore:
+
+        rate = self.settings.audio.target_sample_rate
+        processor = AudioProcessor(rate, self.settings.denoise)
+        writer = _StreamingWavWriter(target, rate, subtype=self.settings.audio.wav_subtype)
+        pending: list = []
+
+        for source in sources:
+            if not source.resolved.is_file():
+                log.warning("source missing, skipping: %s", source.resolved)
+                continue
+            decoded = decode_to_wav(
+                source.resolved,
+                target.with_suffix(f".{source.resolved.stem}.tmp.wav"),
+                sample_rate=rate,
+                channels=self.settings.audio.channels,
+                ffmpeg_binary=self.settings.audio.ffmpeg_binary,
+            )
+            store = AudioStore(decoded, sample_rate=rate, memory_threshold_s=1800.0)
+            if not processor.is_primed:
+                processor.prime(store.slice(TimeSpan(0.0, min(2.0, store.duration))))
+            for _, block in store.iter_blocks(60.0):
+                pending.append(processor.process(block))
+            writer.write_many(pending)
+            pending = []
+            store.path.unlink(missing_ok=True)
+        writer.close()
+
+        if writer.frames == 0:
+            msg = "prepared audio is empty; check the source files"
+            raise LectureTronError(msg)
+
+        self._store = AudioStore(target, sample_rate=rate)
+        if abs(self._store.duration - total_duration) > 1.0:
+            log.info(
+                "denoise/join changed duration: %.1fs source -> %.1fs prepared",
+                total_duration,
+                self._store.duration,
+            )
+        return self._store
+
+    def plan_chunks(self, store: AudioStore) -> ChunkPlan:
+        """VAD + chunk planning. Cached in the manifest by plan fingerprint."""
+        self.reporter.on_phase("plan", "detecting speech")
+        vad = detect_speech(
+            store.path,
+            sample_rate=store.sample_rate,
+            cfg=self.settings.chunking.vad,
+            total_duration=store.duration,
+        )
+        self.reporter.on_phase(
+            "plan",
+            f"{len(vad.regions)} speech regions, {vad.silence_ratio * 100:.0f}% silence",
+        )
+
+        planner = ChunkPlanner(
+            cfg=self.settings.chunking, source_digest=self.project.audio_digest()
+        )
+        plan = planner.plan(vad, store.duration)
+        self._plan = plan
+        self.reporter.on_phase("plan", plan.describe())
+        log.info("plan: %s (fingerprint %s)", plan.describe(), plan.fingerprint)
+
+        record = self.project.start_run(
+            model_id=self.settings.model.model_id or "auto",
+            device="",
+            plan_fingerprint=plan.fingerprint,
+            settings_fingerprint=digest_of(self.settings.fingerprint()),
+        )
+        self._run_record = record
+        self._run_id = self.store.start_run(
+            model_id=self.settings.model.model_id or "auto",
+            device="",
+            state=JobState.RUNNING,
+            plan_fingerprint=plan.fingerprint,
+            chunks_total=len(plan),
+        )
+        return plan
+
+    def transcribe(self, plan: ChunkPlan, store: AudioStore) -> tuple[list[Segment], MergeReport]:
+        """Transcribe every chunk, using the cache where possible."""
+        backend = self._get_backend()
+        model_id = backend.model_id
+        settings_fp = digest_of(self.settings.fingerprint())
+        keys = {
+            chunk.id: ChunkStore.chunk_key(
+                audio_digest=self.project.audio_digest(),
+                chunk_id=chunk.id,
+                plan_fingerprint=plan.fingerprint,
+                settings_fingerprint=settings_fp,
+                model_id=model_id,
+            )
+            for chunk in plan
+        }
+
+        self.reporter.on_start(plan, model_id=model_id, device=backend.device.kind)
+        cached = self.store.collect(plan, keys) if self.settings.runtime.use_cache else {}
+        if cached:
+            log.info("reusing %s/%s cached chunks", len(cached), len(plan))
+        self._summary.chunks_total = len(plan)
+        self._summary.chunks_cached = len(cached)
+        self._summary.model_id = model_id
+        self._summary.device = backend.device.kind
+
+        results: dict[str, ChunkResult] = dict(cached)
+        pending = [c for c in plan if c.id not in results]
+
+        if pending:
+            workers = max(1, min(self.settings.chunking.parallel_chunks, len(pending)))
+            if workers > 1 and backend.device.is_cuda:
+                log.warning("parallel_chunks=%s with a CUDA device; using 1 worker", workers)
+                workers = 1
+
+            if workers == 1:
+                self._transcribe_serial(pending, keys, results, backend, store)
+            else:
+                self._transcribe_parallel(pending, keys, results, backend, store, workers)
+
+        ordered: dict[str, list[Segment]] = {
+            chunk.id: results[chunk.id].segments for chunk in plan if chunk.id in results
+        }
+        segments, report = merge_chunk_results(
+            ordered,
+            plan,
+            overlap_budget=self.settings.chunking.overlap_dedup_tokens,
+        )
+        self._summary.chunks_done = len(ordered)
+        self._summary.words = sum(len(s.words) for s in segments)
+        if self._summary.audio_seconds and self._summary.elapsed_s:
+            self._summary.realtime_factor = round(
+                self._summary.audio_seconds / max(1e-6, self._summary.elapsed_s), 2
+            )
+        return segments, report
+
+    def _transcribe_serial(
+        self,
+        pending: Sequence[PlannedChunk],
+        keys: dict[str, str],
+        results: dict[str, ChunkResult],
+        backend: Any,
+        store: AudioStore,
+    ) -> None:
+        from lecturetron.transcribe.request import build_request
+
+        for chunk in pending:
+            result = self._transcribe_one(chunk, keys, backend, store, build_request)
+            if result is None:
+                self._summary.chunks_failed += 1
+                continue
+            results[chunk.id] = result
+            self.reporter.on_chunk(chunk, result)
+
+    def _transcribe_parallel(
+        self,
+        pending: Sequence[PlannedChunk],
+        keys: dict[str, str],
+        results: dict[str, ChunkResult],
+        backend: Any,
+        store: AudioStore,
+        workers: int,
+    ) -> None:
+        from lecturetron.transcribe.request import build_request
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="lt-chunk") as pool:
+            futures = {
+                pool.submit(self._transcribe_one, chunk, keys, backend, store, build_request): chunk
+                for chunk in pending
+            }
+            for future, chunk in futures.items():
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    log.error("chunk %s failed: %s", chunk.id, exc)
+                    self._summary.chunks_failed += 1
+                    continue
+                if result is None:
+                    self._summary.chunks_failed += 1
+                    continue
+                results[chunk.id] = result
+                self.reporter.on_chunk(chunk, result)
+
+    def _transcribe_one(
+        self,
+        chunk: PlannedChunk,
+        keys: dict[str, str],
+        backend: Any,
+        store: AudioStore,
+        build_request: Any,
+    ) -> ChunkResult | None:
+        from lecturetron.backends.base import OutOfMemoryError
+
+        audio = store.slice(chunk.audio)
+        if audio.size == 0:
+            log.warning("chunk %s is empty; skipping", chunk.id)
+            return None
+
+        if self.settings.runtime.keep_chunks:
+            from lecturetron.audio.io import write_wav
+
+            write_wav(self.project.chunk_wav(chunk.id), audio, store.sample_rate)
+
+        request = build_request(self.settings, audio, store.sample_rate, backend)
+        started = time.perf_counter()
+        try:
+            result = backend.transcribe(request)
+        except OutOfMemoryError as exc:
+            log.error("chunk %s exhausted memory: %s", chunk.id, exc)
+            return None
+        except Exception as exc:
+            log.error("chunk %s failed: %s", chunk.id, exc)
+            self._summary.notes.append(f"{chunk.id}: {exc}")
+            return None
+
+        elapsed = time.perf_counter() - started
+        out = ChunkResult(
+            chunk_id=chunk.id,
+            segments=[
+                s.offset(chunk.audio.start).model_copy(update={"chunk_id": chunk.id})
+                for s in result.segments
+            ],
+            model_id=result.model_id or backend.model_id,
+            device=result.device,
+            language=result.language,
+            elapsed_s=elapsed,
+            realtime_factor=result.realtime_factor,
+            audio_seconds=chunk.audio.duration,
+        )
+
+        if self.settings.runtime.use_cache:
+            self.store.put_chunk(
+                key=keys[chunk.id],
+                chunk_id=chunk.id,
+                plan_fingerprint=self._plan.fingerprint if self._plan else "",
+                audio_digest=self.project.audio_digest(),
+                start=chunk.core.start,
+                end=chunk.core.end,
+                result=out,
+                project=self.project.name,
+            )
+        return out
+
+    # -- outputs -----------------------------------------------------------
+    def write_transcripts(self, segments: Sequence[Segment]) -> None:
+        from lecturetron.postprocess import PostProcessor
+
+        self.reporter.on_phase("postprocess", "normalising text")
+        raw = self.project.raw_transcript()
+        _dump(raw, segments)
+
+        processor = PostProcessor(self.settings)
+        audio_blocks = (
+            self._audio_blocks(segments) if self.settings.llm.role == "multimodal" else None
+        )
+        result = processor.run(segments, audio_blocks=audio_blocks)
+        final = self.project.final_transcript()
+        _dump(
+            final,
+            result.segments,
+            meta={
+                "model": self._summary.model_id,
+                "dropped": result.dropped,
+                "llm_applied": result.llm_applied,
+                "llm_alignment": result.llm_alignment,
+                "postprocess": result.meta,
+            },
+        )
+        self._summary.segments = len(result.segments)
+        self._summary.words = sum(len(s.words) for s in result.segments)
+        self._summary.notes.append(result.summary())
+        self._summary.outputs = {"raw": raw, "final": final}
+        self.reporter.on_phase("postprocess", result.summary())
+
+    def _audio_blocks(self, segments: Sequence[Segment]) -> list[tuple[float, bytes]]:
+        """Base64-ready WAV blobs for multimodal correction."""
+        import io
+
+        import numpy as np
+        import soundfile as sf
+
+        if self._store is None or not segments:
+            return []
+        blocks: list[tuple[float, bytes]] = []
+        for segment in segments[:64]:
+            audio = self._store.slice(TimeSpan(segment.start, segment.end))
+            buffer = io.BytesIO()
+            sf.write(buffer, np.clip(audio, -1.0, 1.0), self._store.sample_rate, format="WAV")
+            blocks.append((segment.start, buffer.getvalue()))
+        return blocks
+
+    def export(self, segments: Sequence[Segment], formats: Sequence[str] | None) -> list[Path]:
+        from lecturetron.export import ExportContext, write_all
+
+        self.reporter.on_phase("export", "writing files")
+        ctx = ExportContext(
+            project_name=self.project.name,
+            title=self.project.title,
+            language=self.project.language,
+            model=self._summary.model_id,
+            created_at=utcnow(),
+            duration=self._summary.audio_seconds,
+        )
+        chosen = list(formats or self.settings.export.default_formats)
+        paths = write_all(segments, self.project.exports_dir, ctx, chosen)
+        for path in paths:
+            self.store.record_export(path, path.suffix.lstrip("."), len(segments))
+        return paths
+
+    # -- helpers -----------------------------------------------------------
+    def _get_backend(self) -> Any:
+        if self._backend is not None:
+            return self._backend.load()
+        from lecturetron.backends.registry import create_backend
+
+        backend = create_backend(self.settings)
+        log.info("resolved backend %s on %s", backend.model_id, backend.device.kind)
+        self._backend = backend.load()
+        return self._backend
+
+    def _prepared_is_current(self, sources: Sequence[SourceEntry], target: Path) -> bool:
+        newest = 0.0
+        for source in sources:
+            if source.resolved.is_file():
+                newest = max(newest, source.resolved.stat().st_mtime)
+        return target.stat().st_mtime >= newest
+
+    def _mark(self, state: JobState, note: str = "") -> None:
+        self._summary.state = state
+        self._summary.notes.append(note)
+        self.project.state = state
+        self.project.save()
+        if self._run_id is not None:
+            self.store.finish_run(
+                self._run_id,
+                state=state,
+                chunks_done=self._summary.chunks_done,
+                chunks_cached=self._summary.chunks_cached,
+                chunks_failed=self._summary.chunks_failed,
+                audio_seconds=self._summary.audio_seconds,
+                elapsed_s=self._summary.elapsed_s,
+                realtime_factor=self._summary.realtime_factor,
+                notes="; ".join(self._summary.notes[-5:]),
+            )
+
+    def _finalize_run(self) -> None:
+        if self._run_id is None:
+            return
+        elapsed = self._summary.elapsed_s or time.perf_counter()
+        self.store.finish_run(
+            self._run_id,
+            state=self._summary.state,
+            chunks_done=self._summary.chunks_done,
+            chunks_cached=self._summary.chunks_cached,
+            chunks_failed=self._summary.chunks_failed,
+            audio_seconds=self._summary.audio_seconds,
+            elapsed_s=elapsed,
+            realtime_factor=self._summary.realtime_factor,
+            notes="; ".join(self._summary.notes[-5:]),
+        )
+        record = getattr(self, "_run_record", None)
+        if record is not None:
+            self.project.finish_run(
+                record,
+                state=self._summary.state,
+                chunks_total=self._summary.chunks_total,
+                chunks_done=self._summary.chunks_done,
+                realtime_factor=self._summary.realtime_factor,
+            )
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+class _StreamingWavWriter:
+    """Append-only WAV writer, so multi-hour sources never sit in RAM."""
+
+    def __init__(self, path: Path, sample_rate: int, subtype: str = "PCM_16") -> None:
+        try:
+            import soundfile as sf
+        except ImportError as exc:  # pragma: no cover
+            msg = "denoise path needs `pip install 'lecturetron[audio]'`"
+            raise LectureTronError(msg) from exc
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._sf = sf
+        self._handle = sf.SoundFile(str(path), mode="w", samplerate=sample_rate, subtype=subtype)
+        self.frames = 0
+
+    def write_many(self, blocks: Iterable[Any]) -> None:
+        import numpy as np
+
+        for block in blocks:
+            arr = np.clip(np.asarray(block, dtype="float32").reshape(-1), -1.0, 1.0)
+            if arr.size:
+                self._handle.write(arr)
+                self.frames += int(arr.size)
+
+    def close(self) -> None:
+        with contextlib.suppress(Exception):  # pragma: no cover
+            self._handle.close()
+
+
+def _dump(path: Path, segments: Sequence[Segment], meta: dict[str, Any] | None = None) -> Path:
+    payload = {
+        "meta": meta or {},
+        "generated_at": utcnow(),
+        "segments": [s.model_dump(mode="json", exclude_none=True) for s in segments],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    log.info("wrote %s (%s segments)", path.name, len(segments))
+    return path
+
+
+def _span(start: float, end: float) -> TimeSpan:
+    return TimeSpan(start, end)
+
+
+def probe_duration(path: str | Path) -> float:
+    return probe(path).duration
+
+
+def iter_segment_dicts(segments: Iterable[Segment]) -> Iterable[dict[str, Any]]:  # pragma: no cover
+    for segment in segments:
+        yield segment.model_dump(mode="json", exclude_none=True)

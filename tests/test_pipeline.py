@@ -1,0 +1,295 @@
+"""Store + runner: resumability, caching, and an end-to-end dry run."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lecturetron.pipeline.project import Project, SourceEntry, slugify
+from lecturetron.pipeline.runner import PipelineRunner, ProgressReporter
+from lecturetron.pipeline.store import ChunkStore, open_store
+from lecturetron.types import JobState, Segment
+
+
+# ---------------------------------------------------------------------------
+# project
+# ---------------------------------------------------------------------------
+def test_slugify_handles_persian() -> None:
+    assert slugify("جلسه اول") == "جلسه-اول"
+    assert slugify("CS 101 -- Week 1") == "cs-101-week-1"
+    assert slugify("!!!") == "project"
+
+
+def test_project_roundtrip(tmp_path: Path) -> None:
+    project = Project.create(tmp_path / "demo", name="demo", title="Lecture 1")
+    project.add_source(
+        SourceEntry(path=str(tmp_path / "a.wav"), original_name="a.wav", duration=60.0)
+    )
+    project.save()
+
+    reopened = Project.open(tmp_path / "demo")
+    assert reopened.name == "demo"
+    assert reopened.title == "Lecture 1"
+    assert reopened.total_duration == 60.0
+    assert len(reopened.sources) == 1
+
+
+def test_project_missing_manifest(tmp_path: Path) -> None:
+    from lecturetron.errors import ProjectNotFoundError
+
+    with pytest.raises(ProjectNotFoundError):
+        Project.open(tmp_path / "nope")
+
+
+def test_project_discover(tmp_path: Path) -> None:
+    Project.create(tmp_path / "a", name="a")
+    Project.create(tmp_path / "b", name="b")
+    found = Project.discover(tmp_path)
+    assert [p.name for p in found] == ["a", "b"]
+
+
+def test_project_paths_are_consistent(tmp_path: Path) -> None:
+    project = Project.create(tmp_path / "demo")
+    for path in (
+        project.audio_dir,
+        project.chunks_dir,
+        project.transcripts_dir,
+        project.exports_dir,
+    ):
+        assert path.is_dir()
+    assert project.prepared_audio.suffix == ".wav"
+    assert project.db_path.name == "state.sqlite3"
+    assert project.raw_transcript().name == "raw.json"
+
+
+def test_run_journal_roundtrip(tmp_path: Path) -> None:
+    project = Project.create(tmp_path / "demo")
+    record = project.start_run(
+        model_id="echo", device="cpu", plan_fingerprint="p", settings_fingerprint="s"
+    )
+    project.finish_run(record, state=JobState.DONE, chunks_total=3, chunks_done=3)
+    assert project.state is JobState.DONE
+    assert project.runs[-1].chunks_done == 3
+
+
+# ---------------------------------------------------------------------------
+# store
+# ---------------------------------------------------------------------------
+def _key(**overrides: str) -> str:
+    payload = {
+        "audio_digest": "a",
+        "chunk_id": "c0",
+        "plan_fingerprint": "p",
+        "settings_fingerprint": "s",
+        "model_id": "m",
+    }
+    payload.update(overrides)
+    return ChunkStore.chunk_key(**payload)  # type: ignore[arg-type]
+
+
+def test_store_roundtrip(tmp_path: Path) -> None:
+    with open_store(tmp_path / "state.sqlite3") as store:
+        key = _key()
+        store.put_chunk(
+            key=key,
+            chunk_id="c0",
+            plan_fingerprint="p",
+            audio_digest="a",
+            start=0.0,
+            end=30.0,
+            result=_result(),
+        )
+        fetched = store.get_chunk(key)
+        assert fetched is not None
+        assert fetched.cached is True
+        assert fetched.segments[0].text == "سلام دنیا"
+        assert store.get_chunk("missing") is None
+
+
+def test_store_key_is_sensitive_to_every_input() -> None:
+    base = _key()
+    for field in (
+        "audio_digest",
+        "chunk_id",
+        "plan_fingerprint",
+        "settings_fingerprint",
+        "model_id",
+    ):
+        assert _key(**{field: "different"}) != base
+
+
+def test_store_collects_by_plan(tmp_path: Path) -> None:
+    from lecturetron.types import ChunkKind, ChunkPlan, PlannedChunk, TimeSpan
+
+    chunks = tuple(
+        PlannedChunk(
+            index=i,
+            id=f"c{i}",
+            kind=ChunkKind.MIDDLE,
+            core=TimeSpan(i * 10, i * 10 + 10),
+            audio=TimeSpan(i * 10, i * 10 + 10),
+        )
+        for i in range(3)
+    )
+    keys = {}
+    with open_store(tmp_path / "state.sqlite3") as store:
+        for chunk in chunks:
+            key = _key(chunk_id=chunk.id)
+            keys[chunk.id] = key
+            store.put_chunk(
+                key=key,
+                chunk_id=chunk.id,
+                plan_fingerprint="p",
+                audio_digest="a",
+                start=chunk.core.start,
+                end=chunk.core.end,
+                result=_result(),
+            )
+        assert store.cached_ids("p", "m") == {"c0", "c1", "c2"}
+        collected = store.collect(ChunkPlan(chunks=chunks), keys)
+        assert set(collected) == {"c0", "c1", "c2"}
+
+
+def test_store_run_journal(tmp_path: Path) -> None:
+    with open_store(tmp_path / "state.sqlite3") as store:
+        run_id = store.start_run(
+            model_id="m", device="cpu", state=JobState.RUNNING, plan_fingerprint="p", chunks_total=2
+        )
+        store.finish_run(run_id, state=JobState.DONE, chunks_done=2, chunks_cached=1)
+        runs = store.recent_runs()
+        assert runs[0].state is JobState.DONE
+        assert runs[0].chunks_cached == 1
+        assert store.stats()["runs"] == 1
+
+
+def test_store_survives_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "state.sqlite3"
+    with open_store(path) as store:
+        store.put_chunk(
+            key=_key(),
+            chunk_id="c0",
+            plan_fingerprint="p",
+            audio_digest="a",
+            start=0.0,
+            end=1.0,
+            result=_result(),
+        )
+    with open_store(path) as store:
+        assert store.get_chunk(_key()) is not None
+
+
+def _result():
+    from lecturetron.pipeline.store import ChunkResult
+
+    return ChunkResult(
+        chunk_id="c0",
+        segments=[Segment(start=0.0, end=2.0, text="سلام دنیا")],
+        model_id="m",
+        device="cpu",
+        audio_seconds=30.0,
+        elapsed_s=3.0,
+        realtime_factor=10.0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# end to end with the echo backend
+# ---------------------------------------------------------------------------
+class RecordingReporter(ProgressReporter):
+    def __init__(self) -> None:
+        self.phases: list[str] = []
+        self.chunks: list[str] = []
+
+    def on_start(self, plan, *, model_id: str, device: str) -> None:
+        self.phases.append(f"start:{model_id}:{device}")
+
+    def on_chunk(self, chunk, result) -> None:
+        self.chunks.append(chunk.id)
+
+    def on_phase(self, phase: str, message: str = "") -> None:
+        self.phases.append(phase)
+
+
+@pytest.mark.slow
+def test_pipeline_dry_run(tmp_path: Path, wav_factory, settings) -> None:
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=12.0)
+    project = Project.create(tmp_path / "demo", name="demo", language="fa")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(
+            path=str(project.audio_dir / audio.name),
+            original_name=audio.name,
+            duration=12.0,
+            size_bytes=audio.stat().st_size,
+            copied=True,
+        )
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.denoise.method = "none"
+    settings.model.model_id = "echo"
+    settings.chunking.target_seconds = 6.0
+    settings.chunking.max_seconds = 8.0
+    settings.chunking.min_seconds = 2.0
+    settings.chunking.parallel_chunks = 1
+    settings.postprocess.enabled = True
+
+    reporter = RecordingReporter()
+    runner = PipelineRunner(project, settings, reporter=reporter)
+    summary = runner.run(formats=["txt", "json"])
+
+    assert summary.state is JobState.DONE
+    assert summary.chunks_total >= 1
+    assert summary.chunks_done == summary.chunks_total
+    assert summary.chunks_failed == 0
+    assert reporter.chunks
+    assert "prepare" in reporter.phases
+    assert project.raw_transcript().is_file()
+    assert project.final_transcript().is_file()
+    assert len(summary.exports) == 2
+    for path in summary.exports:
+        assert path.is_file()
+
+    final = json.loads(project.final_transcript().read_text(encoding="utf-8"))
+    assert final["segments"]
+    assert final["meta"]["model"] == "echo"
+
+
+@pytest.mark.slow
+def test_second_run_uses_the_cache(tmp_path: Path, wav_factory, settings) -> None:
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=10.0)
+    project = Project.create(tmp_path / "demo", name="demo")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=10.0, copied=True)
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.model.model_id = "echo"
+    settings.chunking.target_seconds = 5.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    first = PipelineRunner(project, settings).run(formats=["txt"])
+    assert first.chunks_cached == 0
+
+    second = PipelineRunner(project, settings).run(formats=["txt"])
+    assert second.chunks_cached == second.chunks_total
+    assert second.chunks_failed == 0
+
+
+def shutil_copy(src: Path, dst: Path) -> None:
+    import shutil
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)

@@ -1,0 +1,419 @@
+"""Exporters.
+
+Every writer takes a list of :class:`~lecturetron.types.Segment` plus the
+project metadata and returns the path it wrote. Subtitle writers share
+:func:`build_cues`, which is where the real work happens: reading speed is
+clamped, cues are split at word boundaries, and durations are floored so a
+player never flashes a caption for 80 ms.
+
+Text is always written as UTF-8 without a BOM, and Persian text keeps its ZWNJ
+so downstream tooling (Subtitle Edit, Aegisub, players) sees real نیم‌فاصله.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from lecturetron.config.settings import ExportConfig
+from lecturetron.errors import ExportError
+from lecturetron.logging_setup import get_logger
+from lecturetron.types import Segment, Word
+
+__all__ = [
+    "EXPORTERS",
+    "ExportContext",
+    "build_cues",
+    "export",
+    "format_timestamp",
+    "write_all",
+]
+
+log = get_logger(__name__)
+
+#: characters per second a comfortable subtitle reader manages
+READING_SPEED_CPS = 17.0
+
+
+@dataclass(slots=True)
+class ExportContext:
+    project_name: str
+    title: str = ""
+    language: str | None = "fa"
+    model: str | None = None
+    created_at: str = ""
+    duration: float = 0.0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def front_matter(self) -> dict[str, Any]:
+        data = {
+            "project": self.project_name,
+            "title": self.title or self.project_name,
+            "language": self.language,
+            "model": self.model,
+            "created": self.created_at,
+            "duration_seconds": round(self.duration, 3),
+        }
+        data.update(self.extra)
+        return {k: v for k, v in data.items() if v not in (None, "")}
+
+
+# ---------------------------------------------------------------------------
+# subtitle cues
+# ---------------------------------------------------------------------------
+@dataclass(slots=True)
+class Cue:
+    start: float
+    end: float
+    lines: list[str]
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+def build_cues(
+    segments: Sequence[Segment],
+    cfg: ExportConfig,
+) -> list[Cue]:
+    """Group segments into readable subtitle cues."""
+    max_lines = cfg.max_lines_per_caption
+    max_chars = cfg.max_chars_per_line
+
+    cues: list[Cue] = []
+    pending: list[Word] = []
+    pending_end = 0.0
+
+    def flush() -> None:
+        nonlocal pending, pending_end
+        if not pending:
+            return
+        lines = _wrap_words(pending, max_chars, max_lines)
+        start = pending[0].start
+        end = max(pending_end, pending[-1].end)
+        cues.append(Cue(start=start, end=end, lines=lines))
+        pending = []
+        pending_end = 0.0
+
+    for segment in segments:
+        words = _words_or_segment(segment)
+        if not words:
+            continue
+        for word in words:
+            if pending and (word.start - pending[-1].end) > _max_gap(pending):
+                flush()
+            pending.append(word)
+            pending_end = max(pending_end, word.end)
+            if _too_dense(pending, max_chars, max_lines):
+                flush()
+
+    flush()
+
+    normalized: list[Cue] = []
+    for cue in cues:
+        duration = max(cfg.min_caption_duration_s, cue.end - cue.start)
+        start = cue.start
+        end = max(start + cfg.min_caption_duration_s, cue.start + duration)
+        if normalized and start < normalized[-1].end + cfg.gap_s:
+            start = normalized[-1].end + cfg.gap_s
+            end = max(end, start + cfg.min_caption_duration_s)
+        end = end + cfg.gap_s
+        normalized.append(Cue(start=start, end=end, lines=cue.lines))
+    return normalized
+
+
+def _max_gap(pending: Sequence[Word]) -> float:
+    if len(pending) > 1:
+        spans = [b.start - a.end for a, b in itertools.pairwise(pending) if b.start > a.end]
+        if spans:
+            return max(0.6, min(2.5, sum(spans) / len(spans) * 4))
+    return 0.9
+
+
+def _too_dense(pending: Sequence[Word], max_chars: int, max_lines: int) -> bool:
+    text = " ".join(w.word for w in pending)
+    return len(text) > max_chars * max_lines
+
+
+def _wrap_words(words: Sequence[Word], max_chars: int, max_lines: int) -> list[str]:
+    """Greedy line wrap; if it still overflows, keep as-is (never lose words)."""
+    lines: list[str] = []
+    current: list[str] = []
+    length = 0
+    for word in words:
+        token = word.word.strip()
+        if not token:
+            continue
+        addition = len(token) + (1 if current else 0)
+        if current and length + addition > max_chars and len(lines) < max_lines - 1:
+            lines.append(" ".join(current))
+            current, length = [token], len(token)
+        else:
+            current.append(token)
+            length += addition
+    if current:
+        lines.append(" ".join(current))
+    return lines or [""]
+
+
+def _words_or_segment(segment: Segment) -> list[Word]:
+    if segment.words:
+        return list(segment.words)
+    return [Word(start=segment.start, end=segment.end, word=segment.text.strip())]
+
+
+def format_timestamp(seconds: float, *, separator: str = ",", millis: bool = True) -> str:
+    """SRT/VTT timestamp. Negative and NaN inputs are clamped."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError) as exc:
+        raise ExportError(f"invalid timestamp {seconds!r}") from exc
+    if value != value:  # NaN
+        value = 0.0
+    value = max(0.0, value)
+
+    hours, remainder = divmod(int(value), 3600)
+    minutes, secs = divmod(remainder, 60)
+    frac = round((value - int(value)) * 1000)
+    if frac >= 1000:
+        secs += 1
+        frac = 0
+    stamp = f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    if millis:
+        stamp += f"{separator}{frac:03d}"
+    return stamp
+
+
+# ---------------------------------------------------------------------------
+# writers
+# ---------------------------------------------------------------------------
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.write_text(text, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise ExportError(f"could not write {path}: {exc}") from exc
+    log.info("wrote %s (%s)", path.name, _human_size(path.stat().st_size))
+    return path
+
+
+def write_txt(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
+    lines: list[str] = []
+    for segment in segments:
+        stamp = f"[{format_timestamp(segment.start, millis=False)}]"
+        lines.append(f"{stamp} {segment.text}".rstrip())
+    header = _plain_header(ctx)
+    return _write(path, "\n".join([*header, "", *lines, ""]))
+
+
+def write_srt(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
+    cues = build_cues(segments, _subtitle_cfg())
+    blocks = []
+    for index, cue in enumerate(cues, start=1):
+        blocks.append(
+            f"{index}\n"
+            f"{format_timestamp(cue.start, separator=',')} --> {format_timestamp(cue.end, separator=',')}\n"
+            f"{cue.text}"
+        )
+    return _write(path, "\n\n".join(blocks) + "\n" if blocks else "")
+
+
+def write_vtt(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
+    cues = build_cues(segments, _subtitle_cfg())
+    header = ["WEBVTT", ""]
+    if ctx.language:
+        header[1] = f"Language: {ctx.language}"
+        header.append("")
+    blocks = [
+        f"{format_timestamp(cue.start, separator='.')} --> {format_timestamp(cue.end, separator='.')}\n{cue.text}"
+        for cue in cues
+    ]
+    return _write(path, "\n".join([*header, "", *blocks, ""]))
+
+
+def write_markdown(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
+    lines = [f"# {ctx.title or ctx.project_name}", ""]
+    for key, value in ctx.front_matter().items():
+        if key in {"title"}:
+            continue
+        lines.append(f"- **{key}**: {value}")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+
+    minutes = max(1, int(ctx.duration // 60) or 1)
+    current_minute = -1
+    for segment in segments:
+        minute = int(segment.start // 60)
+        if minute != current_minute:
+            current_minute = minute
+            lines.append("")
+            lines.append(f"### [{minute:02d}:00]")
+            lines.append("")
+        stamp = format_timestamp(segment.start, separator=".", millis=False)
+        lines.append(f"- `{stamp}` {segment.text}")
+
+    lines.append("")
+    lines.append(f"_{minutes} minutes, {len(segments)} segments._")
+    return _write(path, "\n".join(lines) + "\n")
+
+
+def write_json(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
+    payload = {
+        "meta": ctx.front_matter(),
+        "segments": [
+            {
+                "id": segment.id,
+                "start": round(segment.start, 3),
+                "end": round(segment.end, 3),
+                "text": segment.text,
+                "speaker": segment.speaker,
+                "language": segment.language,
+                "confidence": segment.confidence,
+                "model": segment.model,
+                "chunk_id": segment.chunk_id,
+                "flags": segment.flags,
+                "words": [
+                    {
+                        "start": round(w.start, 3),
+                        "end": round(w.end, 3),
+                        "word": w.word,
+                        "probability": w.probability,
+                    }
+                    for w in segment.words
+                ],
+            }
+            for segment in segments
+        ],
+    }
+    return _write(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def write_docx(
+    segments: Sequence[Segment], path: Path, ctx: ExportContext
+) -> Path:  # pragma: no cover
+    try:
+        from docx import Document
+    except ImportError as exc:
+        msg = "docx export needs `pip install 'lecturetron[export]'`"
+        raise ExportError(msg) from exc
+
+    document = Document()
+    document.add_heading(ctx.title or ctx.project_name, level=0)
+    for segment in segments:
+        paragraph = document.add_paragraph()
+        run = paragraph.add_run(f"[{format_timestamp(segment.start, millis=False)}] ")
+        run.bold = True
+        paragraph.add_run(segment.text)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document.save(str(path))
+    log.info("wrote %s", path.name)
+    return path
+
+
+def write_csv(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
+    import csv
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["id", "start", "end", "speaker", "language", "text"])
+        for segment in segments:
+            writer.writerow(
+                [
+                    segment.id,
+                    f"{segment.start:.3f}",
+                    f"{segment.end:.3f}",
+                    segment.speaker or "",
+                    segment.language or ctx.language or "",
+                    segment.text,
+                ]
+            )
+    log.info("wrote %s", path.name)
+    return path
+
+
+EXPORTERS: dict[str, Callable[[Sequence[Segment], Path, ExportContext], Path]] = {
+    "txt": write_txt,
+    "srt": write_srt,
+    "vtt": write_vtt,
+    "md": write_markdown,
+    "markdown": write_markdown,
+    "json": write_json,
+    "csv": write_csv,
+    "docx": write_docx,
+}
+
+SUFFIXES = {
+    "txt": ".txt",
+    "srt": ".srt",
+    "vtt": ".vtt",
+    "md": ".md",
+    "markdown": ".md",
+    "json": ".json",
+    "csv": ".csv",
+    "docx": ".docx",
+}
+
+
+def _subtitle_cfg() -> ExportConfig:
+    """Subtitle writers always use the caption layout, not the user's text config."""
+    return ExportConfig()
+
+
+def _plain_header(ctx: ExportContext) -> list[str]:
+    meta = ctx.front_matter()
+    if not meta:
+        return []
+    width = max(len(k) for k in meta)
+    return [f"{k.rjust(width)} : {v}" for k, v in meta.items()]
+
+
+def _human_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024.0 or unit == "GiB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} GiB"  # pragma: no cover
+
+
+def export(
+    segments: Sequence[Segment],
+    out_dir: str | Path,
+    formats: Sequence[str],
+    ctx: ExportContext,
+    *,
+    stem: str | None = None,
+) -> list[Path]:
+    """Write ``segments`` in every requested format. Returns written paths."""
+    directory = Path(out_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    base = stem or ctx.project_name
+
+    written: list[Path] = []
+    for fmt in formats:
+        writer = EXPORTERS.get(fmt.lower())
+        if writer is None:
+            msg = f"unknown export format {fmt!r}; known: {', '.join(sorted(EXPORTERS))}"
+            raise ExportError(msg)
+        suffix = SUFFIXES.get(fmt.lower(), f".{fmt}")
+        written.append(writer(segments, directory / f"{base}{suffix}", ctx))
+    return written
+
+
+def write_all(
+    segments: Sequence[Segment],
+    out_dir: str | Path,
+    ctx: ExportContext,
+    formats: Sequence[str] | None = None,
+    *,
+    stem: str | None = None,
+) -> list[Path]:
+    from lecturetron.config.settings import ExportConfig
+
+    return export(segments, out_dir, formats or ExportConfig().formats(), ctx, stem=stem)

@@ -1,0 +1,152 @@
+"""Config loading, profiles, and validation."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from lecturetron.config import (
+    PROFILES,
+    ChunkingConfig,
+    Settings,
+    apply_profile,
+    config_file_path,
+    load_settings,
+    profile_names,
+)
+from lecturetron.config.settings import AudioConfig, ModelConfig
+from lecturetron.errors import ConfigError
+
+
+def test_defaults_are_sane() -> None:
+    cfg = Settings()
+    assert cfg.audio.target_sample_rate == 16_000
+    assert cfg.model.language == "fa"
+    assert cfg.model.device == "auto"
+    assert cfg.chunking.target_seconds <= cfg.chunking.max_seconds
+    assert cfg.chunking.min_seconds <= cfg.chunking.target_seconds
+    assert "txt" in cfg.export.default_formats
+
+
+def test_chunking_rejects_inverted_bounds() -> None:
+    with pytest.raises(ConfigError):
+        ChunkingConfig(target_seconds=10.0, max_seconds=5.0).validate_span()
+
+
+def test_settings_validation_runs_on_load() -> None:
+    cfg = Settings(chunking=ChunkingConfig(target_seconds=30.0, max_seconds=35.0, min_seconds=45.0))
+    with pytest.raises(ConfigError):
+        cfg.validate_config()
+
+
+def test_load_settings_reports_invalid_values(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text("[chunking]\ntarget_seconds = 900\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_settings(config_path=config, use_env=False)
+
+
+def test_load_settings_reads_toml(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "\n".join(
+            [
+                "[model]",
+                'model_id = "whisper-small"',
+                'device = "cpu"',
+                "",
+                "[chunking]",
+                "target_seconds = 12.0",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    cfg = load_settings(config_path=config, use_env=False)
+    assert cfg.model.model_id == "whisper-small"
+    assert cfg.model.device == "cpu"
+    assert cfg.chunking.target_seconds == 12.0
+
+
+def test_project_config_overrides_user_config(tmp_path: Path) -> None:
+    user = tmp_path / "config.toml"
+    user.write_text("[model]\nbeam_size = 3\n", encoding="utf-8")
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "lecturetron.toml").write_text("[model]\nbeam_size = 7\n", encoding="utf-8")
+
+    cfg = load_settings(config_path=user, project_dir=project, use_env=False)
+    assert cfg.model.beam_size == 7
+
+
+def test_env_overrides_use_double_underscore(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LECTURETRON_MODEL__DEVICE", "cuda")
+    monkeypatch.setenv("LECTURETRON_CHUNKING__PARALLEL_CHUNKS", "4")
+    cfg = load_settings(use_env=True)
+    assert cfg.model.device == "cuda"
+    assert cfg.chunking.parallel_chunks == 4
+
+
+def test_env_booleans_and_floats(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LECTURETRON_RUNTIME__USE_CACHE", "false")
+    monkeypatch.setenv("LECTURETRON_DENOISE__MAX_GAIN_DB", "12.5")
+    cfg = load_settings(use_env=True)
+    assert cfg.runtime.use_cache is False
+    assert cfg.denoise.max_gain_db == pytest.approx(12.5)
+
+
+def test_unknown_section_in_config_is_reported(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text("[nope]\nx = 1\n", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_settings(config_path=config, use_env=False)
+
+
+@pytest.mark.parametrize("name", profile_names())
+def test_every_profile_applies_and_validates(name: str) -> None:
+    cfg = apply_profile(Settings(), name)
+    assert isinstance(cfg, Settings)
+    assert cfg.chunking.min_seconds <= cfg.chunking.target_seconds <= cfg.chunking.max_seconds
+
+
+def test_profiles_are_described() -> None:
+    for name, profile in PROFILES.items():
+        assert profile.describe(), f"{name} has no description"
+
+
+def test_unknown_profile_raises() -> None:
+    with pytest.raises(ConfigError):
+        apply_profile(Settings(), "does-not-exist")
+
+
+def test_tiny_vram_profile_is_gpu_friendly() -> None:
+    cfg = apply_profile(Settings(), "tiny-vram")
+    assert cfg.model.device == "cuda"
+    assert cfg.model.batch_size == 1
+    assert cfg.chunking.parallel_chunks == 1
+
+
+def test_with_overrides_returns_a_copy() -> None:
+    base = Settings()
+    updated = base.with_overrides(model={"beam_size": 9})
+    assert base.model.beam_size == 5
+    assert updated.model.beam_size == 9
+
+
+def test_fingerprint_changes_with_meaningful_settings() -> None:
+    base = Settings()
+    assert base.fingerprint() == base.fingerprint()
+    changed = base.with_overrides(chunking={"target_seconds": 21.0})
+    assert changed.fingerprint() != base.fingerprint()
+
+
+def test_config_file_path_is_absolute() -> None:
+    assert config_file_path().is_absolute()
+
+
+def test_json_exportable(tmp_path: Path) -> None:
+    payload = json.loads(Settings().model_dump_json())
+    assert payload["audio"]["target_sample_rate"] == 16_000
+    assert AudioConfig().channels == 1
+    assert ModelConfig().task == "transcribe"
