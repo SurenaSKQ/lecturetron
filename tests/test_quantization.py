@@ -132,9 +132,33 @@ def test_backend_carries_the_resolved_variant(settings) -> None:
 # per-backend windowing
 # ---------------------------------------------------------------------------
 def test_window_is_capped_by_the_backend() -> None:
-    cfg = ChunkingConfig(target_seconds=30.0, max_seconds=600.0)
+    """The cap is on the core, so it must leave room for context padding.
+
+    A 30 s engine that also receives 2 s of padding on each side can only be
+    sent a 26 s core. Capping the core at 30 s produced 34 s of audio and the
+    backend rejected every chunk.
+    """
+    cfg = ChunkingConfig(
+        target_seconds=30.0, max_seconds=600.0, context_before=2.0, context_after=2.0
+    )
     planner = ChunkPlanner(cfg=cfg, window_seconds=30.0)
-    assert planner.effective_max == 30.0
+    assert planner.effective_max == 26.0
+
+
+def test_padded_audio_never_exceeds_the_backend_window() -> None:
+    """The invariant that actually matters: what we send must fit."""
+    from lecturetron.audio.plan import ChunkPlanner
+    from lecturetron.audio.vad import SpeechRegion, VADResult
+
+    cfg = ChunkingConfig(target_seconds=30.0, max_seconds=600.0)
+    regions = [SpeechRegion(i * 4.0, i * 4.0 + 3.5) for i in range(40)]  # ~160 s
+    vad = VADResult(regions=regions, total_duration=160.0, silence_ratio=0.1)
+    plan = ChunkPlanner(cfg=cfg, window_seconds=30.0).plan(vad, 160.0)
+    assert plan.chunks
+    for chunk in plan.chunks:
+        assert chunk.audio.duration <= 30.0 + 1e-6, (
+            f"chunk {chunk.id} would send {chunk.audio.duration:.1f}s to a 30s window"
+        )
 
 
 def test_window_does_not_raise_the_configured_max() -> None:

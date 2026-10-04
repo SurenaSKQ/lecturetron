@@ -52,11 +52,22 @@ class ChunkPlanner:
     single_pass: bool = True
 
     @property
+    def _pad_allowance(self) -> float:
+        """Worst-case context padding a chunk can pick up from its neighbours.
+
+        A middle chunk may reach ``context_before`` to the left *and*
+        ``context_after`` to the right. The window limit applies to the audio we
+        actually send, so the core budget has to give this much back or the
+        backend rejects the call.
+        """
+        return max(0.0, self.cfg.context_before) + max(0.0, self.cfg.context_after)
+
+    @property
     def effective_max(self) -> float:
-        """Longest core we will *choose* to emit, config-constrained."""
+        """Longest core we will *choose* to emit, config- and window-constrained."""
         ceiling = self.cfg.max_seconds
         if self.window_seconds and self.window_seconds > 0:
-            ceiling = min(ceiling, self.window_seconds)
+            ceiling = min(ceiling, self.window_seconds - self._pad_allowance)
         return max(1.0, ceiling)
 
     @property

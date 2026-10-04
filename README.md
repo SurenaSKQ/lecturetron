@@ -8,7 +8,7 @@ that you want as readable text *and* subtitles — and that you can stop, resume
 and re-run with a different model without losing the work already done.
 
 ```
-lecturetron new "CS101 - week 3" lecture-part1.m4a lecture-part2.m4a
+lecturetron project new "CS101 - week 3" lecture-part1.m4a lecture-part2.m4a
 lecturetron run cs101-week-3 --profile tiny-vram
 lecturetron show cs101-week-3 --start 1800 --end 2400
 lecturetron export cs101-week-3 --formats srt md json
@@ -23,7 +23,7 @@ lecturetron export cs101-week-3 --formats srt md json
 | Hour-long (or multi-hour) input | Chunks are planned around silence, transcribed independently, checkpointed one by one, and merged. Peak memory is one chunk, not one lecture. |
 | Interruption | Every chunk result is committed to SQLite. `lecturetron resume` picks up at the chunk boundary. `Ctrl+C` is a normal outcome, not a failure. |
 | Small GPU (4 GB VRAM) | The catalog records real VRAM requirements per model; quantization, batch size, chunk length and dtype are all tuned for a 4 GB card first. |
-| Model choice | One `ASRBackend` interface, six engines, and an optional LLM correction pass. Switching is `--model`. |
+| Model choice | One `ASRBackend` interface and an optional LLM correction pass. Switching is `--model`. |
 | Persian quality | A dedicated, idempotent normalizer: letter forms, ZWNJ (نیم‌فاصله), Persian digits, tatweel, fillers, and hallucinated `[Music]`-style tags. |
 | Noisy recordings | Spectral-gated denoising, noise-profile estimation from room tone, loudness normalisation, and a temperature ladder to recover from decoder collapse. |
 
@@ -72,8 +72,8 @@ lecturetron models
 lecturetron profiles
 
 # 3. create a project (probe only first, to verify the inputs)
-lecturetron new "CS101 - week 3" lecture.m4a --dry-run
-lecturetron new "CS101 - week 3" lecture.m4a
+lecturetron project new "CS101 - week 3" lecture.m4a --dry-run
+lecturetron project new "CS101 - week 3" lecture.m4a
 
 # 4. inspect the chunk plan without loading any model
 lecturetron plan cs101-week-3 --chunk-seconds 30

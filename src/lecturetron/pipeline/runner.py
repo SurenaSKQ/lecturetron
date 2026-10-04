@@ -176,10 +176,25 @@ class PipelineRunner:
             if export and segments:
                 self._summary.exports = self.export(segments, formats)
             self._summary.merge = merge
-            self._summary.state = JobState.DONE
             self._summary.elapsed_s = time.perf_counter() - started
             self._summary.segments = len(segments)
-            self.project.state = JobState.DONE
+
+            # Per-chunk failures are tolerated (a 1% loss beats losing a three
+            # hour lecture), so `done` is not wrong here. But a run where every
+            # chunk failed produced an empty transcript, and recording that as
+            # `done` means `status` and any scripting around it report success.
+            if plan.chunks and self._summary.chunks_failed >= len(plan.chunks):
+                self._summary.state = JobState.FAILED
+                self._summary.notes.append(
+                    f"all {len(plan.chunks)} chunk(s) failed; no transcript was produced"
+                )
+            else:
+                self._summary.state = JobState.DONE
+                if self._summary.chunks_failed:
+                    self._summary.notes.append(
+                        f"{self._summary.chunks_failed} chunk(s) failed and were skipped"
+                    )
+            self.project.state = self._summary.state
             self.project.save()
             self.reporter.on_finish(self._summary)
             return self._summary

@@ -13,6 +13,7 @@ from typing import Annotated, Any, TypeVar
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from lecturetron.config import Settings, apply_profile, load_settings
 from lecturetron.errors import LectureTronError
@@ -235,7 +236,7 @@ def handle_errors(func: Callable[..., T]) -> Callable[..., T]:
         try:
             return func(*args, **kwargs)
         except LectureTronError as exc:
-            error_console.print(f"[{STYLE_ERR}]error:[/] {exc}")
+            _print_error(str(exc))
             raise typer.Exit(code=1) from None
         except KeyboardInterrupt:
             error_console.print("\n[yellow]interrupted[/] - progress is saved, rerun to resume")
@@ -244,8 +245,18 @@ def handle_errors(func: Callable[..., T]) -> Callable[..., T]:
     return wrapper
 
 
+def _print_error(message: str) -> None:
+    """Print an error without letting rich eat square brackets.
+
+    Error text carries install hints like `lecturetron[audio]`, which rich would
+    parse as a markup tag and silently drop. Printing a Text object keeps the
+    message verbatim while still colouring the `error:` prefix.
+    """
+    error_console.print(Text("error: ", style=STYLE_ERR) + Text(message))
+
+
 def fail(message: str, code: int = 1) -> None:
-    error_console.print(f"[{STYLE_ERR}]error:[/] {message}")
+    _print_error(message)
     raise typer.Exit(code=code)
 
 

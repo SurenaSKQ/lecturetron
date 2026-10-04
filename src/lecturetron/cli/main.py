@@ -1118,6 +1118,21 @@ def convert_cmd(
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+def _backend_window_seconds(settings: Any) -> float | None:
+    """The selected backend's per-call audio ceiling, without loading weights.
+
+    Backends declare their window as class-level metadata, so this is a lookup
+    rather than an instantiation. `plan` needs it because a plan built against a
+    30 s window is invalid for a 60 min engine, and vice versa.
+    """
+    from lecturetron.backends.registry import create_backend
+
+    try:
+        return create_backend(settings).window_seconds
+    except Exception:
+        return None
+
+
 def _probe_http(base_url: str) -> bool:
     """Can we actually reach the ASR server the user configured?"""
     try:
@@ -1234,9 +1249,15 @@ def _print_plan(proj: Any, settings: Any, max_chunks: int = 20) -> None:
         cfg=settings.chunking.vad,
         total_duration=store.duration,
     )
-    plan = ChunkPlanner(cfg=settings.chunking, source_digest=proj.audio_digest()).plan(
-        vad, store.duration
-    )
+    # A plan printed with a different window than `run` would use is worse than
+    # no plan at all, so ask the selected backend for its ceiling without
+    # loading any weights.
+    window = _backend_window_seconds(settings)
+    plan = ChunkPlanner(
+        cfg=settings.chunking,
+        source_digest=proj.audio_digest(),
+        window_seconds=window,
+    ).plan(vad, store.duration)
 
     console.print(Panel(plan.describe(), title="chunk plan", border_style="cyan"))
     table = make_table(

@@ -354,3 +354,107 @@ def test_long_form_backend_gets_a_single_chunk(tmp_path: Path, wav_factory, sett
     summary = PipelineRunner(project, settings).run(formats=["json"])
     assert summary.chunks_total == 1
     assert summary.chunks_done == 1
+
+
+def test_a_run_where_every_chunk_failed_is_not_done(
+    tmp_path, wav_factory, settings, monkeypatch
+) -> None:
+    """An empty transcript must not be recorded as success.
+
+    Per-chunk failures are tolerated, so a partial result is legitimately `done`.
+    But a run where every chunk failed produced nothing at all, and reporting
+    `done` meant `status` and any scripting around it claimed success.
+    """
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    from lecturetron.backends.echo import EchoBackend
+    from lecturetron.errors import BackendError
+
+    def boom(self, request):
+        msg = "synthetic backend failure"
+        raise BackendError(msg)
+
+    monkeypatch.setattr(EchoBackend, "_transcribe", boom, raising=True)
+
+    audio = wav_factory(seconds=8.0)
+    project = Project.create(tmp_path / "dead", name="dead", language="fa")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(
+            path=str(project.audio_dir / audio.name),
+            original_name=audio.name,
+            duration=8.0,
+            size_bytes=audio.stat().st_size,
+            copied=True,
+        )
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.denoise.method = "none"
+    settings.model.model_id = "echo"
+    settings.model.retries = 0
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    runner = PipelineRunner(project, settings, reporter=RecordingReporter())
+    summary = runner.run()
+
+    assert summary.chunks_failed > 0
+    assert summary.segments == 0
+    assert summary.state is JobState.FAILED, "a transcript with no segments is not a success"
+
+
+def test_a_partial_run_is_still_done(tmp_path, wav_factory, settings, monkeypatch) -> None:
+    """Losing one chunk must not throw away the other three hours of work."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    from lecturetron.backends.echo import EchoBackend
+    from lecturetron.errors import BackendError
+
+    calls = {"n": 0}
+    real = EchoBackend._transcribe
+
+    def flaky(self, request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            msg = "synthetic first-chunk failure"
+            raise BackendError(msg)
+        return real(self, request)
+
+    monkeypatch.setattr(EchoBackend, "_transcribe", flaky, raising=True)
+    # echo accepts a whole lecture in one pass, which would leave a single chunk
+    # and make "partial" impossible. Force chunked mode.
+    monkeypatch.setattr(EchoBackend, "accepts_whole_lecture", False, raising=False)
+
+    audio = wav_factory(seconds=20.0)
+    project = Project.create(tmp_path / "partial", name="partial", language="fa")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(
+            path=str(project.audio_dir / audio.name),
+            original_name=audio.name,
+            duration=20.0,
+            size_bytes=audio.stat().st_size,
+            copied=True,
+        )
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.denoise.method = "none"
+    settings.model.model_id = "echo"
+    settings.model.retries = 0
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    runner = PipelineRunner(project, settings, reporter=RecordingReporter())
+    summary = runner.run()
+
+    assert summary.chunks_failed == 1
+    assert summary.segments > 0, "the surviving chunks should still produce text"
+    assert summary.state is JobState.DONE
