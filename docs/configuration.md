@@ -130,6 +130,45 @@ Constraints enforced at load: `min_seconds <= target_seconds <= max_seconds`.
 | `max_vram_gb` | `null` | artificial ceiling passed to CTranslate2 |
 | `retries` | `2` | attempts per chunk |
 | `retry_backoff_s` | `5.0` | delay between attempts |
+| `runtime` | `auto` | `auto` \| `http` — see below |
+| `base_url` | `http://127.0.0.1:8080/v1` | ASR server root, only read when `runtime = "http"` |
+| `api_key_env` | `null` | name of an env var holding the bearer token |
+
+### Talking to a GGUF server instead of loading weights in-process
+
+GGUF is a delivery format, not a model family. `llama.cpp`, `whisper.cpp`,
+`transcribe.cpp` and friends each expose a checkpoint over HTTP, so LECTURETRON
+does not need a bespoke loader per runtime — it needs one transport.
+
+Set `runtime = "http"` and point `base_url` at any server that implements
+`POST /v1/audio/transcriptions`:
+
+```toml
+[model]
+model_id = "qwen3-asr-1.7b"
+runtime = "http"
+base_url = "http://127.0.0.1:8080/v1"
+api_key_env = "OPENAI_API_KEY"   # optional; the server may not need one
+```
+
+`model_id` and `quantization` are then purely a *name* passed through to the
+server as the `model` field, so any catalog entry works against any runtime:
+
+```bash
+lecturetron run cs101 --model qwen3-asr-1.7b@gguf-q6_k_xl
+# with model.runtime = "http" in the config
+```
+
+What the transport sends: a 16 kHz mono WAV as multipart form data, plus
+`language`, `task`, `temperature`, `prompt`, and the hotwords. It asks for
+`response_format=verbose_json` and accepts `segments`, `chunks`, `results`, or a
+bare `text`. **Timestamps are optional** — if the server returns text only, the
+transport says so and the exporter estimates timings. `doctor` pings
+`<base_url>/models` and reports reachability when `runtime = "http"`.
+
+Failures are split by whether a retry could help: a `4xx`, an error object in a
+`200` body, or a missing `base_url` raise `NonRetryableError` and cost exactly
+one request; `5xx`, timeouts and dead sockets stay retryable.
 
 ## `[llm]`
 

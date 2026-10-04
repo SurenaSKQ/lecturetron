@@ -15,6 +15,7 @@ __all__ = [
     "LectureTronError",
     "ModelCatalogError",
     "ModelLoadError",
+    "NonRetryableError",
     "OutOfMemoryError",
     "ProjectNotFoundError",
     "ResumeMismatchError",
@@ -56,6 +57,14 @@ class BackendError(LectureTronError):
 
 class OutOfMemoryError(BackendError):
     """CUDA/VRAM exhaustion. Callers may retry with a degraded profile."""
+
+
+class NonRetryableError(BackendError):
+    """A failure that will not improve on a second attempt.
+
+    Retrying a 400, a malformed response or a missing model just wastes three
+    times the wall clock and produces three identical log lines.
+    """
 
 
 class ProjectNotFoundError(LectureTronError):

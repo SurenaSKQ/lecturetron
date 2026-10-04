@@ -142,9 +142,28 @@ via GGUF, and VibeVoice is reachable only via quantisation or CPU.
     transcription call itself, since 7B does not fit a 4 GB card.
 11. ~~**Qwen3**~~ **DONE** (text path); the forced-aligner path for its 11
     languages still needs a run.
-12. **GGUF runtime** for Qwen3 (llama.cpp or `transcribe.cpp`) — runtime API
-    still unverified; the catalog resolves and reports the repo but the
-    `qwen-asr` backend cannot load a GGUF yet.
+12. ~~**GGUF runtime**~~ **DONE, runtime-agnostically** (`backends/http_asr.py`).
+    The original plan assumed one GGUF loader per model family, which was wrong:
+    GGUF is a *delivery format*, and the runtimes that read it (`llama.cpp`,
+    `whisper.cpp`, `transcribe.cpp`, `parakeet.cpp`, `audio.cpp`, `crispasr`,
+    `sherpa-onnx` — see `docs/research/gguf-ecosystem.md`) all serve checkpoints
+    over HTTP. So the slice became **one transport, any runtime**:
+    - `model.runtime = "http"` plus `model.base_url` routes *any* catalog variant
+      through `POST /v1/audio/transcriptions`. `model_id`/`quantization` become the
+      name sent as the `model` field, so the same config works for a Qwen3 GGUF,
+      a VibeVoice GGUF, or a Parakeet GGUF on different servers.
+    - Responds to text-only (`no-timestamps` flagged), `segments`, `chunks`, and
+      `results`, with optional word timings.
+    - `doctor` probes `<base_url>/models`, so a dead server is visible before a
+      three-hour lecture starts.
+    - Added `NonRetryableError` so a `4xx` or an error object in a `200` body costs
+      one request instead of three. `5xx` and dead sockets stay retryable.
+    - `tests/test_http_asr.py` drives a real local `HTTPServer`, so this path is
+      covered without weights. Remaining unknown: which runtimes actually accept
+      multipart WAV and return usable timings, and whether hotwords survive the
+      wire. Catalog additions for `cstr/vibevoice-asr-GGUF`,
+      `cstr/vibevoice-asr-streaming-1.5b-GGUF` and `Nairod785/parakeet-ultra-gguf`
+    are declared but **unverified against their servers**.
 
 ### Slice 4 — safety nets for generative long-form ASR
 

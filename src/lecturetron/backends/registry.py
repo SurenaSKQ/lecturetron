@@ -36,6 +36,7 @@ _MODULES = (
     "parakeet",
     "audio8",
     "qwen3",
+    "http_asr",
     "echo",
 )
 _loaded = False
@@ -173,6 +174,24 @@ def create_backend(
     spec, variant = resolve_variant(
         requested, backend=backend or settings.model.backend, quantization=quantization
     )
+
+    if settings.model.runtime == "http":
+        # One transport for every HTTP-served runtime, including the GGUF ones.
+        # The model id still selects *what the server is running*; it does not
+        # select a loader.
+        cls = REGISTRY.get("http-asr")
+        if cls is None:  # pragma: no cover - module always registers
+            msg = "the HTTP backend failed to register"
+            raise UnsupportedModelError(msg)
+        instance = cls(settings)
+        instance.variant = variant
+        log.info(
+            "model.runtime=http: POST %s/audio/transcriptions serving %s",
+            settings.model.base_url,
+            variant.repo if variant is not None else spec.repo,
+        )
+        return instance
+
     cls = REGISTRY.get(spec.id)
     if cls is None:
         hint = f" (see {spec.docs})" if spec.docs else ""

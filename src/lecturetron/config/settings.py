@@ -193,6 +193,13 @@ class ModelConfig(_Base):
     #: ``prompt=``, the LLM corrector glossary.
     hotwords: tuple[str, ...] = ()
     glossary_path: Path | None = None
+    #: How to reach the weights. ``auto`` loads in-process through the model's own
+    #: stack (transformers, CTranslate2, qwen-asr). ``http`` speaks to an
+    #: OpenAI-compatible server instead, which is how most GGUF runtimes are
+    #: consumed and therefore how a dozen checkpoints share one transport.
+    runtime: Literal["auto", "http"] = "auto"
+    base_url: str = "http://127.0.0.1:8080/v1"
+    api_key_env: str = "LECTURETRON_ASR_API_KEY"
     device: Literal["auto", "cuda", "cpu"] = "auto"
     dtype: Literal["auto", "float32", "float16", "bfloat16"] = "auto"
     batch_size: int = Field(default=1, ge=1, le=64)

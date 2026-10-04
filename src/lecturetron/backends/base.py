@@ -20,7 +20,12 @@ from typing import TYPE_CHECKING, Any
 
 from lecturetron.config.settings import ModelConfig, Settings
 from lecturetron.device import resolve_device
-from lecturetron.errors import BackendError, ModelLoadError, OutOfMemoryError
+from lecturetron.errors import (
+    BackendError,
+    ModelLoadError,
+    NonRetryableError,
+    OutOfMemoryError,
+)
 from lecturetron.logging_setup import get_logger
 from lecturetron.types import DeviceSpec, Segment, Word
 
@@ -276,6 +281,10 @@ class ASRBackend(abc.ABC):
             )
             try:
                 return self._run(req)
+            except NonRetryableError:
+                # A 4xx, a malformed response or a missing model will not improve
+                # on a second attempt; retrying only costs wall clock.
+                raise
             except Exception as exc:
                 last_error = exc
                 if isinstance(exc, OutOfMemoryError) or torch_oom_is_recoverable(exc):

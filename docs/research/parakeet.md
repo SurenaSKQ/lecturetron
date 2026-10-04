@@ -1,48 +1,58 @@
 # Moondream parakeet-ultra
 
-**State: skeleton.** `src/lecturetron/backends/parakeet.py` registers
-`ParakeetBackend` with a CTC-shaped implementation sketch.
+**State: catalog entry kept, but deprioritised — it does not support Persian.**
 
-## Questions to answer
+The decisive question was language coverage, and the Hub answers it. The
+`parakeet-ultra` family is multilingual, but its language list is:
 
-1. **Repo id and license.** "Moondream parakeet-ultra" is a distributable name;
-   find the actual checkpoint.
-2. **Format.** NeMo export (`.nemo`, needs `nemo_toolkit`) or an HF
-   `transformers` port? This decides the whole loading path:
-   - `transformers` port → `AutoModelForSpeechSeq2Seq` / `AutoModelForCTC` as
-     sketched in `_load`.
-   - NeMo → `nemo.collections.asr.models.ASRModel.from_pretrained`, which pulls a
-     large dependency; consider converting to `ct2`/`sherpa-onnx` instead.
-3. **Sample rate.** Parakeet lineage is typically 16 kHz. Confirm — NVIDIA
-   NeMo models sometimes want a specific `window_stride`/`features` config.
-4. **Feature extractor id.** Usually a separate `preprocessor_config.json` in the
-   same repo (`NeMoFeatureEncoder`). Needed for mel spectrograms.
-5. **Languages and Persian.** Parakeet models are often English-only with
-   optional multilingual variants. **If Persian is not supported, this backend
-   must refuse `--language fa`** rather than producing English text from Persian
-   audio. `BackendCapabilities.languages` and `validate_request` exist for exactly
-   this.
-6. **Punctuation and capitalisation.** NeMo models of this class often ship
-   separate punctuation and casing models. If they do, chain them —
-   `postprocess` already has the hook points.
-7. **Timestamps.** RNN-T alignments are available but not returned by default.
-   `max(segment.start, word.start)` style access works when `return_alignments=True`.
-   Without alignments, this backend produces text without timing, which breaks
-   SRT/VTT — set `capabilities.word_timestamps=False` and require a forced
-   alignment stage.
-8. **Batching and VRAM.** Recommended batch size for a 4 GB card. Currently
-   `min_vram_gb=2.0` is a guess.
-9. **Speed.** Parakeet is fast. If it turns out to be both fast *and* handles
-   Persian, it becomes the default for the `fast` profile.
+```
+bg hr cs da nl en et fi el hu it lv lt mt pl pt ro sk sl sv es uk
+```
 
-## Implementation notes
+**No `fa`.** `Nairod785/parakeet-ultra-gguf` (the transcribe.cpp conversion of
+`moondream/parakeet-ultra`) carries the same list. For a Persian-first project
+this is disqualifying: the model would emit its nearest supported language rather
+than Persian, which is worse than a refusal.
 
-`parakeet.py::_transcribe` currently decodes logits with `argmax` and returns
-`{"raw_text": ..., "needs_alignment": True}` — a placeholder that makes the shape
-of the problem visible. The real implementation must either:
+Recorded in `ModelSpec.persian_notes` and enforced by
+`BackendCapabilities.languages`, so `--language fa` on this backend warns rather
+than silently returning English or Bulgarian.
 
-- request alignments and produce `Word` objects, or
-- emit a single segment spanning the chunk and let `reflow_segments` split it.
+## The GGUF ecosystem (this is the interesting part)
 
-The second is acceptable for TXT/MD output and wrong for subtitles. Say which
-one you intend in the docstring.
+Searching the Hub for parakeet GGUF variants turned up **five distinct GGUF ASR
+runtimes**, each a separate program with its own API:
+
+| runtime | example repo | notes |
+| --- | --- | --- |
+| `transcribe.cpp` | `handy-computer/parakeet-tdt-0.6b-v3-gguf` (586k downloads) | whisper.cpp-style CLI |
+| `transcribe.cpp` | `Nairod785/parakeet-ultra-gguf` | the parakeet-ultra conversion |
+| `parakeet.cpp` | `mudler/parakeet-cpp-gguf` | speaker diarization via WeSpeaker |
+| `ggml` | `cstr/parakeet-tdt-0.6b-v3-GGUF`, `ggml-org/parakeet-GGUF` | |
+| `nemo` | `pszemraj/parakeet-tdt-0.6b-v3-gguf` | |
+
+Plus the upstream `nvidia/parakeet-tdt-0.6b-v3` and `nvidia/parakeet-ctc-1.1b`
+(cc-by-4.0), both tagged `gguf`.
+
+The same pattern holds across the other engines — see
+`docs/research/gguf-ecosystem.md`. The conclusion that shaped the code:
+
+> **GGUF is a delivery format, not a model feature.** Four or five runtimes will
+> load a dozen different ASR checkpoints, so the right abstraction is a
+> *runtime*, not a per-model loader. See slice 12 of the implementation plan.
+
+## What is still worth knowing
+
+- `handy-computer/multitalker-parakeet-streaming-0.6b-v1-gguf` is streaming *and*
+  does speaker diarization, which would be a cheap diarization path if it ever
+  supported Persian.
+- NVIDIA's Parakeet line is very fast. If a Persian-capable Parakeet appears, it
+  becomes the `fast` profile.
+- Punctuation and capitalisation: the NVIDIA TDT/CTC models carry these natively,
+  which is why the upstream is attractive for read-aloud material.
+
+## Recommendation
+
+Leave the catalog entry registered but do not implement the backend. Revisit if a
+Persian-capable Parakeet appears. `docs/research/llm.md`'s forced-alignment
+approach is the cheaper path to the same benefit for our actual language.

@@ -155,6 +155,34 @@ the difference between "does not fit" and "runs on a 4 GB card". VibeVoice's 7B
 weights only fit at all as NF4/int4 or via the official BitNet CPU build.
 Declared sizes are **estimates**; `scripts/bench.py` records real peak VRAM.
 
+### GGUF over HTTP
+
+GGUF is a delivery format, not a model family, so LECTURETRON does not ship a
+loader per runtime. It ships one transport and lets the runtime you already have
+do the loading:
+
+```toml
+# lecturetron.toml
+[model]
+model_id = "qwen3-asr-1.7b"
+quantization = "gguf-q6_k_xl"
+runtime = "http"                        # auto | http
+base_url = "http://127.0.0.1:8080/v1"
+api_key_env = "OPENAI_API_KEY"          # optional
+```
+
+Anything implementing `POST /v1/audio/transcriptions` works — `llama.cpp`,
+`whisper.cpp`, `transcribe.cpp`, `parakeet.cpp`, `audio.cpp`, `crispasr`,
+`sherpa-onnx`. Because `model_id` is just the `model` field on the wire, the same
+config drives a Qwen3 GGUF, a VibeVoice GGUF or a Parakeet GGUF on whichever
+server you are running. `lecturetron doctor` pings the endpoint before you commit
+to a three-hour lecture.
+
+Timestamps are optional: if the server returns text only, LECTURETRON says so and
+the exporter estimates word timings. See
+[`docs/research/gguf-ecosystem.md`](docs/research/gguf-ecosystem.md) and
+[`docs/configuration.md`](docs/configuration.md#talking-to-a-gguf-server-instead-of-loading-weights-in-process).
+
 ## Long-form vs chunked
 
 The window is a property of the engine, not of the config:

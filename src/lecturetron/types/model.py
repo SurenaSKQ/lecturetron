@@ -313,6 +313,28 @@ CATALOG: tuple[ModelSpec, ...] = (
                 verified=True,
                 notes="Official BitNet build, published for CPU inference. Runtime API unverified.",
             ),
+            QuantSpec(
+                id="gguf-7b",
+                format="gguf",
+                runtime="ggml",
+                repo="cstr/vibevoice-asr-GGUF",
+                approx_weights_gb=4.5,
+                notes=(
+                    "ggml conversion of the 7B ASR model. Tags list fa, "
+                    "timestamps, hotwords, diarization and long-form."
+                ),
+            ),
+            QuantSpec(
+                id="gguf-streaming-1.5b",
+                format="gguf",
+                runtime="ggml",
+                repo="cstr/vibevoice-asr-streaming-1.5b-GGUF",
+                approx_weights_gb=1.2,
+                notes=(
+                    "1.5B streaming conversion - small enough for a 4 GB card, "
+                    "which makes this the most promising VibeVoice-class option here."
+                ),
+            ),
         ),
         requirements=ModelRequirements(
             min_vram_gb=4.0,
@@ -469,10 +491,26 @@ CATALOG: tuple[ModelSpec, ...] = (
         repo=None,
         repo_verified=False,
         params=None,
-        license=None,
-        languages=(),
-        persian="unknown",
-        notes="Nothing confirmed yet: docs/research/parakeet.md is still open.",
+        license="cc-by-4.0",
+        languages=("bg hr cs da nl en et fi el hu it lv lt mt pl pt ro sk sl sv es uk",),
+        persian="unsupported",
+        persian_notes=(
+            "Multilingual, but the published language list has no fa. "
+            "Disqualified for this project: see docs/research/parakeet.md."
+        ),
+        notes=(
+            "Has GGUF conversions (transcribe.cpp, parakeet.cpp, ggml) and native "
+            "punctuation, which is attractive - just not for Persian."
+        ),
+        quantizations=(
+            QuantSpec(
+                id="gguf",
+                format="gguf",
+                runtime="transcribe.cpp",
+                repo="Nairod785/parakeet-ultra-gguf",
+                notes="transcribe.cpp conversion of moondream/parakeet-ultra.",
+            ),
+        ),
         requirements=ModelRequirements(
             min_vram_gb=2.0,
             recommended_vram_gb=6.0,
@@ -524,6 +562,30 @@ CATALOG: tuple[ModelSpec, ...] = (
             "whole pipeline without weights."
         ),
         requirements=ModelRequirements(max_audio_seconds=3600.0),
+    ),
+    ModelSpec(
+        id="http-asr",
+        label="OpenAI-compatible ASR server (serves any GGUF runtime)",
+        family="http",
+        kind="asr",
+        stack="http",
+        repo=None,
+        repo_verified=False,
+        languages=(),
+        persian="unknown",
+        long_form=True,
+        notes=(
+            "Transport, not a model. With `model.runtime = http` any checkpoint "
+            "whose QuantSpec names an HTTP-served runtime (llama.cpp, ggml, "
+            "transcribe.cpp, audio.cpp, sherpa-onnx) is reached through "
+            "POST /v1/audio/transcriptions. Timestamps depend on the server."
+        ),
+        requirements=ModelRequirements(
+            min_vram_gb=0.0,
+            min_ram_gb=0.5,
+            max_audio_seconds=3600.0,
+        ),
+        docs="docs/research/gguf-ecosystem.md",
     ),
     ModelSpec(
         id="llm-corrector",

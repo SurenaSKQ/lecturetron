@@ -105,6 +105,16 @@ def doctor_cmd(
     checks.append(("numpy", env["numpy"] is not None, str(env["numpy"] or "missing")))
     checks.append(("soundfile", env["soundfile"] is not None, str(env["soundfile"] or "missing")))
     checks.append(("CUDA available", bool(env["cuda_available"]), str(env["torch_cuda"] or "-")))
+
+    if settings.model.runtime == "http":
+        base_url = settings.model.base_url
+        reachable = _probe_http(base_url)
+        served = _served_model_hint(settings)
+        detail = f"{base_url}"
+        if served:
+            detail += f" serving {served}"
+        detail += " (reachable)" if reachable else " (not reachable)"
+        checks.append(("ASR server", reachable, detail))
     for gpu in gpus:
         checks.append(
             (
@@ -1108,6 +1118,31 @@ def convert_cmd(
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+def _probe_http(base_url: str) -> bool:
+    """Can we actually reach the ASR server the user configured?"""
+    try:
+        import httpx
+
+        with httpx.Client(timeout=2.0) as client:
+            client.get(f"{base_url.rstrip('/')}/models")
+        return True
+    except Exception:
+        return False
+
+
+def _served_model_hint(settings: Any) -> str:
+    """What an HTTP run would ask the server to load."""
+    from lecturetron.backends.registry import resolve_variant
+
+    try:
+        spec, variant = resolve_variant(
+            settings.model.model_id, quantization=settings.model.quantization
+        )
+    except Exception:
+        return ""
+    return variant.repo if variant is not None else (spec.repo or "")
+
+
 def _print_variants(rows: list[dict[str, Any]]) -> None:
     """`lecturetron models --quant`: every declared variant, smallest first."""
     from lecturetron.types.model import CATALOG
@@ -1147,6 +1182,11 @@ def _print_variants(rows: list[dict[str, Any]]) -> None:
         "Sizes are estimates; run scripts/bench.py to measure.[/]"
     )
     console.print("[dim]use with: lecturetron run <project> --model qwen3-asr-1.7b@gguf-q6_k_xl[/]")
+    console.print(
+        "[dim]most GGUF runtimes are consumed over HTTP: set model.runtime=http and"
+        " model.base_url, then any GGUF variant above works against a local server."
+        " See docs/research/gguf-ecosystem.md.[/]"
+    )
 
 
 def _dir_option() -> Path | None:
