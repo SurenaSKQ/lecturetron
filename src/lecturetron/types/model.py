@@ -275,7 +275,8 @@ CATALOG: tuple[ModelSpec, ...] = (
         languages=("multilingual", "fa", "en"),
         persian="strong",
         persian_notes="`fa` is in the advertised 50+ language list.",
-        word_timestamps=True,
+        # Utterance-level Start/End only; there are no per-word timings.
+        word_timestamps=False,
         diarization=True,
         hotwords=True,
         long_form=True,

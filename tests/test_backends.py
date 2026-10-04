@@ -61,11 +61,29 @@ def test_describe_registry_has_expected_columns() -> None:
 
 
 def test_unimplemented_spec_refuses_to_build(settings) -> None:
-    settings.model.backend = "vibevoice"
-    settings.model.model_id = "vibevoice-asr"
+    """A catalog entry with no repo must fail without touching the network."""
+    settings.model.backend = "parakeet"
+    settings.model.model_id = "parakeet-ultra"
     with pytest.raises((BackendError, ModelLoadError)) as exc:
         create_backend(settings).load()
-    assert "not wired up" in str(exc.value) or "could not load" in str(exc.value)
+    message = str(exc.value)
+    assert "not wired up" in message or "could not load" in message
+    assert "docs/research/parakeet.md" in message
+
+
+def test_vibevoice_backend_constructs_without_loading(settings) -> None:
+    """Constructing the backend must not touch the network.
+
+    VibeVoice is a 7B model; a test that instantiates and loads it would start a
+    multi-gigabyte download. Construction and capability negotiation are safe.
+    """
+    settings.model.model_id = "vibevoice-asr"
+    settings.model.quantization = "none"
+    backend = create_backend(settings)
+    assert backend.model_id == "vibevoice-asr"
+    assert backend.is_loaded is False
+    assert backend.capabilities.native_sample_rate == 24_000
+    assert backend.window_seconds == 3600.0
 
 
 def test_echo_backend_transcribes_deterministically(settings, fake_segments) -> None:

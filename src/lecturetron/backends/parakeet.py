@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from lecturetron.audio.io import resample_for
 from lecturetron.backends.base import (
     ASRBackend,
     BackendCapabilities,
@@ -97,8 +98,6 @@ class ParakeetBackend(ASRBackend):
 
         import numpy as np
         import torch
-
-        from lecturetron.backends.vibevoice import resample_for
 
         audio = resample_for(request.audio, request.sample_rate, _TARGET_SAMPLE_RATE)
         features = bundle["processor"](

@@ -1,51 +1,49 @@
-Verify faster-whisper on hardware, and answer the finetune question
+VibeVoice-ASR backend
 
-Installed faster-whisper 1.2.1 + CTranslate2 4.8.2 and actually ran them, then
-fixed everything that turned out to be wrong. Findings are pinned by
-tests/test_faster_whisper_facts.py and written up in docs/research/whisper.md.
+Implements the engine that best fits the project's goal, from the model card in
+docs/research/models_and_usage_guides/VibeVoice-ASR/README.md plus the two docs
+it links. See docs/research/vibevoice.md for the full record.
 
-Can faster-whisper load a Whisper finetune?
-Not directly. faster-whisper is CTranslate2, which identifies weights by a file
-called model.bin. A plain transformers checkpoint ships model.safetensors. Point
-the backend at one and it fails at inference time:
+Why it matters
+- 60 minutes of audio in a single pass, so a lecture needs no chunk seams, no
+  context padding and no overlap de-duplication. long_form plus a 3600 s window
+  makes ChunkPlanner emit exactly one chunk.
+- Who / When / What. The output parses to {Start, End, Speaker, Content}, which is
+  already our Segment shape, so speaker labels come from the model and the
+  diarization dependency disappears.
+- prompt= is the hotword channel, so the project glossary now steers the decoder
+  and not just the post-processor.
 
-    RuntimeError: Unable to open file 'model.bin' in .../openai--whisper-small
+What writing it changed
+- The catalog claimed word_timestamps=True from an early guess. The card gives
+  utterance-level Start/End only, so that is now False and the exporter estimates
+  word boundaries within an utterance by character count. Those cues carry
+  Cue.estimated so nothing downstream mistakes an estimate for a measurement.
+  A 40-character utterance rendered as one subtitle cue is unreadable, so this
+  was necessary rather than cosmetic.
+- Fixed a bug this exposed in the exporter: the normalisation pass rebuilt every
+  Cue and silently dropped its flags.
+- The prompt slice is a real trap. generate() returns prompt + completion, so the
+  completion starts at inputs["input_ids"].shape[1]; without it the transcript
+  begins with the instruction text.
+- bfloat16 on CUDA rather than fp16, because a 60K context makes fp16 exposure
+  questionable. The card uses bf16.
+- tokenizer_chunk_size must be a multiple of the 3200 hop length and defaults to
+  60 s; the backend warns and rounds, and model.tokenizer_chunk_size overrides it.
+- CPU offload budget comes from a new device.system_ram_gb(), which uses
+  GlobalMemoryStatusEx on Windows rather than os.sysconf, which does not exist
+  there.
 
-Demonstrated live, not inferred. So:
-- If the author publishes a CTranslate2/faster-whisper build, it loads as-is.
-- Otherwise convert it. `lecturetron convert` is now implemented, wrapping
-  ctranslate2.converters.TransformersConverter. CPU-only, a couple of minutes
-  for 1.5B, and the output directory loads directly.
+Parsing is defensive on purpose: the card says a failed parse returns the
+generated output as-is, so a bare string and a list of strings are both accepted
+and flagged no-timestamps rather than dropping text or inventing timings.
 
-That also means the Whisper catalog entries were wrong. They pointed at the
-OpenAI safetensors repos. Repointed at Systran/faster-whisper-*, which is what
-faster-whisper actually loads, with the OpenAI id kept as upstream_repo for
-provenance and both licences recorded (MIT build, Apache-2.0 weights).
+Verified: 28 tests over parsing, capability negotiation, tokenizer arithmetic,
+hotword prompts, single-chunk planning and estimated subtitle timings. The
+transcription call itself is unverified, since 7B does not fit a 4 GB card; the
+two places most likely to need adjustment are isolated and named in the docstring.
 
-Other bugs found by running it
-- transcribe() has no cuda_device_index. device_index is a *constructor*
-  argument. Passing it raised TypeError at inference time, not at load time, so
-  it would only ever have surfaced in production.
-- hotwords="a, b" is native in 1.2.1, separate from initial_prompt. Now used.
-- avg_logprob is a log probability and is negative. It was being stored in
-  Segment.confidence, which is bounded to [0, 1], so every single segment
-  raised a pydantic ValidationError. Now exponentiated.
-- Device detection required torch. CTranslate2 can use the GPU with no torch
-  installed, and often does not have a matching torch build, so --device cuda
-  failed on a machine that runs faster-whisper perfectly well. has_cuda() now
-  reports which runtimes are actually capable, and device properties fall back
-  to nvidia-smi.
-- Windows CUDA needs the NVIDIA pip wheels; the PyPI ctranslate2 wheel does not
-  bundle cuBLAS. New cuda-runtime extra plus device.ensure_cuda_runtime_on_path(),
-  which retains the os.add_dll_directory handles - dropping them makes the path
-  entries vanish and the error return.
-- probe() demanded ffprobe for FLAC although soundfile reads it natively. It now
-  probes in-process first and only falls back to ffprobe for containers soundfile
-  cannot open.
-- faster-whisper 1.2.1 + PyAV 19 cannot decode a file *path* (av.open lost
-  metadata_errors). We always pass a decoded array, so we are unaffected.
+Also: audio.io gains a public resample_for() so backends stop importing it from
+each other, and a test that constructed the backend started a 7B download.
 
-Measured: tiny int8 on CPU 11.1x realtime; small int8_float16 on the RTX 2050
-3.9x realtime. Full product path verified, wav in, SRT out.
-
-196 tests, ruff and mypy clean.
+225 tests, ruff and mypy clean.

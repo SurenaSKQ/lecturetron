@@ -70,6 +70,7 @@ class Cue:
     start: float
     end: float
     lines: list[str]
+    estimated: bool = False
 
     @property
     def text(self) -> str:
@@ -87,22 +88,26 @@ def build_cues(
     cues: list[Cue] = []
     pending: list[Word] = []
     pending_end = 0.0
+    pending_estimated = False
 
     def flush() -> None:
-        nonlocal pending, pending_end
+        nonlocal pending, pending_end, pending_estimated
         if not pending:
             return
         lines = _wrap_words(pending, max_chars, max_lines)
         start = pending[0].start
         end = max(pending_end, pending[-1].end)
-        cues.append(Cue(start=start, end=end, lines=lines))
+        cues.append(Cue(start=start, end=end, lines=lines, estimated=pending_estimated))
         pending = []
         pending_end = 0.0
+        pending_estimated = False
 
     for segment in segments:
         words = _words_or_segment(segment)
         if not words:
             continue
+        estimated = not segment.words and len(words) > 1
+        pending_estimated = pending_estimated or estimated
         for word in words:
             if pending and (word.start - pending[-1].end) > _max_gap(pending):
                 flush()
@@ -122,7 +127,7 @@ def build_cues(
             start = normalized[-1].end + cfg.gap_s
             end = max(end, start + cfg.min_caption_duration_s)
         end = end + cfg.gap_s
-        normalized.append(Cue(start=start, end=end, lines=cue.lines))
+        normalized.append(Cue(start=start, end=end, lines=cue.lines, estimated=cue.estimated))
     return normalized
 
 
@@ -161,9 +166,20 @@ def _wrap_words(words: Sequence[Word], max_chars: int, max_lines: int) -> list[s
 
 
 def _words_or_segment(segment: Segment) -> list[Word]:
+    """Words for captioning, estimating boundaries when the engine gave none.
+
+    VibeVoice returns utterance-level Start/End only. Rendering a 40-character
+    utterance as one cue is unreadable, so we distribute the duration across the
+    tokens by character count. That is an estimate, not a measurement, so the
+    cue carries an ``estimated-timing`` flag.
+    """
     if segment.words:
         return list(segment.words)
-    return [Word(start=segment.start, end=segment.end, word=segment.text.strip())]
+
+    from lecturetron.backends.vibevoice import estimated_words
+
+    estimated = estimated_words(segment)
+    return estimated or [Word(start=segment.start, end=segment.end, word=segment.text.strip())]
 
 
 def format_timestamp(seconds: float, *, separator: str = ",", millis: bool = True) -> str:

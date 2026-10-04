@@ -130,7 +130,16 @@ via GGUF, and VibeVoice is reachable only via quantisation or CPU.
      torch installed, and often does not have a matching torch build.
    - `lecturetron convert` implemented: wraps `TransformersConverter` so a
      Whisper **finetune** can be turned into something faster-whisper can load.
-10. **VibeVoice**: ~80 lines — its parsed output *is* our `Segment`. Next.
+10. ~~**VibeVoice**~~ **DONE** (`backends/vibevoice.py`). Its parsed output is
+    already our `Segment`, so this was mostly the capability negotiation:
+    `long_form` (single chunk for a whole lecture), `native_sample_rate=24000`,
+    diarization, hotwords -> `prompt=`, and `tokenizer_chunk_size` arithmetic
+    against the 3200 hop length. Two consequences found while writing it: the
+    engine gives **utterance-level timings only**, so the catalog no longer claims
+    word timestamps and the exporter estimates word boundaries by character count
+    (flagged as estimated); and `bfloat16` is used on CUDA rather than fp16
+    because a 60K context makes fp16 exposure questionable. Unverified: the
+    transcription call itself, since 7B does not fit a 4 GB card.
 11. ~~**Qwen3**~~ **DONE** (text path); the forced-aligner path for its 11
     languages still needs a run.
 12. **GGUF runtime** for Qwen3 (llama.cpp or `transcribe.cpp`) — runtime API

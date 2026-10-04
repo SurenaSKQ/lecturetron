@@ -127,8 +127,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full design and
 | `whisper-large-v3-turbo` | whisper | strong | 30 s | yes | verified on GPU, **default** |
 | `whisper-small` | whisper | partial | 30 s | yes | verified on GPU |
 | `nezamisafa-whisper-fa-v4` | nezamisafa | native | 30 s | — | needs checkpoint id |
-| `vibevoice-asr` | vibevoice | strong | **60 min** | only quantised | fully specified |
-| `qwen3-asr-1.7b` | qwen | strong | 20 min | via GGUF | implemented |
+| `vibevoice-asr` | vibevoice | strong | **60 min** | only quantised | implemented, not yet run |
+| `qwen3-asr-1.7b` | qwen | strong | 20 min | via GGUF | implemented, text path only |
 | `qwen3-asr-0.6b` | qwen | strong | 20 min | yes | implemented |
 | `qwen3-asr-1.7b-persian` | qwen | native | 20 min | via GGUF | unverified community finetune |
 | `parakeet-ultra` | parakeet | ? | ? | — | no documentation yet |

@@ -30,6 +30,7 @@ __all__ = [
     "has_cuda",
     "query_nvidia_smi",
     "resolve_device",
+    "system_ram_gb",
     "vram_gb",
 ]
 
@@ -281,6 +282,41 @@ def _default_cuda_index() -> int:
         if first.isdigit():
             return int(first)
     return 0
+
+
+def system_ram_gb() -> float:
+    """Physical RAM, or a conservative guess when the platform will not say."""
+    try:
+        import os
+
+        pages = os.sysconf("SC_PHYS_PAGES")  # type: ignore[attr-defined]
+        page_size = os.sysconf("SC_PAGE_SIZE")  # type: ignore[attr-defined]
+        return max(1.0, pages * page_size / (1024**3))
+    except (AttributeError, ValueError, OSError, ImportError):
+        pass
+    try:  # pragma: no cover - Windows
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined]
+            return max(1.0, status.ullTotalPhys / (1024**3))
+    except Exception:
+        pass
+    return 16.0
 
 
 def cuda_dll_dirs() -> list[Path]:

@@ -31,6 +31,7 @@ __all__ = [
     "load_audio",
     "probe",
     "read_slice",
+    "resample_for",
     "to_mono_16k",
     "write_wav",
 ]
@@ -352,6 +353,21 @@ def to_mono_16k(
             return dst
 
     return decode_to_wav(src, dst, sample_rate=sample_rate, channels=1, ffmpeg_binary=ffmpeg_binary)
+
+
+def resample_for(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Resample a mono float32 block to a backend's native rate.
+
+    Used by every backend whose model does not want 16 kHz: VibeVoice wants
+    24 kHz, most others 16 kHz.
+    """
+    import numpy as np
+
+    if src_rate == dst_rate:
+        return np.asarray(audio, dtype="float32").reshape(-1)
+    return _resample(np.asarray(audio, dtype="float32").reshape(-1, 1), src_rate, dst_rate).reshape(
+        -1
+    )
 
 
 def write_wav(
