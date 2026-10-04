@@ -483,43 +483,6 @@ CATALOG: tuple[ModelSpec, ...] = (
         docs="docs/research/qwen3-asr.md",
     ),
     ModelSpec(
-        id="audio8-infinite",
-        label="Edge0 Audio8-ASR-Infinite",
-        family="audio8",
-        kind="streaming-asr",
-        stack="transformers",
-        repo="Edge0/Audio8-ASR-Infinite",
-        repo_verified=True,
-        params="4B audio tower (Voxtral Realtime) + 3B decoder (Qwen2.5)",
-        license="apache-2.0",
-        languages=("zh", "en"),
-        persian="unsupported",
-        persian_notes=(
-            "Bilingual zh+en by the model card's own `language:` list. No fa, so "
-            "--language fa must be refused rather than producing Chinese."
-        ),
-        streaming=True,
-        long_form=True,
-        native_sample_rate=16000,
-        notes=(
-            "Preview release. Native streaming with a rolling KV cache (30 s window, "
-            "exact RoPE re-basing) so memory and latency stay constant over long "
-            "audio - the only engine here that needs no chunk seams. Selectable "
-            "audio clock 80/120/160 ms and a 240-560 ms transcription delay. "
-            "8.17 GB bf16 weights, which is why it needs CPU offload on a 4 GB card."
-        ),
-        requirements=ModelRequirements(
-            min_vram_gb=8.0,
-            recommended_vram_gb=12.0,
-            notes=(
-                "8.17 GB bf16 weights + trust_remote_code; offload_folder is required "
-                "on a 4 GB card.",
-                "Quantization is undocumented upstream, so there is no cheap win here.",
-            ),
-        ),
-        docs="docs/research/audio8.md",
-    ),
-    ModelSpec(
         id="echo",
         label="Deterministic fake ASR (dry runs and tests)",
         family="echo",

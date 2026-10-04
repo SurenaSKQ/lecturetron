@@ -61,19 +61,18 @@ def test_describe_registry_has_expected_columns() -> None:
 
 
 def test_unimplemented_backend_refuses_to_build(settings) -> None:
-    """A registered but unimplemented backend must fail without touching weights.
+    """A catalog entry with no checkpoint id must fail without touching weights.
 
-    audio8-infinite has a verified repo now, so it gets past the "no repo id"
-    guard and fails on the missing torch import instead. Either way the message
-    must point at the research doc rather than a stack trace.
+    nezamisafa is the only remaining entry with `repo=None`: we refuse rather
+    than guess, and the error must name the research doc that answers it.
     """
-    settings.model.backend = "audio8"
-    settings.model.model_id = "audio8-infinite"
+    settings.model.backend = "nezamisafa"
+    settings.model.model_id = "nezamisafa-whisper-fa-v4"
     with pytest.raises((BackendError, ModelLoadError)) as exc:
         create_backend(settings).load()
     message = str(exc.value)
-    assert "could not load" in message
-    assert "docs/research/audio8.md" in message or "needs torch" in message
+    assert "no checkpoint id" in message
+    assert "docs/research/nezamisafa.md" in message
 
 
 def test_vibevoice_backend_constructs_without_loading(settings) -> None:

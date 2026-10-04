@@ -177,7 +177,6 @@ via GGUF, and VibeVoice is reachable only via quantisation or CPU.
 
 | engine | what is needed |
 | --- | --- |
-| `Audio8-ASR-Infinite` | **dropped for now** — spec'd from the model card, but zh+en only and no documented timestamps. See `docs/research/audio8.md`. |
 | Persian Whisper finetune | the exact repo id (`whisper-persian-v4/`) |
 
 ## 6. Non-goals

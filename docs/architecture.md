@@ -132,8 +132,9 @@ timestamps are much worse than slightly unpolished text.
   and add it to `EXPORTERS` + `SUFFIXES`.
 - **New post-process stage** — add a toggle to `PostprocessConfig` and call it
   from `PostProcessor.run`.
-- **Streaming** — `backends/audio8.py::StreamingSession` already implements the
-  push/pull protocol the runner would need; `_maybe_flush` is the seam.
+- **Streaming** — no engine currently needs this. `BackendCapabilities.streaming`
+  is the flag, and the runner would need a resumable streaming path (one row per
+  block in the SQLite cache) before any streaming backend is worth enabling.
 
 ## Related documents
 

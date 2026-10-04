@@ -19,25 +19,24 @@ implementation is a deliberate stub.
 - [ ] Persian punctuation restoration as a model pass, not just normalisation.
 - [ ] Glossary-driven correction as a first-class feature (already supported;
       needs a UI and a term-file template).
-- [ ] Forced alignment for engines without timestamps (`vibevoice`,
-      `audio8-infinite`): gives every engine working subtitles.
+- [ ] Forced alignment for engines without timestamps (`vibevoice`): gives
+      every engine working subtitles.
 - [ ] Number normalisation: `صد و بیست و سه` → decide whether to preserve or
       canonicalise.
 - [ ] Cross-chunk prompting: feed the tail of the previous chunk's text as
       `initial_prompt`. The hook exists in `_transcribe_one`; needs care to avoid
       repetition loops.
 - [ ] Speaker diarization: prefer a backend that provides it natively
-      (check VibeVoice / Audio8), otherwise `pyannote` as an optional extra.
+      (VibeVoice), otherwise `pyannote` as an optional extra.
 
 ## Phase 3 — models
 
 - [ ] VibeVoice ASR backend.
 - [ ] Qwen3-ASR backend, including inline timestamp parsing.
-- [ ] ~~Parakeet~~ — dropped. No `fa` in its language list; see the git history
-      for `docs/research/parakeet.md`.
-- [ ] Audio8: settle timestamps and Persian first. The streaming architecture is
-      worth borrowing (rolling KV cache, semantic VAD) even if the recogniser
-      itself is never shipped — see `docs/research/audio8.md`.
+- [ ] ~~Parakeet~~ and ~~Audio8~~ — both dropped, both for the same reason: no
+      `fa`. Parakeet's language list excludes it; Audio8 is zh+en only and
+      documents no timestamps either, so it could not make subtitles. Both are
+      recoverable from git history if upstream adds Persian.
 - [ ] Backend auto-selection: pick by VRAM, language and measured quality.
 
 ## Phase 4 — interface

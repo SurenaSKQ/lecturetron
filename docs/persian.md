@@ -76,9 +76,7 @@ lecture that comes out at `0.31` means something upstream is wrong.
 | --- | --- | --- |
 | `nezamisafa-whisper-fa-v4` | native | Persian-only finetune; expected to win on Persian lectures |
 | `whisper-large-v3(-turbo)` | strong | good baseline; benefits most from normalization |
-| `parakeet-ultra` | unknown | confirm; Parakeet lineage is English-centric |
 | `qwen3-asr-1.7b` | unknown | confirm against the model card |
-| `audio8-infinite` | unknown | confirm |
 | `llm-corrector` | strong | prompt-driven; see the glossary support |
 
 `backends/nezamisafa.py` pins `language="fa"`, locks `task="transcribe"` and sends

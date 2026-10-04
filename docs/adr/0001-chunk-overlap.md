@@ -32,6 +32,8 @@ overlap with a normalised longest-common-affix match.
   boundary words still suffer.
 - **Fixed overlap, no silence alignment.** Simpler, but wastes budget on silence
   and still cuts through speech sometimes.
-- **Streaming with model-side context.** Best if Audio8 turns out to be truly
-  long-form; see `docs/research/audio8.md`. Kept as a separate path, not the
-  default, because resumability is a headline feature.
+- **Streaming with model-side context.** Best in principle — a model carrying its
+  own context needs no seams at all. Not taken: every streaming-capable engine we
+  found was zh+en only, and a rolling KV cache is stateful by definition, which
+  collides with resuming from a per-chunk cache. Revisit only alongside an
+  engine that does Persian *and* can checkpoint mid-stream.

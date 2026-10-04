@@ -13,7 +13,7 @@ confirmed, so a wrong id can never be downloaded by accident.
 | Nezamisafa Whisper Persian v4 | [`nezamisafa.md`](nezamisafa.md) | needs repo id |
 | Microsoft VibeVoice-ASR | [`vibevoice.md`](vibevoice.md) | fully specified, not implemented |
 | Qwen3-ASR-1.7B / 0.6B | [`qwen3-asr.md`](qwen3-asr.md) | implemented against the `qwen-asr` API |
-| Edge0 Audio8-ASR-Infinite | [`audio8.md`](audio8.md) | fully specified, zh+en only, not implemented |
+
 | LLM corrector | [`llm.md`](llm.md) | working (HTTP) |
 
 Raw upstream material lives in `models_and_usage_guides/<engine>/README.md`.

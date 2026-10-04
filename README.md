@@ -131,7 +131,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the full design and
 | `qwen3-asr-1.7b` | qwen | strong | 20 min | via GGUF | implemented, text path only |
 | `qwen3-asr-0.6b` | qwen | strong | 20 min | yes | implemented |
 | `qwen3-asr-1.7b-persian` | qwen | native | 20 min | via GGUF | unverified community finetune |
-| `audio8-infinite` | audio8 | **none** (zh+en) | rolling 30 s window | offload only | spec'd from model card, not implemented |
+
 | `llm-corrector` | llm | strong | — | — | implemented (HTTP) |
 
 ```bash

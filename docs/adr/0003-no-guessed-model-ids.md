@@ -9,6 +9,10 @@ Six candidate engines, most of them with unfamiliar or ambiguous names
 id produces a download of something else, or a 404 at the worst moment, or — worst
 of all — a plausible-looking model that quietly transcribes Persian as English.
 
+This ADR earned its keep: Parakeet and Audio8 both turned out to have no `fa`,
+and both were dropped rather than shipped. The refusal is what made that a
+decision instead of a surprise in someone's finished lecture.
+
 ## Decision
 
 `ModelSpec.repo` is `None` until a human confirms it. `ModelSpec.usable` is then
