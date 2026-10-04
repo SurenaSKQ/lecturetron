@@ -43,12 +43,20 @@ class BackendCapabilities:
     """What a backend can actually do, used for validation and UI hints."""
 
     word_timestamps: bool = False
+    diarization: bool = False
+    hotwords: bool = False
     streaming: bool = False
     batch: bool = False
     temperature_ladder: bool = True
     task_translate: bool = False
     prompt: bool = False
     max_audio_seconds: float | None = None
+    #: True when the model accepts a whole lecture in one call, which lets the
+    #: planner emit a single chunk and skip overlap merging entirely.
+    long_form: bool = False
+    #: Sample rate the model actually wants. 24 kHz for VibeVoice, 16 kHz for
+    #: the Whisper and Qwen families.
+    native_sample_rate: int = 16_000
     languages: tuple[str, ...] = ()
     persian: str = "unknown"
     notes: str = ""
@@ -63,11 +71,20 @@ class TranscribeRequest:
     language: str | None = None
     task: str = "transcribe"
     prompt: str | None = None
+    #: Engine-level context: proper nouns, course jargon, lecturer names. Fed to
+    #: Whisper's ``initial_prompt``, VibeVoice's ``prompt=``, and the LLM
+    #: corrector's glossary.
+    hotwords: tuple[str, ...] = ()
     previous_text: str | None = None
     word_timestamps: bool = True
     beam_size: int = 5
     temperature: float = 0.0
     fallback_temperatures: tuple[float, ...] = ()
+    #: Decode budget for generative ASR, derived from the chunk length by the
+    #: runner. A constant truncates long chunks mid-sentence.
+    max_new_tokens: int | None = None
+    #: Acoustic-tokenizer window, for models that chunk internally.
+    tokenizer_chunk_size: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -82,11 +99,14 @@ class TranscribeRequest:
             language=self.language,
             task=self.task,
             prompt=self.prompt,
+            hotwords=self.hotwords,
             previous_text=None if gain < 1.0 else self.previous_text,
             word_timestamps=self.word_timestamps,
             beam_size=max(1, round(self.beam_size * gain)),
             temperature=self.temperature,
             fallback_temperatures=self.fallback_temperatures if gain >= 1.0 else (),
+            max_new_tokens=self.max_new_tokens,
+            tokenizer_chunk_size=self.tokenizer_chunk_size,
             extra=dict(self.extra),
         )
 
@@ -136,8 +156,6 @@ class ASRBackend(abc.ABC):
 
     #: catalog id, e.g. ``"whisper-large-v3-turbo"``
     model_id: str = ""
-    #: optional override of the catalog entry
-    spec: Any = None
     capabilities: BackendCapabilities = BackendCapabilities()
 
     def __init__(self, settings: Settings, device: DeviceSpec | None = None) -> None:
@@ -146,6 +164,61 @@ class ASRBackend(abc.ABC):
         self.model_config: ModelConfig = settings.model
         self._loaded = False
         self._handle: Any = None
+
+    # -- catalog-derived properties ----------------------------------------
+    @property
+    def spec(self) -> Any:
+        """The :class:`~lecturetron.types.model.ModelSpec` this backend implements."""
+        from lecturetron.types.model import get_spec
+
+        return get_spec(self.model_id)
+
+    @property
+    def variant(self) -> Any:
+        """The resolved :class:`QuantSpec`, if one was selected."""
+        return self._variant
+
+    @variant.setter
+    def variant(self, value: Any) -> None:
+        self._variant = value
+
+    _variant: Any = None
+
+    @property
+    def sample_rate(self) -> int:
+        """Sample rate this backend wants. The runner resamples chunks to it.
+
+        The catalog is authoritative: a class may override it, but the default
+        comes from ``ModelSpec.native_sample_rate`` so there is one place to fix
+        when a model's input rate is wrong.
+        """
+        override = getattr(self, "_sample_rate", None)
+        if override:
+            return int(override)
+        try:
+            return int(self.spec.native_sample_rate)
+        except KeyError:  # pragma: no cover - backend with no catalog entry
+            return int(self.capabilities.native_sample_rate)
+
+    @sample_rate.setter
+    def sample_rate(self, value: int) -> None:
+        self._sample_rate = int(value)
+
+    @property
+    def window_seconds(self) -> float | None:
+        """Longest audio this backend accepts in one call."""
+        return self.capabilities.max_audio_seconds
+
+    @property
+    def accepts_whole_lecture(self) -> bool:
+        """True when the backend can take the entire recording in one pass."""
+        limit = self.capabilities.max_audio_seconds
+        return bool(self.capabilities.long_form and limit and limit > 0)
+
+    @property
+    def hotword_capable(self) -> bool:
+        """True when the engine accepts a hotword / context prompt."""
+        return bool(self.capabilities.hotwords or self.capabilities.prompt)
 
     # -- lifecycle ---------------------------------------------------------
     @property
@@ -280,16 +353,23 @@ class ASRBackend(abc.ABC):
         """Release weights. Default implementation is generic."""
 
     def info(self) -> dict[str, Any]:
+        variant = self._variant
         return {
             "model_id": self.model_id,
+            "variant": variant.id if variant is not None else "base",
+            "repo": variant.repo if variant is not None else self.spec.repo,
             "loaded": self._loaded,
             "device": self.device.kind,
             "device_name": self.device.name,
             "dtype": self.device.dtype,
             "capabilities": {
                 "word_timestamps": self.capabilities.word_timestamps,
+                "diarization": self.capabilities.diarization,
+                "hotwords": self.capabilities.hotwords,
                 "streaming": self.capabilities.streaming,
                 "batch": self.capabilities.batch,
+                "long_form": self.capabilities.long_form,
+                "native_sample_rate": self.capabilities.native_sample_rate,
                 "max_audio_seconds": self.capabilities.max_audio_seconds,
                 "persian": self.capabilities.persian,
             },

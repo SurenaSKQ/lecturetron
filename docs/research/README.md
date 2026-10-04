@@ -9,13 +9,17 @@ confirmed, so a wrong id can never be downloaded by accident.
 
 | engine | doc | state |
 | --- | --- | --- |
-| Whisper large-v3 / turbo | [`whisper.md`](whisper.md) | working (faster-whisper) |
+| Whisper large-v3 / turbo / small | [`whisper.md`](whisper.md) | implemented, API surface unverified |
 | Nezamisafa Whisper Persian v4 | [`nezamisafa.md`](nezamisafa.md) | needs repo id |
-| Microsoft VibeVoice ASR | [`vibevoice.md`](vibevoice.md) | skeleton |
-| Moondream parakeet-ultra | [`parakeet.md`](parakeet.md) | skeleton |
-| Edge0 Audio8-ASR-Infinite | [`audio8.md`](audio8.md) | skeleton |
-| Qwen3-ASR-1.7B | [`qwen3-asr.md`](qwen3-asr.md) | skeleton |
+| Microsoft VibeVoice-ASR | [`vibevoice.md`](vibevoice.md) | fully specified, not implemented |
+| Qwen3-ASR-1.7B / 0.6B | [`qwen3-asr.md`](qwen3-asr.md) | implemented against the `qwen-asr` API |
+| Moondream parakeet-ultra | [`parakeet.md`](parakeet.md) | no documentation yet |
+| Edge0 Audio8-ASR-Infinite | [`audio8.md`](audio8.md) | no documentation yet |
 | LLM corrector | [`llm.md`](llm.md) | working (HTTP) |
+
+Raw upstream material lives in `models_and_usage_guides/<engine>/README.md`.
+Findings extracted from it are in the per-engine docs and in
+`docs/implementation-plan.md`.
 
 ## What every research doc must answer
 

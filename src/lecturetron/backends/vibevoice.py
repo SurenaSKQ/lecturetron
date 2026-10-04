@@ -50,16 +50,20 @@ class VibeVoiceBackend(ASRBackend):
     family = "vibevoice"
     model_id = "vibevoice-asr"
     capabilities = BackendCapabilities(
-        word_timestamps=False,
+        word_timestamps=True,
+        diarization=True,
+        hotwords=True,
         streaming=False,
         batch=True,
-        temperature_ladder=True,
+        temperature_ladder=False,
         task_translate=False,
         prompt=True,
-        max_audio_seconds=None,
-        languages=(),
-        persian="unknown",
-        notes="Skeleton - awaiting upstream docs.",
+        long_form=True,
+        max_audio_seconds=3600.0,
+        native_sample_rate=24_000,
+        languages=("multilingual", "fa"),
+        persian="strong",
+        notes="60 min single pass; output is Who/When/What.",
     )
 
     def _load(self) -> Any:

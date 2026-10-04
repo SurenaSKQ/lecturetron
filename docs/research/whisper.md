@@ -7,9 +7,13 @@
 
 | id | repo | params | license |
 | --- | --- | --- | --- |
-| `whisper-large-v3` | `openai/whisper-large-v3` | 1.55 B | MIT |
-| `whisper-large-v3-turbo` | `openai/whisper-large-v3-turbo` | 809 M | MIT |
-| `whisper-small` | `openai/whisper-small` | 244 M | MIT |
+| `whisper-large-v3` | `openai/whisper-large-v3` | 1.55 B | apache-2.0 |
+| `whisper-large-v3-turbo` | `openai/whisper-large-v3-turbo` | 809 M | apache-2.0 |
+| `whisper-small` | `openai/whisper-small` | 244 M | apache-2.0 |
+
+License taken from the model card YAML (`license: apache-2.0`). Note this differs
+from the OpenAI Whisper *GitHub repository*, which is MIT. The weights published
+on the Hub are what we ship, so Apache-2.0 is the number that matters here.
 
 ## VRAM on the 4 GB target
 

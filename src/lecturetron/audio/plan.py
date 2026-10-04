@@ -33,22 +33,67 @@ log = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class ChunkPlanner:
+    """Turns speech regions into transcript work items for a specific backend.
+
+    ``window_seconds`` is the backend's ceiling (from its capabilities). It
+    overrides ``chunking.max_seconds`` because the two answer different
+    questions: the config says how long we *want* a chunk, the backend says how
+    long one *may* be.
+
+    When the backend can take the whole recording in one call and
+    ``single_pass`` is allowed, the plan is a single ``kind="only"`` chunk with
+    no padding. That is the VibeVoice case: 60 minutes in one pass means no
+    chunk seams, no overlap to de-duplicate, and one coherent speaker track.
+    """
+
     cfg: ChunkingConfig
     source_digest: str = ""
+    window_seconds: float | None = None
+    single_pass: bool = True
 
-    def plan(self, vad: VADResult, total_duration: float) -> ChunkPlan:
+    @property
+    def effective_max(self) -> float:
+        """Longest core we will *choose* to emit, config-constrained."""
+        ceiling = self.cfg.max_seconds
+        if self.window_seconds and self.window_seconds > 0:
+            ceiling = min(ceiling, self.window_seconds)
+        return max(1.0, ceiling)
+
+    @property
+    def backend_window(self) -> float:
+        """Longest audio the backend accepts in one call.
+
+        Deliberately *not* min'd with ``cfg.max_seconds``: a 60-minute-capable
+        model must still be offered the whole lecture, because that is the point
+        of it. ``chunking.max_seconds`` bounds chunked mode, not single pass.
+        """
+        return float(self.window_seconds or self.cfg.max_seconds)
+
+    def plan(
+        self,
+        vad: VADResult,
+        total_duration: float,
+        *,
+        allow_single_pass: bool | None = None,
+    ) -> ChunkPlan:
         self.cfg.validate_span()
         if total_duration <= 0:
             msg = "cannot plan chunks for empty audio"
             raise ChunkPlanError(msg)
 
+        window = self.backend_window
+        single_ok = self.single_pass if allow_single_pass is None else allow_single_pass
+
+        if single_ok and total_duration <= window:
+            return self._single_pass_plan(total_duration, window)
+
         regions = self._usable_regions(vad, total_duration)
         if not regions:
             log.warning("VAD found no speech; falling back to a uniform grid")
-            regions = self._uniform_grid(total_duration)
+            regions = self._uniform_grid(total_duration, self.effective_max)
 
-        cores = self._build_cores(regions, total_duration)
-        cores = self._enforce_max_length(cores)
+        cores = self._build_cores(regions, total_duration, self.effective_max)
+        cores = self._enforce_max_length(cores, self.effective_max)
 
         chunks = self._assemble(cores, total_duration)
         if not chunks:
@@ -59,6 +104,7 @@ class ChunkPlanner:
         fingerprint = digest_of(
             self.source_digest,
             self.cfg.model_dump(mode="json"),
+            window,
             [(c.core.start, c.core.end) for c in chunks],
         )
         return ChunkPlan(
@@ -66,6 +112,31 @@ class ChunkPlanner:
             source_digest=self.source_digest,
             fingerprint=fingerprint,
             speech_ratio=speech_ratio,
+        )
+
+    def _single_pass_plan(self, total_duration: float, window: float) -> ChunkPlan:
+        """One chunk covering everything: no padding, no seams."""
+        span = TimeSpan(0.0, min(total_duration, window))
+        chunk = PlannedChunk(
+            index=0,
+            id=f"c00000-{digest_of(self.source_digest, 'single', span.start, span.end)}",
+            kind=ChunkKind.ONLY,
+            core=span,
+            audio=span,
+            overlap_before=0.0,
+            overlap_after=0.0,
+            speech_ratio=1.0,
+        )
+        log.info(
+            "single-pass plan: one chunk of %.1f min (backend accepts %.1f min per call)",
+            span.duration / 60.0,
+            window / 60.0,
+        )
+        return ChunkPlan(
+            chunks=(chunk,),
+            source_digest=self.source_digest,
+            fingerprint=digest_of(self.source_digest, "single-pass", span.start, span.end, window),
+            speech_ratio=1.0,
         )
 
     # -- steps -------------------------------------------------------------
@@ -87,8 +158,8 @@ class ChunkPlanner:
             clipped = [r for r in clipped if r.duration > 0.05]
         return clipped
 
-    def _uniform_grid(self, total_duration: float) -> list[SpeechRegion]:
-        step = self.cfg.target_seconds
+    def _uniform_grid(self, total_duration: float, window: float) -> list[SpeechRegion]:
+        step = min(self.cfg.target_seconds, window)
         regions: list[SpeechRegion] = []
         pos = 0.0
         while pos < total_duration:
@@ -97,10 +168,10 @@ class ChunkPlanner:
         return regions
 
     def _build_cores(
-        self, regions: Sequence[SpeechRegion], total_duration: float
+        self, regions: Sequence[SpeechRegion], total_duration: float, window: float
     ) -> list[TimeSpan]:
         """Greedily pack speech regions into chunks close to ``target_seconds``."""
-        target = self.cfg.target_seconds
+        target = min(self.cfg.target_seconds, window)
         gap_budget = self.cfg.max_gap_seconds
         cores: list[TimeSpan] = []
 
@@ -118,7 +189,7 @@ class ChunkPlanner:
             if cur_start is not None:
                 gap = region.start - cur_end
                 grown = region.end - cur_start
-                fits = grown <= self.cfg.max_seconds
+                fits = grown <= window
                 close_gap = self.cfg.align_to_silence and gap <= gap_budget
                 if not (fits and close_gap):
                     flush()
@@ -146,9 +217,9 @@ class ChunkPlanner:
             return cores
         return [TimeSpan(max(0.0, c.start - pad), min(total_duration, c.end + pad)) for c in cores]
 
-    def _enforce_max_length(self, cores: list[TimeSpan]) -> list[TimeSpan]:
-        """Split any core longer than ``max_seconds`` into equal pieces."""
-        max_len = self.cfg.max_seconds
+    def _enforce_max_length(self, cores: list[TimeSpan], window: float) -> list[TimeSpan]:
+        """Split any core longer than the backend window into equal pieces."""
+        max_len = window
         if max_len <= 0:
             return cores
         out: list[TimeSpan] = []

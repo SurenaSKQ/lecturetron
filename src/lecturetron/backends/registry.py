@@ -76,17 +76,26 @@ def available_backends() -> tuple[str, ...]:
 
 
 def resolve_model_id(model_id: str | None = None, *, backend: str | None = None) -> str:
-    """Map a user-supplied ``--model``/``--backend`` value onto a catalog id."""
+    """Resolve a user-supplied ``--model``/``--backend`` to a catalog id.
+
+    Accepts ``id``, ``id@variant`` (``qwen3-asr-1.7b@gguf-q6_k_xl``) or a family
+    name. The ``@variant`` part is validated here so a typo fails immediately,
+    before any weights are downloaded.
+    """
     ensure_loaded()
     if model_id:
-        if model_id in REGISTRY:
-            return model_id
-        try:
-            get_spec(model_id)
-        except KeyError:
-            msg = f"unknown model {model_id!r}. Registered: {', '.join(available_backends())}"
-            raise UnsupportedModelError(msg) from None
-        return model_id
+        base, _, variant = model_id.partition("@")
+        if base in REGISTRY or base in _catalog_ids():
+            if variant:
+                from lecturetron.types.model import get_spec
+
+                try:
+                    get_spec(base).variant(variant)
+                except KeyError as exc:
+                    raise UnsupportedModelError(str(exc)) from None
+            return base
+        msg = f"unknown model {model_id!r}. Registered: {', '.join(available_backends())}"
+        raise UnsupportedModelError(msg)
 
     if backend and backend not in {"auto", "default"}:
         if backend in REGISTRY:
@@ -98,6 +107,40 @@ def resolve_model_id(model_id: str | None = None, *, backend: str | None = None)
         raise UnsupportedModelError(msg)
 
     return default_model_id()
+
+
+def _catalog_ids() -> set[str]:
+    from lecturetron.types.model import list_specs
+
+    return {spec.id for spec in list_specs()}
+
+
+def resolve_variant(
+    model_id: str | None = None,
+    *,
+    backend: str | None = None,
+    quantization: str | None = "auto",
+) -> tuple[Any, Any]:
+    """Resolve ``(spec, variant)`` for a requested model and quantization.
+
+    ``quantization`` may be a variant id, ``auto`` (the smallest declared
+    variant, which is what a 4 GB card wants), or ``None``/``none`` to keep the
+    base checkpoint.
+    """
+    from lecturetron.types.model import get_spec
+
+    base_id = resolve_model_id(model_id, backend=backend)
+    spec = get_spec(base_id)
+
+    if quantization in {None, "none", "default"}:
+        return spec, None
+    if quantization == "auto":
+        best = min(spec.quantizations, key=lambda q: q.approx_weights_gb or 99.0, default=None)
+        return spec, best
+    try:
+        return spec, spec.variant(quantization)
+    except KeyError as exc:
+        raise UnsupportedModelError(str(exc)) from None
 
 
 def default_model_id() -> str:
@@ -115,19 +158,42 @@ def create_backend(
     model_id: str | None = None,
     backend: str | None = None,
 ) -> ASRBackend:
-    """Instantiate (but do not load) the backend for ``settings``."""
+    """Instantiate (but do not load) the backend for ``settings``.
+
+    Also resolves the quantization variant and pins it onto the backend, so
+    ``backend.variant`` tells it which repo to open.
+    """
     ensure_loaded()
-    resolved = resolve_model_id(
-        model_id or settings.model.model_id, backend=backend or settings.model.backend
+    requested = model_id or settings.model.model_id
+    quantization = settings.model.quantization
+    if requested and "@" in requested:
+        requested, _, inline = requested.partition("@")
+        quantization = inline or quantization
+
+    spec, variant = resolve_variant(
+        requested, backend=backend or settings.model.backend, quantization=quantization
     )
-    cls = REGISTRY.get(resolved)
+    cls = REGISTRY.get(spec.id)
     if cls is None:
-        catalog = {s.id: s for s in list_specs()}
-        spec = catalog.get(resolved)
-        hint = f" (catalog entry has no repo yet - see {spec.docs})" if spec else ""
-        msg = f"backend {resolved!r} is registered in the catalog but not implemented{hint}"
+        hint = f" (see {spec.docs})" if spec.docs else ""
+        msg = f"backend {spec.id!r} has no implementation yet{hint}"
         raise UnsupportedModelError(msg)
-    return cls(settings)
+
+    if variant is not None:
+        log.info(
+            "%s: variant %r -> %s (%s, ~%.1f GB)",
+            spec.id,
+            variant.id,
+            variant.repo,
+            variant.runtime,
+            variant.approx_weights_gb,
+        )
+
+    instance = cls(settings)
+    instance.variant = variant
+    if variant is not None:
+        instance.sample_rate = spec.native_sample_rate
+    return instance
 
 
 def spec_for(model_id: str) -> ModelSpec:

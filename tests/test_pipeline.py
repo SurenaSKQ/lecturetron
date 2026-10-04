@@ -293,3 +293,64 @@ def shutil_copy(src: Path, dst: Path) -> None:
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
+
+
+@pytest.mark.slow
+def test_run_with_denoise_writes_prepared_audio(tmp_path: Path, wav_factory, settings) -> None:
+    """The denoise path streams through _StreamingWavWriter; it must declare channels."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=6.0, noise=0.05)
+    project = Project.create(tmp_path / "noisy", name="noisy")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=6.0, copied=True)
+    )
+    project.save()
+
+    settings.denoise.enabled = True
+    settings.denoise.method = "spectral_gate"
+    settings.model.model_id = "echo"
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 5.0
+    settings.chunking.min_seconds = 2.0
+
+    summary = PipelineRunner(project, settings).run(formats=["json"])
+    assert summary.state is JobState.DONE
+    assert project.prepared_audio.is_file()
+
+    import soundfile as sf
+
+    info = sf.info(str(project.prepared_audio))
+    assert info.channels == 1
+    assert info.samplerate == 16_000
+    assert info.duration == pytest.approx(6.0, abs=0.2)
+
+
+@pytest.mark.slow
+def test_long_form_backend_gets_a_single_chunk(tmp_path: Path, wav_factory, settings) -> None:
+    """A long-form backend (echo declares a 3600 s window) must not be chunked."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=20.0)
+    project = Project.create(tmp_path / "long", name="long")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=20.0, copied=True)
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.denoise.method = "none"
+    settings.model.model_id = "echo"  # catalog: long_form, 3600 s window
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 10.0
+    settings.chunking.max_seconds = 12.0
+    settings.chunking.min_seconds = 4.0
+
+    summary = PipelineRunner(project, settings).run(formats=["json"])
+    assert summary.chunks_total == 1
+    assert summary.chunks_done == 1

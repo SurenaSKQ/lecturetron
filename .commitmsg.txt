@@ -1,0 +1,45 @@
+Quantization as a first-class axis, and per-backend long-form windowing
+
+Implements slice 1 and slice 2 of docs/implementation-plan.md, built from the
+upstream material in docs/research/models_and_usage_guides/ plus the Hub API.
+
+Catalog corrections
+- Whisper license is apache-2.0 per the model card, not MIT.
+- VibeVoice-ASR is now fully specified: microsoft/VibeVoice-ASR-HF, class
+  VibeVoiceAsrForConditionalGeneration, transformers>=5.3.0, 24 kHz audio,
+  60 minutes in one pass, diarization, hotwords, MIT. Its parsed output
+  ({Start, End, Speaker, Content}) is already our Segment shape.
+- Qwen3-ASR implemented against the official qwen-asr package.
+
+Quantization
+- New QuantSpec: a model is (checkpoint, runtime, quantization), not a name.
+- --model accepts id@variant, e.g. qwen3-asr-1.7b@gguf-q6_k_xl. The variant is
+  validated before any download.
+- Declared variants found on the Hub: gguf Q6_K_XL / Q5_K_M for the 1.7B,
+  transcribe.cpp GGUFs and a sherpa-onnx int8 export for the 0.6B, and for
+  VibeVoice the official BitNet build plus NF4/INT8/AWQ/GPTQ community ports.
+  This is what makes the 1.7B reachable on a 4 GB card: ~1.4 GB instead of 3.4 GB.
+- `lecturetron models --quant` lists every variant with format, runtime, bits and
+  an approximate size. Sizes are estimates; bench.py measures the real ones.
+
+Per-backend windowing
+- ChunkPlanner takes the backend's max_audio_seconds and emits a single chunk
+  when the engine can take the whole recording, so a 60-minute model no longer
+  gets chopped into 120 overlapping windows.
+- AudioStore.slice resamples per backend (24 kHz for VibeVoice) while
+  prepared.wav stays canonical at 16 kHz, so the cache key is model-independent.
+- The runner resolves the backend before planning and passes its window through.
+
+Hotwords
+- model.hotwords / model.glossary_path promoted out of [llm]; one file feeds
+  Whisper initial_prompt, VibeVoice prompt= and the LLM corrector.
+- model.tokens_per_second drives a per-chunk max_new_tokens, because a constant
+  truncates long generative chunks mid-sentence.
+
+Also
+- Qwen3 refuses to pretend it can time Persian: the forced aligner covers 11
+  languages and not fa, so it loads only for supported languages, warns, and
+  returns text-only segments rather than fake timings.
+- Fixed sf.SoundFile(...) missing channels=, which broke every denoised run.
+- New profiles: gguf, qwen-fa-text, long-form.
+- 180 tests, ruff and mypy clean.

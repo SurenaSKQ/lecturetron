@@ -121,24 +121,55 @@ See [`docs/architecture.md`](docs/architecture.md) for the full design and
 
 ## Model catalog
 
-| id | family | kind | Persian | min VRAM | state |
+| id | family | Persian | window | 4 GB? | state |
 | --- | --- | --- | --- | --- | --- |
-| `whisper-large-v3` | whisper | asr | strong | 3.2 GB | ready (int8 on 4 GB cards) |
-| `whisper-large-v3-turbo` | whisper | asr | strong | 1.8 GB | ready, **default** |
-| `whisper-small` | whisper | asr | partial | 0.6 GB | ready, CPU-friendly |
-| `nezamisafa-whisper-fa-v4` | nezamisafa | asr | native | 1.8 GB | needs checkpoint id |
-| `vibevoice-asr` | vibevoice | asr | ? | 4.0 GB | skeleton |
-| `parakeet-ultra` | parakeet | asr | ? | 2.0 GB | skeleton |
-| `audio8-infinite` | audio8 | streaming asr | ? | 3.0 GB | skeleton |
-| `qwen3-asr-1.7b` | qwen | multimodal asr | ? | 4.0 GB | skeleton |
-| `llm-corrector` | llm | post-processor | strong | — | ready (HTTP) |
+| `whisper-large-v3` | whisper | strong | 30 s | int8 | implemented |
+| `whisper-large-v3-turbo` | whisper | strong | 30 s | yes | implemented, **default** |
+| `whisper-small` | whisper | partial | 30 s | yes | implemented |
+| `nezamisafa-whisper-fa-v4` | nezamisafa | native | 30 s | — | needs checkpoint id |
+| `vibevoice-asr` | vibevoice | strong | **60 min** | only quantised | fully specified |
+| `qwen3-asr-1.7b` | qwen | strong | 20 min | via GGUF | implemented |
+| `qwen3-asr-0.6b` | qwen | strong | 20 min | yes | implemented |
+| `qwen3-asr-1.7b-persian` | qwen | native | 20 min | via GGUF | unverified community finetune |
+| `parakeet-ultra` | parakeet | ? | ? | — | no documentation yet |
+| `audio8-infinite` | audio8 | ? | ? | — | no documentation yet |
+| `llm-corrector` | llm | strong | — | — | implemented (HTTP) |
 
-The Whisper ids are the only ones with confirmed checkpoint ids. The rest are
-registered but deliberately **disabled** rather than pointed at a guessed
-repository: each has a research stub in [`docs/research/`](docs/research/) with
-the exact questions to answer. Fill in `repo` in
-`src/lecturetron/types/model.py` and implement `_load`/`_transcribe` in the
-matching backend module, and the rest of the pipeline picks it up unchanged.
+```bash
+lecturetron models          # the catalog
+lecturetron models --quant  # quantized variants and their sizes
+```
+
+## Quantized variants
+
+A model here is **(checkpoint, runtime, quantization)**, not a name. `--model`
+accepts `id@variant`:
+
+```bash
+lecturetron run my-lecture --model qwen3-asr-1.7b@gguf-q6_k_xl
+lecturetron run my-lecture --profile gguf
+```
+
+Qwen3-ASR-1.7B is ~3.4 GB as safetensors and ~1.4 GB as GGUF Q6_K_XL, which is
+the difference between "does not fit" and "runs on a 4 GB card". VibeVoice's 7B
+weights only fit at all as NF4/int4 or via the official BitNet CPU build.
+Declared sizes are **estimates**; `scripts/bench.py` records real peak VRAM.
+
+## Long-form vs chunked
+
+The window is a property of the engine, not of the config:
+
+- 30 s engines (Whisper, Qwen3) get the silence-aligned chunk plan, context
+  padding, and overlap de-duplication.
+- 60 min engines (VibeVoice) get **a single chunk** for a whole lecture — no
+  seams, no merge, one coherent speaker track. The planner picks this
+  automatically from the model's window.
+
+Persian quality also depends on hotwords. `model.glossary_path` feeds Whisper's
+`initial_prompt`, VibeVoice's `prompt=`, and the LLM corrector from one file.
+
+See [`docs/implementation-plan.md`](docs/implementation-plan.md) for the current
+state and [`docs/research/`](docs/research/) for per-engine findings.
 
 ---
 

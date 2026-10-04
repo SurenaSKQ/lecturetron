@@ -126,6 +126,47 @@ PROFILES: dict[str, Profile] = {
         },
         description="Keep everything the model said. For legal / verbatim work.",
     ),
+    "gguf": Profile(
+        {
+            "model": {
+                "model_id": "qwen3-asr-1.7b",
+                "quantization": "gguf-q6_k_xl",
+                "device": "cuda",
+                "dtype": "float16",
+                "beam_size": 1,
+                "batch_size": 1,
+                "word_timestamps": False,
+            },
+            "chunking": {"target_seconds": 30.0, "max_seconds": 30.0, "parallel_chunks": 1},
+        },
+        description="Qwen3-ASR-1.7B as GGUF Q6_K_XL: ~1.4 GB instead of 3.4 GB. Text-only.",
+    ),
+    "qwen-fa-text": Profile(
+        {
+            "model": {
+                "model_id": "qwen3-asr-0.6b",
+                "quantization": "none",
+                "language": "fa",
+                "word_timestamps": False,
+            },
+            "chunking": {"target_seconds": 45.0, "max_seconds": 60.0},
+        },
+        description=(
+            "Persian text-only. Qwen3's forced aligner does not cover fa, so "
+            "subtitles are not available on this path - export txt/md/json."
+        ),
+    ),
+    "long-form": Profile(
+        {
+            "model": {"model_id": "vibevoice-asr", "quantization": "nf4", "device": "cpu"},
+            "chunking": {"target_seconds": 1800.0, "max_seconds": 3600.0, "parallel_chunks": 1},
+            "runtime": {"use_cache": True},
+        },
+        description=(
+            "One pass for a whole lecture on a 60-minute-capable model. "
+            "Slow without a big GPU, but no chunk seams."
+        ),
+    ),
 }
 
 

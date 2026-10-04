@@ -163,11 +163,17 @@ def doctor_cmd(
 def models_cmd(
     as_json: bool = typer.Option(False, "--json", help="Machine readable output."),
     refresh: bool = typer.Option(False, "--refresh", help="Check HuggingFace for updates."),
+    quant: bool = typer.Option(
+        False, "--quant", help="Show quantized variants and their approximate sizes."
+    ),
 ) -> None:
     """List every engine in the catalog with VRAM needs and Persian support."""
     from lecturetron.backends.registry import describe_registry
 
     rows = describe_registry()
+    if quant:
+        _print_variants(rows)
+        return
     if as_json:
         json_out(rows)
         return
@@ -480,6 +486,14 @@ def run_cmd(
     verbose: VerboseOpt = 0,
     quiet: QuietOpt = False,
     formats: FormatsOpt = None,
+    quantization: Annotated[
+        str | None,
+        typer.Option(
+            "--quantization",
+            "-q",
+            help="Variant id, e.g. gguf-q6_k_xl. `none` keeps the base checkpoint.",
+        ),
+    ] = None,
     chunk_seconds: Annotated[
         float | None, typer.Option("--chunk-seconds", help="Target chunk length in seconds.")
     ] = None,
@@ -522,6 +536,9 @@ def run_cmd(
         overrides["runtime"] = {"keep_chunks": True}
     if no_cache:
         overrides["runtime"] = {"use_cache": False}
+
+    if quantization:
+        model_overrides["quantization"] = quantization
 
     common = CommonOptions(config, profile, model, device, language, no_color, verbose, quiet)
 
@@ -586,6 +603,7 @@ def resume_cmd(
         verbose=verbose,
         quiet=quiet,
         formats=None,
+        quantization=None,
         chunk_seconds=None,
         beam_size=None,
         temperature=None,
@@ -1069,6 +1087,47 @@ def convert_cmd(
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+def _print_variants(rows: list[dict[str, Any]]) -> None:
+    """`lecturetron models --quant`: every declared variant, smallest first."""
+    from lecturetron.types.model import CATALOG
+
+    table = make_table(
+        "quantized variants",
+        [
+            ("model", "bold cyan"),
+            ("variant", "cyan"),
+            ("format", "dim"),
+            ("runtime", "dim"),
+            ("bits", "dim"),
+            ("~GB", "dim"),
+            ("repo", "dim"),
+        ],
+    )
+    for spec in CATALOG:
+        if not spec.quantizations:
+            table.add_row(
+                spec.id, "[dim](base checkpoint)", spec.stack, "-", "-", "-", spec.repo or "-"
+            )
+            continue
+        for variant in sorted(spec.quantizations, key=lambda q: q.approx_weights_gb):
+            mark = "[green]*[/]" if variant.verified else " "
+            table.add_row(
+                spec.id,
+                f"{mark}{variant.id}",
+                variant.format,
+                variant.runtime,
+                f"{variant.bits:g}" if variant.bits else "-",
+                f"{variant.approx_weights_gb:.2f}" if variant.approx_weights_gb else "?",
+                variant.repo,
+            )
+    console.print(table)
+    console.print(
+        "\n[dim]* = repo verified from upstream docs or the Hub API. "
+        "Sizes are estimates; run scripts/bench.py to measure.[/]"
+    )
+    console.print("[dim]use with: lecturetron run <project> --model qwen3-asr-1.7b@gguf-q6_k_xl[/]")
+
+
 def _dir_option() -> Path | None:
     return None
 

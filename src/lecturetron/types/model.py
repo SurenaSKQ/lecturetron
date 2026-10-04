@@ -1,14 +1,25 @@
 """Model catalog.
 
-Every candidate engine is described by a :class:`ModelSpec` so the CLI can list
-what is available, check VRAM requirements, and decide whether it fits *before*
-anything is loaded.
+A model is not just a name: it is **(checkpoint, runtime, quantization)**. This
+module therefore describes two things.
 
-``repo`` is the only field that needs external documentation. Entries with
-``repo=None`` are registered but disabled: the CLI shows them with a hint and
-refuses to run them, so nothing silently guesses a wrong checkpoint id. Fill the
-field in (plus ``stack``) once the upstream docs are in hand - see
-``docs/research/``.
+:class:`ModelSpec`
+    The logical model — family, language coverage, how long a single audio
+    window may be, whether it does diarization, which runtimes exist.
+
+:class:`QuantSpec`
+    One concrete way of loading it — a repo, a file format, a runtime, an
+    approximate weights footprint, and whether that claim has been *verified*.
+
+``--model`` accepts ``id`` or ``id@quant`` (for example
+``qwen3-asr-1.7b@gguf-q6_k_xl``). The registry resolves it before anything is
+downloaded, so a wrong or nonexistent variant fails immediately and loudly
+rather than after a 1.4 GB transfer.
+
+Provenance rule: ``repo_verified`` / ``verified`` are only ``True`` when a human
+read the upstream card or the Hub API. Every ``approx_weights_gb`` is an
+*estimate to be measured* — ``scripts/bench.py`` records real peak VRAM so these
+stop being guesses. See ``docs/adr/0003-no-guessed-model-ids.md``.
 """
 
 from __future__ import annotations
@@ -16,21 +27,61 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-from lecturetron.types import ModelRequirements
+from lecturetron.types.core import ModelRequirements
 
 __all__ = [
     "CATALOG",
     "ModelKind",
     "ModelSpec",
     "PersianSupport",
+    "QuantSpec",
+    "Runtime",
     "get_spec",
     "list_specs",
+    "resolve_variant",
     "specs_for_stack",
 ]
 
 ModelKind = Literal["asr", "multimodal", "llm", "streaming-asr"]
-PersianSupport = Literal["native", "strong", "partial", "weak", "unknown"]
-Stack = Literal["faster-whisper", "transformers", "ct2", "onnx", "http", "custom"]
+PersianSupport = Literal["native", "strong", "partial", "weak", "unknown", "unsupported"]
+Stack = Literal[
+    "faster-whisper", "transformers", "qwen-asr", "ct2", "gguf", "onnx", "http", "custom"
+]
+Runtime = Literal[
+    "ctranslate2",
+    "transformers",
+    "qwen-asr",
+    "llama.cpp",
+    "transcribe.cpp",
+    "ggml",
+    "sherpa-onnx",
+    "http",
+]
+FileFormat = Literal["safetensors", "ct2", "gguf", "onnx"]
+
+
+@dataclass(frozen=True, slots=True)
+class QuantSpec:
+    """One concrete, loadable variant of a model."""
+
+    id: str
+    format: FileFormat
+    runtime: Runtime
+    repo: str
+    bits: float | None = None
+    approx_weights_gb: float = 0.0
+    verified: bool = False
+    filenames: tuple[str, ...] = ()
+    notes: str = ""
+
+    @property
+    def key(self) -> str:
+        return self.id
+
+    def display(self) -> str:
+        bits = f" {self.bits:g}-bit" if self.bits else ""
+        size = f"~{self.approx_weights_gb:.1f} GB" if self.approx_weights_gb else "size unknown"
+        return f"{self.id:<16} {self.format:<11} {self.runtime:<15}{bits:<8} {size}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,24 +101,47 @@ class ModelSpec:
     persian: PersianSupport = "unknown"
     persian_notes: str = ""
     word_timestamps: bool = False
+    diarization: bool = False
+    hotwords: bool = False
     streaming: bool = False
+    #: True when the model can be handed a whole lecture in one call.
+    long_form: bool = False
+    #: Sample rate the model actually wants. 24 kHz for VibeVoice, 16 kHz for most.
+    native_sample_rate: int = 16_000
     needs_audio: bool = True
     notes: str = ""
     load_kwargs: dict[str, object] = field(default_factory=dict)
+    quantizations: tuple[QuantSpec, ...] = ()
     requirements: ModelRequirements = field(default_factory=ModelRequirements)
     docs: str | None = None
 
     @property
     def usable(self) -> bool:
-        """A spec is usable once we know which checkpoint to load."""
-        return self.repo is not None
+        """True once we know which checkpoint to load."""
+        return self.repo is not None or bool(self.quantizations)
+
+    def variant(self, quant: str | None) -> QuantSpec | None:
+        """Resolve ``quant`` against this model. ``None``/``default`` = the base repo."""
+        if not quant or quant in {"auto", "none", "default"}:
+            return None
+        for candidate in self.quantizations:
+            if candidate.id == quant:
+                return candidate
+        known = ", ".join(q.id for q in self.quantizations) or "(none)"
+        raise KeyError(f"{self.id} has no variant {quant!r}; known variants: {known}")
 
     def display(self) -> str:
-        tag = self.repo or "repo: TBD"
-        return f"{self.id:<28} {self.family:<14} {self.kind:<12} {self.persian:<8} {tag}"
+        target = self.repo or (self.quantizations[0].repo if self.quantizations else "repo: TBD")
+        return f"{self.id:<26} {self.family:<12} {self.persian:<8} {target}"
 
+
+# ---------------------------------------------------------------------------
+# catalog
+# ---------------------------------------------------------------------------
+_WHISPER_LICENSE = "apache-2.0"  # per the HF model card YAML; the GitHub code is MIT
 
 CATALOG: tuple[ModelSpec, ...] = (
+    # -- Whisper family ------------------------------------------------------
     ModelSpec(
         id="whisper-large-v3",
         label="Whisper large-v3",
@@ -77,22 +151,23 @@ CATALOG: tuple[ModelSpec, ...] = (
         repo="openai/whisper-large-v3",
         repo_verified=True,
         params="1.55B",
-        license="MIT",
+        license=_WHISPER_LICENSE,
         languages=("multilingual", "fa"),
         persian="strong",
         persian_notes="Multilingual decoder; decent Persian, needs post-processing.",
         word_timestamps=True,
+        hotwords=True,
         notes=(
-            "Accuracy reference point. ~10 GB fp16 weights, ~4.5 GB int8; "
-            "fits 4 GB VRAM only in int8 with a short window."
+            "Accuracy reference point. The card recommends chunk_length_s=30 and "
+            "documents hallucination/repetition failure modes."
         ),
         requirements=ModelRequirements(
-            min_vram_gb=3.2,
+            min_vram_gb=1.8,
             recommended_vram_gb=6.0,
             ctx_size=30.0,
             max_audio_seconds=30.0,
             quantization="int8",
-            notes=("int8 on 4 GB cards; beam_size=1 recommended",),
+            notes=("int8 on a 4 GB card; beam_size=1 recommended",),
         ),
         docs="docs/research/whisper.md",
     ),
@@ -105,14 +180,15 @@ CATALOG: tuple[ModelSpec, ...] = (
         repo="openai/whisper-large-v3-turbo",
         repo_verified=True,
         params="809M",
-        license="MIT",
+        license=_WHISPER_LICENSE,
         languages=("multilingual", "fa"),
         persian="strong",
         persian_notes="Same decoder family as large-v3, 4-layer encoder.",
         word_timestamps=True,
-        notes="Best speed/quality trade-off. Default for 4 GB GPUs.",
+        hotwords=True,
+        notes="Best speed/quality trade-off. Default for 4 GB cards.",
         requirements=ModelRequirements(
-            min_vram_gb=1.8,
+            min_vram_gb=1.0,
             recommended_vram_gb=4.0,
             ctx_size=30.0,
             max_audio_seconds=30.0,
@@ -129,10 +205,11 @@ CATALOG: tuple[ModelSpec, ...] = (
         repo="openai/whisper-small",
         repo_verified=True,
         params="244M",
-        license="MIT",
+        license=_WHISPER_LICENSE,
         languages=("multilingual", "fa"),
         persian="partial",
         word_timestamps=True,
+        hotwords=True,
         notes="CPU-friendly smoke test and fallback when VRAM is tiny.",
         requirements=ModelRequirements(
             min_vram_gb=0.6,
@@ -154,14 +231,15 @@ CATALOG: tuple[ModelSpec, ...] = (
         license=None,
         languages=("fa",),
         persian="native",
-        persian_notes="Persian-only finetune; should win on fa lecture audio.",
+        persian_notes="Persian-only finetune; expected to win on fa lecture audio.",
         word_timestamps=True,
+        hotwords=True,
         notes=(
             "Runs through the same WhisperFamily backend as upstream Whisper. "
-            "Set `repo` once the exact HF id is confirmed."
+            "Needs the exact repo id before it can load."
         ),
         requirements=ModelRequirements(
-            min_vram_gb=1.8,
+            min_vram_gb=1.0,
             recommended_vram_gb=4.0,
             ctx_size=30.0,
             max_audio_seconds=30.0,
@@ -169,28 +247,203 @@ CATALOG: tuple[ModelSpec, ...] = (
         ),
         docs="docs/research/nezamisafa.md",
     ),
+    # -- VibeVoice ----------------------------------------------------------
     ModelSpec(
         id="vibevoice-asr",
-        label="VibeVoice ASR",
+        label="VibeVoice-ASR (7B)",
         family="vibevoice",
         kind="asr",
         stack="transformers",
-        repo=None,
-        repo_verified=False,
-        params=None,
-        license=None,
-        languages=(),
-        persian="unknown",
+        repo="microsoft/VibeVoice-ASR-HF",
+        repo_verified=True,
+        params="7B",
+        license="mit",
+        languages=("multilingual", "fa", "en"),
+        persian="strong",
+        persian_notes="`fa` is in the advertised 50+ language list.",
+        word_timestamps=True,
+        diarization=True,
+        hotwords=True,
+        long_form=True,
+        native_sample_rate=24_000,
         notes=(
-            "Candidate streaming/long-form ASR. Confirm class name, sampling "
-            "rate and whether it emits word timestamps."
+            "60 minutes in one pass within 64K tokens; output parses to "
+            "{Start, End, Speaker, Content}, i.e. already our Segment shape. "
+            "Needs transformers>=5.3.0. 7B does not fit 4 GB unquantised."
+        ),
+        quantizations=(
+            QuantSpec(
+                id="nf4",
+                format="safetensors",
+                runtime="transformers",
+                repo="Dubedo/VibeVoice-ASR-HF-NF4",
+                bits=4,
+                approx_weights_gb=3.6,
+                notes="bitsandbytes NF4 of the HF port; tight on 4 GB, use offload.",
+            ),
+            QuantSpec(
+                id="int8",
+                format="safetensors",
+                runtime="transformers",
+                repo="Dubedo/VibeVoice-ASR-HF-INT8",
+                bits=8,
+                approx_weights_gb=7.2,
+                notes="bitsandbytes INT8; needs 8 GB+.",
+            ),
+            QuantSpec(
+                id="bitnet",
+                format="gguf",
+                runtime="ggml",
+                repo="microsoft/VibeVoice-ASR-BitNet",
+                verified=True,
+                notes="Official BitNet build, published for CPU inference. Runtime API unverified.",
+            ),
         ),
         requirements=ModelRequirements(
             min_vram_gb=4.0,
-            recommended_vram_gb=8.0,
-            notes=("likely needs streaming inference; see docs/research/vibevoice.md",),
+            recommended_vram_gb=16.0,
+            min_ram_gb=16.0,
+            max_audio_seconds=3600.0,
+            notes=(
+                "generate(tokenizer_chunk_size=...) must be a multiple of 3200 "
+                "(hop length); default 1440000 = 60 s @ 24 kHz. Shrink on small cards.",
+            ),
         ),
         docs="docs/research/vibevoice.md",
+    ),
+    # -- Qwen3 --------------------------------------------------------------
+    ModelSpec(
+        id="qwen3-asr-1.7b",
+        label="Qwen3-ASR-1.7B",
+        family="qwen",
+        kind="multimodal",
+        stack="qwen-asr",
+        repo="Qwen/Qwen3-ASR-1.7B",
+        repo_verified=True,
+        params="1.7B",
+        license="apache-2.0",
+        languages=("multilingual", "fa"),
+        persian="strong",
+        persian_notes=(
+            "`fa` is an explicitly supported language, but the forced aligner "
+            "(the only timestamp source) does not cover Persian."
+        ),
+        word_timestamps=True,
+        long_form=True,
+        native_sample_rate=16_000,
+        notes=(
+            "Package `qwen-asr`. Timestamps require the separate "
+            "Qwen3-ForcedAligner-0.6B, which covers 11 languages and not fa. "
+            "max_new_tokens must scale with audio length."
+        ),
+        quantizations=(
+            QuantSpec(
+                id="gguf-q6_k_xl",
+                format="gguf",
+                runtime="llama.cpp",
+                repo="ggml-org/Qwen3-ASR-1.7B-GGUF",
+                bits=6.5,
+                approx_weights_gb=1.4,
+                notes="ggml-org conversion. ~2.4x smaller than the 3.4 GB safetensors file.",
+            ),
+            QuantSpec(
+                id="gguf-q5_k_m",
+                format="gguf",
+                runtime="llama.cpp",
+                repo="FlippyDora/qwen3-asr-1.7b-GGUF",
+                bits=5.5,
+                approx_weights_gb=1.2,
+            ),
+        ),
+        requirements=ModelRequirements(
+            min_vram_gb=3.4,
+            recommended_vram_gb=8.0,
+            min_ram_gb=6.0,
+            max_audio_seconds=1200.0,
+            notes=("bf16 weights ~3.4 GB before KV cache; use a GGUF variant on 4 GB",),
+        ),
+        docs="docs/research/qwen3-asr.md",
+    ),
+    ModelSpec(
+        id="qwen3-asr-0.6b",
+        label="Qwen3-ASR-0.6B",
+        family="qwen",
+        kind="multimodal",
+        stack="qwen-asr",
+        repo="Qwen/Qwen3-ASR-0.6B",
+        repo_verified=True,
+        params="0.6B",
+        license="apache-2.0",
+        languages=("multilingual", "fa"),
+        persian="strong",
+        persian_notes="Same language coverage as 1.7B, including Persian.",
+        word_timestamps=True,
+        long_form=True,
+        native_sample_rate=16_000,
+        notes="The variant that fits a 4 GB card unquantised (~1.2 GB bf16).",
+        quantizations=(
+            QuantSpec(
+                id="gguf-q4_k_m",
+                format="gguf",
+                runtime="transcribe.cpp",
+                repo="OpenVoiceOS/qwen3-asr-0.6b-q4-k-m",
+                bits=4.5,
+                approx_weights_gb=0.5,
+                notes="`fa` in tags; transcribe.cpp runtime.",
+            ),
+            QuantSpec(
+                id="gguf-q8",
+                format="gguf",
+                runtime="transcribe.cpp",
+                repo="handy-computer/Qwen3-ASR-0.6B-gguf",
+                bits=8,
+                approx_weights_gb=0.8,
+                notes="Most downloaded Qwen3-ASR GGUF; `fa` in tags.",
+            ),
+            QuantSpec(
+                id="onnx-int8",
+                format="onnx",
+                runtime="sherpa-onnx",
+                repo="csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+                bits=8,
+                approx_weights_gb=0.7,
+                notes="sherpa-onnx export.",
+            ),
+        ),
+        requirements=ModelRequirements(
+            min_vram_gb=1.4,
+            recommended_vram_gb=4.0,
+            min_ram_gb=3.0,
+            max_audio_seconds=1200.0,
+        ),
+        docs="docs/research/qwen3-asr.md",
+    ),
+    # -- candidates awaiting verification ------------------------------------
+    ModelSpec(
+        id="qwen3-asr-1.7b-persian",
+        label="Qwen3-ASR-1.7B-Persian (community finetune)",
+        family="qwen",
+        kind="asr",
+        stack="qwen-asr",
+        repo="Neurai/Qwen3-ASR-1.7B-Persian",
+        repo_verified=False,
+        params="1.7B",
+        license="apache-2.0",
+        languages=("fa",),
+        persian="native",
+        persian_notes="A Persian-specific finetune of Qwen3-ASR-1.7B.",
+        long_form=True,
+        notes=(
+            "Community finetune, low adoption. Registered so it can be A/B tested "
+            "against the Persian Whisper finetune; verify quality and training "
+            "data before trusting it."
+        ),
+        requirements=ModelRequirements(
+            min_vram_gb=3.4,
+            recommended_vram_gb=8.0,
+            max_audio_seconds=1200.0,
+        ),
+        docs="docs/research/qwen3-asr.md",
     ),
     ModelSpec(
         id="parakeet-ultra",
@@ -204,11 +457,11 @@ CATALOG: tuple[ModelSpec, ...] = (
         license=None,
         languages=(),
         persian="unknown",
-        notes="NeMo Parakeet family, exposed under the Moondream umbrella.",
+        notes="Nothing confirmed yet: docs/research/parakeet.md is still open.",
         requirements=ModelRequirements(
             min_vram_gb=2.0,
             recommended_vram_gb=6.0,
-            notes=("check punctuation/capitalisation support and fa coverage",),
+            notes=("check punctuation support and fa coverage",),
         ),
         docs="docs/research/parakeet.md",
     ),
@@ -225,9 +478,10 @@ CATALOG: tuple[ModelSpec, ...] = (
         languages=(),
         persian="unknown",
         streaming=True,
+        long_form=True,
         notes=(
-            "Long-form/streaming model. Ideal target for hour-long lectures "
-            "if its window is unbounded; confirm chunking semantics."
+            "Long-form/streaming candidate. Nothing confirmed yet: "
+            "docs/research/audio8.md is still open."
         ),
         requirements=ModelRequirements(
             min_vram_gb=3.0,
@@ -237,29 +491,24 @@ CATALOG: tuple[ModelSpec, ...] = (
         docs="docs/research/audio8.md",
     ),
     ModelSpec(
-        id="qwen3-asr-1.7b",
-        label="Qwen3-ASR-1.7B",
-        family="qwen",
-        kind="multimodal",
-        stack="transformers",
-        repo=None,
-        repo_verified=False,
-        params="1.7B",
-        license=None,
-        languages=(),
+        id="echo",
+        label="Deterministic fake ASR (dry runs and tests)",
+        family="echo",
+        kind="asr",
+        stack="custom",
+        repo="builtin://echo",
+        repo_verified=True,
+        languages=("multilingual",),
         persian="unknown",
         word_timestamps=True,
+        long_form=True,
+        needs_audio=False,
         notes=(
-            "Qwen multimodal ASR: can also be used as an omni corrector that "
-            "reads the audio directly."
+            "Not a model. Produces deterministic pseudo-words from a hash of the "
+            "audio so `lecturetron run --dry-run` and the test suite exercise the "
+            "whole pipeline without weights."
         ),
-        requirements=ModelRequirements(
-            min_vram_gb=4.0,
-            recommended_vram_gb=8.0,
-            quantization="int8",
-            notes=("bf16 weights are ~3.5 GB before KV cache",),
-        ),
-        docs="docs/research/qwen3-asr.md",
+        requirements=ModelRequirements(max_audio_seconds=3600.0),
     ),
     ModelSpec(
         id="llm-corrector",
@@ -286,6 +535,9 @@ CATALOG: tuple[ModelSpec, ...] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# queries
+# ---------------------------------------------------------------------------
 def list_specs(*, kind: str | None = None, usable_only: bool = False) -> tuple[ModelSpec, ...]:
     out = CATALOG
     if kind:
@@ -306,3 +558,16 @@ def get_spec(model_id: str) -> ModelSpec:
 
 def specs_for_stack(stack: Stack) -> tuple[ModelSpec, ...]:
     return tuple(s for s in CATALOG if s.stack == stack)
+
+
+def resolve_variant(model_ref: str) -> tuple[ModelSpec, QuantSpec | None]:
+    """Resolve ``id`` or ``id@quant`` to a model and an optional variant.
+
+    ``quant="auto"`` picks the smallest-footprint variant whose runtime has a
+    backend, which is what a 4 GB card wants. ``quant=None`` keeps the base repo.
+    """
+    model_id, _, quant = model_ref.partition("@")
+    spec = get_spec(model_id)
+    if not quant or quant == "auto":
+        return spec, None
+    return spec, spec.variant(quant)

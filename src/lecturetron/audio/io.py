@@ -400,14 +400,31 @@ class AudioStore:
     def __len__(self) -> int:
         return round(self.duration * self.sample_rate)
 
-    def slice(self, span: TimeSpan) -> np.ndarray:
-        if self._memory is not None:
-            import numpy as np
+    def slice(self, span: TimeSpan, *, sample_rate: int | None = None) -> np.ndarray:
+        """Read ``span``, optionally resampled for a backend's native rate.
 
-            start = max(0, round(span.start * self.sample_rate))
-            end = min(len(self._memory), round(span.end * self.sample_rate))
-            return np.ascontiguousarray(self._memory[start:end])
-        return read_slice(self.path, span, self.sample_rate)
+        VibeVoice wants 24 kHz, most engines 16 kHz. Resampling here rather than
+        per backend keeps ``prepared.wav`` canonical at 16 kHz so the cache key
+        does not change with the model.
+        """
+        target = sample_rate or self.sample_rate
+        if target == self.sample_rate:
+            if self._memory is not None:
+                import numpy as np
+
+                start = max(0, round(span.start * self.sample_rate))
+                end = min(len(self._memory), round(span.end * self.sample_rate))
+                return np.ascontiguousarray(self._memory[start:end])
+            return read_slice(self.path, span, self.sample_rate)
+
+        audio = (
+            self.slice(span)
+            if self._memory is not None
+            else read_slice(self.path, span, self.sample_rate)
+        )
+        if audio.size == 0:
+            return audio
+        return _resample(audio.reshape(-1, 1), self.sample_rate, target).reshape(-1)
 
     def iter_blocks(
         self, block_seconds: float, *, start: float = 0.0

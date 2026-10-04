@@ -6,6 +6,7 @@ parameters lives in exactly one place.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from lecturetron.config.settings import Settings
@@ -26,16 +27,24 @@ _PERSIAN_PROMPT = (
 _ENGLISH_PROMPT = "University lecture recording. Transcribe verbatim with correct punctuation."
 
 
-def prompt_for_language(language: str | None) -> str | None:
-    """A short style prompt. Small models drift badly without one."""
+def prompt_for_language(language: str | None, hotwords: Sequence[str] = ()) -> str | None:
+    """A short style prompt, with the glossary folded in.
+
+    Small models drift badly without a prompt, and hotwords (proper nouns,
+    course jargon, lecturer names) are where the biggest accuracy wins are.
+    Whisper takes this as ``initial_prompt``; VibeVoice takes it as ``prompt=``.
+    """
+    terms = [t.strip() for t in hotwords if t and t.strip()]
+    suffix = f" اصطلاحات و اسامی مهم: {', '.join(terms)}." if terms else ""
+
     if not language:
-        return None
+        return f"Terms: {', '.join(terms)}." if terms else None
     code = language.lower()
     if code in {"fa", "fas", "per", "prs", "fa-ir"}:
-        return _PERSIAN_PROMPT
+        return f"{_PERSIAN_PROMPT}{suffix}"
     if code.startswith("en"):
-        return _ENGLISH_PROMPT
-    return None
+        return _ENGLISH_PROMPT + (f" Key terms: {', '.join(terms)}." if terms else "")
+    return f"Key terms: {', '.join(terms)}." if terms else None
 
 
 def build_request(
@@ -43,6 +52,7 @@ def build_request(
     audio: np.ndarray,
     sample_rate: int,
     backend: Any = None,
+    duration: float | None = None,
 ) -> TranscribeRequest:
     from lecturetron.backends.base import TranscribeRequest
 
@@ -58,15 +68,21 @@ def build_request(
                 language,
             )
 
+    seconds = duration if duration is not None else len(audio) / max(1, sample_rate)
+    hotwords = model.hotword_list()
+
     return TranscribeRequest(
         audio=audio,
         sample_rate=sample_rate,
         language=language,
         task=model.task,
-        prompt=prompt_for_language(language),
+        prompt=prompt_for_language(language, hotwords=hotwords),
+        hotwords=hotwords,
         word_timestamps=model.word_timestamps,
         beam_size=model.beam_size,
         temperature=model.temperature,
         fallback_temperatures=tuple(model.fallback_temperatures),
-        extra={"project_language": settings.postprocess.enabled},
+        max_new_tokens=model.decode_budget(seconds),
+        tokenizer_chunk_size=model.tokenizer_chunk_size,
+        extra={"chunk_seconds": round(seconds, 2)},
     )

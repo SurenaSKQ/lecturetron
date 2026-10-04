@@ -289,8 +289,12 @@ class PipelineRunner:
             f"{len(vad.regions)} speech regions, {vad.silence_ratio * 100:.0f}% silence",
         )
 
+        backend = self._get_backend()
         planner = ChunkPlanner(
-            cfg=self.settings.chunking, source_digest=self.project.audio_digest()
+            cfg=self.settings.chunking,
+            source_digest=self.project.audio_digest(),
+            window_seconds=backend.window_seconds,
+            single_pass=backend.accepts_whole_lecture,
         )
         plan = planner.plan(vad, store.duration)
         self._plan = plan
@@ -425,7 +429,8 @@ class PipelineRunner:
     ) -> ChunkResult | None:
         from lecturetron.backends.base import OutOfMemoryError
 
-        audio = store.slice(chunk.audio)
+        wanted_rate = int(getattr(backend, "sample_rate", store.sample_rate) or store.sample_rate)
+        audio = store.slice(chunk.audio, sample_rate=wanted_rate)
         if audio.size == 0:
             log.warning("chunk %s is empty; skipping", chunk.id)
             return None
@@ -435,7 +440,13 @@ class PipelineRunner:
 
             write_wav(self.project.chunk_wav(chunk.id), audio, store.sample_rate)
 
-        request = build_request(self.settings, audio, store.sample_rate, backend)
+        request = build_request(
+            self.settings,
+            audio,
+            wanted_rate,
+            backend,
+            duration=chunk.audio.duration,
+        )
         started = time.perf_counter()
         try:
             result = backend.transcribe(request)
@@ -617,7 +628,13 @@ class _StreamingWavWriter:
             raise LectureTronError(msg) from exc
         path.parent.mkdir(parents=True, exist_ok=True)
         self._sf = sf
-        self._handle = sf.SoundFile(str(path), mode="w", samplerate=sample_rate, subtype=subtype)
+        self._handle = sf.SoundFile(
+            str(path),
+            mode="w",
+            samplerate=sample_rate,
+            channels=1,
+            subtype=subtype,
+        )
         self.frames = 0
 
     def write_many(self, blocks: Iterable[Any]) -> None:

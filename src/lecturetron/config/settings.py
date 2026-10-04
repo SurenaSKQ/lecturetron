@@ -184,8 +184,15 @@ class ModelConfig(_Base):
 
     backend: str = "auto"
     model_id: str | None = None
-    size: str | None = Field(default=None, description="large-v3, turbo, ...")
-    quantization: Literal["none", "int8", "int8_float16", "float16", "auto"] = "auto"
+    #: ``None`` uses the base repo; ``auto`` picks the smallest variant that has a
+    #: backend; otherwise a :class:`~lecturetron.types.model.QuantSpec` id such as
+    #: ``gguf-q6_k_xl``.
+    quantization: str | None = "auto"
+    #: Terms injected into the decoder as a prompt / hotword list. This is the
+    #: same concept for every engine: Whisper ``initial_prompt``, VibeVoice
+    #: ``prompt=``, the LLM corrector glossary.
+    hotwords: tuple[str, ...] = ()
+    glossary_path: Path | None = None
     device: Literal["auto", "cuda", "cpu"] = "auto"
     dtype: Literal["auto", "float32", "float16", "bfloat16"] = "auto"
     batch_size: int = Field(default=1, ge=1, le=64)
@@ -205,6 +212,33 @@ class ModelConfig(_Base):
     compile_model: bool = False
     retries: int = Field(default=2, ge=0, le=10)
     retry_backoff_s: float = Field(default=5.0, ge=0.0)
+    #: Decode budget for generative ASR, in output tokens per second of audio.
+    #: Qwen3 needs this: `max_new_tokens=256` truncates anything longer than
+    #: roughly half a minute, so it must scale with the chunk, not be a constant.
+    tokens_per_second: float = Field(default=8.0, gt=0.0, le=200.0)
+    min_new_tokens: int = Field(default=16, ge=0, le=4096)
+    #: Acoustic-tokenizer window for models that chunk internally (VibeVoice:
+    #: must be a multiple of 3200). ``None`` keeps the model default.
+    tokenizer_chunk_size: int | None = None
+
+    def hotword_list(self) -> tuple[str, ...]:
+        """Glossary file entries merged with explicit ``hotwords``."""
+        terms: list[str] = list(self.hotwords)
+        if self.glossary_path:
+            try:
+                for line in Path(self.glossary_path).read_text(encoding="utf-8").splitlines():
+                    term = line.strip()
+                    if term and not term.startswith("#") and term not in terms:
+                        terms.append(term)
+            except OSError:
+                pass
+        return tuple(terms)
+
+    def decode_budget(self, audio_seconds: float) -> int:
+        """``max_new_tokens`` for a chunk of the given length."""
+        import math
+
+        return max(self.min_new_tokens, math.ceil(audio_seconds * self.tokens_per_second))
 
 
 class LLMConfig(_Base):

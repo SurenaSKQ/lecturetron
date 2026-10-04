@@ -67,7 +67,7 @@ class WhisperBackend(ASRBackend):
             raise BackendError(msg) from exc
 
         spec = get_spec(self.model_id)
-        repo = spec.repo
+        repo = spec.repo or ""
         if not repo:
             msg = (
                 f"{self.model_id} has no checkpoint id configured. "
@@ -75,9 +75,7 @@ class WhisperBackend(ASRBackend):
             )
             raise BackendError(msg)
 
-        compute_type = _QUANTIZATIONS.get(self.model_config.quantization, "auto")
-        if compute_type == "auto":
-            compute_type = "int8_float16" if self.device.is_cuda else "int8"
+        compute_type = self._compute_type()
 
         kwargs: dict[str, Any] = {
             "device": self.device.kind,
@@ -111,6 +109,28 @@ class WhisperBackend(ASRBackend):
         except Exception:  # pragma: no cover - single-language builds
             log.debug("language auto-detection unavailable for %s", repo)
         return model
+
+    def _compute_type(self) -> str:
+        """CTranslate2 compute type from ``model.quantization``.
+
+        Two vocabularies meet here: catalog variant ids (``gguf-q6_k_xl``,
+        irrelevant to Whisper) and CTranslate2 compute types (``int8_float16``,
+        exactly what Whisper needs). A known compute type wins; anything else
+        falls back to a device-appropriate default, so setting a GGUF variant on
+        a Whisper model degrades quietly instead of crashing.
+        """
+        requested = (self.model_config.quantization or "auto").strip()
+        if requested in _QUANTIZATIONS:
+            chosen = _QUANTIZATIONS[requested]
+            if chosen != "auto":
+                return chosen
+        elif requested not in {"auto", "none", "default", ""}:
+            log.warning(
+                "%s: quantization %r is not a CTranslate2 compute type; using the device default",
+                self.model_id,
+                requested,
+            )
+        return "int8_float16" if self.device.is_cuda else "int8"
 
     def _extra_load_kwargs(self, spec: Any) -> dict[str, Any]:
         return dict(spec.load_kwargs)
@@ -191,15 +211,16 @@ class WhisperBackend(ASRBackend):
             no_speech_prob=_opt_float(getattr(raw, "no_speech_prob", None)),
         )
 
-    def _compute_type(self) -> str:
-        return str(getattr(self._handle, "model_type", "unknown"))
-
     def _free(self) -> None:
         self._handle = None
 
+    def _active_compute_type(self) -> str:
+        """What CTranslate2 actually loaded."""
+        return str(getattr(self._handle, "model_type", "unknown"))
+
     def info(self) -> dict[str, Any]:
         base = super().info()
-        base["compute_type"] = self._compute_type()
+        base["compute_type"] = self._active_compute_type()
         return base
 
 
