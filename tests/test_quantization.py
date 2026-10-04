@@ -28,9 +28,12 @@ def _vad(regions: list[tuple[float, float]], total: float) -> VADResult:
 # ---------------------------------------------------------------------------
 # catalog
 # ---------------------------------------------------------------------------
-def test_whisper_license_is_apache() -> None:
+def test_whisper_licenses_are_split_between_build_and_weights() -> None:
+    """The build we ship is Systran's (MIT); the OpenAI weights are Apache-2.0."""
     for spec_id in ("whisper-large-v3", "whisper-large-v3-turbo", "whisper-small"):
-        assert get_spec(spec_id).license == "apache-2.0"
+        spec = get_spec(spec_id)
+        assert spec.license == "mit"
+        assert spec.upstream_license == "apache-2.0"
 
 
 def test_every_asr_entry_is_loadable_or_explicitly_unverified() -> None:
@@ -108,7 +111,7 @@ def test_resolve_variant_auto_picks_the_smallest() -> None:
 def test_resolve_variant_none_keeps_the_base_checkpoint() -> None:
     spec, variant = resolve_variant("whisper-large-v3-turbo", quantization="none")
     assert variant is None
-    assert spec.repo == "openai/whisper-large-v3-turbo"
+    assert spec.repo == "Systran/faster-whisper-turbo"
 
 
 def test_unknown_quantization_is_rejected() -> None:

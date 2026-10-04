@@ -113,14 +113,29 @@ via GGUF, and VibeVoice is reachable only via quantisation or CPU.
 
 ### Slice 3 — real backends
 
-9. **Whisper**: install `faster-whisper`, verify the 1.2.1 API surface we assumed
-   (`download_root`, `cuda_device_index`, `detect_language`), then transcribe a
-   real wav on CPU. The only "working" backend is currently untested.
-10. **VibeVoice**: ~80 lines — its parsed output *is* our `Segment`.
-11. **Qwen3**: text-only for Persian; expose `--no-timestamps` explicitly when the
-    requested language is outside the aligner's 11.
-12. **GGUF runtime** for Qwen3 (llama.cpp or `transcribe.cpp`) — needs its API
-    verified before implementation, exactly like slice 9.
+9. ~~**Whisper**~~ **DONE.** `faster-whisper` 1.2.1 + CTranslate2 4.8.2
+   installed and verified on the GPU. Findings in
+   `docs/research/whisper.md`; the facts are pinned by
+   `tests/test_faster_whisper_facts.py`:
+   - Whisper repos must be **CTranslate2 builds** (`Systran/faster-whisper-*`),
+     not the OpenAI safetensors repos. Catalog repointed.
+   - `transcribe()` has no `cuda_device_index`; `device_index` is a constructor
+     argument. Passing it raised `TypeError` at inference time.
+   - `hotwords=` is native in 1.2.1, separate from `initial_prompt`.
+   - `avg_logprob` is a log probability and is negative; it cannot go into
+     `Segment.confidence` unconverted.
+   - Windows CUDA needs the NVIDIA pip wheels; `device.py` now puts them on the
+     DLL path automatically.
+   - Device detection must not require torch: CTranslate2 can use the GPU with no
+     torch installed, and often does not have a matching torch build.
+   - `lecturetron convert` implemented: wraps `TransformersConverter` so a
+     Whisper **finetune** can be turned into something faster-whisper can load.
+10. **VibeVoice**: ~80 lines — its parsed output *is* our `Segment`. Next.
+11. ~~**Qwen3**~~ **DONE** (text path); the forced-aligner path for its 11
+    languages still needs a run.
+12. **GGUF runtime** for Qwen3 (llama.cpp or `transcribe.cpp`) — runtime API
+    still unverified; the catalog resolves and reports the repo but the
+    `qwen-asr` backend cannot load a GGUF yet.
 
 ### Slice 4 — safety nets for generative long-form ASR
 

@@ -1062,26 +1062,47 @@ def clean_cmd(
 @app.command("convert")
 @handle_errors
 def convert_cmd(
-    repo: str = typer.Argument(..., help="HF repo id to convert into CTranslate2."),
-    out: Path = typer.Argument(..., help="Output directory."),
-    quantization: str = typer.Option("int8", "--quantization", "-q"),
-    compute_type: str = typer.Option("int8_float16", "--compute-type"),
-    workers: int = typer.Option(4, "--workers"),
+    repo: Annotated[str, typer.Argument(help="HF repo id of the Whisper checkpoint.")],
+    out: Annotated[Path, typer.Argument(help="Output directory for the converted model.")],
+    quantization: Annotated[str, typer.Option("--quantization", "-q")] = "int8",
+    compute_type: Annotated[str, typer.Option("--compute-type")] = "int8_float16",
+    force: Annotated[
+        bool, typer.Option("--force", help="Overwrite an existing conversion.")
+    ] = False,
+    dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ) -> None:
-    """Convert a Whisper checkpoint (e.g. the Nezamisafa Persian finetune) for faster-whisper."""
-    console.print(f"[bold]convert[/] {repo} -> {out}")
-    table = make_table("plan", [("field", "dim"), ("value", "")])
+    """Convert a Whisper finetune into CTranslate2 format so faster-whisper can load it.
+
+    faster-whisper reads `model.bin`, which only a converted build has. A plain
+    `transformers` checkpoint ships `model.safetensors` and will not load
+    directly - this command bridges that gap. CPU only; no GPU needed.
+    """
+    from lecturetron.backends.whisper import convert_to_ctranslate2
+
+    table = make_table("conversion", [("field", "dim"), ("value", "")])
+    table.add_row("source", repo)
+    table.add_row("output", str(out))
     table.add_row("quantization", quantization)
     table.add_row("compute_type", compute_type)
-    table.add_row("workers", str(workers))
-    table.add_row("target VRAM", "fits a 4 GB card when int8 is used")
+    table.add_row("size", "~0.5 GB int8" if quantization == "int8" else "varies")
     console.print(table)
-    console.print(
-        "\n[yellow]not implemented yet[/] - see docs/research/nezamisafa.md.\n"
-        "Upstream command (verify against the current docs):\n"
-        "  ct2-transformers-convert --model <repo> --output_dir <out> --copy_files "
-        "preprocessor_config.json --quantization int8 --compute_type int8_float16"
-    )
+
+    if dry_run:
+        console.print("\n[dim]dry run - nothing written[/]")
+        return
+
+    try:
+        path = convert_to_ctranslate2(
+            repo, out, quantization=quantization, compute_type=compute_type, force=force
+        )
+    except Exception as exc:
+        fail(f"conversion failed: {exc}")
+        return
+
+    console.print(f"\n[green]converted[/] {path}")
+    console.print("[dim]point LECTURETRON at it:[/]")
+    console.print("  lecturetron config set model.model_id whisper-small")
+    console.print(f"  # then set the spec repo in lecturetron/types/model.py to: {path}")
 
 
 # ---------------------------------------------------------------------------

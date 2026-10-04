@@ -15,6 +15,9 @@ whether ``faster-whisper`` accepts a local directory of ``model.bin``.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from math import exp
+from pathlib import Path
 from typing import Any
 
 from lecturetron.backends.base import (
@@ -25,11 +28,12 @@ from lecturetron.backends.base import (
     normalize_segments,
 )
 from lecturetron.backends.registry import register
+from lecturetron.device import ensure_cuda_runtime_on_path
 from lecturetron.errors import BackendError, OutOfMemoryError
 from lecturetron.logging_setup import get_logger
 from lecturetron.types import Segment, Word, get_spec
 
-__all__ = ["WhisperBackend"]
+__all__ = ["WhisperBackend", "convert_to_ctranslate2"]
 
 log = get_logger(__name__)
 
@@ -44,19 +48,89 @@ _QUANTIZATIONS = {
 }
 
 
+def convert_to_ctranslate2(
+    repo: str,
+    out_dir: str | Path,
+    *,
+    quantization: str = "int8",
+    compute_type: str = "int8_float16",
+    copy_files: Sequence[str] = ("preprocessor_config.json",),
+    revision: str | None = None,
+    force: bool = False,
+) -> Path:
+    """Convert a Hugging Face Whisper checkpoint into CTranslate2 format.
+
+    This is the step a Whisper finetune needs. faster-whisper loads CTranslate2
+    builds, which are identified by a ``model.bin``; a plain ``transformers``
+    checkpoint ships ``model.safetensors`` and will not load. Verified on
+    faster-whisper 1.2.1: ``WhisperModel("owner/model")`` is treated as a
+    repository id verbatim, and only ``model.bin`` is read for weights.
+
+    Conversion is CPU-only and needs ``transformers``, not a GPU.
+    """
+    target = Path(out_dir).expanduser()
+    if (target / "model.bin").is_file() and not force:
+        log.info("already converted: %s", target)
+        return target
+
+    try:
+        from ctranslate2.converters import TransformersConverter
+    except ImportError as exc:
+        msg = "conversion needs `pip install ctranslate2 transformers`"
+        raise BackendError(msg) from exc
+
+    try:
+        import torch  # noqa: F401
+    except ImportError as exc:
+        # TransformersConverter loads the checkpoint through transformers, which
+        # requires torch. CPU-only torch is enough; the conversion itself is
+        # CPU-only and takes a couple of minutes for a 1.5 B model.
+        msg = (
+            "converting a Whisper checkpoint needs torch, because the converter "
+            "loads it through transformers first. Install the CPU build:\n"
+            "  pip install torch --index-url https://download.pytorch.org/whl/cpu\n"
+            "or `pip install 'lecturetron[ctranslate2]'`."
+        )
+        raise BackendError(msg) from exc
+
+    # Deliberately not mkdir-ing: TransformersConverter refuses a directory that
+    # already exists, so creating it here would fail its own check.
+    if target.is_dir() and any(target.iterdir()) and not force:
+        msg = f"output directory {target} is not empty; use --force to overwrite"
+        raise BackendError(msg)
+
+    log.info(
+        "converting %s -> %s (quantization=%s, compute_type=%s)",
+        repo,
+        target,
+        quantization,
+        compute_type,
+    )
+    converter = TransformersConverter(repo, copy_files=list(copy_files), revision=revision)
+    converter.convert(output_dir=str(target), quantization=quantization, force=force)
+    if not (target / "model.bin").is_file():
+        msg = f"conversion produced no model.bin in {target}"
+        raise BackendError(msg)
+    log.info("converted: %s", target)
+    return target
+
+
 class WhisperBackend(ASRBackend):
     """CTranslate2 Whisper inference."""
 
     family = "whisper"
     capabilities = BackendCapabilities(
         word_timestamps=True,
+        hotwords=True,
         batch=True,
         temperature_ladder=True,
         task_translate=True,
         prompt=True,
         max_audio_seconds=30.0,
+        native_sample_rate=16_000,
         languages=("multilingual", "fa", "en"),
         persian="strong",
+        notes="faster-whisper / CTranslate2. hotwords= is native in 1.2.1+.",
     )
 
     def _load(self) -> Any:
@@ -66,14 +140,22 @@ class WhisperBackend(ASRBackend):
             msg = "the Whisper backend needs `pip install 'lecturetron[faster-whisper]'`"
             raise BackendError(msg) from exc
 
+        ensure_cuda_runtime_on_path()
+
         spec = get_spec(self.model_id)
-        repo = spec.repo or ""
+        repo = self._target_repo()
         if not repo:
             msg = (
                 f"{self.model_id} has no checkpoint id configured. "
-                f"Set `repo` in lecturetron/types/model.py (see {spec.docs})."
+                f"Set `repo` in lecturetron/types/model.py (see {spec.docs}). "
+                "A Whisper finetune must be a CTranslate2 build: convert it with "
+                "`lecturetron convert <repo> <dir>`."
             )
             raise BackendError(msg)
+
+        # faster-whisper loads a local directory as-is when it holds model.bin.
+        if Path(repo).is_dir():
+            log.info("whisper: loading converted model from %s", repo)
 
         compute_type = self._compute_type()
 
@@ -85,6 +167,9 @@ class WhisperBackend(ASRBackend):
             "num_workers": max(1, self.settings.chunking.parallel_chunks),
         }
         if self.device.is_cuda:
+            # verified against faster-whisper 1.2.1: device_index belongs to the
+            # constructor. transcribe() has no cuda_device_index and passing one
+            # raises TypeError at inference time, not at load time.
             kwargs["device_index"] = self.device.index
         if self.model_config.offload_folder:
             kwargs["offload_directory"] = str(self.model_config.offload_folder)
@@ -111,26 +196,56 @@ class WhisperBackend(ASRBackend):
         return model
 
     def _compute_type(self) -> str:
-        """CTranslate2 compute type from ``model.quantization``.
+        """CTranslate2 compute type derived from ``model.quantization``.
 
-        Two vocabularies meet here: catalog variant ids (``gguf-q6_k_xl``,
-        irrelevant to Whisper) and CTranslate2 compute types (``int8_float16``,
-        exactly what Whisper needs). A known compute type wins; anything else
-        falls back to a device-appropriate default, so setting a GGUF variant on
-        a Whisper model degrades quietly instead of crashing.
+        Two vocabularies meet here. Catalog variant ids (``gguf-q6_k_xl``) are
+        irrelevant to Whisper; CTranslate2 compute types (``int8_float16``) are
+        exactly what it wants. Only names CTranslate2 actually supports are
+        passed through, and everything else — including the catalog's ``none``,
+        which means "no quantisation", not "no compute type" — degrades to a
+        device-appropriate default instead of raising at inference time.
         """
         requested = (self.model_config.quantization or "auto").strip()
-        if requested in _QUANTIZATIONS:
-            chosen = _QUANTIZATIONS[requested]
-            if chosen != "auto":
-                return chosen
-        elif requested not in {"auto", "none", "default", ""}:
+        supported = self._supported_compute_types()
+
+        if requested in supported:
+            return requested
+
+        default = "int8_float16" if self.device.is_cuda else "int8"
+        if requested not in {"auto", "none", "default", ""}:
             log.warning(
-                "%s: quantization %r is not a CTranslate2 compute type; using the device default",
+                "%s: quantization %r is not a CTranslate2 compute type (%s); using %s",
                 self.model_id,
                 requested,
+                ", ".join(sorted(supported)),
+                default,
             )
-        return "int8_float16" if self.device.is_cuda else "int8"
+        return default
+
+    def _supported_compute_types(self) -> set[str]:
+        """What this CTranslate2 build can actually run."""
+        try:
+            import ctranslate2
+
+            device = "cuda" if self.device.is_cuda else "cpu"
+            return set(ctranslate2.get_supported_compute_types(device))
+        except Exception:
+            return {
+                "int8",
+                "int8_float16",
+                "int8_float32",
+                "float16",
+                "float32",
+                "bfloat16",
+                "int8_bfloat16",
+            }
+
+    def _target_repo(self) -> str:
+        """Variant repo if one was selected, else the catalog repo."""
+        variant = self.variant
+        if variant is not None:
+            return variant.repo
+        return self.spec.repo or ""
 
     def _extra_load_kwargs(self, spec: Any) -> dict[str, Any]:
         return dict(spec.load_kwargs)
@@ -156,10 +271,11 @@ class WhisperBackend(ASRBackend):
             "condition_on_previous_text": self.model_config.condition_on_previous_text,
         }
         if request.prompt:
+            # initial_prompt is the style hint; hotwords is the term list. Both
+            # exist in faster-whisper 1.2.1 and they do different jobs.
             kwargs["initial_prompt"] = request.prompt
-        if self.device.is_cuda:
-            # keeps the KV cache small enough for 4 GB cards
-            kwargs["cuda_device_index"] = self.device.index
+        if request.hotwords and self.capabilities.hotwords:
+            kwargs["hotwords"] = ", ".join(request.hotwords)
         if self.model_config.max_vram_gb:
             kwargs["max_vram"] = self.model_config.max_vram_gb
 
@@ -186,6 +302,23 @@ class WhisperBackend(ASRBackend):
         return {}
 
     def _to_segment(self, raw: Any, *, language: str | None = None) -> Segment:
+        avg_logprob = _opt_float(getattr(raw, "avg_logprob", None))
+        return Segment(
+            start=float(getattr(raw, "start", 0.0) or 0.0),
+            end=float(getattr(raw, "end", 0.0) or 0.0),
+            text=(getattr(raw, "text", "") or "").strip(),
+            words=self._to_words(raw),
+            language=language,
+            # avg_logprob is a log probability and is legitimately negative;
+            # exp() turns it into a 0..1 per-token probability proxy. Storing the
+            # raw value in `confidence` used to trip the pydantic bound.
+            confidence=_logprob_to_prob(avg_logprob),
+            avg_logprob=avg_logprob,
+            no_speech_prob=_opt_float(getattr(raw, "no_speech_prob", None)),
+        )
+
+    @staticmethod
+    def _to_words(raw: Any) -> list[Word]:
         words: list[Word] = []
         for word in getattr(raw, "words", None) or []:
             text = (getattr(word, "word", "") or "").strip()
@@ -196,20 +329,10 @@ class WhisperBackend(ASRBackend):
                     start=float(getattr(word, "start", 0.0) or 0.0),
                     end=float(getattr(word, "end", 0.0) or 0.0),
                     word=text,
-                    probability=_opt_float(getattr(word, "probability", None)),
+                    probability=_prob(_opt_float(getattr(word, "probability", None))),
                 )
             )
-
-        return Segment(
-            start=float(getattr(raw, "start", 0.0) or 0.0),
-            end=float(getattr(raw, "end", 0.0) or 0.0),
-            text=(getattr(raw, "text", "") or "").strip(),
-            words=words,
-            language=language,
-            confidence=_opt_float(getattr(raw, "avg_logprob", None)),
-            avg_logprob=_opt_float(getattr(raw, "avg_logprob", None)),
-            no_speech_prob=_opt_float(getattr(raw, "no_speech_prob", None)),
-        )
+        return words
 
     def _free(self) -> None:
         self._handle = None
@@ -229,6 +352,29 @@ def _opt_float(value: Any) -> float | None:
         return None if value is None else float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _prob(value: float | None) -> float | None:
+    """Clamp an already-probabilistic float into [0, 1].
+
+    ``Word.probability`` from faster-whisper is a real probability, but backends
+    occasionally hand back values just outside the range.
+    """
+    if value is None:
+        return None
+    return min(1.0, max(0.0, value))
+
+
+def _logprob_to_prob(value: float | None) -> float | None:
+    """Turn a log probability into a bounded probability.
+
+    Whisper reports ``avg_logprob``, which is a natural log and therefore
+    negative. Storing it straight into ``Segment.confidence`` (bounded to
+    [0, 1]) used to raise a pydantic ValidationError on every single segment.
+    """
+    if value is None:
+        return None
+    return min(1.0, max(0.0, exp(value)))
 
 
 @register

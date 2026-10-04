@@ -123,9 +123,9 @@ See [`docs/architecture.md`](docs/architecture.md) for the full design and
 
 | id | family | Persian | window | 4 GB? | state |
 | --- | --- | --- | --- | --- | --- |
-| `whisper-large-v3` | whisper | strong | 30 s | int8 | implemented |
-| `whisper-large-v3-turbo` | whisper | strong | 30 s | yes | implemented, **default** |
-| `whisper-small` | whisper | partial | 30 s | yes | implemented |
+| `whisper-large-v3` | whisper | strong | 30 s | int8 | verified on GPU |
+| `whisper-large-v3-turbo` | whisper | strong | 30 s | yes | verified on GPU, **default** |
+| `whisper-small` | whisper | partial | 30 s | yes | verified on GPU |
 | `nezamisafa-whisper-fa-v4` | nezamisafa | native | 30 s | — | needs checkpoint id |
 | `vibevoice-asr` | vibevoice | strong | **60 min** | only quantised | fully specified |
 | `qwen3-asr-1.7b` | qwen | strong | 20 min | via GGUF | implemented |
@@ -170,6 +170,32 @@ Persian quality also depends on hotwords. `model.glossary_path` feeds Whisper's
 
 See [`docs/implementation-plan.md`](docs/implementation-plan.md) for the current
 state and [`docs/research/`](docs/research/) for per-engine findings.
+
+## GPU notes (Windows)
+
+The PyPI `ctranslate2` wheel sees the GPU but cannot run without the CUDA
+runtime DLLs. Install them once:
+
+```bash
+pip install 'lecturetron[cuda-runtime]'    # nvidia-cublas-cu12 + cudnn
+```
+
+LECTURETRON puts them on the DLL search path automatically. Device detection does
+**not** require torch: CTranslate2 and ggml can use the GPU on a machine where
+torch is absent or built against a different CUDA version.
+
+## Whisper finetunes
+
+faster-whisper loads CTranslate2 builds, which are marked by a `model.bin`. A
+plain `transformers` checkpoint will not load. Convert one first:
+
+```bash
+pip install 'lecturetron[convert]'                       # needs torch, CPU only
+lecturetron convert <finetune-repo> ./my-model-ct2 -q int8
+```
+
+Conversion is CPU-only and takes a couple of minutes. Details in
+[`docs/research/nezamisafa.md`](docs/research/nezamisafa.md).
 
 ---
 

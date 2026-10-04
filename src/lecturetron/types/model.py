@@ -95,6 +95,10 @@ class ModelSpec:
     stack: Stack
     repo: str | None = None
     repo_verified: bool = False
+    #: The original checkpoint this was derived from, when ``repo`` is a
+    #: converted build. Provenance only - never passed to a runtime constructor.
+    upstream_repo: str | None = None
+    upstream_license: str | None = None
     params: str | None = None
     license: str | None = None
     languages: tuple[str, ...] = ()
@@ -138,7 +142,11 @@ class ModelSpec:
 # ---------------------------------------------------------------------------
 # catalog
 # ---------------------------------------------------------------------------
-_WHISPER_LICENSE = "apache-2.0"  # per the HF model card YAML; the GitHub code is MIT
+# The OpenAI weights are apache-2.0 per the HF model card YAML. The CTranslate2
+# builds we actually load are Systran's, published under MIT. Both are recorded
+# so the NOTICE can state which applies to what.
+_WHISPER_UPSTREAM_LICENSE = "apache-2.0"
+_WHISPER_CT2_LICENSE = "mit"
 
 CATALOG: tuple[ModelSpec, ...] = (
     # -- Whisper family ------------------------------------------------------
@@ -148,10 +156,10 @@ CATALOG: tuple[ModelSpec, ...] = (
         family="whisper",
         kind="asr",
         stack="faster-whisper",
-        repo="openai/whisper-large-v3",
+        repo="Systran/faster-whisper-large-v3",
         repo_verified=True,
         params="1.55B",
-        license=_WHISPER_LICENSE,
+        license=_WHISPER_CT2_LICENSE,
         languages=("multilingual", "fa"),
         persian="strong",
         persian_notes="Multilingual decoder; decent Persian, needs post-processing.",
@@ -169,6 +177,8 @@ CATALOG: tuple[ModelSpec, ...] = (
             quantization="int8",
             notes=("int8 on a 4 GB card; beam_size=1 recommended",),
         ),
+        upstream_repo="openai/whisper-large-v3",
+        upstream_license=_WHISPER_UPSTREAM_LICENSE,
         docs="docs/research/whisper.md",
     ),
     ModelSpec(
@@ -177,10 +187,10 @@ CATALOG: tuple[ModelSpec, ...] = (
         family="whisper",
         kind="asr",
         stack="faster-whisper",
-        repo="openai/whisper-large-v3-turbo",
+        repo="Systran/faster-whisper-turbo",
         repo_verified=True,
         params="809M",
-        license=_WHISPER_LICENSE,
+        license=_WHISPER_CT2_LICENSE,
         languages=("multilingual", "fa"),
         persian="strong",
         persian_notes="Same decoder family as large-v3, 4-layer encoder.",
@@ -194,6 +204,8 @@ CATALOG: tuple[ModelSpec, ...] = (
             max_audio_seconds=30.0,
             quantization="int8_float16",
         ),
+        upstream_repo="openai/whisper-large-v3-turbo",
+        upstream_license=_WHISPER_UPSTREAM_LICENSE,
         docs="docs/research/whisper.md",
     ),
     ModelSpec(
@@ -202,10 +214,10 @@ CATALOG: tuple[ModelSpec, ...] = (
         family="whisper",
         kind="asr",
         stack="faster-whisper",
-        repo="openai/whisper-small",
+        repo="Systran/faster-whisper-small",
         repo_verified=True,
         params="244M",
-        license=_WHISPER_LICENSE,
+        license=_WHISPER_CT2_LICENSE,
         languages=("multilingual", "fa"),
         persian="partial",
         word_timestamps=True,
@@ -217,6 +229,8 @@ CATALOG: tuple[ModelSpec, ...] = (
             ctx_size=30.0,
             max_audio_seconds=30.0,
         ),
+        upstream_repo="openai/whisper-small",
+        upstream_license=_WHISPER_UPSTREAM_LICENSE,
         docs="docs/research/whisper.md",
     ),
     ModelSpec(

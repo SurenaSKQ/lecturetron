@@ -17,19 +17,30 @@ domain (academic speech). If it does, it becomes the default for this project.
    it different?
 3. **Base architecture.** Whisper large-v3? large-v2? small? This decides which
    `ModelRequirements` numbers are right (VRAM, window).
-4. **Distribution format.**
-   - If the author ships a `faster-whisper` / CTranslate2 build (`model.bin`), it
-     loads directly.
-   - If it is a plain HF `transformers` checkpoint, it needs conversion:
+4. **Distribution format.** This is the decisive question, and it is now
+   answered by observation rather than inference:
+
+   faster-whisper is CTranslate2, and CTranslate2 identifies weights by
+   **`model.bin`**. A plain `transformers` checkpoint ships `model.safetensors`
+   and **will not load** — verified, see `docs/research/whisper.md`.
+
+   - If the author ships a CTranslate2 / `faster-whisper` build, set `repo` to it
+     and it loads directly.
+   - If it is a plain HF checkpoint, convert it first:
+
      ```bash
-     ct2-transformers-convert \
-       --model <repo> --output_dir ./nezamisafa-ct2 \
-       --copy_files preprocessor_config.json \
-       --quantization int8 --compute_type int8_float16
+     pip install 'lecturetron[convert]'      # ctranslate2 + transformers + torch
      lecturetron convert <repo> ./nezamisafa-ct2 --quantization int8
      ```
-     `lecturetron convert` prints the intended command; implement it against the
-     current `ctranslate2` docs.
+
+     `lecturetron convert` wraps `ctranslate2.converters.TransformersConverter`.
+     Conversion is **CPU-only** and takes a couple of minutes for a 1.5 B model.
+     Then point `repo` at the output directory; the backend loads a local
+     directory as-is when it holds `model.bin`.
+
+   Note the conversion pulls in torch, which the inference path does not need.
+   On a machine with 4 GB of RAM pressure, convert elsewhere and copy the
+   directory.
 5. **Sample rate.** 16 kHz assumed. Confirm.
 6. **Language token.** Forced `fa` in the backend. Confirm the finetune did not
    change the token set (some finetunes drop `task`/`language` handling).

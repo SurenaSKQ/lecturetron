@@ -1,45 +1,51 @@
-Quantization as a first-class axis, and per-backend long-form windowing
+Verify faster-whisper on hardware, and answer the finetune question
 
-Implements slice 1 and slice 2 of docs/implementation-plan.md, built from the
-upstream material in docs/research/models_and_usage_guides/ plus the Hub API.
+Installed faster-whisper 1.2.1 + CTranslate2 4.8.2 and actually ran them, then
+fixed everything that turned out to be wrong. Findings are pinned by
+tests/test_faster_whisper_facts.py and written up in docs/research/whisper.md.
 
-Catalog corrections
-- Whisper license is apache-2.0 per the model card, not MIT.
-- VibeVoice-ASR is now fully specified: microsoft/VibeVoice-ASR-HF, class
-  VibeVoiceAsrForConditionalGeneration, transformers>=5.3.0, 24 kHz audio,
-  60 minutes in one pass, diarization, hotwords, MIT. Its parsed output
-  ({Start, End, Speaker, Content}) is already our Segment shape.
-- Qwen3-ASR implemented against the official qwen-asr package.
+Can faster-whisper load a Whisper finetune?
+Not directly. faster-whisper is CTranslate2, which identifies weights by a file
+called model.bin. A plain transformers checkpoint ships model.safetensors. Point
+the backend at one and it fails at inference time:
 
-Quantization
-- New QuantSpec: a model is (checkpoint, runtime, quantization), not a name.
-- --model accepts id@variant, e.g. qwen3-asr-1.7b@gguf-q6_k_xl. The variant is
-  validated before any download.
-- Declared variants found on the Hub: gguf Q6_K_XL / Q5_K_M for the 1.7B,
-  transcribe.cpp GGUFs and a sherpa-onnx int8 export for the 0.6B, and for
-  VibeVoice the official BitNet build plus NF4/INT8/AWQ/GPTQ community ports.
-  This is what makes the 1.7B reachable on a 4 GB card: ~1.4 GB instead of 3.4 GB.
-- `lecturetron models --quant` lists every variant with format, runtime, bits and
-  an approximate size. Sizes are estimates; bench.py measures the real ones.
+    RuntimeError: Unable to open file 'model.bin' in .../openai--whisper-small
 
-Per-backend windowing
-- ChunkPlanner takes the backend's max_audio_seconds and emits a single chunk
-  when the engine can take the whole recording, so a 60-minute model no longer
-  gets chopped into 120 overlapping windows.
-- AudioStore.slice resamples per backend (24 kHz for VibeVoice) while
-  prepared.wav stays canonical at 16 kHz, so the cache key is model-independent.
-- The runner resolves the backend before planning and passes its window through.
+Demonstrated live, not inferred. So:
+- If the author publishes a CTranslate2/faster-whisper build, it loads as-is.
+- Otherwise convert it. `lecturetron convert` is now implemented, wrapping
+  ctranslate2.converters.TransformersConverter. CPU-only, a couple of minutes
+  for 1.5B, and the output directory loads directly.
 
-Hotwords
-- model.hotwords / model.glossary_path promoted out of [llm]; one file feeds
-  Whisper initial_prompt, VibeVoice prompt= and the LLM corrector.
-- model.tokens_per_second drives a per-chunk max_new_tokens, because a constant
-  truncates long generative chunks mid-sentence.
+That also means the Whisper catalog entries were wrong. They pointed at the
+OpenAI safetensors repos. Repointed at Systran/faster-whisper-*, which is what
+faster-whisper actually loads, with the OpenAI id kept as upstream_repo for
+provenance and both licences recorded (MIT build, Apache-2.0 weights).
 
-Also
-- Qwen3 refuses to pretend it can time Persian: the forced aligner covers 11
-  languages and not fa, so it loads only for supported languages, warns, and
-  returns text-only segments rather than fake timings.
-- Fixed sf.SoundFile(...) missing channels=, which broke every denoised run.
-- New profiles: gguf, qwen-fa-text, long-form.
-- 180 tests, ruff and mypy clean.
+Other bugs found by running it
+- transcribe() has no cuda_device_index. device_index is a *constructor*
+  argument. Passing it raised TypeError at inference time, not at load time, so
+  it would only ever have surfaced in production.
+- hotwords="a, b" is native in 1.2.1, separate from initial_prompt. Now used.
+- avg_logprob is a log probability and is negative. It was being stored in
+  Segment.confidence, which is bounded to [0, 1], so every single segment
+  raised a pydantic ValidationError. Now exponentiated.
+- Device detection required torch. CTranslate2 can use the GPU with no torch
+  installed, and often does not have a matching torch build, so --device cuda
+  failed on a machine that runs faster-whisper perfectly well. has_cuda() now
+  reports which runtimes are actually capable, and device properties fall back
+  to nvidia-smi.
+- Windows CUDA needs the NVIDIA pip wheels; the PyPI ctranslate2 wheel does not
+  bundle cuBLAS. New cuda-runtime extra plus device.ensure_cuda_runtime_on_path(),
+  which retains the os.add_dll_directory handles - dropping them makes the path
+  entries vanish and the error return.
+- probe() demanded ffprobe for FLAC although soundfile reads it natively. It now
+  probes in-process first and only falls back to ffprobe for containers soundfile
+  cannot open.
+- faster-whisper 1.2.1 + PyAV 19 cannot decode a file *path* (av.open lost
+  metadata_errors). We always pass a decoded array, so we are unaffected.
+
+Measured: tiny int8 on CPU 11.1x realtime; small int8_float16 on the RTX 2050
+3.9x realtime. Full product path verified, wav in, SRT out.
+
+196 tests, ruff and mypy clean.

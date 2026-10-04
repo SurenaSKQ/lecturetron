@@ -7,12 +7,15 @@ change, layer offload) before it falls back to CPU.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import platform
 import shutil
 import subprocess
+import sys
 from functools import lru_cache
+from pathlib import Path
 
 from lecturetron.errors import ConfigError
 from lecturetron.logging_setup import get_logger
@@ -20,7 +23,10 @@ from lecturetron.types import DeviceSpec, ModelRequirements
 
 __all__ = [
     "DevicePreference",
+    "ctranslate2_cuda_status",
+    "cuda_dll_dirs",
     "describe_environment",
+    "ensure_cuda_runtime_on_path",
     "has_cuda",
     "query_nvidia_smi",
     "resolve_device",
@@ -55,17 +61,57 @@ def vram_gb(value_mib: int) -> float:
     return round(value_mib / 1024.0, 2)
 
 
-@lru_cache(maxsize=1)
-def has_cuda() -> bool:
-    """True when a usable CUDA build of torch is importable."""
+def torch_cuda_status() -> dict[str, object]:
+    """CUDA availability as torch sees it."""
     try:
         import torch
     except ImportError:
-        return False
+        return {"installed": False, "available": False, "devices": 0}
     try:
-        return bool(torch.cuda.is_available())
-    except Exception:  # pragma: no cover - driver mismatch
-        return False
+        available = bool(torch.cuda.is_available())
+        count = torch.cuda.device_count() if available else 0
+    except Exception:
+        return {"installed": True, "available": False, "devices": 0}
+    return {
+        "installed": True,
+        "available": available,
+        "devices": count,
+        "version": getattr(torch.version, "cuda", None),
+    }
+
+
+@lru_cache(maxsize=1)
+def cuda_runtimes() -> tuple[str, ...]:
+    """Which installed runtimes can actually use the GPU.
+
+    Deliberately not torch-only. CTranslate2 (faster-whisper) and ggml do not
+    use torch at all, and requiring a CUDA-enabled torch build to decide whether
+    a CTranslate2 model may sit on the GPU is both wrong and unhelpful — the two
+    often ship mismatched CUDA versions, so plenty of machines can run
+    faster-whisper on the GPU with no torch installed whatsoever.
+    """
+    found: list[str] = []
+    if torch_cuda_status()["available"]:
+        found.append("torch")
+
+    try:
+        import ctranslate2
+    except ImportError:
+        pass
+    else:
+        try:
+            if ctranslate2.get_cuda_device_count() > 0:
+                found.append("ctranslate2")
+        except Exception:
+            pass
+
+    return tuple(found)
+
+
+@lru_cache(maxsize=1)
+def has_cuda() -> bool:
+    """True when at least one installed runtime can use a CUDA device."""
+    return bool(cuda_runtimes())
 
 
 @lru_cache(maxsize=4)
@@ -114,18 +160,14 @@ def _cpu_device() -> DeviceSpec:
     )
 
 
-def _torch_device(kind: str, index: int, reqs: ModelRequirements) -> DeviceSpec:
-    if kind == "cpu":
-        return _cpu_device()
+def _cuda_device(index: int) -> DeviceSpec:
+    """Describe CUDA device ``index``, with or without torch installed."""
+    try:
+        import torch
 
-    import torch
-
-    if kind == "cuda":
         props = torch.cuda.get_device_properties(index)
-        free_bytes, _total_bytes = torch.cuda.mem_get_info(index)
+        free_bytes, _total = torch.cuda.mem_get_info(index)
         cap = f"{props.major}.{props.minor}"
-        # Ada/Hopper/Blackwell handle fp16 fine; older consumer parts (Pascal,
-        # Volta) are only stable in fp32.
         dtype = "float16" if props.major >= 7 else "float32"
         if cap.startswith(("7.0", "7.2")):
             dtype = "float32"
@@ -138,6 +180,32 @@ def _torch_device(kind: str, index: int, reqs: ModelRequirements) -> DeviceSpec:
             dtype=dtype,
             compute_capability=cap,
         )
+    except ImportError:
+        pass
+    except Exception:
+        pass
+
+    gpus = query_nvidia_smi()
+    if index < len(gpus):
+        gpu = gpus[index]
+        return DeviceSpec(
+            kind="cuda",
+            name=str(gpu["name"]),
+            index=index,
+            total_vram_gb=vram_gb(int(str(gpu["total_mib"]))),
+            free_vram_gb=vram_gb(int(str(gpu["free_mib"]))),
+            dtype="float16",
+            compute_capability=str(gpu["compute_capability"]),
+        )
+    return DeviceSpec(kind="cuda", name="cuda", index=index, dtype="float16")
+
+
+def _torch_device(kind: str, index: int, reqs: ModelRequirements) -> DeviceSpec:
+    if kind == "cpu":
+        return _cpu_device()
+
+    if kind == "cuda":
+        return _cuda_device(index)
 
     return _cpu_device()  # pragma: no cover - resolve_device validates the kind
 
@@ -215,6 +283,94 @@ def _default_cuda_index() -> int:
     return 0
 
 
+def cuda_dll_dirs() -> list[Path]:
+    """Where pip-installed NVIDIA runtime DLLs live, if they are installed."""
+    import sysconfig
+
+    roots: list[Path] = []
+    for key in ("purelib", "platlib"):
+        try:
+            root = Path(sysconfig.get_paths()[key]) / "nvidia"
+        except KeyError:  # pragma: no cover
+            continue
+        if root.is_dir():
+            roots.append(root)
+
+    found: set[Path] = set()
+    for root in roots:
+        for lib in root.rglob("*"):
+            if lib.suffix.lower() not in {".dll", ".so", ".dylib"}:
+                continue
+            found.add(lib.parent)
+    return sorted(found)
+
+
+#: Handles returned by ``os.add_dll_directory`` must outlive the process entry,
+#: otherwise the directory drops out of the search path as soon as they are
+#: garbage collected. Keeping them at module scope is the whole trick.
+_DLL_HANDLES: list[object] = []
+
+
+def ensure_cuda_runtime_on_path() -> list[Path]:
+    """Make ``nvidia-cublas-cu12`` / ``nvidia-cudnn-cu12`` loadable.
+
+    CTranslate2 sees the GPU through the driver but cannot actually run without
+    the CUDA runtime libraries, which the PyPI ``ctranslate2`` wheel does not
+    bundle on Windows. Installing the NVIDIA pip packages is enough — they just
+    have to be on the DLL search path before the first CUDA call.
+
+    On Linux and macOS this is a no-op: the loader consults ``LD_LIBRARY_PATH``
+    and ``DYLD_LIBRARY_PATH``, and the manylinux wheels bundle what they need.
+    """
+    if sys.platform != "win32":
+        return []
+
+    dirs = cuda_dll_dirs()
+    if not dirs:
+        return []
+
+    add_dll_directory = getattr(os, "add_dll_directory", None)
+    for path in dirs:
+        text = str(path)
+        if text not in os.environ.get("PATH", "").split(os.pathsep):
+            os.environ["PATH"] = text + os.pathsep + os.environ.get("PATH", "")
+        if add_dll_directory is not None and not any(
+            getattr(h, "_lecturetron_path", None) == text for h in _DLL_HANDLES
+        ):
+            try:
+                handle = add_dll_directory(text)
+            except OSError:  # pragma: no cover - already registered
+                continue
+            with contextlib.suppress(AttributeError):  # pragma: no cover
+                handle._lecturetron_path = text  # type: ignore[attr-defined]
+            _DLL_HANDLES.append(handle)
+    return dirs
+
+
+def ctranslate2_cuda_status() -> dict[str, object]:
+    """What CTranslate2 can actually do here, as opposed to what it can see."""
+    info: dict[str, object] = {"installed": False, "devices": 0, "compute_types": []}
+    try:
+        import ctranslate2
+    except ImportError:
+        return info
+
+    info["installed"] = True
+    info["version"] = getattr(ctranslate2, "__version__", None)
+    try:
+        info["devices"] = ctranslate2.get_cuda_device_count()
+    except Exception:
+        info["devices"] = 0
+    if info["devices"]:
+        try:
+            info["compute_types"] = sorted(ctranslate2.get_supported_compute_types("cuda"))
+        except Exception:  # pragma: no cover
+            info["compute_types"] = []
+    info["dll_dirs"] = [str(p) for p in cuda_dll_dirs()]
+    info["dll_dirs_on_path"] = any(str(p) in os.environ.get("PATH", "") for p in cuda_dll_dirs())
+    return info
+
+
 def describe_environment() -> dict[str, object]:
     """Snapshot used by ``lecturetron doctor`` and bug reports."""
     import sys
@@ -241,8 +397,10 @@ def describe_environment() -> dict[str, object]:
     except ImportError:
         pass
 
-    for module in ("numpy", "soundfile", "librosa", "faster_whisper", "transformers"):
+    for module in ("numpy", "soundfile", "librosa", "faster_whisper", "ctranslate2", "qwen_asr"):
         info[module] = _module_version(module)
+
+    info["ctranslate2_cuda"] = ctranslate2_cuda_status()
 
     return info
 

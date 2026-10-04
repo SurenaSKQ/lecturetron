@@ -68,6 +68,22 @@ ctranslate2 = [
   "ctranslate2>=4.4",
   "ct2-transformers>=0.2.24",
 ]
+# Converting a Whisper *finetune* (e.g. the Nezamisafa Persian model) to
+# CTranslate2 format goes through transformers, which needs torch. CPU-only is
+# enough: the conversion never touches a GPU.
+convert = [
+  "lecturetron[ctranslate2]",
+  "transformers>=4.44",
+  "torch>=2.3",
+]
+# NVIDIA runtime DLLs. On Windows the PyPI ctranslate2 wheel does not bundle
+# them, so a CUDA faster-whisper run fails with "Library cublas64_12.dll is not
+# found" unless these are installed. lecturetron.device puts them on the DLL
+# search path automatically.
+cuda-runtime = [
+  "nvidia-cublas-cu12>=12.4",
+  "nvidia-cudnn-cu12>=9.0",
+]
 llm = [
   "httpx>=0.27",
 ]
@@ -94,7 +110,7 @@ dev = [
   "types-toml",
 ]
 all = [
-  "lecturetron[audio,dsp,faster-whisper,torch,transformers,ctranslate2,llm,llm-local,export,tui,live]",
+  "lecturetron[audio,dsp,faster-whisper,torch,transformers,ctranslate2,convert,llm,llm-local,export,tui,live]",
 ]
 
 [project.scripts]

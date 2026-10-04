@@ -69,15 +69,40 @@ def probe(path: str | Path, ffprobe_binary: str = "ffprobe") -> MediaInfo:
         msg = f"audio file not found: {p}"
         raise AudioError(msg)
 
-    if p.suffix.lower() in {".wav", ".wave"}:
-        try:
-            info = _probe_wav(p)
-            log.debug("probed %s via wave module", p.name)
-            return info
-        except wave.Error:
-            log.debug("%s is not a RIFF wav, falling back to ffprobe", p.name)
+    # Prefer in-process decoding: soundfile reads wav/flac/ogg/opus, so the
+    # common cases need no external binary at all. ffprobe is the fallback for
+    # containers only it understands (m4a, mp3, mkv, ...).
+    native = _probe_soundfile(p)
+    if native is not None:
+        log.debug("probed %s via soundfile", p.name)
+        return native
 
     return _probe_ffprobe(p, ffprobe_binary)
+
+
+def _probe_soundfile(path: Path) -> MediaInfo | None:
+    """Read container metadata without decoding, when soundfile can."""
+    try:
+        import soundfile as sf
+    except ImportError:
+        return _probe_wav(path) if path.suffix.lower() in {".wav", ".wave"} else None
+
+    try:
+        info = sf.info(str(path))
+    except Exception:
+        return _probe_wav(path) if path.suffix.lower() in {".wav", ".wave"} else None
+
+    if not info.frames or not info.samplerate:
+        return None
+    return MediaInfo(
+        path=str(path),
+        duration=info.frames / float(info.samplerate),
+        sample_rate=info.samplerate,
+        channels=info.channels,
+        codec=str(info.format),
+        size_bytes=path.stat().st_size,
+        container=str(info.format),
+    )
 
 
 def _probe_wav(path: Path) -> MediaInfo:
