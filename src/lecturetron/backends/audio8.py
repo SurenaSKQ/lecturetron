@@ -9,16 +9,25 @@ independently. :class:`StreamingSession` below is the interface the runner will
 use once the real API is known; today it buffers and re-chunks, which is
 equivalent to the offline path.
 
-TODO(docs) - see ``docs/research/audio8.md``:
-  1. repo id / package name and license
-  2. the streaming API: how audio is pushed (callback? generator?), what the
-     return type is, and how partial hypotheses are exposed
-  3. whether there is an explicit "finalise" call and what "infinite" means for
-     context length (sliding window? block-wise?)
-  4. whether it accepts raw 16 kHz mono float32 (Whisper-style) or wants its
-     own feature extraction
-  5. word timestamps and speaker labels
-  6. Persian support / training data
+Known from the model card (``docs/research/models_and_usage_guides/``):
+
+* repo ``Edge0/Audio8-ASR-Infinite``, Apache-2.0, zh + en only. **No Persian**,
+  so ``--language fa`` must be refused rather than producing Chinese.
+* 8.17 GB bf16 weights (4B Voxtral audio tower + 3B Qwen2.5 decoder). Does not
+  fit a 4 GB card without offload; upstream documents no quantized checkpoint.
+* The frame grid is the API. One text token per audio clock step
+  (80 / 120 / 160 ms -> ``raw_audio_samples_per_token`` 1280 / 1920 / 2560) and
+  ``streaming_n_left_pad_tokens`` 18 / 12 / 9. ``target_delay_ms`` must be an
+  integer multiple of the clock.
+* "Infinite" is a rolling KV cache over a 30 s window with RoPE re-basing, which
+  is what keeps memory constant. It is *not* unbounded attention.
+* Entry points are remote code: ``Audio8ASRInfiniteForConditionalGeneration``
+  plus ``simulated_streaming_greedy_decode_batch`` for offline decode, or the
+  vLLM websocket at ``/v1/realtime``.
+
+Still unknown, and the reason ``_transcribe`` is not written yet: the model card
+documents no timestamps and no speaker labels, so we do not know whether this can
+produce subtitles at all.
 """
 
 from __future__ import annotations
@@ -121,16 +130,21 @@ class Audio8Backend(ASRBackend):
     family = "audio8"
     model_id = "audio8-infinite"
     capabilities = BackendCapabilities(
-        word_timestamps=True,
+        # The model card documents only text output, no timestamps and no
+        # speaker labels. Claiming word timings would make our SRT a guess.
+        word_timestamps=False,
         streaming=True,
         batch=False,
         temperature_ladder=False,
         task_translate=False,
         prompt=False,
         max_audio_seconds=None,
-        languages=(),
-        persian="unknown",
-        notes="Skeleton - awaiting upstream docs.",
+        languages=("zh", "en"),
+        persian="unsupported",
+        notes=(
+            "Rolling 30s KV cache, so no chunk seams over long audio. zh+en only; "
+            "timestamps and diarization undocumented upstream."
+        ),
     )
 
     def _load(self) -> Any:
@@ -148,6 +162,17 @@ class Audio8Backend(ASRBackend):
         except ImportError as exc:
             msg = "the audio8 backend needs torch"
             raise BackendError(msg) from exc
+
+        # Remote code, 8.17 GB of bf16 weights, and no documented timestamp
+        # contract. Writing the decode loop needs those three settled; see
+        # docs/research/audio8.md for what is still open.
+        msg = (
+            "audio8-infinite transcription is not implemented yet. The upstream "
+            "entry points are remote code "
+            "(Audio8ASRInfiniteForConditionalGeneration + "
+            "simulated_streaming_greedy_decode_batch) and the card documents no "
+            "timestamps, so see docs/research/audio8.md before writing _transcribe."
+        )
         raise BackendError(msg)  # pragma: no cover
 
     def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:  # pragma: no cover

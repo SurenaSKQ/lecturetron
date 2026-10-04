@@ -1,60 +1,132 @@
 # Edge0 Audio8-ASR-Infinite
 
-**State: skeleton, but the streaming contract is already written.**
+**State: research done from the model card, backend deliberately not implemented.**
 
-`src/lecturetron/backends/audio8.py` contains:
+Source: `docs/research/models_and_usage_guides/Audio8-ASR-Infinite/README.md`
+(the upstream model card, copied into the repo). Everything below is read off
+that card; nothing is guessed.
 
-- `Audio8Backend` — registered, resolves the device, wires OOM retry.
-- `StreamingSession` — a working push/pull streaming implementation built on top
-  of the offline path. It accumulates blocks, re-transcribes a window with a
-  small overlap, keeps only segments past the confirmed frontier, and trims the
-  buffer. Correct output today with any backend; designed to be replaced by a
-  real streaming call once the API is known.
+## Verdict
 
-## Why this engine could matter most
+The single most valuable engine in the catalog *for this project's goal*, and
+**not usable for Persian**. Those two facts are in tension and both matter.
 
-The project goal is *hours* of audio. Every other engine here is windowed at
-~30 s, which forces chunking plus context padding plus seam de-duplication. A
-genuine long-form streaming ASR with cross-window memory would let LECTURETRON
-push audio in and get one coherent transcript without seams. If Audio8 does that,
-it becomes the primary path and the chunk planner is bypassed for it.
+## What it does that nothing else here does
 
-## Questions to answer
+Every other engine is windowed at ~30 s, which forces chunking plus context
+padding plus seam de-duplication. Audio8 carries a **rolling KV cache** over a
+30 s window with exact RoPE re-basing, so it decodes unbounded audio at constant
+memory and constant latency — 24/7 by the authors' claim. For a three-hour
+lecture that is the difference between one coherent transcript and hundreds of
+independently-transcribed chunks stitched together.
 
-1. **Repo id / package and license.**
-2. **Streaming API.** How is audio pushed?
-   - callback / generator / session object?
-   - frame size expected?
-   - what does each call return — partial hypotheses, finalised segments, both?
-3. **"Infinite".** What does it actually mean?
-   - unbounded context? a sliding window? block-wise decoding with carry-over?
-   - if there is carry-over, how much state is kept, and is it resumable?
-4. **Finalisation.** Is there an explicit end-of-stream call?
-5. **Audio format.** Raw 16 kHz mono float32 (Whisper-style), or its own feature
-   extraction? If the latter, the streaming session must call it per block.
-6. **Timestamps.** Word level? Timestamps relative to the stream start or to the
-   block? **Block-relative timestamps need re-basing**, and the session must
-   accumulate that offset.
-7. **Speaker labels.**
-8. **Persian support / training data.**
-9. **VRAM.** Does context length drive memory? `min_vram_gb=3.0` is a guess.
-10. **Quantisation.** Does it work with int8/4-bit on a 4 GB card?
+That is a real, architecturally different answer to our chunking problem, and
+`StreamingSession` in `backends/audio8.py` is already built to consume it.
 
-## Wiring it in
+## Facts from the card
 
-The integration point is `PipelineRunner.transcribe`. Add a branch like:
+| | |
+| --- | --- |
+| repo | `Edge0/Audio8-ASR-Infinite` |
+| license | Apache-2.0 |
+| languages | **zh, en** (`language:` list in the card header) |
+| release | **preview** — ASR base only; semantic perception is "in progress" |
+| weights | 8.17 GB `model.safetensors`, bfloat16, + `semantic_vad_heads.safetensors` |
+| audio tower | Voxtral Realtime 4B — 32 layers, hidden 1280, 128 mel bins, sliding window 750 |
+| text decoder | Qwen2.5-3B-Instruct — 36 layers, hidden 2048, 16 q heads / 2 KV heads |
+| native sample rate | 16 kHz |
+| native context | 30 s, extended indefinitely by the rolling KV cache |
+| dtype | bfloat16 (stated) |
 
-```python
-if backend.capabilities.streaming:
-    return self._transcribe_streaming(plan, store, backend)
-```
+### The frame grid is the API
 
-where `_transcribe_streaming` opens `backend.stream(sample_rate=store.sample_rate,
-block_seconds=...)`, iterates `store.iter_blocks(...)`, pushes each block, and
-collects `StreamingSession.push(...)` output. Chunk results still need to be
-checkpointed for resumability — either write one row per block with the block
-index as `chunk_id`, or accept that a streaming run is not resumable and say so
-in the README.
+One text token is decoded per audio clock step. These three combinations are
+post-trained; the others work but are not tuned:
 
-Decide that deliberately: resumability is a headline feature, so a streaming path
-that cannot resume needs to be opt-in, not the default.
+| audio clock | `frame_len` | `raw_audio_samples_per_token` | `streaming_n_left_pad_tokens` | tuned `target_delay_ms` |
+| --- | --- | --- | --- | --- |
+| 80 ms | 4 | 1280 | 18 | 240 / 320 / 480 / 560 |
+| 120 ms | 6 | 1920 | 12 | 240 / 480 |
+| 160 ms | 8 | 2560 | 9 | 320 / 480 |
+
+`target_delay_ms` must be an integer multiple of the selected clock. This is a
+genuine latency/accuracy knob and a good default user-facing option — worth
+exposing as config once the backend exists.
+
+### Semantic VAD
+
+`semantic_vad_heads.safetensors`: 8 classes, horizons 0.5 / 1.0 / 2.0 / 3.0 s.
+The card claims it distinguishes thinking pauses and stuttering from a real end
+of turn, where acoustic VAD usually fails. That is directly relevant to our
+`audio/chunking.py` silence-aligned cuts, which currently use energy. Real
+risk: two VADs disagreeing about where a turn ends is worse than one mediocre
+one, so this needs a decision before both are active.
+
+### Entry points
+
+Both are remote code, so both need `trust_remote_code=True`:
+
+- Offline: `Audio8ASRInfiniteForConditionalGeneration` plus
+  `simulated_streaming_greedy_decode_batch`, with a **duck-typed** `AudioConfig`
+  carrying `raw_audio_samples_per_token`, `streaming_n_left_pad_tokens` and
+  `sampling_rate`. Greedy decode, EOS suppressed, `max_new_tokens=512`.
+- Serving: an adapted vLLM build behind Docker compose, exposing
+  `ws://host:18191/v1/realtime`. It requires *their* vLLM fork, so our generic
+  `runtime = "http"` transport does not apply here — that endpoint is a
+  websocket with a realtime protocol, not `/v1/audio/transcriptions`.
+
+Only a full merged weight directory is supported; adapter-style checkpoints are not.
+
+## Blockers, in the order they matter
+
+1. **Persian.** zh + en only. For a Persian-first project this is disqualifying
+   on its own. The catalog now records `persian="unsupported"` so `--language fa`
+   is refused instead of silently returning Chinese. Revisit only if upstream
+   adds `fa`, or if its semantic VAD becomes a component we can borrow
+   independently of the recogniser.
+2. **8.17 GB of bf16 weights on a 4 GB card.** Needs `offload_folder`, which
+   costs speed. Upstream documents **no quantized checkpoint**, so unlike
+   Qwen3 and VibeVoice there is no cheap win here. Assume CPU offload or nothing.
+3. **No timestamps and no speaker labels are documented.** The card's eval table
+   reports CER/WER on text and says nothing about timing. Our whole export path
+   (SRT/VTT) and the seam-merge logic depend on timings. `capabilities` now says
+   `word_timestamps=False` rather than claiming otherwise — but until this is
+   resolved we do not know whether Audio8 can produce subtitles at all, and
+   that is a precondition for it being useful here.
+4. **Not resumable, probably.** A rolling KV cache is stateful by definition.
+   Our headline feature is resume-after-interruption via a per-chunk SQLite
+   cache. A streaming run cannot resume mid-lecture without re-decoding from the
+   start, so this path must be opt-in with that stated plainly, not the default.
+
+## Evaluation, for calibration
+
+480 ms delay, 80 ms frame, greedy, EOS suppressed. Error rates in percent.
+
+| test set | metric | Audio8 | Voxtral-Mini-4B-Realtime | nemotron-3.5-asr-streaming-0.6b |
+| --- | --- | --- | --- | --- |
+| aishell1/test | CER | **1.750** | 16.795 | 12.927@560ms |
+| aishell4/test | CER | **2.893** | 16.456 | 14.677@560ms |
+| librispeech test.clean | WER | 3.042 | **2.210** | 3.353@560ms |
+| librispeech test.other | WER | 6.808 | **5.552** | 7.140@560ms |
+
+The card claims no repetition loops and no dropped trailing words, which is the
+failure mode VibeVoice documents a recovery test for. Chinese is where it wins
+decisively; on English it loses to a slightly smaller Voxtral model.
+
+## What to do with this
+
+Do **not** implement `_transcribe` yet. It would be 8 GB of remote code for a
+model that cannot transcribe Persian and cannot prove it emits timestamps.
+
+Instead, two cheap things first:
+
+1. Ask upstream, or read their repo, the two questions that gate everything:
+   do they emit timestamps, and is there any fa in the training data.
+2. If the answers are no and no, the honest outcome is that Audio8 is a
+   *streaming architecture* worth borrowing — the rolling-KV-cache idea and the
+   semantic VAD heads — not a model to ship. That is still a win, because our
+   chunk-and-stitch path is the thing we most want to stop needing.
+
+`StreamingSession` stays in `backends/audio8.py` regardless: it is the correct
+integration point if any engine ever gains true streaming, and it is
+backend-agnostic.

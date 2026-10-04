@@ -483,63 +483,39 @@ CATALOG: tuple[ModelSpec, ...] = (
         docs="docs/research/qwen3-asr.md",
     ),
     ModelSpec(
-        id="parakeet-ultra",
-        label="Moondream parakeet-ultra",
-        family="parakeet",
-        kind="asr",
-        stack="transformers",
-        repo=None,
-        repo_verified=False,
-        params=None,
-        license="cc-by-4.0",
-        languages=("bg hr cs da nl en et fi el hu it lv lt mt pl pt ro sk sl sv es uk",),
-        persian="unsupported",
-        persian_notes=(
-            "Multilingual, but the published language list has no fa. "
-            "Disqualified for this project: see docs/research/parakeet.md."
-        ),
-        notes=(
-            "Has GGUF conversions (transcribe.cpp, parakeet.cpp, ggml) and native "
-            "punctuation, which is attractive - just not for Persian."
-        ),
-        quantizations=(
-            QuantSpec(
-                id="gguf",
-                format="gguf",
-                runtime="transcribe.cpp",
-                repo="Nairod785/parakeet-ultra-gguf",
-                notes="transcribe.cpp conversion of moondream/parakeet-ultra.",
-            ),
-        ),
-        requirements=ModelRequirements(
-            min_vram_gb=2.0,
-            recommended_vram_gb=6.0,
-            notes=("check punctuation support and fa coverage",),
-        ),
-        docs="docs/research/parakeet.md",
-    ),
-    ModelSpec(
         id="audio8-infinite",
         label="Edge0 Audio8-ASR-Infinite",
         family="audio8",
         kind="streaming-asr",
         stack="transformers",
-        repo=None,
-        repo_verified=False,
-        params=None,
-        license=None,
-        languages=(),
-        persian="unknown",
+        repo="Edge0/Audio8-ASR-Infinite",
+        repo_verified=True,
+        params="4B audio tower (Voxtral Realtime) + 3B decoder (Qwen2.5)",
+        license="apache-2.0",
+        languages=("zh", "en"),
+        persian="unsupported",
+        persian_notes=(
+            "Bilingual zh+en by the model card's own `language:` list. No fa, so "
+            "--language fa must be refused rather than producing Chinese."
+        ),
         streaming=True,
         long_form=True,
+        native_sample_rate=16000,
         notes=(
-            "Long-form/streaming candidate. Nothing confirmed yet: "
-            "docs/research/audio8.md is still open."
+            "Preview release. Native streaming with a rolling KV cache (30 s window, "
+            "exact RoPE re-basing) so memory and latency stay constant over long "
+            "audio - the only engine here that needs no chunk seams. Selectable "
+            "audio clock 80/120/160 ms and a 240-560 ms transcription delay. "
+            "8.17 GB bf16 weights, which is why it needs CPU offload on a 4 GB card."
         ),
         requirements=ModelRequirements(
-            min_vram_gb=3.0,
-            recommended_vram_gb=8.0,
-            notes=("streaming API; implement backends/audio8.py against real docs",),
+            min_vram_gb=8.0,
+            recommended_vram_gb=12.0,
+            notes=(
+                "8.17 GB bf16 weights + trust_remote_code; offload_folder is required "
+                "on a 4 GB card.",
+                "Quantization is undocumented upstream, so there is no cheap win here.",
+            ),
         ),
         docs="docs/research/audio8.md",
     ),

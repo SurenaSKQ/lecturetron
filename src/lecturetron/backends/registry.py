@@ -33,7 +33,6 @@ _MODULES = (
     "whisper",
     "nezamisafa",
     "vibevoice",
-    "parakeet",
     "audio8",
     "qwen3",
     "http_asr",

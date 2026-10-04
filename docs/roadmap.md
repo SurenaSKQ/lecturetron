@@ -19,8 +19,8 @@ implementation is a deliberate stub.
 - [ ] Persian punctuation restoration as a model pass, not just normalisation.
 - [ ] Glossary-driven correction as a first-class feature (already supported;
       needs a UI and a term-file template).
-- [ ] Forced alignment for engines without timestamps (`parakeet`,
-      `vibevoice`): gives every engine working subtitles.
+- [ ] Forced alignment for engines without timestamps (`vibevoice`,
+      `audio8-infinite`): gives every engine working subtitles.
 - [ ] Number normalisation: `صد و بیست و سه` → decide whether to preserve or
       canonicalise.
 - [ ] Cross-chunk prompting: feed the tail of the previous chunk's text as
@@ -32,9 +32,12 @@ implementation is a deliberate stub.
 ## Phase 3 — models
 
 - [ ] VibeVoice ASR backend.
-- [ ] Parakeet backend (or reject it for Persian if the model card says no).
 - [ ] Qwen3-ASR backend, including inline timestamp parsing.
-- [ ] Audio8 streaming path in `PipelineRunner`, with resume semantics decided.
+- [ ] ~~Parakeet~~ — dropped. No `fa` in its language list; see the git history
+      for `docs/research/parakeet.md`.
+- [ ] Audio8: settle timestamps and Persian first. The streaming architecture is
+      worth borrowing (rolling KV cache, semantic VAD) even if the recogniser
+      itself is never shipped — see `docs/research/audio8.md`.
 - [ ] Backend auto-selection: pick by VRAM, language and measured quality.
 
 ## Phase 4 — interface

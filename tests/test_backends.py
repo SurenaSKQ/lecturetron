@@ -60,15 +60,20 @@ def test_describe_registry_has_expected_columns() -> None:
         assert {"id", "repo", "implemented", "persian", "stack"} <= set(row)
 
 
-def test_unimplemented_spec_refuses_to_build(settings) -> None:
-    """A catalog entry with no repo must fail without touching the network."""
-    settings.model.backend = "parakeet"
-    settings.model.model_id = "parakeet-ultra"
+def test_unimplemented_backend_refuses_to_build(settings) -> None:
+    """A registered but unimplemented backend must fail without touching weights.
+
+    audio8-infinite has a verified repo now, so it gets past the "no repo id"
+    guard and fails on the missing torch import instead. Either way the message
+    must point at the research doc rather than a stack trace.
+    """
+    settings.model.backend = "audio8"
+    settings.model.model_id = "audio8-infinite"
     with pytest.raises((BackendError, ModelLoadError)) as exc:
         create_backend(settings).load()
     message = str(exc.value)
-    assert "not wired up" in message or "could not load" in message
-    assert "docs/research/parakeet.md" in message
+    assert "could not load" in message
+    assert "docs/research/audio8.md" in message or "needs torch" in message
 
 
 def test_vibevoice_backend_constructs_without_loading(settings) -> None:

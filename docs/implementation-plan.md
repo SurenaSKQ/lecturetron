@@ -161,9 +161,9 @@ via GGUF, and VibeVoice is reachable only via quantisation or CPU.
     - `tests/test_http_asr.py` drives a real local `HTTPServer`, so this path is
       covered without weights. Remaining unknown: which runtimes actually accept
       multipart WAV and return usable timings, and whether hotwords survive the
-      wire. Catalog additions for `cstr/vibevoice-asr-GGUF`,
-      `cstr/vibevoice-asr-streaming-1.5b-GGUF` and `Nairod785/parakeet-ultra-gguf`
-    are declared but **unverified against their servers**.
+      wire. Catalog additions for `cstr/vibevoice-asr-GGUF` and
+      `cstr/vibevoice-asr-streaming-1.5b-GGUF` are declared but **unverified
+    against their servers**.
 
 ### Slice 4 — safety nets for generative long-form ASR
 
@@ -177,8 +177,7 @@ via GGUF, and VibeVoice is reachable only via quantisation or CPU.
 
 | engine | what is needed |
 | --- | --- |
-| `Audio8-ASR-Infinite` | everything — the folder is empty |
-| `parakeet-ultra` | everything — the folder is empty |
+| `Audio8-ASR-Infinite` | **dropped for now** — spec'd from the model card, but zh+en only and no documented timestamps. See `docs/research/audio8.md`. |
 | Persian Whisper finetune | the exact repo id (`whisper-persian-v4/`) |
 
 ## 6. Non-goals

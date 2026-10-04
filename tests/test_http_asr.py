@@ -156,8 +156,9 @@ def test_vibevoice_has_a_small_gguf_path() -> None:
     assert small.runtime in RUNTIME_ROUTES_HERE
 
 
-def test_parakeet_is_marked_unsupported_for_persian() -> None:
-    spec = get_spec("parakeet-ultra")
+def test_audio8_is_marked_unsupported_for_persian() -> None:
+    """Audio8 is zh+en only. Saying so beats a silent bad transcript."""
+    spec = get_spec("audio8-infinite")
     assert spec.persian == "unsupported"
     assert "fa" not in spec.languages
     assert "fa" in spec.persian_notes

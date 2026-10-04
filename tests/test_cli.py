@@ -56,7 +56,6 @@ def test_models_lists_the_catalog() -> None:
         "whisper-small",
         "nezamisafa-whisper-fa-v4",
         "vibevoice-asr",
-        "parakeet-ultra",
         "audio8-infinite",
         "qwen3-asr-1.7b",
         "llm-corrector",
