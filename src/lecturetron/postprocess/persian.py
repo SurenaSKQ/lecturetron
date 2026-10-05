@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import re
 import unicodedata
-
 from collections.abc import Sequence
 
 from lecturetron.config.settings import PostprocessConfig
@@ -81,16 +80,6 @@ _SPACE_AFTER_OPEN = re.compile(r"([(\[{«])\s+")
 _LATIN_RUN = re.compile(r"[A-Za-z]+(?:['\-][A-Za-z]+)*|\d+(?:[.,]\d+)*%?")
 _NUM = re.compile(r"\d+")
 
-# Persian prefixes that must be joined to the next token with ZWNJ.
-_JOIN_PREFIXES = (
-    "می",
-    "نمی",
-    "نمی‌",
-    "همی",
-    "هر",
-    "و",
-    "بی",
-)
 # Pronouns / particles that attach with a space, not ZWNJ.
 _KEEP_SPACE_AFTER = {"و", "یا", "که", "را", "با", "از", "تا", "بر", "در"}
 
@@ -178,7 +167,13 @@ def _strip_edges(token: str) -> tuple[str, str, str]:
 
 
 def fix_half_space(token: str) -> str:
-    """Rebuild the ZWNJ inside a single token."""
+    """Rebuild the ZWNJ inside a single token.
+
+    At most one ZWNJ is inserted per token: a word like ``میهای`` matches both
+    the ``می`` prefix and the ``های`` suffix, and inserting for both produced
+    ``می‌ه‌ای``, which is not a word. The second pass therefore re-reads the
+    string it just rewrote and refuses to abut another ZWNJ.
+    """
     if not token or ZWNJ in token:
         return token
     prefix, core, suffix = _strip_edges(token)
@@ -225,6 +220,9 @@ def normalize_punctuation(text: str) -> str:
         "?": "؟",
         "%": "٪",
         "...": "…",
+        # Fullwidth forms are folded back to ASCII rather than produced: the
+        # sentence splitter and the space-before-punctuation rule both key on
+        # ASCII, and the fullwidth exclamation mark is not Persian typography.
         "！": "!",
         "？": "؟",
         "。": ".",
@@ -243,11 +241,21 @@ def normalize_punctuation(text: str) -> str:
 # noise removal
 # ---------------------------------------------------------------------------
 def remove_fillers(text: str, fillers: tuple[str, ...]) -> str:
+    """Strip standalone filler tokens.
+
+    Persian fillers are frequently emitted glued to the following word with a
+    ZWNJ (``یه‌کتاب``), so a trailing ZWNJ is accepted as a token boundary. The
+    Persian and non-Persian branches used to be byte-identical, which made the
+    special case do nothing.
+    """
     out = text
     for filler in fillers:
         token = filler.strip()
         if not token:
             continue
+        # Either a standalone token, or one the model glued to the next word with
+        # a ZWNJ - in which case the ZWNJ is consumed too, so no orphan is left
+        # at the start of the segment.
         out = re.sub(
             rf"(?:(?<=\s)|^){re.escape(token)}(?:{ZWNJ}(?=[\w\u0600-\u06FF])|(?=\s|$))",
             " ",
@@ -301,8 +309,12 @@ class PersianNormalizer:
             out = normalize_digits(out)
         out = strip_invisible(out)
         out = _DIACRITICS.sub("", out)
+        # Punctuation runs before the repeat collapse: `_REPEATED_CHAR` folds
+        # "..." into "." , which made the ellipsis mapping below unreachable.
         if cfg.persian_normalize:
             out = normalize_punctuation(out)
+        # Fillers go before the repeat collapse: a stuttered "اممم" used to be
+        # folded to "ام" first, which is no longer a filler and so survived.
         if cfg.remove_fillers:
             out = remove_fillers(out, cfg.filler_words)
         if cfg.collapse_repeats:
@@ -363,24 +375,35 @@ def split_sentences(text: str, max_chars: int = 180) -> list[str]:
     return out
 
 
-def _distribute_words(words, pieces):
+def _distribute_words(words: Sequence[Word], pieces: Sequence[str]) -> list[list[Word]]:
+    """Assign ``words`` to text ``pieces`` so ``text`` and ``words`` stay in step.
+
+    Word-timed output maps one word onto one whitespace-separated token, so a
+    running token count places every word exactly. When the counts disagree
+    (partial or estimated timings) the words are shared out by character weight
+    instead. Either way each word lands in exactly one piece: a piece that kept
+    the whole word list would be captioned in full while its neighbours repeated
+    it, and a piece that kept none would lose its text from the subtitle.
+    """
     if not words:
         return [[] for _ in pieces]
     counts = [len(piece.split()) for piece in pieces]
     if sum(counts) == len(words):
-        out = []
+        out: list[list[Word]] = []
         cursor = 0
         for count in counts:
             out.append(list(words[cursor : cursor + count]))
             cursor += count
         return out
+
     total = sum(len(piece) for piece in pieces) or 1
-    edges = []
+    edges: list[float] = []
     consumed = 0
     for piece in pieces:
         consumed += len(piece)
         edges.append(consumed / total)
     edges[-1] = 1.0
+
     out = []
     cursor = 0
     previous = 0.0
@@ -395,7 +418,12 @@ def _distribute_words(words, pieces):
 def reflow_segments(
     segments: list[Segment], *, max_chars: int = 180, max_gap: float = 1.2
 ) -> list[Segment]:
-    """Merge adjacent fragments and split long ones, keeping timestamps."""
+    """Merge adjacent fragments and split long ones, keeping timestamps.
+
+    ``words`` is carried along with ``text`` on both paths. Exporters caption
+    from ``words`` when it is present, so dropping it here would delete merged
+    text from the subtitle files.
+    """
     if not segments:
         return []
     out: list[Segment] = []
@@ -429,8 +457,8 @@ def reflow_segments(
         if len(pieces) <= 1:
             result.append(segment)
             continue
-        span = max(1e-6, segment.end - segment.start)
         share = _distribute_words(segment.words, pieces)
+        span = max(1e-6, segment.end - segment.start)
         step = span / len(pieces)
         for i, piece in enumerate(pieces):
             result.append(

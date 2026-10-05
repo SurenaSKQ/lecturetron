@@ -24,7 +24,7 @@ import json
 import sqlite3
 import time
 import zlib
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -290,13 +290,6 @@ class ChunkStore:
             cached=True,
         )
 
-    def has_plan(self, plan_fingerprint: str, model_id: str) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM chunks WHERE plan_fingerprint = ? AND model_id = ?",
-            (plan_fingerprint, model_id),
-        ).fetchone()
-        return int(row["n"]) if row else 0
-
     def cached_ids(self, plan_fingerprint: str, model_id: str) -> set[str]:
         rows = self._conn.execute(
             "SELECT chunk_id FROM chunks WHERE plan_fingerprint = ? AND model_id = ?",
@@ -345,12 +338,20 @@ class ChunkStore:
             "realtime_factor",
             "notes",
         }
+        # Silently ignoring an unknown field let a typo such as chunk_done= record
+        # a run with stale counters and no warning at all.
+        unknown = sorted(set(fields) - allowed)
+        if unknown:
+            msg = (
+                f"finish_run() got unexpected field(s) {', '.join(unknown)}; "
+                f"allowed: {', '.join(sorted(allowed))}"
+            )
+            raise TypeError(msg)
         sets = ["finished_at = ?", "state = ?"]
         values: list[Any] = [time.time(), state.value]
         for key, value in fields.items():
-            if key in allowed:
-                sets.append(f"{key} = ?")
-                values.append(value)
+            sets.append(f"{key} = ?")
+            values.append(value)
         values.append(run_id)
         self._conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", values)
 
@@ -430,16 +431,3 @@ def open_store(path: str | Path) -> ChunkStore:
     store = ChunkStore(path)
     store._tune()
     return store
-
-
-def iter_segments(results: Iterable[ChunkResult]) -> Iterator[Segment]:  # pragma: no cover
-    for result in results:
-        yield from result.segments
-
-
-def dump_segments(segments: Sequence[Segment]) -> str:  # pragma: no cover - debugging
-    return json.dumps(
-        [s.model_dump(mode="json", exclude_none=True) for s in segments],
-        ensure_ascii=False,
-        indent=2,
-    )

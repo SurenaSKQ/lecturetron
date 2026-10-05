@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from lecturetron.audio.denoise import AudioProcessor
-from lecturetron.audio.io import AudioStore, decode_to_wav, probe
+from lecturetron.audio.io import AudioStore, decode_to_wav
 from lecturetron.audio.plan import ChunkPlanner
 from lecturetron.audio.vad import detect_speech
 from lecturetron.config.settings import Settings
@@ -233,6 +233,11 @@ class PipelineRunner:
             self.reporter.on_phase("prepare", "reusing prepared audio")
             self._store = AudioStore(target, sample_rate=self.settings.audio.target_sample_rate)
         else:
+            if target.is_file():
+                log.info(
+                    "re-preparing %s: prepare settings changed or sources are newer",
+                    target.name,
+                )
             if len(sources) == 1 and not self.settings.denoise.active:
                 decoded = decode_to_wav(
                     sources[0].resolved,
@@ -241,7 +246,9 @@ class PipelineRunner:
                     channels=self.settings.audio.channels,
                     ffmpeg_binary=self.settings.audio.ffmpeg_binary,
                 )
-                self._store = AudioStore(decoded, sample_rate=self.settings.audio.target_sample_rate)
+                self._store = AudioStore(
+                    decoded, sample_rate=self.settings.audio.target_sample_rate
+                )
             else:
                 self._store = self._prepare_with_denoise(sources, target, duration)
             self.project.prepare_fingerprint = fingerprint
@@ -285,6 +292,8 @@ class PipelineRunner:
                     pending.append(processor.process(block))
                 writer.write_many(pending)
             finally:
+                # Without this a decode or denoise failure leaves multi-hundred-MB
+                # scratch files behind, and nothing ever collects them.
                 scratch.unlink(missing_ok=True)
             pending = []
         writer.close()
@@ -394,12 +403,16 @@ class PipelineRunner:
         )
         self._summary.chunks_done = len(ordered)
         self._summary.words = sum(len(s.words) for s in segments)
+        # Measured against the transcribe stage's own clock. run() only fills in
+        # _summary.elapsed_s after this method returns, so reading it here always
+        # yielded 0.0 and the ratio was never reported. Only the audio actually
+        # transcribed this pass counts, and a fully cached run has no throughput
+        # to report, so the factor is left unset rather than guessed.
         fresh = [c.id for c in plan if c.id in results and c.id not in cached]
         audio_done = sum(results[cid].audio_seconds for cid in fresh)
         if fresh and audio_done > 0:
-            self._summary.realtime_factor = round(
-                audio_done / max(1e-6, time.perf_counter() - started), 2
-            )
+            elapsed = time.perf_counter() - started
+            self._summary.realtime_factor = round(audio_done / max(1e-6, elapsed), 2)
         return segments, report
 
     def _transcribe_serial(
@@ -691,16 +704,3 @@ def _dump(path: Path, segments: Sequence[Segment], meta: dict[str, Any] | None =
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     log.info("wrote %s (%s segments)", path.name, len(segments))
     return path
-
-
-def _span(start: float, end: float) -> TimeSpan:
-    return TimeSpan(start, end)
-
-
-def probe_duration(path: str | Path) -> float:
-    return probe(path).duration
-
-
-def iter_segment_dicts(segments: Iterable[Segment]) -> Iterable[dict[str, Any]]:  # pragma: no cover
-    for segment in segments:
-        yield segment.model_dump(mode="json", exclude_none=True)

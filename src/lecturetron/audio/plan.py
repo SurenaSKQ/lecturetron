@@ -219,9 +219,11 @@ class ChunkPlanner:
 
         flush()
 
-        # A trailing long silence should not be glued onto the last chunk.
-        if cores and total_duration - cores[-1].end > self.cfg.max_gap_seconds:
-            cores[-1] = TimeSpan(cores[-1].start, cores[-1].end)
+        # Trailing silence needs no trim: a core is built from speech regions, so
+        # the last one already ends where speech stopped. Only the uniform-grid
+        # fallback reaches total_duration, and it has no region data to trim
+        # against. An earlier version of this block rebuilt the span from its own
+        # fields, which was an identity that silently did nothing.
 
         cores = self._pad_cores(cores, total_duration)
         return cores

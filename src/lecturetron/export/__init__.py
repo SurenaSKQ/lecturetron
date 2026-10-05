@@ -125,6 +125,10 @@ def build_cues(
         start = cue.start
         end = max(start + cfg.min_caption_duration_s, cue.start + duration)
         if normalized:
+            # gap_s is the silence *between* captions. It pushes this cue's start
+            # and must not be added to the previous cue's own end, which both
+            # inflated every caption's duration (including the last one, which has
+            # no successor) and made consecutive gaps come out at ~2x gap_s.
             start = max(start, normalized[-1].end + cfg.gap_s)
             end = max(end, start + cfg.min_caption_duration_s)
         normalized.append(Cue(start=start, end=end, lines=cue.lines, estimated=cue.estimated))
@@ -183,7 +187,7 @@ def _words_or_segment(segment: Segment) -> list[Word]:
 
 
 def format_timestamp(seconds: float, *, separator: str = ",", millis: bool = True) -> str:
-    """SRT/VTT timestamp. Negative and NaN inputs are clamped."""
+    """SRT/VTT timestamp. Negative, NaN and infinite inputs are clamped."""
     try:
         value = float(seconds)
     except (TypeError, ValueError) as exc:
@@ -192,6 +196,11 @@ def format_timestamp(seconds: float, *, separator: str = ",", millis: bool = Tru
         value = 0.0
     value = max(0.0, value)
 
+    # Work in integer milliseconds end to end. Rounding can carry from
+    # milliseconds into seconds and from seconds into minutes, so the fields are
+    # derived by division rather than by incrementing a digit that may already
+    # be at its maximum: 59.9996 used to format as "00:00:60,000", which is not
+    # a legal SRT/VTT timestamp.
     total_ms = round(value * 1000)
     secs, ms = divmod(total_ms, 1000)
     minutes, secs = divmod(secs, 60)
@@ -393,7 +402,7 @@ def _human_size(size: int) -> str:
         if value < 1024.0 or unit == "GiB":
             return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
         value /= 1024.0
-    return f"{value:.1f} GiB"  # pragma: no cover
+    raise AssertionError("unreachable: the GiB branch always returns")
 
 
 def export(

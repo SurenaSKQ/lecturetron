@@ -974,7 +974,7 @@ def record_cmd(
     channels: int = typer.Option(1, "--channels"),
     duration: float = typer.Option(None, "--duration", help="Stop after N seconds."),
 ) -> None:
-    """Record from a microphone into a wav that `lecturetron add` accepts."""
+    """Record from a microphone into a wav that `lecturetron project add` accepts."""
     import time
 
     try:
