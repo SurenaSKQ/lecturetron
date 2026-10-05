@@ -96,7 +96,7 @@ class ChunkPlanner:
         single_ok = self.single_pass if allow_single_pass is None else allow_single_pass
 
         if single_ok and total_duration <= window:
-            return self._single_pass_plan(total_duration, window)
+            return self._single_pass_plan(total_duration, window, vad.coverage(0.0, total_duration))
 
         regions = self._usable_regions(vad, total_duration)
         if not regions:
@@ -106,12 +106,15 @@ class ChunkPlanner:
         cores = self._build_cores(regions, total_duration, self.effective_max)
         cores = self._enforce_max_length(cores, self.effective_max)
 
-        chunks = self._assemble(cores, total_duration)
+        chunks = self._assemble(cores, total_duration, vad)
         if not chunks:
             msg = "chunk planner produced an empty plan"
             raise ChunkPlanError(msg)
 
-        speech_ratio = vad.coverage(0.0, total_duration) if vad.regions else 1.0
+        # A plan with no VAD regions is a uniform grid over whatever the VAD
+        # rejected, so the honest ratio is 0.0 - not the 1.0 that used to be
+        # reported for exactly the case where nothing was detected.
+        speech_ratio = vad.coverage(0.0, total_duration)
         fingerprint = digest_of(
             self.source_digest,
             self.cfg.model_dump(mode="json"),
@@ -125,7 +128,9 @@ class ChunkPlanner:
             speech_ratio=speech_ratio,
         )
 
-    def _single_pass_plan(self, total_duration: float, window: float) -> ChunkPlan:
+    def _single_pass_plan(
+        self, total_duration: float, window: float, speech_ratio: float = 0.0
+    ) -> ChunkPlan:
         """One chunk covering everything: no padding, no seams."""
         span = TimeSpan(0.0, min(total_duration, window))
         chunk = PlannedChunk(
@@ -136,7 +141,7 @@ class ChunkPlanner:
             audio=span,
             overlap_before=0.0,
             overlap_after=0.0,
-            speech_ratio=1.0,
+            speech_ratio=speech_ratio,
         )
         log.info(
             "single-pass plan: one chunk of %.1f min (backend accepts %.1f min per call)",
@@ -147,7 +152,7 @@ class ChunkPlanner:
             chunks=(chunk,),
             source_digest=self.source_digest,
             fingerprint=digest_of(self.source_digest, "single-pass", span.start, span.end, window),
-            speech_ratio=1.0,
+            speech_ratio=speech_ratio,
         )
 
     # -- steps -------------------------------------------------------------
@@ -244,7 +249,9 @@ class ChunkPlanner:
                 out.append(TimeSpan(core.start + i * step, core.start + (i + 1) * step))
         return out
 
-    def _assemble(self, cores: list[TimeSpan], total_duration: float) -> list[PlannedChunk]:
+    def _assemble(
+        self, cores: list[TimeSpan], total_duration: float, vad: VADResult
+    ) -> list[PlannedChunk]:
         before = self.cfg.context_before
         after = self.cfg.context_after
         count = len(cores)
@@ -275,7 +282,7 @@ class ChunkPlanner:
                     audio=audio,
                     overlap_before=round(core.start - audio.start, 4),
                     overlap_after=round(audio.end - core.end, 4),
-                    speech_ratio=0.0,
+                    speech_ratio=vad.coverage(audio.start, audio.end),
                 )
             )
         return chunks

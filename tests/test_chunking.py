@@ -141,3 +141,40 @@ def test_vad_detects_speech_in_synthetic_audio(wav_factory) -> None:
     result = detect_speech(path, cfg=None, total_duration=6.0)
     assert result.backend == "energy"
     assert 0 < len(result.regions) <= 6
+
+
+# ---------------------------------------------------------------------------
+# regressions: docs/audit-2026-10-05.md
+# ---------------------------------------------------------------------------
+def test_speech_ratio_is_zero_when_the_vad_found_nothing() -> None:
+    """M3: the no-speech case reported 1.0 - 100% speech over a silent grid."""
+    plan = ChunkPlanner(cfg=ChunkingConfig(), source_digest="d").plan(_vad([], 600.0), 600.0)
+    assert plan.speech_ratio == 0.0
+
+
+def test_speech_ratio_matches_detected_speech() -> None:
+    plan = ChunkPlanner(cfg=ChunkingConfig(), source_digest="d").plan(
+        _vad([(0.0, 50.0), (100.0, 150.0)], 600.0), 600.0
+    )
+    assert plan.speech_ratio == pytest.approx(100.0 / 600.0, abs=0.01)
+
+
+def test_per_chunk_speech_ratio_is_populated() -> None:
+    """M3: PlannedChunk.speech_ratio was hard-coded to 0.0 and never set."""
+    plan = ChunkPlanner(cfg=ChunkingConfig(), source_digest="d").plan(
+        _vad([(0.0, 50.0), (100.0, 150.0)], 600.0), 600.0
+    )
+    ratios = [c.speech_ratio for c in plan]
+    assert all(0.0 < r <= 1.0 for r in ratios), ratios
+    assert max(ratios) > plan.speech_ratio
+
+
+def test_single_pass_plan_reports_real_coverage() -> None:
+    """M3: the single-pass plan claimed speech_ratio 1.0 unconditionally."""
+    planner = ChunkPlanner(
+        cfg=ChunkingConfig(), source_digest="d", window_seconds=3600.0, single_pass=True
+    )
+    plan = planner.plan(_vad([(0.0, 50.0)], 600.0), 600.0)
+    assert len(plan) == 1
+    assert plan.speech_ratio == pytest.approx(50.0 / 600.0, abs=0.01)
+    assert plan.chunks[0].speech_ratio == pytest.approx(50.0 / 600.0, abs=0.01)
