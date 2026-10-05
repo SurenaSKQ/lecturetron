@@ -43,7 +43,15 @@ LECTURETRON: terminal-first transcription for very long lectures, first target a
 - `PersianNormalizer.normalize` is idempotent.
 - `chunk_key` is sensitive to all five of its inputs.
 - A second `run` on unchanged inputs reports every chunk as cached.
-- The CLI's `--version`, `--help`, `models`, `doctor`, `config` always exit 0.
+- The CLI's `--version`, `--help`, `models`, `doctor`, and `config show` /
+  `config path` / `config init` always exit 0. Bare `config` prints help and
+  exits 2, which is Typer's `no_args_is_help` convention.
+- `Segment.text` and `Segment.words` never disagree: whatever trims a word list
+  rebuilds the text from the survivors.
+- A seam overlap is matched suffix-against-prefix, so a chunk boundary never
+  duplicates or loses a word.
+- `realtime_factor` is set for any run that transcribed something and left
+  `None` for a fully cached one.
 
 ## Commands
 
