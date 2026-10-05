@@ -86,7 +86,7 @@ def build_app(project_name: str | None = None) -> Any:
             from lecturetron.pipeline.project import Project
             from lecturetron.tui.app import default_projects_dir
 
-            listing: list = self.query_one("#project-list", ListView)
+            listing = self.query_one("#project-list", ListView)
             listing.clear()
             roots = Project.discover(default_projects_dir())
             if not roots:
