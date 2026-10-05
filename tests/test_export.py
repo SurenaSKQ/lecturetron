@@ -136,3 +136,32 @@ def test_persian_text_survives_the_round_trip(tmp_path: Path) -> None:
     (path,) = export(segments, tmp_path, ["txt"], _ctx())
     assert "آزمایشی" in path.read_text(encoding="utf-8")
     assert "﻿" not in path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# regressions: docs/audit-2026-10-05.md
+# ---------------------------------------------------------------------------
+
+
+
+
+def test_subtitles_keep_every_word_after_reflow(tmp_path: Path) -> None:
+    """C2: reflowed segments used to caption only their first fragment's words."""
+    from lecturetron.postprocess.persian import reflow_segments
+
+    segments = [
+        Segment(start=0.0, end=1.0, text="سلام", words=[Word(start=0.0, end=1.0, word="سلام")]),
+        Segment(
+            start=1.2,
+            end=2.4,
+            text="دنیا زیبا",
+            words=[Word(start=1.2, end=1.8, word="دنیا"), Word(start=1.8, end=2.4, word="زیبا")],
+        ),
+    ]
+    reflowed = reflow_segments(segments)
+    (path,) = export(reflowed, tmp_path, ["srt"], _ctx())
+    body = path.read_text(encoding="utf-8")
+    for token in ("سلام", "دنیا", "زیبا"):
+        assert token in body, f"{token} missing from the subtitle after reflow"
+
+

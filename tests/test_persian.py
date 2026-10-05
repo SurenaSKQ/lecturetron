@@ -14,7 +14,7 @@ from lecturetron.postprocess.persian import (
     split_sentences,
     strip_tatweel,
 )
-from lecturetron.types import Segment
+from lecturetron.types import Segment, Word
 
 ZWNJ = "\u200c"
 
@@ -133,3 +133,50 @@ def test_reflow_merges_close_segments(fake_segments) -> None:
     reflowed = reflow_segments(segments, max_chars=500)
     assert len(reflowed) < len(segments)
     assert reflowed[0].end >= segments[-1].start
+
+
+# ---------------------------------------------------------------------------
+# regressions: docs/audit-2026-10-05.md
+# ---------------------------------------------------------------------------
+
+
+
+
+def test_reflow_keeps_words_in_step_with_merged_text() -> None:
+    """C2: merging kept only the first segment's words, so text vanished from SRT."""
+    segments = [
+        Segment(start=0.0, end=1.0, text="سلام", words=[Word(start=0.0, end=1.0, word="سلام")]),
+        Segment(
+            start=1.2,
+            end=2.4,
+            text="دنیا زیبا",
+            words=[Word(start=1.2, end=1.8, word="دنیا"), Word(start=1.8, end=2.4, word="زیبا")],
+        ),
+    ]
+    (merged,) = reflow_segments(segments, max_chars=500)
+    assert merged.text == "سلام دنیا زیبا"
+    assert [w.word for w in merged.words] == ["سلام", "دنیا", "زیبا"]
+    assert merged.text.split() == [w.word for w in merged.words]
+
+
+def test_reflow_split_shares_words_across_pieces() -> None:
+    """C2: every piece used to keep the whole word list, so cues repeated text."""
+    words = [Word(start=float(i), end=float(i + 1), word=f"w{i}") for i in range(8)]
+    text = " ".join(f"w{i}" for i in range(8))
+    segment = Segment(start=0.0, end=8.0, text=text, words=words)
+    pieces = reflow_segments([segment], max_chars=10)
+
+    assert len(pieces) > 1
+    for piece in pieces:
+        assert piece.text.split() == [w.word for w in piece.words], piece.text
+    assert [w.word for p in pieces for w in p.words] == [f"w{i}" for i in range(8)]
+
+
+def test_reflow_split_without_words_loses_nothing() -> None:
+    """C2: the proportional fallback still covers every word exactly once."""
+    words = [Word(start=0.0, end=1.0, word="یک"), Word(start=1.0, end=2.0, word="دو")]
+    segment = Segment(start=0.0, end=2.0, text="یک دو سه چهار", words=words)
+    pieces = reflow_segments([segment], max_chars=5)
+    assert len(pieces) > 1
+    assert [w.word for piece in pieces for w in piece.words] == ["یک", "دو"]
+    assert "".join(piece.text for piece in pieces).replace(" ", "") == "یکدوسهچهار"

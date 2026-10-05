@@ -22,9 +22,11 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from collections.abc import Sequence
+
 from lecturetron.config.settings import PostprocessConfig
 from lecturetron.logging_setup import get_logger
-from lecturetron.types import Segment
+from lecturetron.types import Segment, Word
 
 __all__ = [
     "PersianNormalizer",
@@ -355,6 +357,35 @@ def split_sentences(text: str, max_chars: int = 180) -> list[str]:
     return out
 
 
+def _distribute_words(words, pieces):
+    if not words:
+        return [[] for _ in pieces]
+    counts = [len(piece.split()) for piece in pieces]
+    if sum(counts) == len(words):
+        out = []
+        cursor = 0
+        for count in counts:
+            out.append(list(words[cursor : cursor + count]))
+            cursor += count
+        return out
+    total = sum(len(piece) for piece in pieces) or 1
+    edges = []
+    consumed = 0
+    for piece in pieces:
+        consumed += len(piece)
+        edges.append(consumed / total)
+    edges[-1] = 1.0
+    out = []
+    cursor = 0
+    previous = 0.0
+    for edge in edges:
+        take = round(edge * len(words)) - round(previous * len(words))
+        out.append(list(words[cursor : cursor + take]))
+        cursor += take
+        previous = edge
+    return out
+
+
 def reflow_segments(
     segments: list[Segment], *, max_chars: int = 180, max_gap: float = 1.2
 ) -> list[Segment]:
@@ -374,7 +405,11 @@ def reflow_segments(
             previous = out[-1]
             merged_text = f"{previous.text} {text}".strip()
             out[-1] = previous.model_copy(
-                update={"text": merged_text, "end": max(previous.end, segment.end)}
+                update={
+                    "text": merged_text,
+                    "end": max(previous.end, segment.end),
+                    "words": [*previous.words, *segment.words],
+                }
             )
             continue
         out.append(segment)
@@ -389,12 +424,14 @@ def reflow_segments(
             result.append(segment)
             continue
         span = max(1e-6, segment.end - segment.start)
+        share = _distribute_words(segment.words, pieces)
         step = span / len(pieces)
         for i, piece in enumerate(pieces):
             result.append(
                 segment.model_copy(
                     update={
                         "text": piece,
+                        "words": share[i],
                         "start": segment.start + i * step,
                         "end": segment.end
                         if i == len(pieces) - 1
