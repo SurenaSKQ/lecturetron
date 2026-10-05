@@ -176,7 +176,7 @@ def _words_or_segment(segment: Segment) -> list[Word]:
     if segment.words:
         return list(segment.words)
 
-    from lecturetron.backends.vibevoice import estimated_words
+    from lecturetron.transcribe.timing import estimated_words
 
     estimated = estimated_words(segment)
     return estimated or [Word(start=segment.start, end=segment.end, word=segment.text.strip())]

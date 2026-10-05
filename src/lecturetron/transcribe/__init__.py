@@ -10,11 +10,13 @@ from lecturetron.transcribe.merge import (
     segments_from_words,
 )
 from lecturetron.transcribe.request import build_request, prompt_for_language
+from lecturetron.transcribe.timing import estimated_words
 
 __all__ = [
     "MergeReport",
     "build_request",
     "compare_key",
+    "estimated_words",
     "merge_chunk_results",
     "prompt_for_language",
     "reassign_ids",

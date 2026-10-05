@@ -47,7 +47,7 @@ from lecturetron.backends.registry import register
 from lecturetron.device import ensure_cuda_runtime_on_path, system_ram_gb
 from lecturetron.errors import BackendError, OutOfMemoryError
 from lecturetron.logging_setup import get_logger
-from lecturetron.types import Segment, Word
+from lecturetron.types import Segment
 
 __all__ = ["VibeVoiceBackend", "is_available", "parse_transcription"]
 
@@ -421,30 +421,3 @@ def _version_at_least(version: str, minimum: tuple[int, ...]) -> bool:
         digits = "".join(c for c in chunk if c.isdigit())
         parts.append(int(digits) if digits else 0)
     return tuple(parts[: len(minimum)]) >= minimum
-
-
-def estimated_words(segment: Segment) -> list[Word]:
-    """Word timings for a segment that has none, distributed by character count.
-
-    VibeVoice emits utterance-level ``Start``/``End`` only. A 40-character
-    utterance rendered as one caption is unreadable, so the exporter needs
-    *some* internal boundaries. Weighting by character count is an estimate, not
-    a measurement, and the caller marks the result as such.
-    """
-    text = segment.text.strip()
-    if not text or segment.end <= segment.start:
-        return []
-    tokens = text.split()
-    if len(tokens) < 2:
-        return []
-
-    weights = [max(1, len(token)) for token in tokens]
-    total = float(sum(weights))
-    span = segment.end - segment.start
-    words: list[Word] = []
-    cursor = segment.start
-    for token, weight in zip(tokens, weights, strict=True):
-        duration = span * weight / total
-        words.append(Word(start=cursor, end=cursor + duration, word=token))
-        cursor += duration
-    return words
