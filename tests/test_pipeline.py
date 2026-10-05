@@ -523,3 +523,83 @@ def test_fully_cached_run_reports_no_realtime_factor(tmp_path: Path, wav_factory
     assert second.realtime_factor is None
 
 
+def test_prepared_audio_is_reused_when_nothing_changed(
+    tmp_path: Path, wav_factory, settings
+) -> None:
+    """M4: reuse must be recorded, not inferred from mtime alone."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=4.0)
+    project = Project.create(tmp_path / "reuse", name="reuse")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=4.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    PipelineRunner(project, settings).run(formats=["json"])
+    project.load()
+    assert project.prepare_fingerprint == settings.prepare_fingerprint()
+
+    # A second run must reuse the file rather than decode again.
+    stamp = project.prepared_audio.stat().st_mtime
+    PipelineRunner(project, settings).run(formats=["json"])
+    assert project.prepared_audio.stat().st_mtime == stamp
+
+
+def test_changing_prepare_settings_forces_re_preparation(
+    tmp_path: Path, wav_factory, settings
+) -> None:
+    """M4: the chunk cache does not cover the decode, so the file must."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=4.0)
+    project = Project.create(tmp_path / "restereo", name="restereo")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=4.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    PipelineRunner(project, settings).run(formats=["json"])
+    first = settings.prepare_fingerprint()
+    stamp = project.prepared_audio.stat().st_mtime
+
+    # target_sample_rate changes the prepared audio, so the file is stale even
+    # though the sources have not been touched.
+    settings.audio.target_sample_rate = 8_000
+    assert settings.prepare_fingerprint() != first
+    PipelineRunner(project, settings).run(formats=["json"])
+
+    assert project.prepared_audio.stat().st_mtime != stamp
+    project.load()
+    assert project.prepare_fingerprint == settings.prepare_fingerprint()
+
+    import soundfile as sf
+
+    assert sf.info(str(project.prepared_audio)).samplerate == 8_000
+
+
+def test_prepare_fingerprint_tracks_denoise_settings() -> None:
+    """M4: denoise changes what the model hears."""
+    from lecturetron.config import Settings
+
+    base = Settings()
+    before = base.prepare_fingerprint()
+    assert base.denoise.method == "spectral_gate", "default changed; pick another field"
+    base.denoise.method = "none"
+    assert base.prepare_fingerprint() != before

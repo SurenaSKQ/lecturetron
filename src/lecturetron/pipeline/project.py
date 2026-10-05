@@ -300,6 +300,15 @@ class Project:
     def prepared_audio(self) -> Path:
         return self.audio_dir / "prepared.wav"
 
+    @property
+    def prepare_fingerprint(self) -> str:
+        """Settings digest ``prepared.wav`` was built under, or ``""`` if unknown."""
+        return str(self._manifest.get("prepare_fingerprint") or "")
+
+    @prepare_fingerprint.setter
+    def prepare_fingerprint(self, value: str) -> None:
+        self._manifest["prepare_fingerprint"] = value
+
     def chunk_wav(self, chunk_id: str) -> Path:
         return self.chunks_dir / f"{chunk_id}.wav"
 

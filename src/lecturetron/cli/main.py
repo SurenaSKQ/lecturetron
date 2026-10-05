@@ -1236,6 +1236,10 @@ def _print_plan(proj: Any, settings: Any, max_chunks: int = 20) -> None:
                 target=target,
                 ffmpeg_binary=settings.audio.ffmpeg_binary,
             )
+            # Record what the file was built under, otherwise the next `run`
+            # treats it as stale and decodes the source a second time.
+            proj.prepare_fingerprint = settings.prepare_fingerprint()
+            proj.save()
         else:
             console.print("[yellow]multi-file project: run `lecturetron run` to prepare audio[/]")
             return

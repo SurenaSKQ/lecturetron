@@ -221,22 +221,31 @@ class PipelineRunner:
 
         target = self.project.prepared_audio
         duration = sum(s.duration for s in sources)
+        fingerprint = self.settings.prepare_fingerprint()
 
-        if target.is_file() and self._prepared_is_current(sources, target):
+        reusable = (
+            target.is_file()
+            and self.project.prepare_fingerprint == fingerprint
+            and self._prepared_is_current(sources, target)
+        )
+        if reusable:
             log.info("reusing prepared audio %s", target.name)
             self.reporter.on_phase("prepare", "reusing prepared audio")
             self._store = AudioStore(target, sample_rate=self.settings.audio.target_sample_rate)
-        elif len(sources) == 1 and not self.settings.denoise.active:
-            decoded = decode_to_wav(
-                sources[0].resolved,
-                target,
-                sample_rate=self.settings.audio.target_sample_rate,
-                channels=self.settings.audio.channels,
-                ffmpeg_binary=self.settings.audio.ffmpeg_binary,
-            )
-            self._store = AudioStore(decoded, sample_rate=self.settings.audio.target_sample_rate)
         else:
-            self._store = self._prepare_with_denoise(sources, target, duration)
+            if len(sources) == 1 and not self.settings.denoise.active:
+                decoded = decode_to_wav(
+                    sources[0].resolved,
+                    target,
+                    sample_rate=self.settings.audio.target_sample_rate,
+                    channels=self.settings.audio.channels,
+                    ffmpeg_binary=self.settings.audio.ffmpeg_binary,
+                )
+                self._store = AudioStore(decoded, sample_rate=self.settings.audio.target_sample_rate)
+            else:
+                self._store = self._prepare_with_denoise(sources, target, duration)
+            self.project.prepare_fingerprint = fingerprint
+            self.project.save()
 
         assert self._store is not None
         self._summary.audio_seconds = self._store.duration
@@ -256,25 +265,28 @@ class PipelineRunner:
         writer = _StreamingWavWriter(target, rate, subtype=self.settings.audio.wav_subtype)
         pending: list = []
 
-        for source in sources:
+        for index, source in enumerate(sources):
             if not source.resolved.is_file():
                 log.warning("source missing, skipping: %s", source.resolved)
                 continue
-            decoded = decode_to_wav(
-                source.resolved,
-                target.with_suffix(f".{source.resolved.stem}.tmp.wav"),
-                sample_rate=rate,
-                channels=self.settings.audio.channels,
-                ffmpeg_binary=self.settings.audio.ffmpeg_binary,
-            )
-            store = AudioStore(decoded, sample_rate=rate, memory_threshold_s=1800.0)
-            if not processor.is_primed:
-                processor.prime(store.slice(TimeSpan(0.0, min(2.0, store.duration))))
-            for _, block in store.iter_blocks(60.0):
-                pending.append(processor.process(block))
-            writer.write_many(pending)
+            scratch = target.with_name(f"{target.stem}.{index:03d}{source.resolved.stem}.tmp.wav")
+            try:
+                decoded = decode_to_wav(
+                    source.resolved,
+                    scratch,
+                    sample_rate=rate,
+                    channels=self.settings.audio.channels,
+                    ffmpeg_binary=self.settings.audio.ffmpeg_binary,
+                )
+                store = AudioStore(decoded, sample_rate=rate, memory_threshold_s=1800.0)
+                if not processor.is_primed:
+                    processor.prime(store.slice(TimeSpan(0.0, min(2.0, store.duration))))
+                for _, block in store.iter_blocks(60.0):
+                    pending.append(processor.process(block))
+                writer.write_many(pending)
+            finally:
+                scratch.unlink(missing_ok=True)
             pending = []
-            store.path.unlink(missing_ok=True)
         writer.close()
 
         if writer.frames == 0:

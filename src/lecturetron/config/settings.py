@@ -19,6 +19,7 @@ from platformdirs import user_cache_dir, user_config_dir, user_data_dir
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from lecturetron.errors import ConfigError
+from lecturetron.types import digest_of
 
 __all__ = [
     "AudioConfig",
@@ -376,6 +377,20 @@ class Settings(_Base):
             "llm": self.llm.model_dump(mode="json"),
             "postprocess": self.postprocess.model_dump(mode="json"),
         }
+
+    def prepare_fingerprint(self) -> str:
+        """Digest of the settings that shape ``prepared.wav``.
+
+        Narrower than :meth:`fingerprint` on purpose. The chunk cache covers
+        transcript work, but reusing a prepared-audio file is a separate decision:
+        it is only safe while the decode settings are unchanged, so changing
+        ``denoise.active`` or the target sample rate has to invalidate the file
+        itself and not merely the chunks derived from it.
+        """
+        return digest_of(
+            self.audio.model_dump(mode="json"),
+            self.denoise.model_dump(mode="json"),
+        )
 
 
 def load_settings(
