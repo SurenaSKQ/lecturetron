@@ -458,3 +458,68 @@ def test_a_partial_run_is_still_done(tmp_path, wav_factory, settings, monkeypatc
     assert summary.chunks_failed == 1
     assert summary.segments > 0, "the surviving chunks should still produce text"
     assert summary.state is JobState.DONE
+
+
+# ---------------------------------------------------------------------------
+# regressions: docs/audit-2026-10-05.md
+# ---------------------------------------------------------------------------
+def test_realtime_factor_is_reported(tmp_path: Path, wav_factory, settings) -> None:
+    """H3: transcribe() read _summary.elapsed_s, which run() fills in afterwards.
+
+    The value was therefore always 0.0, the guard never fired, and every run
+    reported "n/a realtime" with a NULL ratio in the run journal.
+    """
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=6.0)
+    project = Project.create(tmp_path / "rtf", name="rtf")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=6.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    summary = PipelineRunner(project, settings).run(formats=["json"])
+    assert summary.realtime_factor is not None
+    assert summary.realtime_factor > 0
+    assert "n/a" not in summary.line()
+
+    with ChunkStore(project.db_path) as store:
+        runs = store.recent_runs(limit=1)
+    assert runs and runs[0].realtime_factor is not None
+
+
+def test_fully_cached_run_reports_no_realtime_factor(tmp_path: Path, wav_factory, settings) -> None:
+    """H3: a run with nothing to transcribe has no throughput to report."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=6.0)
+    project = Project.create(tmp_path / "cached", name="cached")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=6.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    first = PipelineRunner(project, settings).run(formats=["json"])
+    assert first.realtime_factor is not None
+
+    second = PipelineRunner(project, settings).run(formats=["json"])
+    assert second.chunks_cached == second.chunks_total
+    assert second.realtime_factor is None
+
+

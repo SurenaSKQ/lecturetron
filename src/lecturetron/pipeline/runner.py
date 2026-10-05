@@ -334,6 +334,7 @@ class PipelineRunner:
 
     def transcribe(self, plan: ChunkPlan, store: AudioStore) -> tuple[list[Segment], MergeReport]:
         """Transcribe every chunk, using the cache where possible."""
+        started = time.perf_counter()
         backend = self._get_backend()
         model_id = backend.model_id
         settings_fp = digest_of(self.settings.fingerprint())
@@ -381,9 +382,11 @@ class PipelineRunner:
         )
         self._summary.chunks_done = len(ordered)
         self._summary.words = sum(len(s.words) for s in segments)
-        if self._summary.audio_seconds and self._summary.elapsed_s:
+        fresh = [c.id for c in plan if c.id in results and c.id not in cached]
+        audio_done = sum(results[cid].audio_seconds for cid in fresh)
+        if fresh and audio_done > 0:
             self._summary.realtime_factor = round(
-                self._summary.audio_seconds / max(1e-6, self._summary.elapsed_s), 2
+                audio_done / max(1e-6, time.perf_counter() - started), 2
             )
         return segments, report
 
