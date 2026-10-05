@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 
@@ -141,8 +142,54 @@ def test_persian_text_survives_the_round_trip(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # regressions: docs/audit-2026-10-05.md
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (59.9996, "00:01:00,000"),  # millisecond rounding carries into seconds
+        (3599.9996, "01:00:00,000"),  # ...and into minutes
+        (7199.9999, "02:00:00,000"),
+        (0.9996, "00:00:01,000"),
+        (59.99949, "00:00:59,999"),  # just below the carry
+    ],
+)
+def test_millisecond_rounding_never_yields_sixty_seconds(seconds: float, expected: str) -> None:
+    """H1: "00:00:60,000" is not a legal SRT/VTT timestamp."""
+    assert format_timestamp(seconds) == expected
 
 
+@pytest.mark.parametrize("seconds", [0.0, 1.5, 59.9996, 61.25, 3599.9996, 3661.001, 7199.9999])
+def test_timestamp_fields_stay_in_range(seconds: float) -> None:
+    """H1: the seconds field must never reach 60, whatever the input."""
+    _hours, minutes, rest = format_timestamp(seconds)[:8].split(":")
+    assert int(minutes) < 60
+    assert int(rest) < 60
+
+
+def test_gap_is_applied_once_and_never_inflates_a_cue() -> None:
+    """M5: gap_s is the silence between cues, not extra cue duration."""
+    segments = [
+        Segment(
+            start=float(i * 2),
+            end=float(i * 2 + 1),
+            text=f"w{i}",
+            words=[Word(start=float(i * 2), end=float(i * 2 + 1), word=f"w{i}")],
+        )
+        for i in range(3)
+    ]
+    cues = build_cues(segments, ExportConfig(gap_s=1.5))
+    assert len(cues) == 3
+    for previous, cue in itertools.pairwise(cues):
+        assert cue.start - previous.end == pytest.approx(1.5)
+    assert cues[0].end - cues[0].start == pytest.approx(1.0)
+
+
+def test_a_lone_cue_is_not_stretched_by_gap() -> None:
+    """M5: the last cue has no successor, so gap_s must not extend it."""
+    (cue,) = build_cues(
+        [Segment(start=0.0, end=2.1, text="x", words=[Word(start=0.0, end=2.1, word="x")])],
+        ExportConfig(gap_s=0.5),
+    )
+    assert cue.end - cue.start == pytest.approx(2.1)
 
 
 def test_subtitles_keep_every_word_after_reflow(tmp_path: Path) -> None:
@@ -165,3 +212,12 @@ def test_subtitles_keep_every_word_after_reflow(tmp_path: Path) -> None:
         assert token in body, f"{token} missing from the subtitle after reflow"
 
 
+def test_non_finite_timestamps_are_clamped() -> None:
+    """The clamp promised by the docstring also has to cover infinity.
+
+    ``int(inf)`` raised OverflowError, which escaped as neither ExportError nor
+    a sensible stamp.
+    """
+    assert format_timestamp(float("inf")) == "00:00:00,000"
+    assert format_timestamp(float("-inf")) == "00:00:00,000"
+    assert format_timestamp(float("nan")) == "00:00:00,000"

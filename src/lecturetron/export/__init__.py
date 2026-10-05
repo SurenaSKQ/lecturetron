@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -123,10 +124,9 @@ def build_cues(
         duration = max(cfg.min_caption_duration_s, cue.end - cue.start)
         start = cue.start
         end = max(start + cfg.min_caption_duration_s, cue.start + duration)
-        if normalized and start < normalized[-1].end + cfg.gap_s:
-            start = normalized[-1].end + cfg.gap_s
+        if normalized:
+            start = max(start, normalized[-1].end + cfg.gap_s)
             end = max(end, start + cfg.min_caption_duration_s)
-        end = end + cfg.gap_s
         normalized.append(Cue(start=start, end=end, lines=cue.lines, estimated=cue.estimated))
     return normalized
 
@@ -188,19 +188,17 @@ def format_timestamp(seconds: float, *, separator: str = ",", millis: bool = Tru
         value = float(seconds)
     except (TypeError, ValueError) as exc:
         raise ExportError(f"invalid timestamp {seconds!r}") from exc
-    if value != value:  # NaN
+    if value != value or math.isinf(value):  # NaN or infinite
         value = 0.0
     value = max(0.0, value)
 
-    hours, remainder = divmod(int(value), 3600)
-    minutes, secs = divmod(remainder, 60)
-    frac = round((value - int(value)) * 1000)
-    if frac >= 1000:
-        secs += 1
-        frac = 0
+    total_ms = round(value * 1000)
+    secs, ms = divmod(total_ms, 1000)
+    minutes, secs = divmod(secs, 60)
+    hours, minutes = divmod(minutes, 60)
     stamp = f"{hours:02d}:{minutes:02d}:{secs:02d}"
     if millis:
-        stamp += f"{separator}{frac:03d}"
+        stamp += f"{separator}{ms:03d}"
     return stamp
 
 
