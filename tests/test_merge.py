@@ -62,9 +62,11 @@ def test_duplicate_overlap_words_are_dropped() -> None:
         _chunk(0, (0.0, 30.0), (0.0, 32.0)),
         _chunk(1, (30.0, 60.0), (28.0, 60.0)),
     ]
+    # The shared word is the same acoustic event heard by both chunks, so both
+    # sides must time it identically; the seam is only recognised when they do.
     results = {
         "c0": [_seg(0.0, 32.0, "سلام", "دنیا", "این"), _seg(30.0, 32.0, "جمله")],
-        "c1": [_seg(28.0, 32.0, "جمله"), _seg(32.0, 60.0, "ادامه", "متن")],
+        "c1": [_seg(30.0, 32.0, "جمله"), _seg(32.0, 60.0, "ادامه", "متن")],
     }
     segments, _ = merge_chunk_results(results, plan, overlap_budget=8)
     texts = [w.word for s in segments for w in s.words]
@@ -134,3 +136,182 @@ def test_real_plan_merge_smoke() -> None:
     assert report.chunks == len(plan)
     assert segments
     assert all(s.start <= s.end for s in segments)
+
+
+# ---------------------------------------------------------------------------
+# regressions: docs/audit-2026-10-05.md
+# ---------------------------------------------------------------------------
+def _timed(*entries: tuple[str, float, float]) -> Segment:
+    """Segment from explicit ``(word, start, duration)`` triples."""
+    words = [Word(start=start, end=start + dur, word=word) for word, start, dur in entries]
+    return Segment(
+        start=words[0].start,
+        end=words[-1].end,
+        text=" ".join(w.word for w in words),
+        words=words,
+    )
+
+
+def _seam_plan() -> list[PlannedChunk]:
+    return [
+        _chunk(0, (0.0, 30.0), (0.0, 31.0)),
+        _chunk(1, (30.0, 60.0), (29.0, 60.0)),
+    ]
+
+
+def test_shared_word_inside_a_longer_head_segment_is_dropped() -> None:
+    """C1: the overlap is a suffix/prefix match, not a window-start match.
+
+    The shared word sits at the head of a multi-word segment, which is the
+    normal shape. The old code compared the key lists start-aligned and
+    end-aligned, found no match, and reported ``dropped_duplicates == 0`` while
+    the word appeared twice.
+    """
+    results = {
+        "c0": [
+            _timed(("سلام", 1.0, 0.5), ("دنیا", 2.0, 0.5)),
+            _timed(("این", 25.0, 0.4), ("جمله", 29.6, 0.8)),
+        ],
+        "c1": [_timed(("جمله", 29.6, 0.8), ("ادامه", 31.0, 0.5), ("متن", 32.0, 0.5))],
+    }
+    segments, report = merge_chunk_results(results, _seam_plan(), overlap_budget=8)
+    words = [w.word for s in segments for w in s.words]
+
+    assert words.count("جمله") == 1
+    assert words == ["سلام", "دنیا", "این", "جمله", "ادامه", "متن"]
+    assert report.dropped_duplicates == 1
+
+
+def test_shared_word_in_english_head_segment_is_dropped() -> None:
+    """C1, English: the alignment bug is not Persian-specific."""
+    results = {
+        "c0": [_timed(("hello", 1.0, 0.5), ("world", 25.0, 0.4), ("boundary", 29.6, 0.8))],
+        "c1": [_timed(("boundary", 29.6, 0.8), ("continues", 31.0, 0.5))],
+    }
+    segments, report = merge_chunk_results(results, _seam_plan(), overlap_budget=8)
+    words = [w.word for s in segments for w in s.words]
+
+    assert words.count("boundary") == 1
+    assert words[-1] == "continues"
+    assert report.dropped_duplicates == 1
+
+
+def test_long_overlap_run_is_dropped() -> None:
+    """C1: a multi-word shared run collapses to the longest overlap."""
+    results = {
+        "c0": [
+            _timed(("this", 20.0, 0.4), ("is", 21.0, 0.3), ("the", 22.0, 0.3), ("seam", 29.6, 0.8))
+        ],
+        "c1": [_timed(("seam", 29.6, 0.8), ("point", 31.0, 0.5), ("here", 32.0, 0.5))],
+    }
+    segments, _ = merge_chunk_results(results, _seam_plan(), overlap_budget=8)
+    words = [w.word for s in segments for w in s.words]
+
+    assert words.count("seam") == 1
+    assert words[-2:] == ["point", "here"]
+
+
+def test_seam_match_is_rejected_when_timestamps_disagree() -> None:
+    """M1: the timestamp guard must actually prevent the drop.
+
+    It used to ``log.debug`` and fall through, deleting a word whose two
+    transcriptions placed it seconds apart.
+    """
+    results = {
+        "c0": [_timed(("a", 9.0, 0.5), ("shared", 9.5, 0.5))],
+        "c1": [_timed(("shared", 40.0, 0.5), ("b", 41.0, 0.5))],
+    }
+    segments, report = merge_chunk_results(results, _seam_plan(), overlap_budget=8)
+    words = [w.word for s in segments for w in s.words]
+
+    assert words.count("shared") == 2
+    assert report.dropped_duplicates == 0
+
+
+def test_clipped_segment_text_matches_its_words() -> None:
+    """C3: ``clip_to`` trimmed ``words`` but left the full ``text`` behind."""
+    segment = _timed(("alpha", 10.0, 1.0), ("beta", 11.0, 1.0), ("gamma", 12.0, 1.0))
+    clipped = segment.clip_to(TimeSpan(10.0, 12.0))
+
+    assert clipped is not None
+    assert [w.word for w in clipped.words] == ["alpha", "beta"]
+    assert clipped.text.split() == [w.word for w in clipped.words]
+
+
+def test_clip_to_keeps_text_when_there_are_no_words() -> None:
+    """C3: with no word timings there is nothing finer-grained to trim."""
+    segment = Segment(start=10.0, end=14.0, text="یک دو سه چهار")
+    clipped = segment.clip_to(TimeSpan(10.0, 12.0))
+
+    assert clipped is not None
+    assert clipped.text == "یک دو سه چهار"
+
+
+def test_merged_text_and_words_never_disagree() -> None:
+    """C1+C3 together: padding words must not leak into the exported text."""
+    results = {
+        "c0": [
+            _timed(("سلام", 1.0, 0.5), ("دنیا", 2.0, 0.5)),
+            _timed(("این", 25.0, 0.4), ("جمله", 29.6, 0.8)),
+        ],
+        "c1": [_timed(("جمله", 29.6, 0.8), ("ادامه", 31.0, 0.5), ("متن", 32.0, 0.5))],
+    }
+    segments, _ = merge_chunk_results(results, _seam_plan(), overlap_budget=8)
+
+    for segment in segments:
+        assert segment.text.split() == [w.word for w in segment.words], segment.text
+
+
+def test_no_word_is_lost_across_a_seam() -> None:
+    """AGENTS.md invariant: merging never loses a word either."""
+    results = {
+        "c0": [_timed(("الف", 1.0, 0.5), ("ب", 2.0, 0.5)), _timed(("جمله", 29.6, 0.8))],
+        "c1": [_timed(("جمله", 29.6, 0.8), ("پ", 31.0, 0.5))],
+    }
+    segments, _ = merge_chunk_results(results, _seam_plan(), overlap_budget=8)
+    words = [w.word for s in segments for w in s.words]
+
+    assert words == ["الف", "ب", "جمله", "پ"]
+
+
+# The seam guard compares the two transcriptions of the same word, so a drift has
+# to be small enough that both copies survive the core clip and large enough to
+# exceed tolerance * 5.0. The plan below has core1 = [0, 30) and core2 = [30, 60),
+# each padded by 0.35 s, which leaves 30.0-30.35 as the only window where a word
+# can be claimed by both chunks.
+def _two_word_overlap(right_beta_start: float) -> dict[str, object]:
+    return {
+        "c0": [_timed(("filler", 10.0, 0.4), ("alpha", 30.0, 0.3), ("beta", 30.3, 0.4))],
+        "c1": [
+            _timed(
+                ("alpha", 30.0, 0.3),
+                ("beta", right_beta_start, 0.4),
+                ("tail", right_beta_start + 0.5, 0.4),
+            )
+        ],
+    }
+
+
+def test_seam_match_is_rejected_when_a_later_pair_drifts() -> None:
+    """The guard checks every matched pair, not only the first.
+
+    ``alpha`` lines up and ``beta`` does not. Accepting on the first pair alone
+    would delete a real word, so the whole overlap has to be rejected.
+    """
+    segments, report = merge_chunk_results(_two_word_overlap(33.0), _seam_plan(), overlap_budget=8)
+    words = [w.word for s in segments for w in s.words]
+
+    assert report.dropped_duplicates == 0
+    assert words.count("alpha") == 2
+    assert words.count("beta") == 2
+
+
+def test_seam_match_is_accepted_when_every_pair_agrees() -> None:
+    """The mirror image: a consistent two-word run is still collapsed."""
+    segments, report = merge_chunk_results(_two_word_overlap(30.4), _seam_plan(), overlap_budget=8)
+    words = [w.word for s in segments for w in s.words]
+
+    assert report.dropped_duplicates == 2
+    assert words.count("alpha") == 1
+    assert words.count("beta") == 1
+    assert words[-1] == "tail"

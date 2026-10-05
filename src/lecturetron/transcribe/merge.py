@@ -143,24 +143,27 @@ def _midpoint_weight(segment: Segment) -> float:
 # ---------------------------------------------------------------------------
 # seam de-duplication
 # ---------------------------------------------------------------------------
-def _prefix_len(left: Sequence[str], right: Sequence[str]) -> int:
-    limit = min(len(left), len(right))
-    count = 0
-    for i in range(limit):
-        if left[i] != right[i]:
-            break
-        count += 1
-    return count
+def _overlap_len(left: Sequence[str], right: Sequence[str], budget: int) -> int:
+    """Longest ``k <= budget`` with ``left[-k:] == right[:k]``.
+
+    A chunk overlap means the *tail* of the finished chunk is repeated at the
+    *head* of the next one, so the comparison has to be suffix-against-prefix.
+    Comparing the two lists start-aligned or end-aligned coincides with that
+    only when the duplicated run happens to span a whole list, which is why the
+    seam used to be missed whenever the shared word sat inside a longer segment.
+    """
+    limit = min(budget, len(left), len(right))
+    for k in range(limit, 0, -1):
+        if list(left[-k:]) == list(right[:k]):
+            return k
+    return 0
 
 
-def _suffix_len(left: Sequence[str], right: Sequence[str], limit: int) -> int:
-    limit = min(limit, len(left), len(right))
-    count = 0
-    for i in range(1, limit + 1):
-        if left[-i] != right[-i]:
-            break
-        count += 1
-    return count
+def _keyed(words: Sequence[Word]) -> tuple[list[str], list[Word]]:
+    """Normalised keys and their words, index-aligned, blank keys dropped."""
+    pairs = [(compare_key(w.word), w) for w in words]
+    kept = [(key, word) for key, word in pairs if key]
+    return [key for key, _ in kept], [word for _, word in kept]
 
 
 def _dedupe_seam(
@@ -187,33 +190,34 @@ def _dedupe_seam(
     if not tail_words or not head_words:
         return right, 0
 
-    lk = [compare_key(w.word) for w in tail_words]
-    hk = [compare_key(w.word) for w in head_words]
-    lk = [k for k in lk if k]
-    hk = [k for k in hk if k]
+    lk, left_keyed = _keyed(tail_words)
+    hk, right_keyed = _keyed(head_words)
     if not lk or not hk:
         return right, 0
 
-    tail = lk[-budget:]
-    head = hk[:budget]
-
-    if _prefix_len(tail, head) >= 1:
-        overlap = _prefix_len(tail, head)
-    else:
-        overlap = _suffix_len(lk, hk, budget)
-        if overlap:
-            # align on the true tail, not the truncated window
-            tail = lk[-overlap:]
-            head = hk[:overlap]
-
+    overlap = _overlap_len(lk, hk, budget)
     if overlap <= 0:
         return right, 0
 
-    # guard: only drop when the timestamps actually agree (avoids eating text)
-    last_left = tail_words[-1].end if tail_words else 0.0
-    first_right = head_words[0].start if head_words else 0.0
-    if abs(first_right - last_left) > tolerance * 5.0:
-        log.debug("seam overlap rejected on timestamp mismatch (%.2fs)", first_right - last_left)
+    # Both sides transcribed the same audio, so every matched pair must agree on
+    # when the word was spoken. Without this check a single common token ("the",
+    # "و") would silently delete a real word at every seam. All pairs are checked,
+    # not just the first: a run can start out coincidentally aligned and drift.
+    # The overlap starts at the last ``overlap`` words of the left tail, not at
+    # its first word.
+    window = tolerance * 5.0
+    for matched_left, matched_right in zip(
+        left_keyed[-overlap:], right_keyed[:overlap], strict=True
+    ):
+        drift = matched_right.start - matched_left.start
+        if abs(drift) > window:
+            log.debug(
+                "seam overlap of %d word(s) rejected: %r differs by %.2fs",
+                overlap,
+                matched_left.word,
+                drift,
+            )
+            return right, 0
 
     consumed = 0
     out = list(right)

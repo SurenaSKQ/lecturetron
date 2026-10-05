@@ -160,17 +160,28 @@ class Segment(BaseModel):
         )
 
     def clip_to(self, span: TimeSpan) -> Segment | None:
-        """Clip to ``span``; returns ``None`` if nothing remains."""
+        """Clip to ``span``; returns ``None`` if nothing remains.
+
+        When word timings are present, ``text`` is rebuilt from the surviving
+        words. Leaving the original text in place would keep words whose
+        timestamps the clip removed, and the merger de-duplicates on ``words`` —
+        so a segment straddling the boundary would leak padding words into every
+        text-based export while ``text`` and ``words`` disagreed. Segments with
+        no word timings keep their text: nothing finer-grained exists to trim it.
+        """
         if span.start >= self.end or span.end <= self.start:
             return None
         words = [w for w in self.words if w.end > span.start and w.start < span.end]
-        return self.model_copy(
-            update={
-                "start": max(self.start, span.start),
-                "end": min(self.end, span.end),
-                "words": words,
-            }
-        )
+        if self.words and not words:
+            return None
+        update: dict[str, Any] = {
+            "start": max(self.start, span.start),
+            "end": min(self.end, span.end),
+            "words": words,
+        }
+        if self.words:
+            update["text"] = " ".join(w.word for w in words).strip()
+        return self.model_copy(update=update)
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,7 +280,6 @@ class PlannedChunk:
     kind: ChunkKind
     core: TimeSpan
     audio: TimeSpan
-    media_offset: float = 0.0
     overlap_before: float = 0.0
     overlap_after: float = 0.0
     speech_ratio: float = 0.0
