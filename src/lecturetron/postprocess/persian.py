@@ -248,10 +248,11 @@ def remove_fillers(text: str, fillers: tuple[str, ...]) -> str:
         token = filler.strip()
         if not token:
             continue
-        if any("\u0600" <= ch <= "\u06ff" for ch in token):
-            out = re.sub(rf"(?:(?<=\s)|^){re.escape(token)}(?=\s|$)", " ", out)
-        else:
-            out = re.sub(rf"(?:(?<=\s)|^){re.escape(token)}(?=\s|$)", " ", out)
+        out = re.sub(
+            rf"(?:(?<=\s)|^){re.escape(token)}(?:{ZWNJ}(?=[\w\u0600-\u06FF])|(?=\s|$))",
+            " ",
+            out,
+        )
     return collapse_spaces(out)
 
 
@@ -302,10 +303,10 @@ class PersianNormalizer:
         out = _DIACRITICS.sub("", out)
         if cfg.persian_normalize:
             out = normalize_punctuation(out)
-        if cfg.collapse_repeats:
-            out = collapse_repeats(out, cfg.max_word_repeat)
         if cfg.remove_fillers:
             out = remove_fillers(out, cfg.filler_words)
+        if cfg.collapse_repeats:
+            out = collapse_repeats(out, cfg.max_word_repeat)
         if cfg.fix_half_space:
             out = fix_half_space_text(out)
         return collapse_spaces(out)

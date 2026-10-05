@@ -178,6 +178,18 @@ def test_fullwidth_punctuation_is_folded_to_ascii() -> None:
     assert _norm("بله؟ بله") == "بله؟ بله"
 
 
+def test_zwnj_glued_filler_is_removed_without_leaving_an_orphan() -> None:
+    """M6: the Persian branch was byte-identical to the fallback."""
+    assert _norm("یه این کتاب را خواندم") == "این کتاب را خواندم"
+    glued = _norm(f"یه{ZWNJ}کتاب را خواندم")
+    assert glued == "کتاب را خواندم"
+    assert not glued.startswith(ZWNJ)
+
+
+def test_filler_removal_is_not_defeated_by_the_repeat_collapse() -> None:
+    """M8: fillers ran after collapse_repeats, so a stuttered one survived."""
+    normalizer = PersianNormalizer(PostprocessConfig(filler_words=("اممم", "یه")))
+    assert "اممم" not in normalizer.normalize("اممم این کتاب را خواندم").split()
 
 
 def test_reflow_keeps_words_in_step_with_merged_text() -> None:
