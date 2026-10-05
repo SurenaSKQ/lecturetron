@@ -185,16 +185,18 @@ def fix_half_space(token: str) -> str:
     if not core:
         return token
 
-    lowered = core
     for affix in ("نمی", "می", "همی", "بی", "نم"):
-        if lowered.startswith(affix) and len(lowered) > len(affix) + 1:
+        if core.startswith(affix) and len(core) > len(affix) + 1:
             core = f"{affix}{ZWNJ}{core[len(affix) :]}"
             break
 
     for suffix_word in _SUFFIX_PRONOUNS:
-        if lowered.endswith(suffix_word) and len(lowered) > len(suffix_word) + 2:
-            core = f"{core[: -len(suffix_word)]}{ZWNJ}{suffix_word}"
+        if not core.endswith(suffix_word) or len(core) <= len(suffix_word) + 2:
+            continue
+        if core.endswith(ZWNJ) or core[-len(suffix_word) - 1] == ZWNJ:
             break
+        core = f"{core[: -len(suffix_word)]}{ZWNJ}{suffix_word}"
+        break
 
     return f"{prefix}{core}{suffix}"
 
@@ -223,14 +225,17 @@ def normalize_punctuation(text: str) -> str:
         "?": "؟",
         "%": "٪",
         "...": "…",
-        "!": "！",
+        "！": "!",
+        "？": "؟",
+        "。": ".",
+        "，": ",",
     }
     out = text
     for src, dst in replacements.items():
         if src in out:
             out = out.replace(src, dst)
     out = re.sub(r"(\u060c){2,}", "\u060c", out)
-    out = re.sub(r"([!?])\1+", r"\1", out)
+    out = re.sub(r"([!?؟])\1+", r"\1", out)
     return out
 
 
@@ -295,12 +300,12 @@ class PersianNormalizer:
             out = normalize_digits(out)
         out = strip_invisible(out)
         out = _DIACRITICS.sub("", out)
+        if cfg.persian_normalize:
+            out = normalize_punctuation(out)
         if cfg.collapse_repeats:
             out = collapse_repeats(out, cfg.max_word_repeat)
         if cfg.remove_fillers:
             out = remove_fillers(out, cfg.filler_words)
-        if cfg.persian_normalize:
-            out = normalize_punctuation(out)
         if cfg.fix_half_space:
             out = fix_half_space_text(out)
         return collapse_spaces(out)

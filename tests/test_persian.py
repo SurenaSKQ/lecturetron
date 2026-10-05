@@ -138,6 +138,44 @@ def test_reflow_merges_close_segments(fake_segments) -> None:
 # ---------------------------------------------------------------------------
 # regressions: docs/audit-2026-10-05.md
 # ---------------------------------------------------------------------------
+def test_half_space_is_inserted_at_most_once() -> None:
+    """H2: "میهای" matched both the می prefix and the های suffix.
+
+    The suffix pass tested a string captured before the prefix pass rewrote it,
+    then appended to text that already ended in a ZWNJ, producing "می‌ه‌ای" -
+    two ZWNJs and not a word. The output was idempotent, so
+    ``test_idempotent_samples`` could not see it.
+    """
+    assert fix_half_space("میهای") == f"می{ZWNJ}های"
+    assert fix_half_space("بیهای") == f"بی{ZWNJ}های"
+    for token in ("میهای", "بیهای", "میرود", "کتابها", "دریاها", "مردای"):
+        assert _norm(token).count(ZWNJ) <= 1, token
+
+
+def test_ellipsis_survives_normalization() -> None:
+    """H4: collapse_repeats folded "..." to "." before the mapping could see it."""
+    assert _norm("سلام... خوبم") == "سلام… خوبم"
+    assert "…" in _norm("wait... what")
+    assert _norm("او ادامه داد…") == "او ادامه داد…"
+
+
+def test_exclamation_mark_stays_ascii_and_splits_sentences() -> None:
+    """H5: "!" was mapped to fullwidth "！", which nothing else handles.
+
+    ``_SENTENCE_END`` and ``_SPACE_BEFORE_PUNCT`` both key on ASCII, so a bang
+    sentence never split and kept its trailing space.
+    """
+    normalized = _norm("بله! راستی.")
+    assert "！" not in normalized
+    assert normalized == "بله! راستی."
+    assert split_sentences(normalized, max_chars=100) == ["بله!", "راستی."]
+    assert split_sentences(_norm("he said! ok"), max_chars=100) == ["he said!", "ok"]
+
+
+def test_fullwidth_punctuation_is_folded_to_ascii() -> None:
+    """H5: text that already contains fullwidth forms is normalised back."""
+    assert _norm("بله！ راستی。") == "بله! راستی."
+    assert _norm("بله؟ بله") == "بله؟ بله"
 
 
 
