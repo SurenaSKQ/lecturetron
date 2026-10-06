@@ -317,10 +317,17 @@ class PersianNormalizer:
         # folded to "ام" first, which is no longer a filler and so survived.
         if cfg.remove_fillers:
             out = remove_fillers(out, cfg.filler_words)
-        if cfg.collapse_repeats:
-            out = collapse_repeats(out, cfg.max_word_repeat)
+        # ZWNJ repair goes before the repeat collapse too, for the same reason.
+        # The collapse compares tokens for exact equality, and ZWNJ is category
+        # Cf so `\w` does not match it: "میرود" and "می‌رود" are unequal while
+        # the collapse runs, and only become equal once the repair below makes
+        # them so. Collapsing first therefore shipped a duplicated word --
+        # "میرود می‌رود" came out as "می‌رود می‌رود" -- and only a second pass
+        # removed it.
         if cfg.fix_half_space:
             out = fix_half_space_text(out)
+        if cfg.collapse_repeats:
+            out = collapse_repeats(out, cfg.max_word_repeat)
         return collapse_spaces(out)
 
     # -- segment level -----------------------------------------------------

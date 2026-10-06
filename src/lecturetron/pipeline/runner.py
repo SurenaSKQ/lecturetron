@@ -152,6 +152,7 @@ class PipelineRunner:
         self.store = open_store(project.db_path)
         self._summary = RunSummary(project=project.name)
         self._plan: ChunkPlan | None = None
+        self._keys: dict[str, str] = {}
         self._store: AudioStore | None = None
         self._run_id: int | None = None
         self._run_record: Any = None
@@ -369,6 +370,7 @@ class PipelineRunner:
             )
             for chunk in plan
         }
+        self._keys = keys
 
         self.reporter.on_start(plan, model_id=model_id, device=backend.device.kind)
         cached = self.store.collect(plan, keys) if self.settings.runtime.use_cache else {}
@@ -389,9 +391,9 @@ class PipelineRunner:
                 workers = 1
 
             if workers == 1:
-                self._transcribe_serial(pending, keys, results, backend, store)
+                self._transcribe_serial(pending, results, backend, store)
             else:
-                self._transcribe_parallel(pending, keys, results, backend, store, workers)
+                self._transcribe_parallel(pending, results, backend, store, workers)
 
         ordered: dict[str, list[Segment]] = {
             chunk.id: results[chunk.id].segments for chunk in plan if chunk.id in results
@@ -418,7 +420,6 @@ class PipelineRunner:
     def _transcribe_serial(
         self,
         pending: Sequence[PlannedChunk],
-        keys: dict[str, str],
         results: dict[str, ChunkResult],
         backend: Any,
         store: AudioStore,
@@ -426,17 +427,17 @@ class PipelineRunner:
         from lecturetron.transcribe.request import build_request
 
         for chunk in pending:
-            result = self._transcribe_one(chunk, keys, backend, store, build_request)
+            result = self._transcribe_one(chunk, backend, store, build_request)
             if result is None:
                 self._summary.chunks_failed += 1
                 continue
+            self._cache_chunk(chunk, result)
             results[chunk.id] = result
             self.reporter.on_chunk(chunk, result)
 
     def _transcribe_parallel(
         self,
         pending: Sequence[PlannedChunk],
-        keys: dict[str, str],
         results: dict[str, ChunkResult],
         backend: Any,
         store: AudioStore,
@@ -446,9 +447,12 @@ class PipelineRunner:
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="lt-chunk") as pool:
             futures = {
-                pool.submit(self._transcribe_one, chunk, keys, backend, store, build_request): chunk
+                pool.submit(self._transcribe_one, chunk, backend, store, build_request): chunk
                 for chunk in pending
             }
+            # The pool only transcribes. Reading each future back in submission
+            # order lets every cache write happen on this thread, which is what
+            # keeps the store single-threaded -- see _cache_chunk.
             for future, chunk in futures.items():
                 try:
                     result = future.result()
@@ -459,13 +463,36 @@ class PipelineRunner:
                 if result is None:
                     self._summary.chunks_failed += 1
                     continue
+                self._cache_chunk(chunk, result)
                 results[chunk.id] = result
                 self.reporter.on_chunk(chunk, result)
+
+    def _cache_chunk(self, chunk: PlannedChunk, result: ChunkResult) -> None:
+        """Persist one finished chunk. Only ever called on the pipeline's thread.
+
+        ChunkStore owns a single sqlite3 connection, and a connection is not safe
+        for *concurrent* use even with ``check_same_thread=False``: two threads
+        calling ``execute()`` on the same Connection raise "bad parameter or other
+        API misuse". Letting the transcribe pool write its own results therefore
+        fails some chunks nondeterministically, which is worse than the original
+        ProgrammingError because it only shows up under real concurrency.
+        """
+        if not self.settings.runtime.use_cache:
+            return
+        self.store.put_chunk(
+            key=self._keys[chunk.id],
+            chunk_id=chunk.id,
+            plan_fingerprint=self._plan.fingerprint if self._plan else "",
+            audio_digest=self.project.audio_digest(),
+            start=chunk.core.start,
+            end=chunk.core.end,
+            result=result,
+            project=self.project.name,
+        )
 
     def _transcribe_one(
         self,
         chunk: PlannedChunk,
-        keys: dict[str, str],
         backend: Any,
         store: AudioStore,
         build_request: Any,
@@ -515,18 +542,6 @@ class PipelineRunner:
             realtime_factor=result.realtime_factor,
             audio_seconds=chunk.audio.duration,
         )
-
-        if self.settings.runtime.use_cache:
-            self.store.put_chunk(
-                key=keys[chunk.id],
-                chunk_id=chunk.id,
-                plan_fingerprint=self._plan.fingerprint if self._plan else "",
-                audio_digest=self.project.audio_digest(),
-                start=chunk.core.start,
-                end=chunk.core.end,
-                result=out,
-                project=self.project.name,
-            )
         return out
 
     # -- outputs -----------------------------------------------------------

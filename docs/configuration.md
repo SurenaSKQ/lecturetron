@@ -126,8 +126,8 @@ Constraints enforced at load: `min_seconds <= target_seconds <= max_seconds`.
 | `vad_filter` | `true` | backend-side VAD |
 | `language` | `fa` | `null` for auto-detect |
 | `task` | `transcribe` | `translate` only makes sense for English |
-| `offload_folder` | `null` | CPU offload for models that do not fit |
-| `max_vram_gb` | `null` | artificial ceiling passed to CTranslate2 |
+| `offload_folder` | `null` | CPU offload on supported backends (VibeVoice); CTranslate2 Whisper rejects it |
+| `max_vram_gb` | `null` | requested VRAM ceiling; CTranslate2 Whisper cannot enforce it and rejects it (use `int8` and shorter chunks) |
 | `retries` | `2` | attempts per chunk |
 | `retry_backoff_s` | `5.0` | delay between attempts |
 | `runtime` | `auto` | `auto` \| `http` — see below |
@@ -247,8 +247,10 @@ method = "spectral_gate"
 max_gain_db = 22.0
 ```
 
-Anything that changes chunk boundaries or text processing is part of the cache
-key, so editing this file correctly invalidates only the work it affects.
+Audio preparation, chunk planning and model decoding settings invalidate the
+chunk cache. Post-processing, LLM correction, seam-merging and concurrency
+settings are applied after cached chunks are loaded, so changing those reruns
+only the affected downstream stages.
 
 ## Profiles
 

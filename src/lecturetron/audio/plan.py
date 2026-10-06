@@ -105,6 +105,7 @@ class ChunkPlanner:
 
         cores = self._build_cores(regions, total_duration, self.effective_max)
         cores = self._enforce_max_length(cores, self.effective_max)
+        cores = self._pad_cores(cores, total_duration)
 
         chunks = self._assemble(cores, total_duration, vad)
         if not chunks:
@@ -117,7 +118,7 @@ class ChunkPlanner:
         speech_ratio = vad.coverage(0.0, total_duration)
         fingerprint = digest_of(
             self.source_digest,
-            self.cfg.model_dump(mode="json"),
+            self.cfg.model_dump(mode="json", exclude={"overlap_dedup_tokens", "parallel_chunks"}),
             window,
             [(c.core.start, c.core.end) for c in chunks],
         )
@@ -225,15 +226,24 @@ class ChunkPlanner:
         # against. An earlier version of this block rebuilt the span from its own
         # fields, which was an identity that silently did nothing.
 
-        cores = self._pad_cores(cores, total_duration)
         return cores
 
     def _pad_cores(self, cores: list[TimeSpan], total_duration: float) -> list[TimeSpan]:
-        """Give each core a little breathing room so words are not clipped."""
+        """Pad into silence without overlapping another core or exceeding the window."""
         pad = self.cfg.vad.speech_pad_ms / 1000.0
-        if pad <= 0:
+        if pad <= 0 or not cores:
             return cores
-        return [TimeSpan(max(0.0, c.start - pad), min(total_duration, c.end + pad)) for c in cores]
+        out: list[TimeSpan] = []
+        for index, core in enumerate(cores):
+            room = max(0.0, self.effective_max - core.duration)
+            start = max(out[-1].end if out else 0.0, core.start - min(pad, room))
+            room -= core.start - start
+            end = min(
+                cores[index + 1].start if index + 1 < len(cores) else total_duration,
+                core.end + min(pad, room),
+            )
+            out.append(TimeSpan(start, end))
+        return out
 
     def _enforce_max_length(self, cores: list[TimeSpan], window: float) -> list[TimeSpan]:
         """Split any core longer than the backend window into equal pieces."""

@@ -137,8 +137,19 @@ def test_with_overrides_returns_a_copy() -> None:
 def test_fingerprint_changes_with_meaningful_settings() -> None:
     base = Settings()
     assert base.fingerprint() == base.fingerprint()
-    changed = base.with_overrides(chunking={"target_seconds": 21.0})
+    changed = base.with_overrides(model={"beam_size": 9})
     assert changed.fingerprint() != base.fingerprint()
+
+
+def test_asr_fingerprint_ignores_postprocess_and_planning_settings() -> None:
+    base = Settings()
+    changed = base.with_overrides(
+        llm={"enabled": True},
+        postprocess={"persian_digits": False, "filler_words": ["یه", "اِ"]},
+        chunking={"target_seconds": 21.0, "parallel_chunks": 4},
+    )
+
+    assert changed.fingerprint() == base.fingerprint()
 
 
 def test_config_file_path_is_absolute() -> None:

@@ -23,9 +23,12 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
+import tempfile
 import unicodedata
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -202,10 +205,29 @@ class Project:
     def save(self) -> None:
         self._manifest["updated_at"] = utcnow()
         self.root.mkdir(parents=True, exist_ok=True)
-        self.manifest_path.write_text(
-            json.dumps(self._manifest, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        payload = json.dumps(self._manifest, ensure_ascii=False, indent=2) + "\n"
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.root,
+                prefix=f".{MANIFEST_NAME}.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.manifest_path)
+        except OSError as exc:
+            msg = f"could not write {self.manifest_path}: {exc}"
+            raise ConfigError(msg) from exc
+        finally:
+            if temporary is not None:
+                with suppress(OSError):
+                    temporary.unlink(missing_ok=True)
 
     # -- properties --------------------------------------------------------
     @property

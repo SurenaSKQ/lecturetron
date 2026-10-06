@@ -4,8 +4,8 @@ Two backends:
 
 * ``energy``  - dependency-free, frame RMS with a relative dB floor. Fast, works
   on any machine, good enough to find cut points.
-* ``silero`` - a small torch model, much better on noisy lecture recordings with
-  background murmur. Loaded lazily so torch is not a hard dependency.
+* ``silero`` - faster-whisper's ONNX VAD, useful on noisy lecture recordings
+  with background murmur. Loaded lazily so its runtime is not a hard dependency.
 
 The VAD output is used for two things: skipping silence entirely, and giving the
 chunk planner *cut points* so it never slices through the middle of a word.
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from lecturetron.config.settings import VADConfig
+from lecturetron.errors import AudioError
 from lecturetron.logging_setup import get_logger
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -114,8 +115,12 @@ def energy_profile(
     """Frame RMS in dBFS. Returns ``(rms_db, frame_length_in_samples)``."""
     import numpy as np
 
+    if sample_rate <= 0 or window_ms <= 0:
+        raise AudioError("VAD sample_rate and window_ms must be positive")
     frame = max(1, round(sample_rate * window_ms / 1000.0))
-    count = max(1, samples.size // frame)
+    count = samples.size // frame
+    if count == 0:
+        return np.empty(0, dtype="float32"), frame
     trimmed = samples[: count * frame].reshape(count, frame)
     rms = np.sqrt(np.mean(np.square(trimmed), axis=1) + 1e-12)
     return 20.0 * np.log10(rms + 1e-12), frame
@@ -205,50 +210,56 @@ def _frame_flags_to_regions(
 # ---------------------------------------------------------------------------
 # silero backend
 # ---------------------------------------------------------------------------
-_SILERO_MODEL: Any = None
+_SILERO_API: Any = None
 _SILERO_FAILED = False
 
 
 def _load_silero() -> Any:
-    global _SILERO_MODEL, _SILERO_FAILED
-    if _SILERO_MODEL is not None or _SILERO_FAILED:
-        return _SILERO_MODEL
+    global _SILERO_API, _SILERO_FAILED
+    if _SILERO_API is not None or _SILERO_FAILED:
+        return _SILERO_API
     try:  # pragma: no cover - depends on optional downloads
-        from faster_whisper.vad import get_speech_timestamps, load_silero_vad
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-        _SILERO_MODEL = (load_silero_vad, get_speech_timestamps)
+        _SILERO_API = (VadOptions, get_speech_timestamps)
     except Exception as exc:
         log.warning("silero VAD unavailable (%s); using energy VAD", exc)
         _SILERO_FAILED = True
-    return _SILERO_MODEL
+    return _SILERO_API
 
 
 def _silero_regions(
     path: str,
-    sample_rate: int,
     cfg: VADConfig,
     total_duration: float,
-) -> VADResult | None:  # pragma: no cover - optional heavy path
+) -> VADResult | None:
     loaded = _load_silero()
     if loaded is None:
         return None
-    load_model, get_timestamps = loaded
+    options_type, get_timestamps = loaded
     try:
-        model = load_model()
+        from lecturetron.audio.io import load_audio
+
+        # faster-whisper's get_speech_timestamps() loads and caches its ONNX
+        # model internally; it requires mono samples at 16 kHz, not a file path.
+        vad_rate = 16_000
+        samples = load_audio(path, sample_rate=vad_rate, mono=True)
         timestamps = get_timestamps(
-            audio=path,
-            model=model,
-            threshold=cfg.threshold,
-            min_speech_duration_ms=cfg.min_speech_ms,
-            min_silence_duration_ms=cfg.min_silence_ms,
-            speech_pad_ms=cfg.speech_pad_ms,
-            max_speech_duration_s=cfg.max_speech_s,
+            audio=samples,
+            vad_options=options_type(
+                threshold=cfg.threshold,
+                min_speech_duration_ms=cfg.min_speech_ms,
+                min_silence_duration_ms=cfg.min_silence_ms,
+                speech_pad_ms=cfg.speech_pad_ms,
+                max_speech_duration_s=cfg.max_speech_s,
+            ),
+            sampling_rate=vad_rate,
         )
     except Exception as exc:
         log.warning("silero VAD failed (%s); using energy VAD", exc)
         return None
 
-    regions = [SpeechRegion(t["start"] / sample_rate, t["end"] / sample_rate) for t in timestamps]
+    regions = [SpeechRegion(t["start"] / vad_rate, t["end"] / vad_rate) for t in timestamps]
     regions = merge_regions(regions, min_gap=cfg.min_silence_ms / 1000.0)
     speech = sum(r.duration for r in regions)
     return VADResult(
@@ -269,13 +280,15 @@ def detect_speech(
     total_duration: float | None = None,
 ) -> VADResult:
     """Find speech regions in a numpy block or an audio file path."""
+    if sample_rate <= 0:
+        raise AudioError("VAD sample_rate must be positive")
     cfg = cfg or VADConfig()
     duration = total_duration or 0.0
 
     if cfg.backend == "none":
         if duration <= 0:
             msg = "VAD backend 'none' requires a known total_duration"
-            raise ValueError(msg)
+            raise AudioError(msg)
         return VADResult(
             regions=[SpeechRegion(0.0, duration)],
             total_duration=duration,
@@ -284,11 +297,7 @@ def detect_speech(
         )
 
     if isinstance(source, (str, Path)):
-        result = (
-            _silero_regions(str(source), sample_rate, cfg, duration)
-            if cfg.backend == "silero"
-            else None
-        )
+        result = _silero_regions(str(source), cfg, duration) if cfg.backend == "silero" else None
         if result is not None:
             return result
         from lecturetron.audio.io import load_audio

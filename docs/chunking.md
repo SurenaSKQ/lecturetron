@@ -40,29 +40,31 @@ LECTURETRON cuts **between words** instead, then pads.
    `max_gap_seconds` is the "skip the pause" knob. With 6 s, a lecture's
    inter-lecture silence is dropped entirely; with 60 s, long pauses stay inside
    a chunk so the model keeps its context across a silence.
-3. **Pad cores by `speech_pad_ms`** (default 200 ms) so words on either side of a
-   boundary survive the clip.
-4. **Split anything over `max_seconds`** into equal pieces. `max_seconds` doubles
+3. **Split anything over `max_seconds`** into equal pieces. `max_seconds` doubles
    as the model's per-forward window (30 s for the Whisper family), so exceeding
    it is an error, not a preference.
+4. **Pad cores by `speech_pad_ms`** (default 200 ms) into any available silence,
+   without overlapping neighbouring cores or exceeding the backend window.
 5. **Compute the audio span.** `left_pad = min(context_before, 0.5 × previous
    core duration)`, same on the right. The audio span therefore **reaches into
    the neighbouring core** — that is the overlap the merger removes later.
-6. **Fingerprint.** `digest(source_digest, chunking config, boundaries)`.
+6. **Fingerprint.** `digest(source_digest, planning config, backend window, boundaries)`;
+   concurrency and seam-merging settings do not invalidate transcription.
 
 ### Worked example
 
 Input: 6 speech bursts, 18 s each, starting every 20 s (2 s gaps),
-`target_seconds=20`, `max_seconds=30`, `context_before/after=3`.
+`target_seconds=20`, `max_seconds=30`, `context_before/after=3`,
+`speech_pad_ms=200`.
 
 ```
-core          0.0-18.0 | 20.0-38.0 | 40.0-58.0 | 60.0-78.0 | 80.0-98.0 | 100.0-118.0
-audio span    0.0-21.0 | 17.0-41.0 | 37.0-61.0 | 57.0-81.0 | 77.0-101.0| 97.0-118.0
+core          0.0-18.2 | 19.8-38.2 | 39.8-58.2 | 59.8-78.2 | 79.8-98.2 | 99.8-118.2
+audio span    0.0-21.2 | 16.8-41.2 | 36.8-61.2 | 56.8-81.2 | 76.8-101.2| 96.8-118.2
                     ^^^ overlap                                 ^^^^^^^^^^ overlap
 ```
 
-The 2 s gaps are never transcribed. Each chunk still gets 3 s of the previous
-chunk's tail so it knows how the sentence ended.
+The middle 1.6 s of each gap is not in a core. Each chunk still gets 3 s of
+the previous chunk's tail so it knows how the sentence ended.
 
 ## Merging
 
@@ -73,16 +75,18 @@ chunk's tail so it knows how the sentence ended.
 2. **Rebase** — segment times are shifted from chunk-local to project time.
 3. **Sort** by midpoint within each chunk.
 4. **De-duplicate the seam** — compare the tail of what we have so far against the
-   head of the new chunk using a normalised key (lowercase, Persian letter
-   unification, ZWNJ and punctuation removed). The longest common prefix, else
-   longest common suffix, is dropped from the new chunk, up to
-   `overlap_dedup_tokens` words.
+   head of the new chunk using a normalised suffix/prefix match (lowercase,
+   Persian letter unification, ZWNJ and punctuation removed). If repeated words
+   permit several matching lengths, choose the closest timestamp alignment. For
+   untimed utterances, approximate word boundaries while matching but keep their
+   subtitle timings marked as estimated. Drop up to `overlap_dedup_tokens` words.
 5. **Blend** — if the left side ends in `، ; : -`, join the two segments so a
    sentence split by the boundary reads as one sentence.
 6. **Renumber** ids in timeline order.
 
-The de-dup is guarded: if the matched timestamps disagree by more than 5 s, the
-overlap is not dropped. Better a repeated word than missing text.
+The de-dup is guarded: if any matched timestamps disagree by more than five
+times the clip tolerance (1.75 s by default), that alignment is rejected.
+Better a repeated word than missing text.
 
 ## Tuning
 

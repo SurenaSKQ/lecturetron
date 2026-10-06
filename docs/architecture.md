@@ -71,11 +71,11 @@ or invented; with it, we pay ~8 % extra compute and get clean boundaries.
 
 ### Why the plan is deterministic
 
-`ChunkPlan.fingerprint` is a digest of `(source digest, chunking config, chunk
-boundaries)`. Chunk ids embed the boundary times. Same audio + same config ⇒
-same ids ⇒ cache hits across runs, machines and re-exports. Any change to the
-chunking parameters changes the fingerprint and correctly invalidates the cache,
-because the boundaries genuinely moved.
+`ChunkPlan.fingerprint` is a digest of `(source digest, planning config, backend
+window, chunk boundaries)`. Chunk ids embed the boundary times. Same audio +
+same planning config ⇒ same ids ⇒ cache hits across runs, machines and
+re-exports. `parallel_chunks` (execution) and `overlap_dedup_tokens` (merging)
+do not change the audio sent to the model and are excluded from this digest.
 
 ### Why the cache key has five parts
 
@@ -85,7 +85,8 @@ chunk_key = digest(audio_digest, chunk_id, plan_fingerprint, settings_fingerprin
 
 - `audio_digest` — source files changed
 - `chunk_id` + `plan_fingerprint` — the audio slice changed
-- `settings_fingerprint` — denoise, chunking, post-process, LLM settings changed
+- `settings_fingerprint` — audio preparation or model decoding settings changed;
+  planning settings are accounted for by `plan_fingerprint`
 - `model_id` — different engine, different output
 
 `Project.sources_digest()` is computed from each source's name, size and mtime.

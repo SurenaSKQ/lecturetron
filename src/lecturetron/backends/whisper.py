@@ -134,6 +134,18 @@ class WhisperBackend(ASRBackend):
     )
 
     def _load(self) -> Any:
+        if self.model_config.offload_folder is not None:
+            msg = (
+                "CTranslate2 Whisper cannot offload weights to model.offload_folder; "
+                "use int8 quantization or a CPU device instead"
+            )
+            raise BackendError(msg)
+        if self.model_config.max_vram_gb is not None:
+            msg = (
+                "CTranslate2 Whisper cannot enforce model.max_vram_gb; "
+                "use int8 quantization and shorter chunks to reduce VRAM use"
+            )
+            raise BackendError(msg)
         try:
             from faster_whisper import WhisperModel
         except ImportError as exc:
@@ -171,9 +183,6 @@ class WhisperBackend(ASRBackend):
             # constructor. transcribe() has no cuda_device_index and passing one
             # raises TypeError at inference time, not at load time.
             kwargs["device_index"] = self.device.index
-        if self.model_config.offload_folder:
-            kwargs["offload_directory"] = str(self.model_config.offload_folder)
-            kwargs["offload_speed_ratio"] = 1
         kwargs.update(self._extra_load_kwargs(spec))
 
         log.info(
@@ -276,9 +285,6 @@ class WhisperBackend(ASRBackend):
             kwargs["initial_prompt"] = request.prompt
         if request.hotwords and self.capabilities.hotwords:
             kwargs["hotwords"] = ", ".join(request.hotwords)
-        if self.model_config.max_vram_gb:
-            kwargs["max_vram"] = self.model_config.max_vram_gb
-
         try:
             segments_iter, info = model.transcribe(
                 audio,

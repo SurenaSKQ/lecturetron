@@ -215,7 +215,7 @@ class ModelConfig(_Base):
     task: Literal["transcribe", "translate"] = "transcribe"
     offload_folder: Path | None = None
     max_vram_gb: float | None = Field(
-        default=None, description="artificial VRAM ceiling; None = real value"
+        default=None, description="requested VRAM ceiling; unsupported by CTranslate2 Whisper"
     )
     compile_model: bool = False
     retries: int = Field(default=2, ge=0, le=10)
@@ -368,14 +368,11 @@ class Settings(_Base):
         return Settings.model_validate(data).validate_config()
 
     def fingerprint(self) -> dict[str, Any]:
-        """Settings subset that must invalidate cached chunk results."""
+        """Settings that affect ASR output, excluding planning and later stages."""
         return {
             "audio": self.audio.model_dump(mode="json"),
             "denoise": self.denoise.model_dump(mode="json"),
-            "chunking": self.chunking.model_dump(mode="json"),
             "model": self.model.model_dump(mode="json", exclude={"device", "dtype", "batch_size"}),
-            "llm": self.llm.model_dump(mode="json"),
-            "postprocess": self.postprocess.model_dump(mode="json"),
         }
 
     def prepare_fingerprint(self) -> str:

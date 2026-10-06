@@ -62,6 +62,50 @@ def test_idempotent_samples() -> None:
         assert once == twice, f"not idempotent for {sample!r}: {once!r} != {twice!r}"
 
 
+def test_mixed_zwnj_repetition_collapses_in_one_pass() -> None:
+    """H4: the repeat collapse ran before the ZWNJ repair that makes twins equal.
+
+    ``collapse_repeats`` compares tokens for exact equality and ZWNJ is category
+    Cf, so ``\\w`` does not match it: "میرود" and "می‌رود" were unequal while
+    the collapse ran, and only became equal once ``fix_half_space`` ran
+    afterwards. The shipped transcript therefore carried a duplicated word and
+    only a second pass removed it.
+    """
+    for bare, repaired in (
+        ("میرود", f"می{ZWNJ}رود"),
+        ("کتابها", f"کتاب{ZWNJ}ها"),
+        ("نمیکنیم", f"نمی{ZWNJ}کنیم"),
+        ("میام", f"می{ZWNJ}ام"),
+    ):
+        once = _norm(f"{bare} {repaired}")
+        assert once == repaired, f"{bare} {repaired} -> {once!r}"
+        assert _norm(once) == once
+
+
+def test_normalize_is_idempotent_over_generated_inputs() -> None:
+    """H4: the five fixed samples in test_idempotent_samples never pair a bare
+    word with its ZWNJ-repaired twin, so the property was untested."""
+    import random
+
+    normalizer = PersianNormalizer(PostprocessConfig())
+    stems = [
+        f"می{ZWNJ}رود",
+        "میرود",
+        f"کتاب{ZWNJ}ها",
+        "کتابها",
+        f"نمی{ZWNJ}کنیم",
+        "همی",
+        "بیهای",
+    ]
+    tails = ["", "،", ".", "!", "؟"]
+    rng = random.Random(20261006)
+    for _ in range(4000):
+        sample = " ".join(rng.choice(stems) + rng.choice(tails) for _ in range(rng.randint(1, 4)))
+        once = normalizer.normalize(sample)
+        twice = normalizer.normalize(once)
+        assert once == twice, f"not idempotent for {sample!r}: {once!r} != {twice!r}"
+
+
 def test_invisible_and_control_characters_are_dropped() -> None:
     out = _norm("سلام\u200b دنیا\u202e")
     assert "\u200b" not in out

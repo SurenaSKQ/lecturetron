@@ -30,6 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from lecturetron.logging_setup import get_logger
 from lecturetron.types import ChunkPlan, JobState, Segment, digest_of
 
@@ -146,6 +148,13 @@ class ChunkStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # check_same_thread is left at its default True on purpose. The runner
+        # keeps every store call on its own thread -- _transcribe_parallel's pool
+        # transcribes and the parent thread writes, via PipelineRunner
+        # ._cache_chunk -- so a cross-thread use here is a bug and should raise
+        # loudly rather than be silently permitted. Setting it to False does not
+        # make the connection concurrency-safe anyway: two threads calling
+        # execute() on one Connection still raise ProgrammingError.
         self._conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._init()
@@ -274,12 +283,21 @@ class ChunkStore:
             return None
         try:
             raw = json.loads(zlib.decompress(row["payload"]).decode("utf-8"))
-        except (zlib.error, json.JSONDecodeError) as exc:
+            if not isinstance(raw, list):
+                raise TypeError("expected a list of segments")
+            segments = [Segment.model_validate(item) for item in raw]
+        except (
+            zlib.error,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValidationError,
+            TypeError,
+        ) as exc:
             log.warning("corrupt chunk payload %s (%s); ignoring", row["chunk_id"], exc)
             return None
         return ChunkResult(
             chunk_id=row["chunk_id"],
-            segments=[Segment.model_validate(item) for item in raw],
+            segments=segments,
             model_id=row["model_id"],
             device=row["device"],
             language=row["language"],

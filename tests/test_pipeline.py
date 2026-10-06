@@ -36,6 +36,30 @@ def test_project_roundtrip(tmp_path: Path) -> None:
     assert len(reopened.sources) == 1
 
 
+def test_project_save_preserves_manifest_if_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lecturetron.errors import ConfigError
+
+    project = Project.create(tmp_path / "demo", title="جلسه اول")
+    original = project.manifest_path.read_bytes()
+    project.state = JobState.DONE
+
+    def fail_replace(source: object, target: object) -> None:
+        assert Path(source).read_text(encoding="utf-8").endswith("\n")
+        assert Path(target).read_bytes() == original
+        raise OSError("simulated interruption before replacement")
+
+    monkeypatch.setattr("lecturetron.pipeline.project.os.replace", fail_replace)
+    with pytest.raises(ConfigError, match="simulated interruption"):
+        project.save()
+
+    reopened = Project.open(project.root)
+    assert reopened.title == "جلسه اول"
+    assert reopened.state is JobState.PENDING
+    assert list(project.root.glob(".project.json.*.tmp")) == []
+
+
 def test_project_missing_manifest(tmp_path: Path) -> None:
     from lecturetron.errors import ProjectNotFoundError
 
@@ -180,6 +204,42 @@ def test_store_survives_reopen(tmp_path: Path) -> None:
         assert store.get_chunk(_key()) is not None
 
 
+@pytest.mark.parametrize("text", ["hello world", "سلام دنیا"])
+def test_old_chunk_payload_is_recomputed_instead_of_crashing(tmp_path: Path, text: str) -> None:
+    import zlib
+
+    with open_store(tmp_path / "state.sqlite3") as store:
+        store.put_chunk(
+            key=_key(),
+            chunk_id="c0",
+            plan_fingerprint="p",
+            audio_digest="a",
+            start=0.0,
+            end=1.0,
+            result=_result(),
+        )
+        old_payload = zlib.compress(
+            json.dumps([{"start": 0.0, "end": 1.0, "text": text, "old_field": 1}]).encode()
+        )
+        store._conn.execute(
+            "UPDATE chunks SET payload = ? WHERE chunk_key = ?", (old_payload, _key())
+        )
+        assert store.get_chunk(_key()) is None
+
+        refreshed = _result()
+        refreshed.segments = [Segment(start=0.0, end=1.0, text=text)]
+        store.put_chunk(
+            key=_key(),
+            chunk_id="c0",
+            plan_fingerprint="p",
+            audio_digest="a",
+            start=0.0,
+            end=1.0,
+            result=refreshed,
+        )
+        assert store.get_chunk(_key()).segments[0].text == text
+
+
 def _result():
     from lecturetron.pipeline.store import ChunkResult
 
@@ -194,9 +254,112 @@ def _result():
     )
 
 
-# ---------------------------------------------------------------------------
-# end to end with the echo backend
-# ---------------------------------------------------------------------------
+@pytest.mark.slow
+def test_parallel_chunks_run_completes(tmp_path: Path, wav_factory, settings, monkeypatch) -> None:
+    """C1: a parallel run used to fail every chunk and cache nothing.
+
+    The cpu-only profile ships parallel_chunks=4, so this is the documented
+    CPU workflow, not an exotic configuration.
+    """
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    from lecturetron.backends.echo import EchoBackend
+
+    # echo takes a whole lecture in one pass, which would plan a single chunk
+    # and never reach the transcribe pool.
+    monkeypatch.setattr(EchoBackend, "accepts_whole_lecture", property(lambda self: False))
+    monkeypatch.setattr(EchoBackend, "window_seconds", property(lambda self: 6.0))
+
+    audio = wav_factory(seconds=20.0)
+    project = Project.create(tmp_path / "demo", name="demo", language="fa")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(
+            path=str(project.audio_dir / audio.name),
+            original_name=audio.name,
+            duration=20.0,
+            size_bytes=audio.stat().st_size,
+            copied=True,
+        )
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.denoise.method = "none"
+    settings.model.model_id = "echo"
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+    settings.chunking.parallel_chunks = 4
+
+    summary = PipelineRunner(project, settings).run(formats=["json"])
+
+    assert summary.state is JobState.DONE
+    assert summary.chunks_failed == 0
+    assert summary.chunks_total >= 2
+    assert summary.chunks_done == summary.chunks_total
+
+
+def test_parallel_workers_only_transcribe_and_pipeline_thread_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Workers finish the ASR work; the runner writes both results to its SQLite connection."""
+    import threading
+
+    from lecturetron.config import Settings
+    from lecturetron.pipeline.store import ChunkResult
+    from lecturetron.types import ChunkKind, ChunkPlan, PlannedChunk, TimeSpan
+
+    project = Project.create(tmp_path / "demo", name="demo", language="fa")
+    runner = PipelineRunner(project, Settings())
+    chunks = tuple(
+        PlannedChunk(
+            id=f"c{i}",
+            index=i,
+            kind=ChunkKind.FIRST if i == 0 else ChunkKind.LAST,
+            core=TimeSpan(30.0 * i, 30.0 * (i + 1)),
+            audio=TimeSpan(max(0.0, 30.0 * i - 1.0), 30.0 * (i + 1) + 1.0),
+        )
+        for i in range(2)
+    )
+    runner._plan = ChunkPlan(chunks=chunks, fingerprint="p")
+    runner._keys = {chunk.id: f"key-{chunk.id}" for chunk in chunks}
+    worker_threads: list[int] = []
+    writer_threads: list[int] = []
+    caller = threading.get_ident()
+    original_put = runner.store.put_chunk
+
+    def transcribe_one(
+        chunk: PlannedChunk, backend: object, store: object, build_request: object
+    ) -> ChunkResult:
+        worker_threads.append(threading.get_ident())
+        return ChunkResult(
+            chunk_id=chunk.id,
+            segments=[Segment(start=chunk.core.start, end=chunk.core.end, text="سلام")],
+            model_id="echo",
+            device="cpu",
+        )
+
+    def put_chunk(**kwargs: object) -> None:
+        writer_threads.append(threading.get_ident())
+        original_put(**kwargs)
+
+    monkeypatch.setattr(runner, "_transcribe_one", transcribe_one)
+    monkeypatch.setattr(runner.store, "put_chunk", put_chunk)
+    results: dict[str, ChunkResult] = {}
+    try:
+        runner._transcribe_parallel(chunks, results, None, None, workers=2)
+        assert set(results) == {"c0", "c1"}
+        assert all(runner.store.get_chunk(runner._keys[c.id]) for c in chunks)
+    finally:
+        runner.store.close()
+
+    assert len(worker_threads) == 2
+    assert all(thread != caller for thread in worker_threads)
+    assert writer_threads == [caller, caller]
+
+
 class RecordingReporter(ProgressReporter):
     def __init__(self) -> None:
         self.phases: list[str] = []
@@ -286,6 +449,49 @@ def test_second_run_uses_the_cache(tmp_path: Path, wav_factory, settings) -> Non
     second = PipelineRunner(project, settings).run(formats=["txt"])
     assert second.chunks_cached == second.chunks_total
     assert second.chunks_failed == 0
+
+
+@pytest.mark.slow
+def test_downstream_changes_reuse_asr_chunks(
+    tmp_path: Path, wav_factory, settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lecturetron.backends.echo import EchoBackend
+
+    monkeypatch.setattr(EchoBackend, "accepts_whole_lecture", property(lambda self: False))
+    monkeypatch.setattr(EchoBackend, "window_seconds", property(lambda self: 6.0))
+
+    audio = wav_factory(seconds=12.0)
+    project = Project.create(tmp_path / "demo", language="fa")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=12.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.denoise.enabled = False
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+    settings.postprocess.enabled = False
+    first = PipelineRunner(project, settings).run(formats=["json"])
+    assert first.chunks_total >= 2
+    assert first.chunks_cached == 0
+
+    settings.postprocess.enabled = True
+    settings.postprocess.persian_digits = False
+    settings.llm.enabled = True
+    settings.llm.role = "none"
+    settings.chunking.parallel_chunks = 4
+    settings.chunking.overlap_dedup_tokens = 8
+    second = PipelineRunner(project, settings).run(formats=["json"])
+    assert second.chunks_cached == second.chunks_total == first.chunks_total
+    assert second.chunks_failed == 0
+
+    settings.model.beam_size += 1
+    third = PipelineRunner(project, settings).run(formats=["json"])
+    assert third.chunks_cached == 0
+    assert third.chunks_done == third.chunks_total
 
 
 def shutil_copy(src: Path, dst: Path) -> None:

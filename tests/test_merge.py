@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from lecturetron.audio.plan import ChunkPlanner
 from lecturetron.audio.vad import SpeechRegion, VADResult
-from lecturetron.config import ChunkingConfig
+from lecturetron.config import ChunkingConfig, ExportConfig
 from lecturetron.transcribe.merge import (
     compare_key,
     merge_chunk_results,
@@ -315,3 +315,117 @@ def test_seam_match_is_accepted_when_every_pair_agrees() -> None:
     assert words.count("alpha") == 1
     assert words.count("beta") == 1
     assert words[-1] == "tail"
+
+
+def test_blended_seam_keeps_words_in_step_with_text() -> None:
+    """H3: _blend_seam joined `text` but kept only `last.words`.
+
+    `first` is dropped from the right-hand side, so its words ended up in no
+    segment's `words` and vanished from every subtitle export, which captions
+    from `words`. Same defect C2 fixed in reflow_segments' merge path.
+    """
+    plan = _seam_plan()
+    results = {
+        "c0": [_seg(27.0, 30.0, "در", "این", "جسمان،", chunk_id="c0")],
+        "c1": [_seg(30.0, 33.0, "که", "وجود", "دارد", chunk_id="c1")],
+    }
+
+    segments, _ = merge_chunk_results(results, plan)
+
+    assert len(segments) == 1, "the comma should have blended the seam"
+    for segment in segments:
+        assert [w.word for w in segment.words] == segment.text.split(), (
+            "words must describe their own text"
+        )
+
+    from lecturetron.export import build_cues
+
+    captions = [cue.text for cue in build_cues(segments, ExportConfig())]
+    assert " ".join(captions).split() == ["در", "این", "جسمان،", "که", "وجود", "دارد"]
+
+
+def test_blended_seam_does_not_lose_words_from_the_report() -> None:
+    """H3: the merge report must still account for every word it was given."""
+    plan = _seam_plan()
+    results = {
+        "c0": [_seg(27.0, 30.0, "در", "این", "جسمان،", chunk_id="c0")],
+        "c1": [_seg(30.0, 33.0, "که", "وجود", "دارد", chunk_id="c1")],
+    }
+
+    segments, report = merge_chunk_results(results, plan)
+
+    assert report.words_in == report.words_out, "blending must not drop words"
+    assert sum(len(s.words) for s in segments) == 6
+
+
+def test_repeated_words_choose_the_temporally_aligned_overlap() -> None:
+    for first, repeated, last in (
+        ("در", "وجود", "با"),
+        ("the", "and", "with"),
+    ):
+        # The chunks share two acoustic events. A three-word suffix/prefix match
+        # also exists, but its first pair is a distinct earlier repetition.
+        results = {
+            "c0": [
+                _timed(
+                    (first, 28.0, 0.2),
+                    (repeated, 29.85, 0.2),
+                    (repeated, 30.05, 0.2),
+                    (repeated, 30.25, 0.2),
+                )
+            ],
+            "c1": [
+                _timed(
+                    (repeated, 30.05, 0.2),
+                    (repeated, 30.25, 0.2),
+                    (repeated, 30.45, 0.2),
+                    (last, 30.8, 0.2),
+                )
+            ],
+        }
+
+        segments, report = merge_chunk_results(results, _seam_plan())
+        words = [word.word for segment in segments for word in segment.words]
+        assert words == [first, repeated, repeated, repeated, repeated, last]
+        assert report.dropped_duplicates == 2
+
+
+def test_untimed_overlap_drops_only_the_shared_token() -> None:
+    from lecturetron.export import build_cues
+
+    for left, right, expected in (
+        ("پایان جمله آخر", "آخر و بحث بعد", "پایان جمله آخر و بحث بعد"),
+        ("the final word", "word and then more", "the final word and then more"),
+    ):
+        results = {
+            "c0": [Segment(start=27.0, end=30.0, text=left)],
+            "c1": [Segment(start=29.65, end=32.65, text=right)],
+        }
+
+        segments, report = merge_chunk_results(results, _seam_plan())
+        assert " ".join(s.text for s in segments) == expected
+        assert report.dropped_duplicates == 1
+        assert all(not segment.words for segment in segments)
+        assert any(cue.estimated for cue in build_cues(segments, ExportConfig()))
+
+
+def test_mixed_timing_at_seam_keeps_words_and_text() -> None:
+    from lecturetron.export import build_cues
+
+    results = {
+        "c0": [_seg(27.0, 30.0, "در", "این", "جمله،")],
+        "c1": [Segment(start=30.0, end=33.0, text="که ادامه دارد")],
+    }
+    segments, report = merge_chunk_results(results, _seam_plan())
+
+    assert [s.text for s in segments] == ["در این جمله،", "که ادامه دارد"]
+    assert report.words_in == report.words_out == 6
+    assert segments[0].words and not segments[1].words
+    assert " ".join(cue.text for cue in build_cues(segments, ExportConfig())).split() == [
+        "در",
+        "این",
+        "جمله،",
+        "که",
+        "ادامه",
+        "دارد",
+    ]

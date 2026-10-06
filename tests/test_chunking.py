@@ -5,9 +5,9 @@ from __future__ import annotations
 import pytest
 
 from lecturetron.audio.plan import ChunkPlanner
-from lecturetron.audio.vad import SpeechRegion, VADResult, detect_speech
-from lecturetron.config import ChunkingConfig
-from lecturetron.errors import ChunkPlanError
+from lecturetron.audio.vad import SpeechRegion, VADResult, detect_speech, energy_profile
+from lecturetron.config import ChunkingConfig, VADConfig
+from lecturetron.errors import AudioError, ChunkPlanError
 from lecturetron.types import TimeSpan
 
 
@@ -97,6 +97,23 @@ def test_plan_fingerprint_is_deterministic() -> None:
     assert [x.id for x in a.chunks] == [x.id for x in b.chunks]
 
 
+def test_execution_and_merging_knobs_do_not_invalidate_the_plan() -> None:
+    vad = _vad([], 120.0)
+    cfg = ChunkingConfig()
+    baseline = ChunkPlanner(cfg=cfg, window_seconds=30.0).plan(vad, 120.0)
+    adjusted = cfg.model_copy(deep=True)
+    adjusted.parallel_chunks = 4
+    adjusted.overlap_dedup_tokens = 8
+    same_audio = ChunkPlanner(cfg=adjusted, window_seconds=30.0).plan(vad, 120.0)
+
+    assert baseline.fingerprint == same_audio.fingerprint
+    assert [c.id for c in baseline] == [c.id for c in same_audio]
+
+    adjusted.target_seconds = 20.0
+    replanned = ChunkPlanner(cfg=adjusted, window_seconds=30.0).plan(vad, 120.0)
+    assert replanned.fingerprint != baseline.fingerprint
+
+
 def test_empty_audio_raises() -> None:
     cfg = ChunkingConfig()
     try:
@@ -178,3 +195,98 @@ def test_single_pass_plan_reports_real_coverage() -> None:
     assert len(plan) == 1
     assert plan.speech_ratio == pytest.approx(50.0 / 600.0, abs=0.01)
     assert plan.chunks[0].speech_ratio == pytest.approx(50.0 / 600.0, abs=0.01)
+
+
+def test_silent_fallback_has_disjoint_bounded_cores() -> None:
+    """Padding the uniform grid must not split full-length cores or overlap them."""
+    planner = ChunkPlanner(cfg=ChunkingConfig(), window_seconds=30.0)
+    plan = planner.plan(_vad([], 600.0), 600.0)
+
+    assert len(plan) == 24
+    assert plan.covered_seconds == pytest.approx(600.0)
+    assert all(chunk.core.duration <= planner.effective_max for chunk in plan)
+    assert all(chunk.audio.duration <= planner.backend_window + 1e-6 for chunk in plan)
+    for left, right in zip(plan.chunks, plan.chunks[1:], strict=False):
+        assert left.core.end == pytest.approx(right.core.start)
+        assert left.audio.end > right.audio.start
+
+
+def test_speech_padding_never_exceeds_backend_window() -> None:
+    """A full core cannot grow into silence beyond the model's audio limit."""
+    planner = ChunkPlanner(cfg=ChunkingConfig(), window_seconds=30.0)
+    plan = planner.plan(_vad([(2.0, 28.0), (32.0, 58.0)], 60.0), 60.0)
+
+    assert len(plan) == 2
+    assert all(chunk.core.duration <= planner.effective_max for chunk in plan)
+    assert all(chunk.audio.duration <= planner.backend_window for chunk in plan)
+
+
+def test_speech_padding_uses_gaps_without_overlapping_cores() -> None:
+    cfg = ChunkingConfig(target_seconds=12.0, max_seconds=30.0)
+    plan = ChunkPlanner(cfg=cfg, single_pass=False).plan(
+        _vad([(0.0, 12.0), (14.0, 26.0)], 26.0), 26.0
+    )
+
+    left, right = plan.chunks
+    assert left.core.end == pytest.approx(12.2)
+    assert right.core.start == pytest.approx(13.8)
+    assert left.core.end < right.core.start
+    assert left.audio.end > right.audio.start
+
+
+def test_silero_backend_decodes_16k_audio_and_uses_vad_options(monkeypatch) -> None:
+    """faster-whisper accepts samples and VadOptions, not a path or model kwarg."""
+    import numpy as np
+
+    faster_vad = pytest.importorskip("faster_whisper.vad")
+    import lecturetron.audio.io as audio_io
+    import lecturetron.audio.vad as audio_vad
+
+    class AlwaysSpeech:
+        def __call__(self, samples: np.ndarray) -> np.ndarray:
+            return np.ones(samples.size // 512, dtype="float32")
+
+    decoded: list[int] = []
+
+    def load_audio(path: str, *, sample_rate: int, mono: bool) -> np.ndarray:
+        assert path == "unused.wav" and mono
+        decoded.append(sample_rate)
+        return np.ones(32_000, dtype="float32")
+
+    monkeypatch.setattr(faster_vad, "get_vad_model", lambda: AlwaysSpeech())
+    monkeypatch.setattr(audio_io, "load_audio", load_audio)
+    monkeypatch.setattr(audio_vad, "_SILERO_API", None)
+    monkeypatch.setattr(audio_vad, "_SILERO_FAILED", False)
+    result = detect_speech(
+        "unused.wav",
+        sample_rate=48_000,
+        cfg=VADConfig(backend="silero", min_speech_ms=250),
+        total_duration=2.0,
+    )
+
+    assert decoded == [16_000]
+    assert result.backend == "silero"
+    assert result.regions == [SpeechRegion(0.0, 2.0)]
+
+
+@pytest.mark.parametrize("length", [0, 1, 100, 479, 480])
+def test_energy_vad_handles_subframe_audio(length: int) -> None:
+    import numpy as np
+
+    samples = np.zeros(length, dtype="float32")
+    profile, frame = energy_profile(samples, sample_rate=16_000)
+    assert frame == 480
+    if length < frame:
+        assert profile.size == 0
+    result = detect_speech(samples, sample_rate=16_000)
+    assert result.regions == []
+    assert result.silence_ratio == 1.0
+
+
+def test_energy_vad_reports_invalid_sample_rate_cleanly() -> None:
+    import numpy as np
+
+    with pytest.raises(AudioError, match="sample_rate"):
+        energy_profile(np.zeros(1, dtype="float32"), sample_rate=0)
+    with pytest.raises(AudioError, match="sample_rate"):
+        detect_speech(np.zeros(1, dtype="float32"), sample_rate=0)

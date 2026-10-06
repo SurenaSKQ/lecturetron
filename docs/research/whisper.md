@@ -40,10 +40,15 @@ Read out of the installed 1.2.1 signatures, not from memory:
 | --- | --- |
 | `WhisperModel(..., download_root=...)` | correct |
 | `transcribe(..., cuda_device_index=...)` | **does not exist.** It is `device_index`, on the *constructor*. Passing it raised `TypeError` at inference time |
-| `offload_directory` | not in the signature; arrives via `**model_kwargs` into `ctranslate2.models.Whisper` |
+| `offload_directory` / `offload_speed_ratio` | not accepted by `ctranslate2.models.Whisper`; its constructor has no `**kwargs` |
+| `transcribe(..., max_vram=...)` | not accepted by `WhisperModel.transcribe`; `model.max_vram_gb` is rejected at load time with guidance instead |
 | `model.detect_language()` | exists |
 | hotwords | `transcribe(hotwords="a, b")` is **native** in 1.2.1, separate from `initial_prompt` |
 | `avg_logprob` | a **log** probability, normally negative |
+
+The `offload_folder` setting is for backends with an actual offload API, not
+CTranslate2 Whisper. For a 4 GB card, choose an int8 compute type and shorter
+chunks rather than attempting to pass a fictitious memory ceiling to `transcribe`.
 
 ## CUDA on Windows needs the NVIDIA pip wheels
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from lecturetron.backends.base import (
@@ -126,6 +128,20 @@ def test_request_window_limit_is_enforced(settings) -> None:
 
     fine = TranscribeRequest(audio=numpy.zeros(16_000 * 20, dtype="float32"), sample_rate=16_000)
     backend.validate_request(fine)
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [("max_vram_gb", 2.0), ("offload_folder", Path("unused-offload"))],
+)
+def test_whisper_rejects_unsupported_memory_settings_early(settings, option, value) -> None:
+    """Neither option is supported by CTranslate2; do not retry every chunk."""
+    settings.model.model_id = "whisper-small"
+    settings.model.device = "cpu"
+    setattr(settings.model, option, value)
+    with pytest.raises(ModelLoadError, match=option) as exc:
+        create_backend(settings).load()
+    assert "int8" in str(exc.value)
 
 
 def test_normalize_segments_drops_empties_and_clamps() -> None:

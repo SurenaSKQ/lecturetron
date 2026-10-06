@@ -24,6 +24,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from lecturetron.logging_setup import get_logger
+from lecturetron.transcribe.timing import estimated_words
 from lecturetron.types import PlannedChunk, Segment, TimeSpan, Word
 
 __all__ = [
@@ -92,7 +93,9 @@ def compare_key(text: str) -> str:
 def _words_of(segment: Segment) -> list[Word]:
     if segment.words:
         return list(segment.words)
-    return [Word(start=segment.start, end=segment.end, word=segment.text.strip())]
+    return estimated_words(segment) or [
+        Word(start=segment.start, end=segment.end, word=segment.text.strip())
+    ]
 
 
 def _with_words(segment: Segment, words: Sequence[Word]) -> Segment:
@@ -102,7 +105,14 @@ def _with_words(segment: Segment, words: Sequence[Word]) -> Segment:
     start = words[0].start
     end = words[-1].end
     return segment.model_copy(
-        update={"text": text, "start": start, "end": end, "words": list(words)}
+        update={
+            "text": text,
+            "start": start,
+            "end": end,
+            # Estimated boundaries let us trim untimed text, but they must not
+            # masquerade as measured word timestamps in JSON or subtitles.
+            "words": list(words) if segment.words else [],
+        }
     )
 
 
@@ -143,20 +153,40 @@ def _midpoint_weight(segment: Segment) -> float:
 # ---------------------------------------------------------------------------
 # seam de-duplication
 # ---------------------------------------------------------------------------
-def _overlap_len(left: Sequence[str], right: Sequence[str], budget: int) -> int:
-    """Longest ``k <= budget`` with ``left[-k:] == right[:k]``.
+def _overlap_len(
+    left: Sequence[str],
+    right: Sequence[str],
+    left_words: Sequence[Word],
+    right_words: Sequence[Word],
+    *,
+    budget: int,
+    tolerance: float,
+) -> int:
+    """Temporally closest suffix/prefix match, preferring longer exact ties.
 
     A chunk overlap means the *tail* of the finished chunk is repeated at the
     *head* of the next one, so the comparison has to be suffix-against-prefix.
-    Comparing the two lists start-aligned or end-aligned coincides with that
-    only when the duplicated run happens to span a whole list, which is why the
-    seam used to be missed whenever the shared word sat inside a longer segment.
+    Repeated words can make several lengths match textually; the longest one may
+    include real, distinct words. Choose the alignment whose paired timestamps
+    agree most closely, keeping a shorter match when timing evidence is weak.
     """
     limit = min(budget, len(left), len(right))
-    for k in range(limit, 0, -1):
-        if list(left[-k:]) == list(right[:k]):
-            return k
-    return 0
+    best_size = 0
+    best_drift = float("inf")
+    window = tolerance * 5.0
+    for k in range(1, limit + 1):
+        if list(left[-k:]) != list(right[:k]):
+            continue
+        drifts = [
+            abs(lword.start - rword.start)
+            for lword, rword in zip(left_words[-k:], right_words[:k], strict=True)
+        ]
+        if any(drift > window for drift in drifts):
+            continue
+        drift = sum(drifts) / k
+        if drift < best_drift - 1e-6 or (abs(drift - best_drift) <= 1e-6 and k > best_size):
+            best_size, best_drift = k, drift
+    return best_size
 
 
 def _keyed(words: Sequence[Word]) -> tuple[list[str], list[Word]]:
@@ -195,29 +225,9 @@ def _dedupe_seam(
     if not lk or not hk:
         return right, 0
 
-    overlap = _overlap_len(lk, hk, budget)
+    overlap = _overlap_len(lk, hk, left_keyed, right_keyed, budget=budget, tolerance=tolerance)
     if overlap <= 0:
         return right, 0
-
-    # Both sides transcribed the same audio, so every matched pair must agree on
-    # when the word was spoken. Without this check a single common token ("the",
-    # "و") would silently delete a real word at every seam. All pairs are checked,
-    # not just the first: a run can start out coincidentally aligned and drift.
-    # The overlap starts at the last ``overlap`` words of the left tail, not at
-    # its first word.
-    window = tolerance * 5.0
-    for matched_left, matched_right in zip(
-        left_keyed[-overlap:], right_keyed[:overlap], strict=True
-    ):
-        drift = matched_right.start - matched_left.start
-        if abs(drift) > window:
-            log.debug(
-                "seam overlap of %d word(s) rejected: %r differs by %.2fs",
-                overlap,
-                matched_left.word,
-                drift,
-            )
-            return right, 0
 
     consumed = 0
     out = list(right)
@@ -248,11 +258,21 @@ def _blend_seam(left: list[Segment], right: list[Segment]) -> tuple[list[Segment
     if not left or not right:
         return left, right
     last, first = left[-1], right[0]
+    if bool(last.words) != bool(first.words):
+        # Joining timed and untimed segments would leave text and words out of
+        # sync, or mislabel estimated timings as measured ones.
+        return left, right
     if last.text.strip()[-1:] in {"،", ",", "؛", ";", ":", "-", "–", "—"}:
         joined = last.model_copy(
             update={
                 "text": f"{last.text.strip()} {first.text.strip()}",
                 "end": max(last.end, first.end),
+                # `first` is dropped from the right-hand side below, so its
+                # words have to travel with the text or they exist in no
+                # segment's `words` and vanish from every subtitle export,
+                # which captions from `words`. Same defect C2 fixed in
+                # reflow_segments' merge path.
+                "words": [*last.words, *first.words],
             }
         )
         return [*left[:-1], joined], right[1:]
