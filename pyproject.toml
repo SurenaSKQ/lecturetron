@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "lecturetron"
 version = "0.1.0"
 description = "Terminal-first, AI-powered transcription pipeline for very long lectures, with first-class Persian support."
-readme = "README.md"
+readme = "README.txt"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 authors = [{ name = "LECTURETRON contributors" }]
@@ -130,7 +130,7 @@ Issues = "https://github.com/lecturetron/lecturetron/issues"
 packages = ["src/lecturetron"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "docs", "tests", "README.md", "LICENSE", "NOTICE"]
+include = ["src", "docs", "tests", "README.txt", "LICENSE", "NOTICE"]
 
 # ---------------------------------------------------------------------------
 # Tooling

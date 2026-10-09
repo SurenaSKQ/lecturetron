@@ -1,0 +1,95 @@
++==================================================================+
+| ROADMAP                                                          |
++==================================================================+
+
+Ordered by what unblocks the most. "Skeleton" means the interface exists and
+the implementation is a deliberate stub.
+
+PHASE 1: MAKE ONE MODEL WORK (NEXT)
+====================================
+
+* Fill in the checkpoint ids in docs/research/*.txt.
+* Implement WhisperBackend tuning for 4 GB: confirm compute_type, beam_size,
+  window length, and whether OOM recovery triggers.
+* Wire the Nezamisafa Persian finetune. Highest expected quality gain.
+* Decide the default model per profile with measured numbers.
+* Build a Persian evaluation set: about 30 min of lecture audio with a
+  hand-corrected reference, CER as the metric.
+* Implement lecturetron convert (CTranslate2 conversion) properly.
+
+PHASE 2: QUALITY
+================
+
+* Persian punctuation restoration as a model pass, outside normalisation.
+* Glossary-driven correction as a first-class feature. Already supported; needs
+  a UI and a term-file template.
+* Forced alignment for engines without timestamps (vibevoice): gives every
+  engine working subtitles.
+* Number normalisation: صد و بیست و سه → decide whether to preserve or
+  canonicalise.
+* Cross-chunk prompting: feed the tail of the previous chunk's text as
+  initial_prompt. The hook exists in _transcribe_one; needs care to avoid
+  repetition loops.
+* Speaker diarization: prefer a backend that provides it natively (VibeVoice),
+  otherwise pyannote as an optional extra.
+
+PHASE 3: MODELS
+===============
+
+* VibeVoice ASR backend.
+* Qwen3-ASR backend, including inline timestamp parsing.
+* Parakeet and Audio8, both dropped for the same reason: no fa. Parakeet's
+  language list excludes it. Audio8 is zh+en only and documents no timestamps
+  either, so it could not make subtitles. Both are recoverable from git history
+  if upstream adds Persian.
+* Backend auto-selection: pick by VRAM, language and measured quality.
+
+PHASE 4: INTERFACE
+==================
+
+* Live transcription (lecturetron watch) reusing the streaming session.
+* TUI: jump between timestamps in the transcript, and keep the live run log
+  across a project switch. The three surfaces run every command through
+  lecturetron.ops, so a command missing from one is missing from all three.
+* --watch-dir: pick up new recordings automatically (the multi-part lecture
+  case).
+* Subtitle styling options (font size for Persian, RTL markers).
+* Translation export (en from a fa lecture) using model.task=translate plus the
+  LLM corrector.
+* The PyQt window reaches parity with the CLI today. Next on it: a transcript
+  editor that writes a correction back to the project, and an audio player
+  that follows the transcript while a run progresses.
+
+PHASE 5: OPERATIONS
+===================
+
+* parallel_chunks on GPU via CUDA streams (currently forced to 1).
+* Batch size auto-tuning from measured free VRAM instead of a static 1.
+* Cost/energy reporting for a full run (GPU seconds, peak memory).
+* Cache pruning and project archiving.
+* Export to PDF (docx already exists).
+
+EXPLICITLY OUT OF SCOPE
+=======================
+
+* Training or fine-tuning models. LECTURETRON consumes checkpoints.
+* A web front end. The desktop window (lecturetron gui, PyQt6) covers that
+  ground and shares one command layer with the CLI and the TUI.
+* Speaker-voice separation (source separation). Out of scope for text output.
+
+KNOWN ROUGH EDGES
+=================
+
++--------------------------------------------------------------+------------------------------+
+| issue                                                        | where                        |
++--------------------------------------------------------------+------------------------------+
+| --parallel is ignored on CUDA                                | pipeline/runner.py           |
+| Multimodal correction only sends the first 64 segments       | PipelineRunner._audio_blocks |
+| Energy VAD is weaker than Silero on noisy halls              | audio/vad.py                 |
+| llm-corrector catalog entry has no backend class (it is a    | types/model.py               |
+| post-processor, not ASR)                                     |                              |
+| Subtitle cue building ignores reading speed for very long    | export/__init__.py           |
+| single segments                                              |                              |
+| _audio_blocks re-encodes per segment, which is slow for long | pipeline/runner.py           |
+| transcripts                                                  |                              |
++--------------------------------------------------------------+------------------------------+

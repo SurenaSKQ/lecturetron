@@ -1,0 +1,207 @@
++==================================================================+
+| ARCHITECTURE                                                     |
++==================================================================+
+
+              +--------------------------------------------------+
+sources ----->| prepare: decode -> 16 kHz mono -> join -> denoise|
+(m4a, mp3,   +--------------------------------------------------+
+ wav, flac)  | prepared.wav                                     |
+              +--------------------------------------------------+
+              | VAD (energy or silero)                           |
+              | -> speech regions                                |
+              | chunk planner (silence-aligned, padded)          |
+              +--------------------------------------------------+
+              | ChunkPlan                                        |
+              +--------------------------------------------------+
+              | for each chunk:                                  |
+              | cache hit? -> reuse                              |
+              | else transcribe -> commit to state.sqlite3       |
+              +--------------------------------------------------+
+              | dict[chunk_id, list[Segment]]                    |
+              +--------------------------------------------------+
+              | merge: clip to core, rebase, de-duplicate        |
+              | the seam, blend split sentences                  |
+              +--------------------------------------------------+
+              | list[Segment]                                    |
+              +--------------------------------------------------+
+              | post-process: normalize -> filter -> reflow      |
+              | -> (optional) LLM correction                     |
+              +--------------------------------------------------+
+              | export: txt srt vtt md json csv docx             |
+              +--------------------------------------------------+
+
+LAYERS
+======
+
+  +--------------+-------------------------------------------+---------------------+
+  | module       | responsibility                            | knows about         |
+  +--------------+-------------------------------------------+---------------------+
+  | types/       | Segment, Word, ChunkPlan, ModelSpec       | nothing             |
+  +--------------+-------------------------------------------+---------------------+
+  | config/      | settings tree, profiles, TOML/env loading | types, platformdirs |
+  +--------------+-------------------------------------------+---------------------+
+  | device.py    | CUDA detection, VRAM, dtype choice        | types               |
+  +--------------+-------------------------------------------+---------------------+
+  | audio/       | decode, resample, denoise, VAD, chunking  | config, types       |
+  +--------------+-------------------------------------------+---------------------+
+  | transcribe/  | build requests, merge chunk outputs       | types, config       |
+  +--------------+-------------------------------------------+---------------------+
+  | backends/    | one class per engine + registry           | everything above    |
+  +--------------+-------------------------------------------+---------------------+
+  | postprocess/ | Persian normalization, cleanup, LLM       | types, config       |
+  +--------------+-------------------------------------------+---------------------+
+  | export/      | output formats                            | types, config       |
+  +--------------+-------------------------------------------+---------------------+
+  | pipeline/    | projects, SQLite state, the runner        | everything          |
+  +--------------+-------------------------------------------+---------------------+
+  | ops/         | one function per command, shared by all   | pipeline and below  |
+  |              | three surfaces                            |                     |
+  +--------------+-------------------------------------------+---------------------+
+  | cli/, tui/,  | presentation: parse input, render output  | ops/                |
+  | gui/         |                                           |                     |
+  +--------------+-------------------------------------------+---------------------+
+
+The dependency arrows only point downward, and types/ imports no ML library.
+That is why lecturetron doctor and lecturetron models start in milliseconds with
+no torch installed.
+
+ONE COMMAND, THREE SURFACES
+===========================
+
+ops/ holds every command LECTURETRON can perform: create_project,
+run_project, export_transcript, clean_project, doctor_report, config_set and
+the rest. Each takes plain values, works through pipeline/ and its neighbours,
+and returns a plain record. Each raises LectureTronError, and nothing else,
+for a user-facing failure.
+
+  +-------------------+-----------------------------+------------------------+
+  | surface           | what it owns                | how it calls ops      |
+  +-------------------+-----------------------------+------------------------+
+  | cli/ (typer)      | flags, tables, confirm      | ops.X(...) then rich  |
+  +-------------------+-----------------------------+------------------------+
+  | tui/ (textual)    | keys, forms, palette        | ops.X(...) on a thread|
+  +-------------------+-----------------------------+------------------------+
+  | gui/ (PyQt6)      | menus, dialogs, QThread     | ops.X(...) on a thread|
+  +-------------------+-----------------------------+------------------------+
+
+A command that works in ops works in all three surfaces, and a surface that
+omits one is a bug in that surface. Adding a command means writing one function
+in ops/ and three thin renderers.
+
+Progress arrives through ProgressReporter, which each surface implements, and
+runs stop through RunControl. Setting cancel_requested makes the pipeline
+unwind the way Ctrl+C does: committed chunks stay committed and the project
+reads interrupted. A Ctrl+C the surface did not ask for re-raises instead, so
+a CLI still exits 130 and the TUI still has nothing to catch.
+
+tui/ imports neither textual nor PyQt6 at module level, which is why lecturetron
+doctor starts with neither extra installed. tests/test_tui.py and
+tests/test_gui.py assert that in a subprocess, and both pass
+log_to_console=False so pipeline log lines land in the surface's own log view
+rather than behind a full-screen interface.
+
+
+KEY DECISIONS
+=============
+
+WHY CHUNK CORES AND PADDED AUDIO SPANS
+--------------------------------------
+
+Each PlannedChunk carries two intervals.
+
+* core is the part of the recording we want text for.
+* audio is core padded by context_before and context_after, reaching into the
+  neighbouring core up to half its length.
+
+The model reads audio and writes timestamps relative to it. The merger clips
+back to core and de-duplicates the overlap. Without the padding, the first and
+last words of each chunk lose their acoustic context and the decoder clips or
+invents them. The padding costs about 8 % extra compute.
+
+WHY THE PLAN IS DETERMINISTIC
+-----------------------------
+
+ChunkPlan.fingerprint is a digest of (source digest, planning config, backend
+window, chunk boundaries), and chunk ids embed the boundary times. The same
+audio and the same planning config produce the same ids, which buys cache hits
+across runs, machines and re-exports. parallel_chunks drives execution and
+overlap_dedup_tokens drives merging. Neither changes the audio sent to the
+model, so neither enters the digest.
+
+WHY THE CACHE KEY HAS FIVE PARTS
+--------------------------------
+
+  chunk_key = digest(audio_digest, chunk_id, plan_fingerprint,
+                     settings_fingerprint, model_id)
+
+* audio_digest covers the source files changing.
+* chunk_id and plan_fingerprint cover the audio slice changing.
+* settings_fingerprint covers audio preparation and model decoding settings
+  changing. The plan_fingerprint already accounts for planning settings.
+* model_id covers a different engine producing different output.
+
+Project.sources_digest() reads each source's name, size and mtime. The manifest
+does not cache it, on purpose: a cached value drifts from the filesystem and the
+run then reuses stale work. The first implementation hashed the stored digest
+instead, so the cache never hit during development.
+
+WHY SQLITE RATHER THAN A JSON SIDECAR
+-------------------------------------
+
+A 3-hour lecture transcript is a few MB of JSON. Two hundred chunk results and a
+run journal need atomic appends, keyed lookups and crash safety. WAL mode with
+synchronous=NORMAL lets us commit after every chunk without an fsync storm.
+Payloads are zlib-compressed JSON, so a full project cache lands near 1 % of the
+raw size.
+
+WHY CTRL+C IS A FIRST-CLASS OUTCOME
+-----------------------------------
+
+run() catches KeyboardInterrupt, marks the project interrupted, writes the run
+journal and exits 130 with a message telling you to rerun. Committed chunk
+results stay committed. A stop costs the chunk in flight and nothing else.
+
+WHY BACKENDS RAISE INSTEAD OF GUESSING
+--------------------------------------
+
+ModelSpec.repo is None for every engine whose checkpoint id nobody has
+confirmed, so ModelSpec.usable is False. create_backend refuses and points at
+the research doc, and lecturetron models shows the state as skeleton or no repo
+id. Pointing a transcription tool at a plausible but wrong repository produces
+garbage without complaint, so refusing costs less than guessing.
+
+WHY THE LLM PASS REFUSES ITS OWN OUTPUT
+----------------------------------------
+
+realign_segments() re-attaches word timings to LLM-corrected text with a
+two-pointer match on normalised keys. When fewer than 55 % of the tokens align,
+the pass discards the correction and keeps the ASR draft. Corrupted subtitle
+timestamps cost more than unpolished text.
+
+EXTENSION POINTS
+================
+
+* New engine: subclass ASRBackend, implement _load and _transcribe, add a
+  ModelSpec, decorate with @register.
+* New export format: write
+  Callable[[Sequence[Segment], Path, ExportContext], Path] and add it to
+  EXPORTERS and SUFFIXES.
+* New post-process stage: add a toggle to PostprocessConfig and call it from
+  PostProcessor.run.
+* New command: write one function in ops/, then add a flag in cli/main.py, a
+  palette entry and an action in tui/main.py, and a menu action in
+  gui/main_window.py. The behaviour lives in the one function.
+* New surface: import from ops/ only, and take progress through a
+  ProgressReporter. Nothing in ops/ knows which surface called it.
+* Streaming: no engine needs it yet. BackendCapabilities.streaming is the flag,
+  and the runner needs a resumable streaming path (one row per block in the
+  SQLite cache) before a streaming backend earns its place.
+
+RELATED DOCUMENTS
+=================
+
+* docs/chunking.txt covers the chunking algorithm in detail.
+* docs/persian.txt covers the text normalization rules and the reasons for them.
+* docs/configuration.txt lists every setting.
+* docs/roadmap.txt covers what comes next.
+* docs/adr/ holds the decisions worth remembering.

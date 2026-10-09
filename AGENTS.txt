@@ -1,0 +1,161 @@
++==================================================================+
+| AGENTS                                                           |
++==================================================================+
+
+Guidance for coding agents working in this repository.
+
+WHAT THIS PROJECT IS
+====================
+
+LECTURETRON transcribes lectures that run for hours. It targets a 4 GB NVIDIA card
+and Persian audio. Read README.txt and docs/architecture.txt before you change
+anything structural.
+
+GROUND RULES
+============
+
+1. Verify before claiming. Run make test-fast, make lint and make typecheck before
+   you report work as finished. Do not describe behaviour you have not run.
+2. No fabricated identifiers. Never invent a model repo id, a class name or a
+   library API. When the code and docs/research/ do not name something, say it is
+   unknown and write the question into the relevant research doc.
+3. Keep the dependency arrows downward. types/ imports no ML library. cli/,
+   tui/ and gui/ call ops/ and nothing below it; ops/ calls pipeline/ and the
+   layers below that.
+4. Heavy imports stay lazy. torch, numpy, soundfile, transformers, textual and
+   PyQt6 load inside functions, so lecturetron doctor starts with none of them
+   installed.
+5. Persian text is first-class. Add Persian tests beside the English ones.
+6. One command lives in ops/ and in one place. A CLI flag, a TUI palette entry
+   and a GUI menu item are renderers of that one function. Never let a surface
+   reimplement behaviour that ops/ already owns.
+
+DOCUMENTATION
+=============
+
+Markdown is banned in this repository. Every document is plain text in a .txt file,
+and ASCII art carries the structure.
+
+- No heading marks, no backticks around code, no emphasis markers, no bracket
+  links, no pipe tables, no ">" quotes, no thematic breaks, no HTML.
+- Document title: a banner box drawn with + and =.
+- Section: the name on its own line, then a line of = the same length.
+- Subsection: the name, then a line of -. One level deeper: the name, then a line
+  of ..
+- Tables: box art. Pad every row to one width.
+- Code, shell, config and command output: indent two spaces, with a blank line
+  above and below. Keep the contents of those blocks byte for byte.
+- Links: a bare path, as in "See docs/architecture.txt". An anchor does not exist,
+  so name the section in words.
+- Persian text stays as it is. Do not transliterate it.
+- Diagram and table art may use box drawing characters.
+
+The md export format still writes Markdown transcripts. That file belongs to the
+user of the tool, not to this repository's prose, so the ban does not touch it.
+
+PROSE
+=====
+
+These rules cover documentation, docstrings, comments and every string the CLI
+prints.
+
+- Active voice. Name the actor. Inanimate things do not decide, emerge or shift.
+- No adverbs, no hedges, no softeners.
+- Cut the throat-clearing openers: "Here's what", "It turns out", "At its core",
+  "It's worth noting", "Let me be clear".
+- Cut "not X, it's Y" contrasts, and cut lists of what something is not that build
+  up to a reveal.
+- No rhetorical questions, no staccato fragments, no quotable one-liners.
+- No sentence starting with What, When, Where, Which, Who, Why or How.
+- No em dashes anywhere in this repository's prose.
+- Name the specific consequence instead of announcing that something matters.
+- Vary the sentence length. Two items beat three.
+
+Backticks stay in user-visible strings and in catalog data, where they quote a
+command or a key for someone reading a terminal. That quoting is a terminal
+convention, not markup, and it renders the same in any viewer. Backticks are
+banned in documentation, comments and docstrings.
+
+WHERE THINGS GO
+===============
+
+  +--------------------+----------------------------------------------------+
+  | change             | file                                               |
+  +--------------------+----------------------------------------------------+
+  | new config option  | config/settings.py and docs/configuration.txt      |
+  +--------------------+----------------------------------------------------+
+  | new model          | types/model.py, backends/<name>.py, docs/research/ |
+  +--------------------+----------------------------------------------------+
+  | chunking behaviour | audio/plan.py and tests/test_chunking.py           |
+  +--------------------+----------------------------------------------------+
+  | seam handling      | transcribe/merge.py and tests/test_merge.py        |
+  +--------------------+----------------------------------------------------+
+  | Persian text rules | postprocess/persian.py and tests/test_persian.py   |
+  +--------------------+----------------------------------------------------+
+  | output formats     | export/__init__.py                                 |
+  +--------------------+----------------------------------------------------+
+  | cache and state    | pipeline/store.py and tests/test_pipeline.py       |
+  +--------------------+----------------------------------------------------+
+  | orchestration      | pipeline/runner.py                                 |
+  +--------------------+----------------------------------------------------+
+  | new command        | ops/, then cli/, tui/ and gui/ to expose it        |
+  +--------------------+----------------------------------------------------+
+
+INVARIANTS THE TESTS PROTECT
+============================
+
+* Chunk cores are ordered and do not overlap. Chunk audio spans do overlap.
+* ChunkPlan.fingerprint matches for the same input and the same config.
+* Merging neither duplicates a word at a seam nor loses one.
+* PersianNormalizer.normalize is idempotent.
+* chunk_key responds to each of its five inputs.
+* A second run over unchanged inputs reports every chunk as cached.
+* The CLI exits 0 for --version, --help, models, doctor, config show, config path
+  and config init. A bare config prints help and exits 2, which is Typer's
+  no_args_is_help convention.
+* Segment.text and Segment.words never disagree. Whatever trims a word list
+  rebuilds the text from the survivors.
+* A seam overlap is matched suffix against prefix, so a chunk boundary neither
+  duplicates a word nor loses one.
+* realtime_factor is set for a run that transcribed something and stays None for a
+  fully cached one.
+* Every CLI command has an entry point in the TUI palette and in the GUI menu,
+  and all three call the same ops/ function. tests/test_tui.py and
+  tests/test_gui.py read the command list off the Typer app, so a new command
+  without a surface entry fails there.
+* Importing lecturetron.tui or lecturetron.gui does not import textual or PyQt6.
+  tests/test_tui.py and tests/test_gui.py assert it in a subprocess.
+* config set writes a nested section as its own table, so chunking.vad survives
+  a rewrite on a machine without tomli-w.
+* A Ctrl+C that no RunControl asked for reaches the caller, so lecturetron exits
+  130 on an interrupt.
+
+COMMANDS
+========
+
+  make dev          # install all extras
+  make test-fast    # skip gpu, slow and network tests
+  make lint         # ruff check plus ruff format --check
+  make typecheck    # mypy
+  make doctor       # environment report
+  make bench ARGS=--project my-lecture
+
+ENVIRONMENT NOTES
+=================
+
+* Python 3.10 or newer. ffmpeg on PATH for input that is not already wav or flac.
+* Tests never write to the real user config or data directories. The autouse
+  isolated_config fixture in tests/conftest.py handles that. Respect it when you
+  add a fixture that touches config.
+* Windows consoles default to cp1252, and Persian output crashes on them.
+  cli/common.py::ensure_utf8_console forces UTF-8.
+
+STYLE
+=====
+
+* Type annotations everywhere. disallow_untyped_defs is on.
+* No comment that restates the code. A comment explains why. A docstring states
+  the contract.
+* Errors inherit from LectureTronError, and the CLI renders them without a
+  traceback.
+* ruff format is authoritative for formatting.

@@ -1,0 +1,381 @@
++==================================================================+
+| LECTURETRON                                                      |
++==================================================================+
+
+Terminal-first transcription for lectures that run for hours.
+
+LECTURETRON handles the case where a plain whisper command falls over: a
+90-minute lecture recorded on a phone in a noisy room, in Persian, that you want
+as readable text and as subtitles, and that you can stop, resume and re-run on
+another model without losing the finished work.
+
+  lecturetron project new "CS101 - week 3" lecture-part1.m4a lecture-part2.m4a
+  lecturetron run cs101-week-3 --profile tiny-vram
+  lecturetron show cs101-week-3 --start 1800 --end 2400
+  lecturetron export cs101-week-3 --formats srt md json
+
+
+WHY THIS EXISTS
+===============
+
+HOUR-LONG OR MULTI-HOUR INPUT
+  LECTURETRON plans chunks around silence, transcribes one at a time,
+  checkpoints each and merges the results. Peak memory holds one chunk rather
+  than one lecture.
+
+INTERRUPTION
+  LECTURETRON commits every chunk result to SQLite, and lecturetron resume
+  picks up at the chunk boundary. Ctrl+C is a normal outcome rather than a
+  failure.
+
+A SMALL GPU (4 GB VRAM)
+  The catalogue records the VRAM each model needs. Quantization, batch size, chunk
+  length and dtype all target a 4 GB card first.
+
+MODEL CHOICE
+  One ASRBackend interface and an optional LLM correction pass. Switching costs
+  one flag: --model.
+
+PERSIAN QUALITY
+  An idempotent normalizer: letter forms, ZWNJ (نیم‌فاصله), Persian digits,
+  tatweel, fillers, and hallucinated [Music]-style tags.
+
+NOISY RECORDINGS
+  Spectral-gated denoising, a noise profile estimated from room tone, loudness
+  normalisation, and a temperature ladder that recovers from decoder collapse.
+
+
+INSTALL
+=======
+
+The core CLI is small and needs no ML stack:
+
+  pip install -e ".[audio]"
+
+Everything, including the heavy inference extras:
+
+  pip install -e ".[all,dev]"      # or: make dev
+
+Extras stay separate, so you install only the ones you need:
+
+  +----------------+--------------------------------------------+
+  | extra          | brings                                     |
+  +----------------+--------------------------------------------+
+  | audio          | numpy, soundfile                           |
+  +----------------+--------------------------------------------+
+  | dsp            | scipy, librosa, noisereduce, pyloudnorm    |
+  +----------------+--------------------------------------------+
+  | faster-whisper | CTranslate2 Whisper inference, the default |
+  +----------------+--------------------------------------------+
+  | torch          | PyTorch, needed by the HF-native backends  |
+  +----------------+--------------------------------------------+
+  | transformers   | the HF-native backends on top of torch     |
+  +----------------+--------------------------------------------+
+  | llm            | HTTP client for LLM post-processing        |
+  +----------------+--------------------------------------------+
+  | export         | python-docx                                |
+  +----------------+--------------------------------------------+
+  | tui            | textual terminal UI                        |
+  +----------------+--------------------------------------------+
+  | gui            | PyQt6 desktop window                       |
+  +----------------+--------------------------------------------+
+  | live           | sounddevice, for lecturetron record        |
+  +----------------+--------------------------------------------+
+
+Python 3.10 or newer. ffmpeg on PATH for input that is not already wav or flac.
+Run lecturetron doctor to check a machine.
+
+
+QUICK START
+===========
+
+  # 1. see what this machine can do
+  lecturetron doctor
+
+  # 2. what can I run here?
+  lecturetron models
+  lecturetron profiles
+
+  # 3. create a project (probe only first, to verify the inputs)
+  lecturetron project new "CS101 - week 3" lecture.m4a --dry-run
+  lecturetron project new "CS101 - week 3" lecture.m4a
+
+  # 4. inspect the chunk plan without loading any model
+  lecturetron plan cs101-week-3 --chunk-seconds 30
+
+  # 5. transcribe (Ctrl+C any time; rerun to resume)
+  lecturetron run cs101-week-3 --profile tiny-vram
+
+  # 6. read, re-export, compare
+  lecturetron show cs101-week-3 --start 1800 --end 2100
+  lecturetron status cs101-week-3
+  lecturetron export cs101-week-3 --formats srt vtt md
+
+THREE SURFACES, ONE COMMAND SET
+==============================
+
+  lecturetron <command>     the terminal, typed
+  lecturetron tui           the terminal, keyed: o opens the command palette
+  lecturetron gui           a PyQt window: Project, Run, Transcript, Tools, Config
+
+All three run the same commands. Only the TUI needs
+`pip install 'lecturetron[tui]'`, only the window needs
+`pip install 'lecturetron[gui]'`, and the other two work without either extra.
+
+In the TUI, press o for the palette and r to run the selected project with the
+full option set. The palette lists every command the CLI takes, from new
+project and export to doctor and config set.
+
+In the window those commands sit in the menus, and the long ones run on a
+background thread so the window keeps drawing. A run stops the way Ctrl+C
+stops it, from the CLI, from the TUI's cancel action or from Run > Cancel run,
+and every chunk committed before the stop stays cached.
+
+
+HOW A RUN WORKS
+===============
+
+  source files
+      |  decode + resample to 16 kHz mono, join parts, denoise
+      v
+  prepared.wav  -------------------------------------------------+
+      | VAD (energy or Silero)                                           |
+      v                                                          |
+  chunk plan -- context-padded, silence-aligned chunks           |
+      | transcribe one chunk at a time (cached in SQLite)                 |
+      v                                                          |
+  raw segments -- overlap de-duplicated, rebased                 |
+      | Persian normalize -> filter -> reflow -> (optional) LLM          |
+      v                                                          |
+  final transcript -- txt / srt / vtt / md / json / csv / docx    |
+      +----------------------------------------------------------+
+
+Every arrow is a checkpoint. The chunk loop is the one that matters for long
+input: LECTURETRON writes results to state.sqlite3 after each chunk, so a
+3-hour lecture that dies at chunk 240 resumes at chunk 241.
+
+docs/architecture.txt holds the full design. docs/chunking.txt holds the
+chunking rules.
+
+
+MODEL CATALOG
+=============
+
+  +--------------------------+-----------+---------+--------+--------------+
+  | id                       | family    | persian | window | fits in 4 GB |
+  +--------------------------+-----------+---------+--------+--------------+
+  | whisper-large-v3         | whisper   | strong  | 30 s   | int8         |
+  +--------------------------+-----------+---------+--------+--------------+
+  | whisper-large-v3-turbo   | whisper   | strong  | 30 s   | yes          |
+  +--------------------------+-----------+---------+--------+--------------+
+  | whisper-small            | whisper   | partial | 30 s   | yes          |
+  +--------------------------+-----------+---------+--------+--------------+
+  | nezamisafa-whisper-fa-v4 | nezami    | native  | 30 s   | unconfirmed  |
+  +--------------------------+-----------+---------+--------+--------------+
+  | vibevoice-asr            | vibevoice | strong  | 60 min | quantised    |
+  +--------------------------+-----------+---------+--------+--------------+
+  | qwen3-asr-1.7b           | qwen      | strong  | 20 min | via GGUF     |
+  +--------------------------+-----------+---------+--------+--------------+
+  | qwen3-asr-0.6b           | qwen      | strong  | 20 min | yes          |
+  +--------------------------+-----------+---------+--------+--------------+
+  | qwen3-asr-1.7b-persian   | qwen      | native  | 20 min | via GGUF     |
+  +--------------------------+-----------+---------+--------+--------------+
+  | llm-corrector            | llm       | strong  | n/a    | n/a          |
+  +--------------------------+-----------+---------+--------+--------------+
+
+  +--------------------------+-------------------------------+
+  | id                       | state                         |
+  +--------------------------+-------------------------------+
+  | whisper-large-v3         | verified on GPU               |
+  +--------------------------+-------------------------------+
+  | whisper-large-v3-turbo   | verified on GPU, the default  |
+  +--------------------------+-------------------------------+
+  | whisper-small            | verified on GPU               |
+  +--------------------------+-------------------------------+
+  | nezamisafa-whisper-fa-v4 | needs the checkpoint id       |
+  +--------------------------+-------------------------------+
+  | vibevoice-asr            | implemented, not yet run      |
+  +--------------------------+-------------------------------+
+  | qwen3-asr-1.7b           | implemented, text path only   |
+  +--------------------------+-------------------------------+
+  | qwen3-asr-0.6b           | implemented                   |
+  +--------------------------+-------------------------------+
+  | qwen3-asr-1.7b-persian   | unverified community finetune |
+  +--------------------------+-------------------------------+
+  | llm-corrector            | implemented over HTTP         |
+  +--------------------------+-------------------------------+
+
+  lecturetron models          # the catalog
+  lecturetron models --quant  # quantized variants and their sizes
+
+QUANTIZED VARIANTS
+==================
+
+A model here means (checkpoint, runtime, quantization) rather than a name, and
+--model takes id@variant:
+
+  lecturetron run my-lecture --model qwen3-asr-1.7b@gguf-q6_k_xl
+  lecturetron run my-lecture --profile gguf
+
+Qwen3-ASR-1.7B takes about 3.4 GB as safetensors and about 1.4 GB as GGUF
+Q6_K_XL, and that gap decides whether it fits on a 4 GB card. VibeVoice's 7B
+weights fit only as NF4/int4, or through the official BitNet CPU build. The
+declared sizes are estimates, and scripts/bench.py records the peak VRAM it
+measures.
+
+GGUF OVER HTTP
+==============
+
+GGUF is a delivery format rather than a model family. LECTURETRON ships one
+transport and lets the runtime you already have load the weights:
+
+  # lecturetron.toml
+  [model]
+  model_id = "qwen3-asr-1.7b"
+  quantization = "gguf-q6_k_xl"
+  runtime = "http"                        # auto | http
+  base_url = "http://127.0.0.1:8080/v1"
+  api_key_env = "OPENAI_API_KEY"          # optional
+
+Anything implementing POST /v1/audio/transcriptions works: llama.cpp,
+whisper.cpp, transcribe.cpp, parakeet.cpp, audio.cpp, crispasr, sherpa-onnx.
+model_id maps to the model field on the wire, so one config drives a Qwen3 GGUF,
+a VibeVoice GGUF or a Parakeet GGUF on whichever server you run. lecturetron
+doctor pings the endpoint before you commit to a three-hour lecture.
+
+Timestamps are optional. When the server returns text alone, LECTURETRON says so
+and the exporter estimates word timings. Read docs/research/gguf-ecosystem.txt
+and the GGUF server section of docs/configuration.txt.
+
+LONG-FORM VERSUS CHUNKED
+========================
+
+The window belongs to the engine rather than to the config.
+
+* 30 s engines (Whisper, Qwen3) get the silence-aligned chunk plan, context
+  padding and overlap de-duplication.
+* 60 min engines (VibeVoice) get a single chunk for a whole lecture: no seams,
+  no merge, one speaker track. The planner reads the window from the model.
+
+Persian quality also depends on hotwords. model.glossary_path feeds Whisper's
+initial_prompt, VibeVoice's prompt= and the LLM corrector from one file.
+
+docs/implementation-plan.txt holds the current state. docs/research/ holds the
+per-engine findings.
+
+GPU NOTES ON WINDOWS
+====================
+
+The PyPI ctranslate2 wheel finds the GPU but cannot run without the CUDA
+runtime DLLs. Install them once:
+
+  pip install 'lecturetron[cuda-runtime]'    # nvidia-cublas-cu12 + cudnn
+
+LECTURETRON puts them on the DLL search path. Device detection does not need
+torch: CTranslate2 and ggml reach the GPU on a machine where torch is absent or
+built against another CUDA version.
+
+WHISPER FINETUNES
+=================
+
+faster-whisper loads CTranslate2 builds, which carry a model.bin. A plain
+transformers checkpoint will not load. Convert one first:
+
+  pip install 'lecturetron[convert]'                       # needs torch, CPU only
+  lecturetron convert <finetune-repo> ./my-model-ct2 -q int8
+
+The conversion runs on the CPU and takes a couple of minutes.
+docs/research/nezamisafa.txt has the details.
+
+
+PERSIAN SUPPORT
+===============
+
+The normalizer turns decoded text into readable text:
+
+  >>> from lecturetron.postprocess import PersianNormalizer
+  >>> PersianNormalizer().normalize("كــتاب هاي نـمي دانم، سال 2024")
+  'کتاب‌های نمی‌دانم، سال ۲۰۲۴'
+
+It unifies Arabic and Persian letter forms (ي ك ى ة أ إ), rebuilds ZWNJ from a
+curated affix table, maps Arabic-Indic digits onto Persian ones, strips tatweel
+and zero-width characters, repairs decoder stutter (مــوووود becomes مورد), removes
+filler words and drops hallucinated non-speech tags. Each transform is idempotent
+and the test suite asserts it. docs/persian.txt has the details.
+
+
+CONFIGURATION
+=============
+
+Each layer overrides the one before it: defaults, then user config, project
+config, environment, flags.
+
+  lecturetron config init          # write a commented starter file
+  lecturetron config show          # effective configuration
+  lecturetron config set chunking.target_seconds 20
+  lecturetron config set model.model_id whisper-large-v3-turbo
+  LECTURETRON_MODEL__DEVICE=cuda lecturetron run my-project
+
+A profile bundles the decisions that matter:
+
+  +-----------+---------------------------------------------------+
+  | profile   | for                                               |
+  +-----------+---------------------------------------------------+
+  | balanced  | single mid-range GPU                              |
+  +-----------+---------------------------------------------------+
+  | fast      | greedy decoding, short chunks, rough draft        |
+  +-----------+---------------------------------------------------+
+  | accurate  | wider beams, longer context, slowest              |
+  +-----------+---------------------------------------------------+
+  | tiny-vram | 4 GB cards: int8/fp16, one worker                 |
+  +-----------+---------------------------------------------------+
+  | cpu-only  | no GPU: small quantized model, several workers    |
+  +-----------+---------------------------------------------------+
+  | noisy     | aggressive denoise, permissive temperature ladder |
+  +-----------+---------------------------------------------------+
+  | persian   | Persian-first normalization                       |
+  +-----------+---------------------------------------------------+
+  | verbatim  | keep every filler and repetition                  |
+  +-----------+---------------------------------------------------+
+
+
+LAYOUT
+======
+
+  src/lecturetron/
+    ops/           one function per command, shared by all three surfaces
+    cli/           Typer commands + rich progress
+    config/        settings tree, named profiles
+    types/         Segment, Word, ChunkPlan, ModelSpec
+    device.py      CUDA/VRAM detection and device resolution
+    audio/         io, denoise, VAD, chunk planner
+    backends/      one module per engine family, plus the registry
+    transcribe/    request building, overlap merging
+    postprocess/   Persian normalizer, cleanup, LLM correction
+    export/        txt / srt / vtt / md / json / csv / docx
+    pipeline/      project layout, SQLite state, the runner
+    tui/           Textual app: keys, palette, forms
+    gui/           PyQt6 window: menus, dialogs, background threads
+  docs/
+    architecture.txt  chunking.txt  persian.txt  configuration.txt
+    roadmap.txt       adr/          research/    per-engine findings
+  tests/
+
+
+DEVELOPMENT
+===========
+
+  make dev           # install everything
+  make test-fast     # skip gpu/slow/network
+  make lint          # ruff check + format check
+  make typecheck     # mypy
+  make doctor        # environment report
+
+
+LICENSE
+=======
+
+Apache-2.0. See LICENSE and NOTICE.
+
+Model weights fall outside this license, and each catalog entry records its own
+upstream license once the checkpoint is confirmed.
