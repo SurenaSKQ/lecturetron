@@ -444,19 +444,21 @@ def dump_toml(data: dict[str, Any]) -> str:
         return _simple_toml(data)
 
 
-def _simple_toml(data: dict[str, Any]) -> str:
+def _simple_toml(data: dict[str, Any], prefix: str = "") -> str:
     lines: list[str] = []
-    scalars = {k: v for k, v in data.items() if not isinstance(v, dict)}
-    for key, value in scalars.items():
-        lines.append(f"{key} = {_toml_value(value)}")
+    tables: list[tuple[str, dict[str, Any]]] = []
     for key, value in data.items():
-        if not isinstance(value, dict):
+        if isinstance(value, dict):
+            tables.append((key, value))
             continue
+        lines.append(f"{key} = {_toml_value(value)}")
+    for key, value in tables:
+        name = f"{prefix}{key}"
         if lines:
             lines.append("")
-        lines.append(f"[{key}]")
-        for sub_key, sub_value in value.items():
-            lines.append(f"{sub_key} = {_toml_value(sub_value)}")
+        lines.append(f"[{name}]")
+        body = _simple_toml(value, prefix=f"{name}.")
+        lines.extend(body.rstrip("\n").split("\n"))
     return "\n".join(lines) + "\n"
 
 

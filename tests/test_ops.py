@@ -533,17 +533,6 @@ def test_config_get_reports_an_unknown_key() -> None:
         config_get("nope.nothing")
 
 
-def test_config_set_keeps_nested_tables() -> None:
-    """A rewrite must not flatten chunking.vad into a string."""
-    config_init()
-    config_set("chunking.target_seconds", "18")
-    text = config_file = config_view().path.read_text(encoding="utf-8")
-    assert "[chunking.vad]" in text
-    assert 'vad = "' not in text
-    assert config_get("chunking.vad.backend") == "energy"
-    assert config_file
-
-
 def test_config_env_lists_prefixed_variables(monkeypatch) -> None:
     monkeypatch.setenv("LECTURETRON_MODEL__DEVICE", "cpu")
     found = config_env_vars()

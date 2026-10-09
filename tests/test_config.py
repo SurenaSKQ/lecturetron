@@ -69,6 +69,29 @@ def test_load_settings_reads_toml(tmp_path: Path) -> None:
     assert cfg.chunking.target_seconds == 12.0
 
 
+def test_the_toml_fallback_keeps_nested_tables(tmp_path: Path) -> None:
+    """dump_toml's fallback must write every level as its own table.
+
+    Python 3.11 and newer do not install tomli-w, so this writer runs on a
+    normal machine. A nested section that collapses into a quoted string no
+    longer loads, which is how chunking.vad broke a config set on 3.12.
+    """
+    from lecturetron.config.settings import _read_toml, _simple_toml
+
+    data = {
+        "chunking": {
+            "target_seconds": 18.0,
+            "vad": {"backend": "energy", "speech_pad_ms": 200},
+        },
+        "runtime": {"resume": True},
+    }
+    path = tmp_path / "config.toml"
+    path.write_text(_simple_toml(data), encoding="utf-8")
+    assert "[chunking.vad]" in path.read_text(encoding="utf-8")
+    assert 'vad = "' not in path.read_text(encoding="utf-8")
+    assert _read_toml(path) == data
+
+
 def test_project_config_overrides_user_config(tmp_path: Path) -> None:
     user = tmp_path / "config.toml"
     user.write_text("[model]\nbeam_size = 3\n", encoding="utf-8")
