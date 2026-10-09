@@ -1,0 +1,1036 @@
+"""The main window.
+
+Projects sit on the left, and transcript, chunk plan, status and run log fill
+four tabs on the right. Every action calls lecturetron.ops, so the window
+offers the commands the CLI and the TUI offer. BackgroundTask runs the long
+ones on their own thread and reports back over signals, and RunControl stops a
+run the way Ctrl+C does in a terminal.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Callable
+from typing import Any
+
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QAction
+from PyQt6.QtWidgets import (
+    QAbstractItemView,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMenuBar,
+    QMessageBox,
+    QPlainTextEdit,
+    QSplitter,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from lecturetron import __app_name__, __version__
+from lecturetron.errors import LectureTronError
+from lecturetron.gui.dialogs import (
+    AddSourcesDialog,
+    CleanDialog,
+    ConfigGetDialog,
+    ConfigSetDialog,
+    ConfirmDialog,
+    ConvertDialog,
+    ExportDialog,
+    InfoDialog,
+    NewProjectDialog,
+    ProbeDialog,
+    RecordDialog,
+    RunDialog,
+    TranscriptRangeDialog,
+)
+from lecturetron.gui.worker import BackgroundTask, SignalReporter
+from lecturetron.logging_setup import get_logger
+from lecturetron.ops import (
+    ConvertResult,
+    ExportResult,
+    RecordResult,
+    RequestOptions,
+    RunControl,
+    RunOptions,
+    RunOutcome,
+    add_sources,
+    clean_project,
+    config_env_vars,
+    config_get,
+    config_init,
+    config_paths,
+    config_set,
+    config_view,
+    convert_model,
+    create_project,
+    doctor_report,
+    export_transcript,
+    format_hms,
+    list_projects,
+    models_rows,
+    open_project,
+    plan_for_project,
+    probe_files,
+    profiles_rows,
+    project_info,
+    record_audio,
+    remove_project,
+    resume_project,
+    run_project,
+    settings_for,
+    transcript_window,
+    user_config_path,
+    variant_rows,
+)
+
+log = get_logger(__name__)
+
+__all__ = ["LectureTronWindow"]
+
+#: How long closeEvent waits for a worker thread to notice a cancel.
+_CLOSE_WAIT_MS = 3_000
+
+STATE_MARKS = {
+    "done": "ok",
+    "running": "..",
+    "failed": "fail",
+    "interrupted": "part",
+    "broken": "broken",
+}
+
+
+class LectureTronWindow(QMainWindow):
+    """Browse projects, run transcription, export and read transcripts."""
+
+    def __init__(self, project_name: str | None = None) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{__app_name__} {__version__}")
+        self.project_rows: list[Any] = []
+        self.selected_project: str | None = project_name
+        self._task: BackgroundTask | None = None
+        self._plan_task: BackgroundTask | None = None
+        self._plan_generation = 0
+        self._loaded_project: str | None = None
+        self._run_control: RunControl | None = None
+        self._record_stop: threading.Event | None = None
+
+        self._build_ui()
+        self._build_menu()
+        self.refresh_projects()
+
+    # -- construction ------------------------------------------------------
+    def _build_ui(self) -> None:
+        self.projects = QListWidget()
+        self.projects.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.projects.currentRowChanged.connect(self._on_project_selected)
+
+        self.detail = QLabel("no project selected")
+        self.detail.setWordWrap(True)
+        self.detail.setStyleSheet("padding: 4px; color: palette(mid);")
+
+        sidebar = QWidget()
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.addWidget(QLabel("PROJECTS"))
+        sidebar_layout.addWidget(self.projects, 1)
+        sidebar_layout.addWidget(self.detail)
+
+        self.transcript = _read_only_view()
+        self.status_view = _read_only_view()
+        self.log_view = _read_only_view()
+        self.plan_table = QTableWidget(0, 5)
+        self.plan_table.setHorizontalHeaderLabels(["#", "core", "audio", "pad L/R", "kind"])
+        self.plan_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.plan_table.verticalHeader()
+        if header is not None:
+            header.setVisible(False)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.transcript, "Transcript")
+        self.tabs.addTab(self.plan_table, "Chunk plan")
+        self.tabs.addTab(self.status_view, "Status")
+        self.tabs.addTab(self.log_view, "Run log")
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(sidebar)
+        splitter.addWidget(self.tabs)
+        splitter.setStretchFactor(1, 3)
+        self.setCentralWidget(splitter)
+        self.status = QStatusBar()
+        self.setStatusBar(self.status)
+
+    def _build_menu(self) -> None:
+        bar = self.menuBar()
+        assert bar is not None
+
+        project_menu = _menu(bar, "&Project")
+        _add_action(project_menu, "&New project...", self.new_project, "Ctrl+N")
+        _add_action(project_menu, "&Add audio...", self.add_sources, "Ctrl+A")
+        _add_action(project_menu, "&Remove project...", self.remove_project)
+        project_menu.addSeparator()
+        _add_action(project_menu, "&Info and status...", self.show_info_and_status, "Ctrl+I")
+        _add_action(project_menu, "Chunk &plan...", self.show_chunk_plan, "Ctrl+P")
+        project_menu.addSeparator()
+        _add_action(project_menu, "&Refresh", self.refresh_projects, "F5")
+        project_menu.addSeparator()
+        _add_action(project_menu, "&Quit", self.close, "Ctrl+Q")
+
+        run_menu = _menu(bar, "&Run")
+        _add_action(run_menu, "&Run project...", self.run_project, "Ctrl+R")
+        _add_action(run_menu, "&Resume project", self.resume_project, "Ctrl+Shift+R")
+        _add_action(run_menu, "&Cancel run", self.cancel_run, "Ctrl+.")
+        _add_action(run_menu, "&Stop recording", self.stop_recording)
+
+        transcript_menu = _menu(bar, "&Transcript")
+        _add_action(transcript_menu, "Show &range...", self.show_range)
+        _add_action(transcript_menu, "&Export...", self.export_transcript, "Ctrl+E")
+        transcript_menu.addSeparator()
+        _add_action(transcript_menu, "&Probe audio files...", self.probe_files)
+        transcript_menu.addSeparator()
+        _add_action(transcript_menu, "&Clean derived artefacts...", self.clean)
+
+        tools_menu = _menu(bar, "&Tools")
+        _add_action(tools_menu, "&Record from microphone...", self.record)
+        _add_action(tools_menu, "&Convert checkpoint...", self.convert_model)
+
+        info_menu = _menu(bar, "&Machine")
+        _add_action(info_menu, "&Doctor...", self.show_doctor)
+        _add_action(info_menu, "&Model catalog...", self.show_models)
+        _add_action(info_menu, "&Quantized variants...", self.show_variants)
+        _add_action(info_menu, "&Profiles...", self.show_profiles)
+
+        config_menu = _menu(bar, "&Config")
+        _add_action(config_menu, "&Show...", self.show_config)
+        _add_action(config_menu, "&Paths...", self.show_config_paths)
+        _add_action(config_menu, "Read a &value...", self.show_config_get)
+        _add_action(config_menu, "&Env overrides...", self.show_config_env)
+        config_menu.addSeparator()
+        _add_action(config_menu, "&Set a value...", self.set_config_value)
+        _add_action(config_menu, "Write &starter file...", self.init_config)
+
+        help_menu = _menu(bar, "&Help")
+        _add_action(help_menu, "&About", self.show_about)
+
+    # -- plumbing ----------------------------------------------------------
+    def _say(self, message: str) -> None:
+        self.status.showMessage(message)
+
+    def _log(self, message: str) -> None:
+        self.log_view.appendPlainText(message)
+        self._say(message.splitlines()[0][:160] if message else "")
+
+    def _error(self, message: str) -> None:
+        self._log(f"error: {message}")
+        QMessageBox.warning(self, __app_name__, message)
+
+    def _info(self, title: str, body: str) -> None:
+        InfoDialog(title, body, self).exec()
+
+    def _busy(self) -> bool:
+        return self._task is not None and self._task.isRunning()
+
+    def _require_project(self) -> str | None:
+        """The selected project name, or None after telling the user to pick one."""
+        name = self.selected_project
+        if not name:
+            self._say("select a project first")
+            return None
+        return name
+
+    def _start(
+        self,
+        target: Callable[[], Any] | None = None,
+        *,
+        on_success: Callable[[Any], None],
+        reporter: SignalReporter | None = None,
+        task: BackgroundTask | None = None,
+    ) -> None:
+        """Run one ops call on a worker thread."""
+        if self._busy():
+            self._say("a task is already running")
+            return
+        if task is None:
+            assert target is not None
+            task = BackgroundTask(target, self)
+        if reporter is not None:
+            task.chunk.connect(self._on_chunk)
+        task.succeeded.connect(on_success)
+        task.failed.connect(self._error)
+        task.phase.connect(self._log)
+        task.finished.connect(self._task_finished)
+        self._task = task
+        task.start()
+
+    def _task_finished(self) -> None:
+        self._run_control = None
+        self._record_stop = None
+        self._task = None
+
+    def closeEvent(self, event: Any) -> None:
+        """Ask before leaving a running task, then let it unwind.
+
+        Closing the window while a worker thread still holds a reference to
+        this window leaves Qt emitting into a deleted C++ object. A run
+        cancelled here keeps every chunk already committed, the same outcome
+        Ctrl+C gives in the terminal.
+        """
+        if self._plan_task is not None:
+            self._plan_task.wait(_CLOSE_WAIT_MS)
+        if not self._busy():
+            super().closeEvent(event)
+            return
+        question = QMessageBox.question(
+            self,
+            __app_name__,
+            "A task is still running. Stop it and close?",
+        )
+        if question != QMessageBox.StandardButton.Yes:
+            event.ignore()
+            return
+        if self._run_control is not None:
+            self._run_control.request_cancel()
+        if self._record_stop is not None:
+            self._record_stop.set()
+        if self._task is not None:
+            self._task.wait(_CLOSE_WAIT_MS)
+        super().closeEvent(event)
+
+    def _on_chunk(self, stamp: str, state: str, speed: float) -> None:
+        rate = f" {speed:.1f}x" if speed else ""
+        self._log(f"  {stamp} {state}{rate}")
+
+    def _refresh_after_change(self) -> None:
+        self.refresh_projects()
+        self.load_project_views()
+
+    # -- projects ----------------------------------------------------------
+    def refresh_projects(self) -> None:
+        try:
+            self.project_rows = list_projects()
+        except LectureTronError as exc:
+            self.project_rows = []
+            self._error(str(exc))
+            return
+
+        wanted = self.selected_project
+        self.projects.blockSignals(True)
+        self.projects.clear()
+        for row in self.project_rows:
+            mark = STATE_MARKS.get(row.state, "--")
+            item = QListWidgetItem(f"{mark:>6}  {row.name}   {row.total_hms}")
+            item.setData(Qt.ItemDataRole.UserRole, row.name)
+            self.projects.addItem(item)
+            if row.name == wanted:
+                self.projects.setCurrentRow(self.projects.count() - 1)
+        if self.projects.currentRow() < 0 and self.project_rows:
+            self.projects.setCurrentRow(0)
+        self.projects.blockSignals(False)
+
+        index = self.projects.currentRow()
+        if 0 <= index < len(self.project_rows):
+            # Signals are blocked above, so the pane is loaded here whatever
+            # the row the window opened on.
+            self.selected_project = self.project_rows[index].name
+            self.load_project_views()
+        else:
+            self.selected_project = None
+        self._say(f"{len(self.project_rows)} project(s)")
+
+    def _on_project_selected(self, row: int) -> None:
+        if not (0 <= row < len(self.project_rows)):
+            return
+        name = self.project_rows[row].name
+        if name == self.selected_project and self._loaded_project == name:
+            return
+        self.selected_project = name
+        self._loaded_project = name
+        self.load_project_views()
+
+    def load_project_views(self) -> None:
+        name = self.selected_project
+        if name is None:
+            return
+        try:
+            project = open_project(name)
+        except LectureTronError as exc:
+            self.detail.setText(str(exc))
+            return
+        self.detail.setText(
+            f"{project.title}\n{project.state.value} | "
+            f"{format_hms(project.total_duration)} | {len(project.sources)} file(s)\n"
+            f"{project.root}"
+        )
+        self.render_transcript()
+        self.render_status()
+        self._load_plan(project, name)
+
+    def _load_plan(self, project: Any, name: str) -> None:
+        """Build a plan off the GUI thread and keep it only if it is current.
+
+        Preparing audio for a long lecture takes seconds, and the plan must
+        not block a run or a second selection.
+        """
+        self._plan_generation += 1
+        generation = self._plan_generation
+        self._start_plan(
+            lambda: plan_for_project(project, project.settings()),
+            on_success=lambda info: self._plan_if_current(generation, name, info),
+        )
+
+    def _plan_if_current(self, generation: int, name: str, info: Any) -> None:
+        """Show a plan only when it belongs to the project on screen."""
+        if generation != self._plan_generation or name != self.selected_project:
+            log.debug("dropped a stale plan for %s", name)
+            return
+        self.render_plan(info)
+
+    def _start_plan(self, target: Callable[[], Any], *, on_success: Callable[[Any], None]) -> None:
+        """Run a plan build on its own thread, independent of the busy task."""
+        task = BackgroundTask(target, self)
+        task.succeeded.connect(on_success)
+        task.failed.connect(self._plan_failed)
+        self._plan_task = task
+        task.finished.connect(self._plan_task_finished)
+        task.start()
+
+    def _plan_task_finished(self) -> None:
+        self._plan_task = None
+
+    def _plan_failed(self, message: str) -> None:
+        self.plan_table.setRowCount(0)
+        self._say(f"chunk plan unavailable: {message}")
+
+    def show_info_and_status(self) -> None:
+        """One pane for lecturetron project info and lecturetron status.
+
+        Both commands read the manifest, the cache statistics and the run
+        journal, so one menu action covers the pair.
+        """
+        name = self._require_project()
+        if name is None:
+            return
+        self.render_status()
+        self.tabs.setCurrentWidget(self.status_view)
+        self._say(f"info and status for {name}")
+
+    def show_chunk_plan(self) -> None:
+        if self._require_project() is None:
+            return
+        self.tabs.setCurrentWidget(self.plan_table)
+
+    def new_project(self) -> None:
+        dialog = NewProjectDialog(self)
+        if not dialog.exec():
+            return
+        values = dialog.values()
+        if not values["sources"]:
+            self._error("give at least one audio file")
+            return
+
+        def target() -> Any:
+            return create_project(
+                values["name"],
+                values["sources"],
+                title=values["title"],
+                language=values["language"],
+                move=values["move"],
+                dry_run=values["dry_run"],
+            )
+
+        def done(result: Any) -> None:
+            lines = [
+                f"{name}: {format_hms(info.duration)}, {info.channels}ch @ "
+                f"{info.sample_rate} Hz, {info.codec}"
+                for name, info in result.files
+            ]
+            if result.dry_run:
+                lines.append(f"ok: {result.total_hms} total. Nothing written.")
+            else:
+                self.selected_project = result.name
+                self._refresh_after_change()
+                lines.append(f"created {result.name} at {result.root}")
+            self._info("New project", "\n".join(lines))
+
+        self._start(target, on_success=done)
+
+    def add_sources(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        dialog = AddSourcesDialog(self)
+        if not dialog.exec():
+            return
+        values = dialog.values()
+        if not values["sources"]:
+            self._error("give at least one audio file")
+            return
+
+        def done(result: Any) -> None:
+            lines = [f"+ {file} ({format_hms(info.duration)})" for file, info in result.files]
+            lines.append(f"project now holds {result.total_hms}")
+            self._refresh_after_change()
+            self._info("Add audio", "\n".join(lines))
+
+        self._start(
+            lambda: add_sources(name, values["sources"], move=values["move"]),
+            on_success=done,
+        )
+
+    def remove_project(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        try:
+            project = open_project(name)
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        question = f"Delete {project.root} and everything in it?"
+        if ConfirmDialog(question, self).exec() != ConfirmDialog.DialogCode.Accepted:
+            return
+        self.selected_project = None
+        self._start(lambda: remove_project(name), on_success=self._project_gone)
+
+    def _project_gone(self, root: Any) -> None:
+        self._log(f"removed {root}")
+        self._refresh_after_change()
+
+    # -- running -----------------------------------------------------------
+    def run_project(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        dialog = RunDialog(name, self)
+        if not dialog.exec():
+            return
+        values = dialog.options()
+        self._launch_run(values, resume=False)
+
+    def resume_project(self) -> None:
+        if self._require_project() is None:
+            return
+        self._launch_run({}, resume=True)
+
+    def _launch_run(self, values: dict[str, Any], *, resume: bool) -> None:
+        if self._busy():
+            self._say("a run is already in progress")
+            return
+        name = self.selected_project or ""
+        control = RunControl()
+        self._run_control = control
+        options = RequestOptions(
+            config=values.get("config"),
+            profile=values.get("profile"),
+            model=values.get("model"),
+            device=values.get("device"),
+            language=values.get("language"),
+        )
+        run = RunOptions(
+            formats=tuple(values["formats"]) if values.get("formats") else None,
+            quantization=values.get("quantization"),
+            chunk_seconds=values.get("chunk_seconds"),
+            beam_size=values.get("beam_size"),
+            temperature=values.get("temperature"),
+            parallel=values.get("parallel"),
+            no_denoise=bool(values.get("no_denoise")),
+            no_cache=bool(values.get("no_cache")),
+            keep_chunks=bool(values.get("keep_chunks")),
+            no_postprocess=bool(values.get("no_postprocess")),
+            dry_run=bool(values.get("dry_run")),
+            plan_only=bool(values.get("plan_only")),
+        )
+        self._log("resuming" if resume else f"running {name}")
+
+        task = BackgroundTask(lambda: None, self)
+        reporter = SignalReporter(task)
+
+        def target() -> RunOutcome:
+            if resume:
+                return resume_project(
+                    name,
+                    options=options,
+                    reporter=reporter,
+                    control=control,
+                    log_to_console=False,
+                )
+            return run_project(
+                name,
+                options=options,
+                run=run,
+                reporter=reporter,
+                control=control,
+                log_to_console=False,
+            )
+
+        task.target = target
+        self._start(on_success=self._run_finished, reporter=reporter, task=task)
+
+    def _run_finished(self, outcome: RunOutcome) -> None:
+        if outcome.cancelled:
+            self._log(f"cancelled {outcome.project}: cached chunks stay reusable")
+            self._refresh_after_change()
+            return
+        if outcome.plan_only and outcome.plan is not None:
+            self.fill_plan(outcome.plan)
+            self._log("plan only: no model loaded")
+            return
+        summary = outcome.summary
+        if summary is None:
+            self._error("the run produced no summary")
+            return
+        for note in summary.notes:
+            self._log(f"  {note}")
+        for path in summary.exports:
+            self._log(f"  -> {path}")
+        if summary.state.value != "done":
+            self._say(f"run finished with state {summary.state.value}")
+        self._refresh_after_change()
+
+    def cancel_run(self) -> None:
+        control = self._run_control
+        if control is None or not self._busy():
+            self._say("no run in progress")
+            return
+        control.request_cancel()
+        self._say("cancelling: the chunk in flight finishes first")
+
+    def stop_recording(self) -> None:
+        stop = self._record_stop
+        if stop is None:
+            self._say("no recording in progress")
+            return
+        stop.set()
+        self._say("finishing the recording...")
+
+    # -- transcript and exports -------------------------------------------
+    def render_transcript(
+        self, *, start: float = 0.0, end: float | None = None, limit: int = 2_000
+    ) -> None:
+        self.transcript.clear()
+        if not self.selected_project:
+            return
+        try:
+            window = transcript_window(self.selected_project, start=start, end=end, limit=limit)
+        except LectureTronError as exc:
+            self.transcript.setPlainText(str(exc))
+            return
+        origin = "final" if window.from_final else "raw"
+        lines = [
+            f"{window.total_matches} segment(s) from {window.source.name} ({origin})",
+            "",
+        ]
+        lines.extend(
+            f"{format_hms(segment.start):>10}  {segment.text}" for segment in window.segments
+        )
+        if window.has_more:
+            lines.append("")
+            lines.append(f"... {window.total_matches - len(window.segments)} more segments")
+        self.transcript.setPlainText("\n".join(lines))
+
+    def show_range(self) -> None:
+        if self._require_project() is None:
+            return
+        dialog = TranscriptRangeDialog(self)
+        if not dialog.exec():
+            return
+        self.render_transcript(**dialog.values())
+
+    def render_status(self) -> None:
+        self.status_view.clear()
+        name = self.selected_project
+        if name is None:
+            return
+        try:
+            details = project_info(name)
+        except LectureTronError as exc:
+            self.status_view.setPlainText(str(exc))
+            return
+        lines = [
+            details.title,
+            details.path,
+            "",
+            f"state       {details.state}",
+            f"language    {details.language}",
+            f"audio       {details.total_hms} in {len(details.sources)} file(s)",
+            f"created     {details.created_at}",
+            f"updated     {details.updated_at}",
+        ]
+        if details.state_db:
+            db = details.state_db
+            speed = f", {db['realtime_factor']}x realtime" if db["realtime_factor"] else ""
+            lines.append(
+                f"cache       {db['chunks']} chunk(s), {db['segments']} segment(s), "
+                f"{format_hms(db['audio_seconds'])} audio, "
+                f"{db['size_bytes'] / 1024:.1f} KiB db{speed}"
+            )
+        else:
+            lines.append("cache       no runs recorded yet")
+        if details.runs:
+            lines.append("")
+            lines.append("recent runs")
+            for run in details.runs:
+                rate = f"{run['rtf']}x" if run.get("rtf") else "-"
+                lines.append(
+                    f"  #{run['id']} {run['state']} {run.get('model') or '-'} "
+                    f"{run.get('chunks') or '-'} {rate}"
+                )
+        if details.sources:
+            lines.append("")
+            lines.append("sources")
+            for source in details.sources:
+                lines.append(
+                    f"  {source['name']} {source['hours']:.2f} h {source['size_mb']:.1f} MiB"
+                )
+        if details.exports:
+            lines.append("")
+            lines.append("exports")
+            for entry in details.exports:
+                lines.append(f"  {entry['name']} {entry['size_bytes'] / 1024:.1f} KiB")
+        self.status_view.setPlainText("\n".join(lines))
+
+    def render_plan(self, info: Any) -> None:
+        if info.needs_run_first:
+            self.plan_table.setRowCount(0)
+            self._say("multi-file project: run it once to prepare the audio")
+            return
+        self.fill_plan(info.plan)
+
+    def fill_plan(self, plan: Any) -> None:
+        """Show a ChunkPlan in the plan tab."""
+        chunks = plan.chunks
+        self.plan_table.setRowCount(len(chunks))
+        for row, chunk in enumerate(chunks):
+            cells = (
+                str(chunk.index),
+                f"{chunk.core.start:.1f}-{chunk.core.end:.1f}",
+                f"{chunk.audio.start:.1f}-{chunk.audio.end:.1f}",
+                f"{chunk.overlap_before:.1f}/{chunk.overlap_after:.1f}",
+                chunk.kind.value,
+            )
+            for column, text in enumerate(cells):
+                self.plan_table.setItem(row, column, QTableWidgetItem(text))
+        self.plan_table.resizeColumnsToContents()
+        self._say(f"plan: {len(chunks)} chunk(s), fingerprint {plan.fingerprint[:12]}")
+
+    def export_transcript(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        dialog = ExportDialog(name, self)
+        if not dialog.exec():
+            return
+        values = dialog.values()
+
+        def target() -> ExportResult:
+            return export_transcript(
+                name, settings=settings_for(RequestOptions(), log_to_console=False), **values
+            )
+
+        self._start(target, on_success=self._export_finished)
+
+    def _export_finished(self, result: ExportResult) -> None:
+        if result.dry_run:
+            self._info(
+                "Export",
+                f"{result.segment_count} segment(s), formats: {', '.join(result.formats)}",
+            )
+            return
+        for path in result.paths:
+            self._log(f"exported -> {path}")
+        self.render_status()
+
+    def clean(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        dialog = CleanDialog(self)
+        if not dialog.exec():
+            return
+        cache = dialog.drop_cache()
+        try:
+            planned = clean_project(name, cache=cache, dry_run=True)
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        if not planned.removed:
+            self._info("Clean", "nothing to clean")
+            return
+        listing = "\n".join(f"  {path.name}" for path in planned.removed)
+        question = f"Remove {len(planned.removed)} item(s) from {name}?\n\n{listing}"
+        if ConfirmDialog(question, self).exec() != ConfirmDialog.DialogCode.Accepted:
+            return
+
+        def done(result: Any) -> None:
+            self._log(f"cleaned {result.project}: {len(result.removed)} item(s)")
+            self.load_project_views()
+
+        self._start(lambda: clean_project(name, cache=cache), on_success=done)
+
+    # -- audio tools -------------------------------------------------------
+    def probe_files(self) -> None:
+        dialog = ProbeDialog(self)
+        if not dialog.exec():
+            return
+        paths = dialog.values()
+        if not paths:
+            self._error("give at least one file")
+            return
+        rows = probe_files(paths)
+        lines: list[str] = []
+        for row in rows:
+            if row.error:
+                lines.append(f"{row.path}: {row.error}")
+                continue
+            info = row.info
+            if info is None:  # pragma: no cover - a row is one or the other
+                continue
+            lines.append(
+                f"{row.path.name}: {format_hms(info.duration)}, {info.channels}ch @ "
+                f"{info.sample_rate} Hz, {info.codec}, "
+                f"{info.size_bytes / 1024 / 1024:.1f} MiB"
+            )
+        self._info("Probe", "\n".join(lines))
+
+    def record(self) -> None:
+        dialog = RecordDialog(self)
+        if not dialog.exec():
+            return
+        values = dialog.values()
+        stop = threading.Event()
+        self._record_stop = stop
+
+        def target() -> RecordResult:
+            return record_audio(stop_event=stop, **values)
+
+        self._start(target, on_success=self._record_finished)
+
+    def _record_finished(self, result: RecordResult) -> None:
+        self._log(f"recorded {result.elapsed_s:.0f}s -> {result.path}")
+
+    def convert_model(self) -> None:
+        dialog = ConvertDialog(self)
+        if not dialog.exec():
+            return
+        values = dialog.values()
+        if not values["repo"] or not str(values["out"]):
+            self._error("a repo id and an output directory are both required")
+            return
+        self._start(lambda: convert_model(**values), on_success=self._convert_finished)
+
+    def _convert_finished(self, result: ConvertResult) -> None:
+        if result.dry_run:
+            self._info(
+                "Convert model",
+                f"source {result.source}\noutput {result.output}\n"
+                f"quantization {result.quantization}\ncompute type {result.compute_type}\n\n"
+                "dry run: nothing written",
+            )
+            return
+        self._info(
+            "Convert model",
+            "\n".join(
+                [
+                    f"converted {result.source}",
+                    f"into {result.path}",
+                    "",
+                    "point LECTURETRON at it:",
+                    "  config set model.model_id whisper-small",
+                    f"  # then set the spec repo in lecturetron/types/model.py to: {result.path}",
+                ]
+            ),
+        )
+
+    # -- machine, catalog and configuration -------------------------------
+    def show_doctor(self) -> None:
+        self._start(
+            lambda: doctor_report(RequestOptions(), log_to_console=False),
+            on_success=lambda report: self._info("doctor", _doctor_text(report)),
+        )
+
+    def show_models(self) -> None:
+        self._start(
+            models_rows, on_success=lambda rows: self._info("model catalog", _models_text(rows))
+        )
+
+    def show_variants(self) -> None:
+        self._start(
+            variant_rows,
+            on_success=lambda rows: self._info("quantized variants", _variants_text(rows)),
+        )
+
+    def show_profiles(self) -> None:
+        try:
+            rows = profiles_rows()
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        body = "\n\n".join(f"{name}\n    {description}" for name, description in rows)
+        self._info("profiles", body)
+
+    def show_config(self) -> None:
+        try:
+            view = config_view()
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        state = "exists" if view.exists else "may not exist"
+        self._info("config", f"{view.as_json_text()}\n\nuser config: {view.path} ({state})")
+
+    def show_config_paths(self) -> None:
+        try:
+            rows = config_paths()
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        self._info("config paths", "\n".join(f"{kind:<10}{path}" for kind, path in rows))
+
+    def show_config_env(self) -> None:
+        found = config_env_vars()
+        if not found:
+            self._info("env overrides", "no LECTURETRON_* variables set")
+            return
+        self._info(
+            "env overrides", "\n".join(f"{key}={value}" for key, value in sorted(found.items()))
+        )
+
+    def show_config_get(self) -> None:
+        dialog = ConfigGetDialog(self)
+        if not dialog.exec():
+            return
+        key = dialog.value()
+        if not key:
+            self._error("a dotted key is required")
+            return
+        try:
+            value = config_get(key)
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        self._info("Config get", f"{key} = {json.dumps(value, default=str)}")
+
+    def set_config_value(self) -> None:
+        dialog = ConfigSetDialog(self)
+        if not dialog.exec():
+            return
+        key, value = dialog.values()
+        if not key:
+            self._error("a dotted key is required")
+            return
+        try:
+            path, parsed = config_set(key, value)
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        self._log(f"set {key} = {parsed!r} in {path}")
+
+    def init_config(self) -> None:
+        path = user_config_path()
+        if path.exists():
+            question = f"{path} exists. Overwrite it?"
+            if ConfirmDialog(question, self).exec() != ConfirmDialog.DialogCode.Accepted:
+                return
+        try:
+            written = config_init(force=True)
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        self._log(f"wrote {written}")
+
+    def show_about(self) -> None:
+        self._info(
+            "about",
+            "\n".join(
+                [
+                    f"{__app_name__} {__version__}",
+                    "Terminal-first transcription for long lectures.",
+                    "",
+                    "The CLI, this window and the terminal UI call the same",
+                    "commands, so each one covers the same ground.",
+                ]
+            ),
+        )
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+def _menu(bar: QMenuBar, title: str) -> QMenu:
+    menu = bar.addMenu(title)
+    assert menu is not None
+    return menu
+
+
+def _add_action(menu: QMenu, label: str, slot: Callable[[], Any], shortcut: str = "") -> QAction:
+    action = QAction(label, menu)
+    action.triggered.connect(slot)
+    if shortcut:
+        action.setShortcut(shortcut)
+    menu.addAction(action)
+    return action
+
+
+def _read_only_view() -> QPlainTextEdit:
+    view = QPlainTextEdit()
+    view.setReadOnly(True)
+    view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+    return view
+
+
+def _doctor_text(report: Any) -> str:
+    lines = [
+        f"{'ok  ' if check.ok else 'MISS'}  {check.name}: {check.detail}" for check in report.checks
+    ]
+    gpus = report.environment.get("gpus") or []
+    free = float(gpus[0]["total_mib"]) / 1024 if gpus else 0.0
+    ready = [model for model in report.models if model["usable"]]
+    if ready:
+        lines.append("")
+        lines.append(f"Available models for this machine (~{free:.1f} GiB VRAM)")
+        for model in ready:
+            needed = model["min_vram_gb"]
+            fits = not needed or needed <= free
+            lines.append(f"  {'fits' if fits else 'tight':<6} {model['id']:<26} {needed or '-'}")
+    lines.append("")
+    lines.append(f"config dir: {report.config_dir}")
+    return "\n".join(lines)
+
+
+def _models_text(rows: list[dict[str, Any]]) -> str:
+    lines = [f"{'id':<28}{'family':<12}{'persian':<10}{'min vram':<10}state"]
+    for row in rows:
+        if row["implemented"] and row["usable"]:
+            state = "ready"
+        elif row["implemented"]:
+            state = "no repo id"
+        elif row["usable"]:
+            state = "not implemented"
+        else:
+            state = "skeleton"
+        vram = f"{row['min_vram_gb']:.1f}G" if row["min_vram_gb"] else "-"
+        lines.append(f"{row['id']:<28}{row['family']:<12}{row['persian']:<10}{vram:<10}{state}")
+    return "\n".join(lines)
+
+
+def _variants_text(rows: list[Any]) -> str:
+    lines = [f"{'model':<28}{'variant':<20}{'format':<12}{'bits':<8}~GB repo"]
+    for row in rows:
+        variant = (
+            "(base checkpoint)"
+            if row.base_checkpoint
+            else ("*" if row.verified else " ") + row.variant
+        )
+        lines.append(
+            f"{row.model:<28}{variant:<20}{row.format:<12}{row.bits:<8}{row.approx_gb} {row.repo}"
+        )
+    lines.append("")
+    lines.append("* = repo checked against upstream docs or the Hub API.")
+    return "\n".join(lines)

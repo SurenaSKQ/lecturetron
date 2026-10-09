@@ -1,0 +1,356 @@
+"""GUI tests.
+
+The window is built against Qt's offscreen platform, so the suite runs in CI
+and on a build agent with no display. The tests drive the same methods the
+menu items call.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("PyQt6", reason="the GUI needs `pip install 'lecturetron[gui]'`")
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt6.QtWidgets import QApplication, QMenu
+
+from lecturetron.errors import LectureTronError
+from lecturetron.gui import build_window
+from lecturetron.gui.dialogs import (
+    CleanDialog,
+    ConfigGetDialog,
+    ExportDialog,
+    NewProjectDialog,
+    RunDialog,
+    path_list,
+)
+
+
+@pytest.fixture(scope="session")
+def qt_app() -> QApplication:
+    return QApplication.instance() or QApplication([])
+
+
+def pump(condition: Any, timeout_ms: int = 60_000) -> bool:
+    """Spin the Qt loop until a background task reaches a state."""
+    import time
+
+    app = QApplication.instance()
+    assert app is not None
+    waited = 0
+    while not condition() and waited < timeout_ms:
+        app.processEvents()
+        time.sleep(0.01)
+        waited += 10
+    app.processEvents()
+    return bool(condition())
+
+
+@pytest.fixture
+def lecture(tmp_path: Path):
+    soundfile = pytest.importorskip("soundfile")
+    numpy = pytest.importorskip("numpy")
+
+    from lecturetron.ops import create_project
+
+    audio = tmp_path / "lecture.wav"
+    t = numpy.arange(16_000 * 4) / 16_000
+    soundfile.write(
+        str(audio),
+        (numpy.sin(2 * numpy.pi * 220 * t) * (t % 2 < 1.2)).astype("float32"),
+        16_000,
+    )
+    return create_project("demo", [audio])
+
+
+@pytest.fixture
+def window(qt_app: QApplication, lecture):
+    win = build_window(project_name="demo")
+    pump(lambda: win._task is None and win._plan_task is None)
+    yield win
+    win.close()
+
+
+# ---------------------------------------------------------------------------
+# construction
+# ---------------------------------------------------------------------------
+def test_package_imports_without_pyqt() -> None:
+    """Importing the package must not pull PyQt in, like the tui package."""
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = "src"
+    code = "import sys, lecturetron.gui; print('PyQt6' in sys.modules)"
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+    )
+    assert result.stdout.strip() == "False"
+
+
+def test_window_lists_projects(window) -> None:
+    assert [row.name for row in window.project_rows] == ["demo"]
+    assert window.projects.count() == 1
+    assert "demo" in window.detail.text()
+
+
+def test_window_has_a_tab_per_view(window) -> None:
+    titles = [window.tabs.tabText(index) for index in range(window.tabs.count())]
+    assert titles == ["Transcript", "Chunk plan", "Status", "Run log"]
+
+
+def test_window_menu_covers_the_cli_surface(window) -> None:
+    labels = {action.text().replace("&", "") for action in window.menuBar().actions()}
+    assert {"Project", "Run", "Transcript", "Tools", "Machine", "Config"} <= labels
+
+    actions = {
+        action.text().replace("&", "").replace("...", "").strip()
+        for menu in window.menuBar().findChildren(QMenu)
+        for action in menu.actions()
+    }
+    expected = {
+        "New project",
+        "Add audio",
+        "Remove project",
+        "Refresh",
+        "Run project",
+        "Resume project",
+        "Cancel run",
+        "Stop recording",
+        "Show range",
+        "Export",
+        "Probe audio files",
+        "Clean derived artefacts",
+        "Record from microphone",
+        "Convert checkpoint",
+        "Info and status",
+        "Chunk plan",
+        "Doctor",
+        "Model catalog",
+        "Quantized variants",
+        "Profiles",
+        "Show",
+        "Paths",
+        "Read a value",
+        "Env overrides",
+        "Set a value",
+        "Write starter file",
+    }
+    assert expected <= actions
+
+
+def test_every_cli_command_reaches_the_menu(window, cli_commands) -> None:
+    """No CLI command may go unrepresented, read from the Typer app."""
+    coverage = {
+        "doctor": "Doctor",
+        "models": "Model catalog",
+        "profiles": "Profiles",
+        "list": "Refresh",
+        "project list": "Refresh",
+        "project new": "New project",
+        "project add": "Add audio",
+        "project info": "Info and status",
+        "project remove": "Remove project",
+        "run": "Run project",
+        "resume": "Resume project",
+        "status": "Info and status",
+        "export": "Export",
+        "show": "Show range",
+        "probe": "Probe audio files",
+        "plan": "Chunk plan",
+        "record": "Record from microphone",
+        "clean": "Clean derived artefacts",
+        "convert": "Convert checkpoint",
+        "config show": "Show",
+        "config path": "Paths",
+        "config get": "Read a value",
+        "config set": "Set a value",
+        "config init": "Write starter file",
+        "config env": "Env overrides",
+    }
+    labels = {
+        action.text().replace("&", "").replace("...", "").strip()
+        for menu in window.menuBar().findChildren(QMenu)
+        for action in menu.actions()
+    }
+    groups = {"project", "config"}
+    missing = {
+        path for path in cli_commands if path not in coverage and path.split()[-1] not in groups
+    }
+    assert not missing, f"no menu action for {sorted(missing)}"
+    for path in cli_commands:
+        entry = coverage.get(path)
+        if entry:
+            assert entry in labels, f"{path} maps to a missing action: {entry}"
+
+
+# ---------------------------------------------------------------------------
+# dialogs
+# ---------------------------------------------------------------------------
+def test_run_dialog_carries_every_option(qt_app) -> None:
+    dialog = RunDialog("demo")
+    values = dialog.options()
+    for key in (
+        "profile",
+        "model",
+        "device",
+        "language",
+        "config",
+        "quantization",
+        "chunk_seconds",
+        "beam_size",
+        "temperature",
+        "parallel",
+        "formats",
+        "no_denoise",
+        "no_cache",
+        "keep_chunks",
+        "no_postprocess",
+        "dry_run",
+        "plan_only",
+    ):
+        assert key in values, key
+    assert values["formats"] == ["txt", "srt", "vtt", "md", "json"]
+
+    dialog.profile.setText("tiny-vram")
+    dialog.chunk_seconds.setValue(20.0)
+    dialog.no_cache.setChecked(True)
+    updated = dialog.options()
+    assert updated["profile"] == "tiny-vram"
+    assert updated["chunk_seconds"] == 20.0
+    assert updated["no_cache"] is True
+
+
+def test_export_dialog_returns_formats_and_paths(qt_app) -> None:
+    dialog = ExportDialog("demo")
+    dialog.formats.set_defaults(("srt",))
+    dialog.out.setText("C:/tmp/out")
+    values = dialog.values()
+    assert values["formats"] == ["srt"]
+    assert values["out"].name == "out"
+    assert values["input_path"] is None
+    assert values["dry_run"] is False
+
+
+def test_new_project_dialog_splits_paths(qt_app) -> None:
+    dialog = NewProjectDialog()
+    dialog.name.setText("CS101 week 3")
+    dialog.sources.setPlainText("a.wav\nb.wav")
+    values = dialog.values()
+    assert values["name"] == "CS101 week 3"
+    assert [path.name for path in values["sources"]] == ["a.wav", "b.wav"]
+    assert values["language"] == "fa"
+
+
+def test_clean_dialog_defaults_to_keeping_the_cache(qt_app) -> None:
+    assert CleanDialog().drop_cache() is False
+
+
+def test_config_get_dialog_reads_a_key(qt_app) -> None:
+    from lecturetron.ops import config_get
+
+    dialog = ConfigGetDialog()
+    dialog.key.setText("chunking.target_seconds")
+    assert config_get(dialog.value()) == config_get("chunking.target_seconds")
+
+
+def test_config_get_reports_an_unknown_key(window) -> None:
+    from lecturetron.ops import config_get
+
+    with pytest.raises(LectureTronError, match="unknown config key"):
+        config_get("nope.nothing")
+
+
+def test_path_list_matches_the_tui_rule(tmp_path: Path) -> None:
+    parsed = path_list('a.wav, "b c.wav"\nd.wav')
+    assert [path.name for path in parsed] == ["a.wav", "b c.wav", "d.wav"]
+
+
+# ---------------------------------------------------------------------------
+# work
+# ---------------------------------------------------------------------------
+def test_run_and_export_through_the_window(window) -> None:
+    window._launch_run(
+        {"device": "auto", "formats": ["txt"], "no_denoise": True, "dry_run": True},
+        resume=False,
+    )
+    assert pump(lambda: window._task is None)
+    assert "chunks" in window.log_view.toPlainText()
+    assert window.transcript.toPlainText().strip()
+
+
+def test_a_stale_plan_is_dropped(window) -> None:
+    """A plan that arrives after the reader moved on must not be shown."""
+    from lecturetron.ops import open_project, plan_for_project
+
+    demo = open_project("demo")
+    info = plan_for_project(demo, demo.settings())
+    assert len(info.plan) >= 1
+
+    window.plan_table.setRowCount(0)
+    window.selected_project = "somewhere-else"
+    window._plan_if_current(0, demo.name, info)
+    assert window.plan_table.rowCount() == 0
+
+    window.selected_project = demo.name
+    window._plan_if_current(window._plan_generation, demo.name, info)
+    assert window.plan_table.rowCount() >= 1
+
+
+def test_plan_tab_is_populated(window) -> None:
+    window.load_project_views()
+    assert pump(lambda: window._plan_task is None)
+    assert window.plan_table.rowCount() >= 1
+    assert window.plan_table.item(0, 0).text() == "0"
+
+
+def test_status_tab_reports_the_project(window) -> None:
+    window.render_status()
+    text = window.status_view.toPlainText()
+    assert "demo" in text
+    assert "audio" in text
+
+
+def test_export_writes_files(window, lecture) -> None:
+    window._launch_run(
+        {"device": "auto", "formats": ["txt", "srt"], "no_denoise": True, "dry_run": True},
+        resume=False,
+    )
+    assert pump(lambda: window._task is None)
+    written = sorted(p.name for p in (lecture.project.root / "exports").glob("*"))
+    assert written == ["demo.srt", "demo.txt"]
+
+
+def test_plan_only_fills_the_plan_tab(window) -> None:
+    window._launch_run(
+        {"device": "auto", "formats": [], "no_denoise": True, "plan_only": True},
+        resume=False,
+    )
+    assert pump(lambda: window._task is None)
+    pump(lambda: window._plan_task is None)
+    assert window.plan_table.rowCount() >= 1
+
+
+def test_cancel_without_a_run_is_harmless(window) -> None:
+    window.cancel_run()
+    window.stop_recording()
+    assert window.statusBar().currentMessage()
+
+
+def test_probe_reports_a_missing_file(window, tmp_path: Path) -> None:
+    from lecturetron.ops import format_hms, probe_files
+
+    rows = probe_files([tmp_path / "absent.wav"])
+    assert rows[0].error
+    assert rows[0].path.name == "absent.wav"
+    assert format_hms(90) == "1m30s"

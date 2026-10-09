@@ -4,7 +4,7 @@
     python scripts/check_env.py
     python scripts/check_env.py --json
 
-Complements `lecturetron doctor`: this one is aimed at developers, so it also
+Complements lecturetron doctor: this one is aimed at developers, so it also
 lists which optional extras are importable and which catalog entries would run
 on the available VRAM.
 """
@@ -28,6 +28,7 @@ EXTRAS = {
     "llm": ["httpx"],
     "export": ["docx"],
     "tui": ["textual"],
+    "gui": ["PyQt6"],
     "live": ["sounddevice"],
     "dev": ["pytest", "ruff", "mypy"],
 }
