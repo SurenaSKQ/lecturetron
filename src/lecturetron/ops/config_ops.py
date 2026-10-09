@@ -1,0 +1,200 @@
+"""Reading and writing configuration, shared by every surface."""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from lecturetron.config import Settings, load_settings
+from lecturetron.config.settings import (
+    ENV_PREFIX,
+    dump_toml,
+    sys_version_at_least_311,
+)
+from lecturetron.errors import ConfigError
+from lecturetron.logging_setup import get_logger
+
+log = get_logger(__name__)
+
+__all__ = [
+    "STARTER_CONFIG",
+    "ConfigView",
+    "config_env_vars",
+    "config_get",
+    "config_init",
+    "config_paths",
+    "config_set",
+    "config_view",
+]
+
+
+STARTER_CONFIG = """\
+# LECTURETRON user configuration
+# Docs: docs/configuration.txt
+
+[paths]
+# projects_dir = "~/Documents/lectures"
+# models_dir = "~/Documents/lecturetron-models"
+
+[audio]
+target_sample_rate = 16000
+channels = 1
+
+[denoise]
+enabled = true
+method = "spectral_gate"        # none | spectral_gate | noisereduce | afftdn
+loudness = "rms"
+target_dbfs = -20.0
+max_gain_db = 18.0
+
+[chunking]
+target_seconds = 30.0          # goal length of one chunk
+max_seconds = 45.0             # hard cap (also the model's window)
+context_before = 2.0           # extra audio before the core
+context_after = 2.0            # extra audio after the core
+parallel_chunks = 1            # >1 only makes sense on CPU
+
+[chunking.vad]
+backend = "energy"             # energy | silero | none
+min_silence_ms = 300
+speech_pad_ms = 200
+
+[model]
+model_id = "whisper-large-v3-turbo"
+device = "auto"                # auto | cuda | cpu
+quantization = "auto"
+language = "fa"
+task = "transcribe"
+beam_size = 5
+word_timestamps = true
+
+[postprocess]
+persian_normalize = true
+persian_digits = true
+fix_half_space = true
+
+[llm]
+# enabled = true
+# role = "corrector"           # none | corrector | multimodal
+# base_url = "http://127.0.0.1:8080/v1"
+# model = "qwen2.5-7b-instruct"
+
+[runtime]
+log_level = "INFO"
+resume = true
+use_cache = true
+"""
+
+
+@dataclass(slots=True)
+class ConfigView:
+    """The effective configuration plus where it came from."""
+
+    settings: Settings
+    path: Path
+    exists: bool
+
+    def as_json(self) -> dict[str, Any]:
+        return self.settings.model_dump(mode="json")
+
+    def as_json_text(self) -> str:
+        """The settings as indented JSON, which is what config show prints."""
+        return self.settings.model_dump_json(indent=2)
+
+
+def config_view() -> ConfigView:
+    """The effective settings and the user config file that shapes them."""
+    from lecturetron.config import config_file_path
+
+    path = config_file_path()
+    return ConfigView(settings=load_settings(), path=path, exists=path.is_file())
+
+
+def config_paths() -> list[tuple[str, str]]:
+    """The directories LECTURETRON reads and writes, as (kind, path) pairs."""
+    from lecturetron.config import config_file_path
+
+    settings = load_settings()
+    return [
+        ("config", str(config_file_path())),
+        ("data", str(settings.paths.data_dir)),
+        ("projects", str(settings.paths.projects_dir)),
+        ("models", str(settings.paths.models_dir)),
+        ("cache", str(settings.paths.cache_dir)),
+    ]
+
+
+def config_init(*, force: bool = False) -> Path:
+    """Write a commented starter config file."""
+    from lecturetron.config import config_file_path
+
+    path = config_file_path()
+    if path.exists() and not force:
+        msg = f"{path} already exists (use force to overwrite)"
+        raise ConfigError(msg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(STARTER_CONFIG, encoding="utf-8")
+    return path
+
+
+def config_get(key: str) -> Any:
+    """Read one dotted configuration value, e.g. chunking.target_seconds."""
+    settings = load_settings()
+    data = settings.model_dump(mode="json")
+    node: Any = data
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            msg = f"unknown config key: {key}"
+            raise ConfigError(msg)
+        node = node[part]
+    return node
+
+
+def config_set(key: str, value: str) -> tuple[Path, Any]:
+    """Persist one dotted configuration value to the user config file."""
+    from lecturetron.config import config_file_path
+
+    path = config_file_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if path.is_file():
+        data = _read_toml(path)
+
+    parts = key.split(".")
+    node = data
+    for part in parts[:-1]:
+        node = node.setdefault(part, {})
+        if not isinstance(node, dict):
+            msg = f"cannot set {key}: {part} is not a table"
+            raise ConfigError(msg)
+    node[parts[-1]] = _parse_value(value)
+
+    path.write_text(dump_toml(data), encoding="utf-8")
+    return path, node[parts[-1]]
+
+
+def config_env_vars() -> dict[str, str]:
+    """The LECTURETRON_* environment overrides currently in effect."""
+    return {k: v for k, v in os.environ.items() if k.startswith(ENV_PREFIX)}
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    if sys_version_at_least_311():
+        import tomllib
+    else:  # pragma: no cover - python 3.10
+        import tomli as tomllib  # type: ignore[no-redef]
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        msg = f"could not parse config file {path}: {exc}"
+        raise ConfigError(msg) from exc
+
+
+def _parse_value(value: str) -> Any:
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value

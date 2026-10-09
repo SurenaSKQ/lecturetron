@@ -1,0 +1,338 @@
+"""Read-only inspection: doctor, model catalog, profiles, probe and plans."""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from lecturetron.audio.io import AudioStore, probe, to_mono_16k
+from lecturetron.audio.plan import ChunkPlanner
+from lecturetron.audio.vad import detect_speech
+from lecturetron.config.settings import Settings
+from lecturetron.logging_setup import get_logger
+from lecturetron.ops.common import RequestOptions, settings_for
+from lecturetron.pipeline.project import Project
+from lecturetron.types import ChunkPlan, MediaInfo
+
+log = get_logger(__name__)
+
+__all__ = [
+    "DoctorCheck",
+    "DoctorReport",
+    "ModelVariantRow",
+    "PlanInfo",
+    "ProbeRow",
+    "doctor_report",
+    "models_rows",
+    "plan_for_project",
+    "probe_files",
+    "profiles_rows",
+    "variant_rows",
+]
+
+
+@dataclass(slots=True)
+class DoctorCheck:
+    """One machine requirement, with the detail that explains the verdict."""
+
+    name: str
+    ok: bool
+    detail: str
+
+
+@dataclass(slots=True)
+class DoctorReport:
+    """The doctor output, renderable as a table or as JSON."""
+
+    environment: dict[str, Any]
+    settings: dict[str, Any]
+    checks: list[DoctorCheck] = field(default_factory=list)
+    models: list[dict[str, Any]] = field(default_factory=list)
+    config_dir: Path = field(default_factory=Path)
+
+    def as_json(self) -> dict[str, Any]:
+        """The machine readable shape, stable for scripts and bug reports."""
+        return {
+            "environment": self.environment,
+            "settings": self.settings,
+            "checks": [
+                {"check": check.name, "ok": check.ok, "detail": check.detail}
+                for check in self.checks
+            ],
+            "models": self.models,
+        }
+
+
+@dataclass(slots=True)
+class ModelVariantRow:
+    """One row of the quantized variant listing."""
+
+    model: str
+    variant: str
+    format: str
+    runtime: str
+    bits: str
+    approx_gb: str
+    repo: str
+    base_checkpoint: bool = False
+    verified: bool = False
+
+
+@dataclass(slots=True)
+class PlanInfo:
+    """A chunk plan plus what it was built from."""
+
+    project: str
+    plan: ChunkPlan
+    prepared_audio: Path
+    total_seconds: float
+    needs_run_first: bool = False
+
+
+@dataclass(slots=True)
+class ProbeRow:
+    """One probed file, or the error that stopped the probe."""
+
+    path: Path
+    info: MediaInfo | None = None
+    error: str = ""
+
+
+def doctor_report(
+    options: RequestOptions | None = None, *, log_to_console: bool = True
+) -> DoctorReport:
+    """Check the machine: GPU, ffmpeg, python dependencies, model fit."""
+    from lecturetron.backends.registry import ensure_loaded
+    from lecturetron.device import describe_environment
+    from lecturetron.types.model import CATALOG
+
+    settings = settings_for(options or RequestOptions(), log_to_console=log_to_console)
+    ensure_loaded()
+
+    env = describe_environment()
+    raw_gpus = env["gpus"]
+    gpus: list[dict[str, Any]] = list(raw_gpus) if isinstance(raw_gpus, list) else []
+
+    report = DoctorReport(
+        environment=env,
+        settings=_settings_digest(settings),
+        config_dir=settings.paths.config_dir,
+    )
+    report.checks.append(
+        DoctorCheck("python >= 3.10", sys.version_info >= (3, 10), str(env["python"]))
+    )
+    report.checks.append(
+        DoctorCheck("ffmpeg on PATH", bool(env["ffmpeg"]), str(env["ffmpeg"] or "missing"))
+    )
+    report.checks.append(
+        DoctorCheck("numpy", env.get("numpy") is not None, str(env.get("numpy") or "missing"))
+    )
+    report.checks.append(
+        DoctorCheck(
+            "soundfile", env.get("soundfile") is not None, str(env.get("soundfile") or "missing")
+        )
+    )
+    report.checks.append(
+        DoctorCheck(
+            "CUDA available", bool(env["cuda_available"]), str(env.get("torch_cuda") or "-")
+        )
+    )
+
+    if settings.model.runtime == "http":
+        base_url = settings.model.base_url
+        reachable = _probe_http(base_url)
+        served = _served_model_hint(settings)
+        detail = f"{base_url}"
+        if served:
+            detail += f" serving {served}"
+        detail += " (reachable)" if reachable else " (not reachable)"
+        report.checks.append(DoctorCheck("ASR server", reachable, detail))
+    for gpu in gpus:
+        report.checks.append(
+            DoctorCheck(
+                f"GPU {gpu['index']} {gpu['name']}",
+                True,
+                f"{gpu['total_mib'] / 1024:.1f} GiB, driver {gpu['driver']}",
+            )
+        )
+    report.models = [
+        {
+            "id": spec.id,
+            "usable": spec.usable,
+            "min_vram_gb": spec.requirements.min_vram_gb,
+            "repo": spec.repo,
+            "docs": spec.docs,
+        }
+        for spec in CATALOG
+    ]
+    return report
+
+
+def models_rows() -> list[dict[str, Any]]:
+    """The model catalog, one row per engine."""
+    from lecturetron.backends.registry import describe_registry
+
+    return describe_registry()
+
+
+def variant_rows() -> list[ModelVariantRow]:
+    """Declared quantized variants, smallest first per model."""
+    from lecturetron.types.model import CATALOG
+
+    rows: list[ModelVariantRow] = []
+    for spec in CATALOG:
+        if not spec.quantizations:
+            rows.append(
+                ModelVariantRow(
+                    model=spec.id,
+                    variant="(base checkpoint)",
+                    format=spec.stack,
+                    runtime="-",
+                    bits="-",
+                    approx_gb="-",
+                    repo=spec.repo or "-",
+                    base_checkpoint=True,
+                )
+            )
+            continue
+        for variant in sorted(spec.quantizations, key=lambda q: q.approx_weights_gb or 99.0):
+            rows.append(
+                ModelVariantRow(
+                    model=spec.id,
+                    variant=variant.id,
+                    format=variant.format,
+                    runtime=variant.runtime,
+                    bits=f"{variant.bits:g}" if variant.bits else "-",
+                    approx_gb=f"{variant.approx_weights_gb:.2f}"
+                    if variant.approx_weights_gb
+                    else "?",
+                    repo=variant.repo,
+                    verified=variant.verified,
+                )
+            )
+    return rows
+
+
+def profiles_rows() -> list[tuple[str, str]]:
+    """Built-in profiles as (name, description) pairs."""
+    from lecturetron.config import PROFILES, profile_names
+
+    return [(name, PROFILES[name].describe()) for name in profile_names()]
+
+
+def probe_files(paths: list[Path]) -> list[ProbeRow]:
+    """Probe audio files, collecting one row per file, failures included."""
+    rows: list[ProbeRow] = []
+    for path in paths:
+        candidate = Path(path)
+        try:
+            rows.append(ProbeRow(path=candidate, info=probe(candidate)))
+        except Exception as exc:
+            rows.append(ProbeRow(path=candidate, error=str(exc)))
+    return rows
+
+
+def plan_for_project(project: Project, settings: Settings) -> PlanInfo:
+    """Build the chunk plan without loading any model.
+
+    A single-source project gets its audio prepared on the spot, the same
+    decode a run performs. A multi-source project needs a run first, and
+    the returned PlanInfo says so instead of planning against silence.
+    """
+    target = project.prepared_audio
+    if not target.is_file():
+        if len(project.sources) == 1:
+            target = to_mono_16k(
+                project.sources[0].resolved,
+                target=target,
+                ffmpeg_binary=settings.audio.ffmpeg_binary,
+            )
+            # Record what the file was built under, otherwise the next run
+            # treats it as stale and decodes the source a second time.
+            project.prepare_fingerprint = settings.prepare_fingerprint()
+            project.save()
+        else:
+            return PlanInfo(
+                project=project.name,
+                plan=ChunkPlan(),
+                prepared_audio=target,
+                total_seconds=project.total_duration,
+                needs_run_first=True,
+            )
+
+    store = AudioStore(target, sample_rate=settings.audio.target_sample_rate)
+    vad = detect_speech(
+        store.path,
+        sample_rate=store.sample_rate,
+        cfg=settings.chunking.vad,
+        total_duration=store.duration,
+    )
+    # A plan printed with a different window than run would use is worse than
+    # no plan at all, so ask the selected backend for its ceiling without
+    # loading any weights.
+    window = _backend_window_seconds(settings)
+    plan = ChunkPlanner(
+        cfg=settings.chunking,
+        source_digest=project.audio_digest(),
+        window_seconds=window,
+    ).plan(vad, store.duration)
+    return PlanInfo(
+        project=project.name,
+        plan=plan,
+        prepared_audio=target,
+        total_seconds=store.duration,
+    )
+
+
+def _backend_window_seconds(settings: Settings) -> float | None:
+    """The selected backend's per-call audio ceiling, without loading weights.
+
+    A backend that cannot be built yet has no window to ask for, so None is
+    the answer and the planner falls back on chunking.max_seconds.
+    """
+    from lecturetron.backends.registry import create_backend
+
+    try:
+        return create_backend(settings).window_seconds
+    except Exception as exc:
+        log.debug("no backend window for this configuration: %s", exc)
+        return None
+
+
+def _probe_http(base_url: str) -> bool:
+    """Report whether the configured ASR server answers on /models."""
+    try:
+        import httpx
+
+        with httpx.Client(timeout=2.0) as client:
+            client.get(f"{base_url.rstrip('/')}/models")
+        return True
+    except Exception:
+        return False
+
+
+def _served_model_hint(settings: Settings) -> str:
+    """What an HTTP run would ask the server to load."""
+    from lecturetron.backends.registry import resolve_variant
+
+    try:
+        spec, variant = resolve_variant(
+            settings.model.model_id, quantization=settings.model.quantization
+        )
+    except Exception:
+        return ""
+    return variant.repo if variant is not None else (spec.repo or "")
+
+
+def _settings_digest(settings: Settings) -> dict[str, Any]:
+    return {
+        "data_dir": str(settings.paths.data_dir),
+        "projects_dir": str(settings.paths.projects_dir),
+        "model": settings.model.model_id or settings.model.backend,
+        "device": settings.model.device,
+        "language": settings.model.language,
+        "chunk_seconds": settings.chunking.target_seconds,
+        "denoise": settings.denoise.method if settings.denoise.active else "off",
+    }

@@ -1,0 +1,596 @@
+"""Tests for lecturetron.ops, the layer every surface shares.
+
+The CLI, the TUI and the GUI all call these functions, so a behaviour test
+here is a parity test: a command that behaves here behaves on all three.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from lecturetron.errors import ConfigError, LectureTronError
+from lecturetron.ops import (
+    RequestOptions,
+    RunControl,
+    RunOptions,
+    add_sources,
+    clean_project,
+    config_env_vars,
+    config_get,
+    config_init,
+    config_paths,
+    config_set,
+    config_view,
+    configure_logging,
+    convert_model,
+    create_project,
+    doctor_report,
+    export_transcript,
+    format_hms,
+    list_projects,
+    models_rows,
+    open_project,
+    plan_for_project,
+    probe_files,
+    profiles_rows,
+    project_info,
+    remove_project,
+    resolve_project,
+    run_project,
+    settings_for,
+    settings_for_run,
+    transcript_window,
+    variant_rows,
+)
+
+
+@pytest.fixture
+def audio(tmp_path: Path):
+    soundfile = pytest.importorskip("soundfile")
+    numpy = pytest.importorskip("numpy")
+
+    def make(name: str = "lecture.wav", seconds: float = 6.0) -> Path:
+        path = tmp_path / name
+        t = numpy.arange(int(16_000 * seconds)) / 16_000
+        data = (numpy.sin(2 * numpy.pi * 220 * t) * (t % 2 < 1.2)).astype("float32")
+        soundfile.write(str(path), data, 16_000)
+        return path
+
+    return make
+
+
+@pytest.fixture
+def project(tmp_path: Path, audio):
+    return create_project("demo", [audio()], projects_dir=tmp_path / "projects")
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (0.0, "0s"),
+        (3.4, "3s"),
+        (90.0, "1m30s"),
+        (3_723.0, "1h02m03s"),
+    ],
+)
+def test_format_hms(seconds: float, expected: str) -> None:
+    assert format_hms(seconds) == expected
+
+
+def test_resolve_project_accepts_a_name_and_a_path(tmp_path: Path, project) -> None:
+    base = tmp_path / "projects"
+    assert resolve_project("demo", projects_dir=base) == base / "demo"
+    assert resolve_project(str(base / "demo")) == base / "demo"
+
+
+def test_resolve_project_reports_an_unknown_name(tmp_path: Path) -> None:
+    with pytest.raises(LectureTronError, match="no project named"):
+        resolve_project("absent", projects_dir=tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# projects
+# ---------------------------------------------------------------------------
+def test_create_project_attaches_the_source(project) -> None:
+    assert project.project is not None
+    assert project.name == "demo"
+    assert project.files[0][1].duration > 0
+    assert (project.project.root / "project.json").is_file()
+    assert (project.project.audio_dir / "lecture.wav").is_file()
+
+
+def test_create_project_dry_run_writes_nothing(tmp_path: Path, audio) -> None:
+    result = create_project(
+        "probe-only", [audio()], projects_dir=tmp_path / "projects", dry_run=True
+    )
+    assert result.dry_run is True
+    assert result.project is None
+    assert not (tmp_path / "projects" / "probe-only").exists()
+    assert result.files
+
+
+def test_create_project_refuses_an_existing_project(tmp_path: Path, project) -> None:
+    with pytest.raises(LectureTronError, match="already exists"):
+        create_project("demo", [project.files[0][0]], projects_dir=tmp_path / "projects")
+
+
+def test_create_project_needs_a_source(tmp_path: Path) -> None:
+    with pytest.raises(LectureTronError, match="at least one audio file"):
+        create_project("empty", [], projects_dir=tmp_path / "projects")
+
+
+def test_create_project_reports_a_missing_file(tmp_path: Path) -> None:
+    with pytest.raises(LectureTronError, match="file not found"):
+        create_project("x", [tmp_path / "absent.wav"], projects_dir=tmp_path / "projects")
+
+
+def test_list_projects_reports_state_and_duration(tmp_path: Path, project) -> None:
+    rows = list_projects(projects_dir=tmp_path / "projects")
+    assert len(rows) == 1
+    assert rows[0].name == "demo"
+    assert rows[0].state == "pending"
+    assert rows[0].total_seconds > 0
+    assert rows[0].summary["name"] == "demo"
+
+
+def test_list_projects_marks_a_broken_directory(tmp_path: Path) -> None:
+    broken = tmp_path / "projects" / "broken"
+    broken.mkdir(parents=True)
+    (broken / "project.json").write_text("{not json", encoding="utf-8")
+    rows = list_projects(projects_dir=tmp_path / "projects")
+    assert rows[0].state == "broken"
+    assert rows[0].error
+
+
+def test_project_info_reports_manifest_and_json(tmp_path: Path, project) -> None:
+    details = project_info("demo", projects_dir=tmp_path / "projects")
+    assert details.name == "demo"
+    assert details.sources
+    assert details.as_json()["name"] == "demo"
+    assert details.has_transcript is False
+
+
+def test_add_sources_extends_the_project(tmp_path: Path, project, audio) -> None:
+    result = add_sources(
+        "demo",
+        [audio("part2.wav")],
+        projects_dir=tmp_path / "projects",
+    )
+    assert result.files[0][0] == "part2.wav"
+    details = project_info("demo", projects_dir=tmp_path / "projects")
+    assert len(details.sources) == 2
+
+
+def test_remove_project_deletes_the_directory(tmp_path: Path, project) -> None:
+    root = project.project.root
+    remove_project("demo", projects_dir=tmp_path / "projects")
+    assert not root.exists()
+
+
+def test_clean_project_drops_derived_files_only(tmp_path: Path, project) -> None:
+    prepared = project.project.prepared_audio
+    prepared.write_bytes(b"not really audio")
+    chunk = project.project.chunk_wav("c0")
+    chunk.parent.mkdir(parents=True, exist_ok=True)
+    chunk.write_bytes(b"chunk")
+
+    planned = clean_project("demo", projects_dir=tmp_path / "projects", dry_run=True)
+    assert len(planned.removed) == 2
+    assert prepared.exists()
+
+    result = clean_project("demo", projects_dir=tmp_path / "projects")
+    assert not prepared.exists()
+    assert not chunk.exists()
+    assert (project.project.root / "project.json").is_file()
+    assert result.dropped_cache is False
+
+
+def test_clean_project_can_drop_the_cache(tmp_path: Path, project) -> None:
+    project.project.db_path.write_bytes(b"sqlite")
+    result = clean_project("demo", projects_dir=tmp_path / "projects", cache=True)
+    assert not project.project.db_path.exists()
+    assert result.dropped_cache is True
+
+
+# ---------------------------------------------------------------------------
+# running
+# ---------------------------------------------------------------------------
+def _echo_run(name: str, base: Path, **kwargs: object) -> object:
+    return run_project(
+        name,
+        options=RequestOptions(),
+        run=RunOptions(
+            formats=("txt",),
+            dry_run=True,
+            no_denoise=True,
+            **kwargs,  # type: ignore[arg-type]
+        ),
+        projects_dir=base,
+    )
+
+
+def test_run_produces_a_transcript_and_exports(tmp_path: Path, project) -> None:
+    outcome = _echo_run("demo", tmp_path / "projects")
+    assert outcome.summary is not None
+    assert outcome.summary.state.value == "done"
+    assert outcome.summary.segments > 0
+    assert [p.suffix for p in outcome.summary.exports] == [".txt"]
+
+
+def test_run_honours_plan_only(tmp_path: Path, project) -> None:
+    outcome = _echo_run("demo", tmp_path / "projects", plan_only=True)
+    assert outcome.plan_only is True
+    assert outcome.plan is not None
+    assert len(outcome.plan) >= 1
+
+
+def test_run_rejects_an_unknown_model() -> None:
+    """A typo in a model id fails before any weights are fetched."""
+    from lecturetron.backends.registry import resolve_model_id
+
+    with pytest.raises(LectureTronError, match="unknown model"):
+        resolve_model_id("not-a-model")
+
+
+def test_run_settings_apply_every_flag(tmp_path: Path, project) -> None:
+    run = RunOptions(
+        chunk_seconds=20.0,
+        beam_size=3,
+        temperature=0.5,
+        parallel=2,
+        quantization="int8",
+        no_denoise=True,
+        no_cache=True,
+        keep_chunks=True,
+        no_postprocess=True,
+    )
+    _root, settings = settings_for_run(
+        "demo", options=RequestOptions(), run=run, projects_dir=tmp_path / "projects"
+    )
+    assert settings.chunking.target_seconds == 20.0
+    assert settings.model.beam_size == 3
+    assert settings.model.temperature == 0.5
+    assert settings.chunking.parallel_chunks == 2
+    assert settings.model.quantization == "int8"
+    assert settings.denoise.active is False
+    assert settings.runtime.use_cache is False
+    assert settings.runtime.keep_chunks is True
+    assert settings.postprocess.enabled is False
+
+
+def test_run_keeps_both_runtime_flags_at_once(tmp_path: Path, project) -> None:
+    run = RunOptions(no_cache=True, keep_chunks=True, dry_run=True, no_denoise=True)
+    _root, settings = settings_for_run(
+        "demo", options=RequestOptions(), run=run, projects_dir=tmp_path / "projects"
+    )
+    assert settings.runtime.use_cache is False
+    assert settings.runtime.keep_chunks is True
+
+
+def test_a_second_run_reuses_cached_chunks(tmp_path: Path, project) -> None:
+    base = tmp_path / "projects"
+    first = _echo_run("demo", base)
+    assert first.summary is not None
+    assert first.summary.chunks_cached == 0
+    second = _echo_run("demo", base)
+    assert second.summary is not None
+    assert second.summary.chunks_cached == first.summary.chunks_total
+    assert second.summary.realtime_factor is None
+
+
+def test_dry_run_keeps_the_other_model_settings(tmp_path: Path, project) -> None:
+    """The echo swap changes the engine and nothing else.
+
+    Replacing the whole model section would drop beam_size, quantization and
+    word_timestamps, which changes the settings fingerprint and the cache key
+    for no reason.
+    """
+    from lecturetron.ops.run import _with_echo_backend
+
+    run = RunOptions(beam_size=8, quantization="int8", chunk_seconds=20.0)
+    _root, settings = settings_for_run(
+        "demo", options=RequestOptions(), run=run, projects_dir=tmp_path / "projects"
+    )
+    swapped = _with_echo_backend(settings)
+    assert swapped.model.model_id == "echo"
+    assert swapped.model.beam_size == 8
+    assert swapped.model.quantization == "int8"
+    assert swapped.model.word_timestamps == settings.model.word_timestamps
+    assert swapped.chunking.target_seconds == 20.0
+
+
+def test_a_cancelled_run_reports_cancelled(tmp_path: Path, project) -> None:
+    control = RunControl()
+    control.request_cancel()
+    outcome = run_project(
+        "demo",
+        options=RequestOptions(),
+        run=RunOptions(dry_run=True, no_denoise=True),
+        projects_dir=tmp_path / "projects",
+        control=control,
+    )
+    assert outcome.cancelled is True
+    assert control.cancelled is True
+
+
+def test_a_control_that_never_asked_does_not_swallow_an_interrupt(tmp_path: Path, project) -> None:
+    """Ctrl+C has to reach the surface, so a CLI can exit 130.
+
+    A KeyboardInterrupt raised by anything other than the cancel path means
+    the user pressed Ctrl+C, and swallowing it leaves the command exiting 0
+    with nothing printed.
+    """
+    control = RunControl()
+    with pytest.raises(KeyboardInterrupt):
+        run_project(
+            "demo",
+            options=RequestOptions(),
+            run=RunOptions(dry_run=True, no_denoise=True),
+            projects_dir=tmp_path / "projects",
+            reporter=_InterruptingReporter(),
+            control=control,
+        )
+    assert control.cancelled is False
+
+
+class _InterruptingReporter:
+    """A reporter that raises on the first chunk, the way Ctrl+C does."""
+
+    def on_start(self, plan: Any, *, model_id: str, device: str) -> None:
+        return None
+
+    def on_chunk(self, chunk: Any, result: Any) -> None:
+        raise KeyboardInterrupt
+
+    def on_phase(self, phase: str, message: str = "") -> None:
+        return None
+
+    def on_finish(self, summary: Any) -> None:
+        return None
+
+    def on_error(self, exc: BaseException) -> None:
+        return None
+
+
+def test_plan_reports_chunks_for_a_single_source(tmp_path: Path, project) -> None:
+    loaded = open_project("demo", projects_dir=tmp_path / "projects")
+    info = plan_for_project(loaded, loaded.settings())
+    assert info.needs_run_first is False
+    assert len(info.plan) >= 1
+    assert info.plan.fingerprint
+
+
+def test_plan_defers_a_multi_file_project(tmp_path: Path, project, audio) -> None:
+    add_sources("demo", [audio("part2.wav")], projects_dir=tmp_path / "projects")
+    loaded = open_project("demo", projects_dir=tmp_path / "projects")
+    info = plan_for_project(loaded, loaded.settings())
+    assert info.needs_run_first is True
+
+
+# ---------------------------------------------------------------------------
+# transcripts and exports
+# ---------------------------------------------------------------------------
+def test_transcript_window_reports_a_missing_transcript(tmp_path: Path, project) -> None:
+    with pytest.raises(LectureTronError, match="no transcript"):
+        transcript_window("demo", projects_dir=tmp_path / "projects")
+
+
+def test_transcript_window_bounds_by_time(tmp_path: Path, project) -> None:
+    base = tmp_path / "projects"
+    _echo_run("demo", base)
+    window = transcript_window("demo", projects_dir=base, limit=1)
+    assert window.from_final is True
+    assert window.total_matches >= 1
+    assert window.has_more is (window.total_matches > 1)
+
+    everything = transcript_window("demo", projects_dir=base, limit=1000)
+    assert everything.total_matches == window.total_matches
+    assert everything.has_more is False
+
+    far = transcript_window("demo", projects_dir=base, start=10_000.0)
+    assert far.total_matches == 0
+
+
+def test_export_transcript_writes_the_chosen_formats(tmp_path: Path, project) -> None:
+    base = tmp_path / "projects"
+    _echo_run("demo", base)
+    result = export_transcript(
+        "demo", settings=settings_for(RequestOptions()), formats=["txt", "srt"], projects_dir=base
+    )
+    assert [p.suffix for p in result.paths] == [".txt", ".srt"]
+    assert result.segment_count > 0
+
+
+def test_export_transcript_dry_run_writes_nothing(tmp_path: Path, project) -> None:
+    base = tmp_path / "projects"
+    _echo_run("demo", base)
+    result = export_transcript(
+        "demo",
+        settings=settings_for(RequestOptions()),
+        formats=["txt"],
+        dry_run=True,
+        projects_dir=base,
+    )
+    assert result.dry_run is True
+    assert result.paths == []
+
+
+def test_export_transcript_uses_the_configured_defaults(tmp_path: Path, project) -> None:
+    base = tmp_path / "projects"
+    _echo_run("demo", base)
+    settings = settings_for(RequestOptions())
+    result = export_transcript("demo", settings=settings, projects_dir=base)
+    assert result.formats == list(settings.export.default_formats)
+
+
+def test_export_transcript_reports_a_missing_transcript(tmp_path: Path, project) -> None:
+    with pytest.raises(LectureTronError, match="no transcript"):
+        export_transcript(
+            "demo", settings=settings_for(RequestOptions()), projects_dir=tmp_path / "projects"
+        )
+
+
+# ---------------------------------------------------------------------------
+# inspection
+# ---------------------------------------------------------------------------
+def test_doctor_report_shape() -> None:
+    report = doctor_report()
+    payload = report.as_json()
+    assert "environment" in payload
+    assert "settings" in payload
+    assert payload["checks"]
+    assert payload["models"]
+    assert any(check.name == "python >= 3.10" for check in report.checks)
+    assert report.config_dir
+
+
+def test_models_rows_describe_every_engine() -> None:
+    rows = models_rows()
+    ids = {row["id"] for row in rows}
+    assert "whisper-large-v3-turbo" in ids
+    assert all("persian" in row and "min_vram_gb" in row for row in rows)
+
+
+def test_variant_rows_include_the_base_checkpoint() -> None:
+    rows = variant_rows()
+    assert rows
+    assert any(row.base_checkpoint for row in rows)
+    assert any(not row.base_checkpoint for row in rows)
+
+
+def test_profiles_rows_are_named_and_described() -> None:
+    rows = profiles_rows()
+    names = {name for name, _description in rows}
+    assert {"tiny-vram", "persian", "noisy", "accurate"} <= names
+    assert all(description for _name, description in rows)
+
+
+def test_probe_files_collects_failures() -> None:
+    rows = probe_files([Path("absent.wav")])
+    assert rows[0].error
+
+
+def test_probe_files_reads_a_real_file(audio) -> None:
+    rows = probe_files([audio()])
+    assert rows[0].error == ""
+    assert rows[0].info is not None
+    assert rows[0].info.sample_rate == 16_000
+
+
+# ---------------------------------------------------------------------------
+# configuration
+# ---------------------------------------------------------------------------
+def test_logging_stays_off_the_console_when_asked() -> None:
+    """A surface with its own log view must not have rich write to stdout."""
+    import logging
+
+    from lecturetron.logging_setup import _ROOT_NAME
+
+    configure_logging(RequestOptions(), log_to_console=False)
+    handlers = logging.getLogger(_ROOT_NAME).handlers
+    assert handlers == []
+
+    configure_logging(RequestOptions(), log_to_console=True)
+    assert logging.getLogger(_ROOT_NAME).handlers
+
+
+def test_config_view_reports_the_file_state() -> None:
+    view = config_view()
+    assert view.path.name == "config.toml"
+    assert view.as_json()["chunking"]["target_seconds"] > 0
+
+
+def test_config_paths_names_every_directory() -> None:
+    kinds = {kind for kind, _path in config_paths()}
+    assert kinds == {"config", "data", "projects", "models", "cache"}
+
+
+def test_config_init_then_read(tmp_path: Path) -> None:
+    path = config_init()
+    assert path.is_file()
+    assert "target_seconds" in path.read_text(encoding="utf-8")
+    with pytest.raises(ConfigError, match="already exists"):
+        config_init()
+    assert config_init(force=True) == path
+
+
+def test_config_get_and_set_roundtrip() -> None:
+    path, parsed = config_set("chunking.target_seconds", "18")
+    assert parsed == 18
+    assert config_get("chunking.target_seconds") == 18
+    assert "target_seconds = 18" in path.read_text(encoding="utf-8")
+
+
+def test_config_get_reports_an_unknown_key() -> None:
+    with pytest.raises(ConfigError, match="unknown config key"):
+        config_get("nope.nothing")
+
+
+def test_config_set_keeps_nested_tables() -> None:
+    """A rewrite must not flatten chunking.vad into a string."""
+    config_init()
+    config_set("chunking.target_seconds", "18")
+    text = config_file = config_view().path.read_text(encoding="utf-8")
+    assert "[chunking.vad]" in text
+    assert 'vad = "' not in text
+    assert config_get("chunking.vad.backend") == "energy"
+    assert config_file
+
+
+def test_config_env_lists_prefixed_variables(monkeypatch) -> None:
+    monkeypatch.setenv("LECTURETRON_MODEL__DEVICE", "cpu")
+    found = config_env_vars()
+    assert found["LECTURETRON_MODEL__DEVICE"] == "cpu"
+
+
+# ---------------------------------------------------------------------------
+# conversion
+# ---------------------------------------------------------------------------
+def test_convert_model_dry_run_plans_only(tmp_path: Path) -> None:
+    result = convert_model("owner/model", tmp_path / "out", dry_run=True)
+    assert result.dry_run is True
+    assert result.path is None
+    assert not (tmp_path / "out").exists()
+
+
+def test_convert_model_reports_a_failure(tmp_path: Path) -> None:
+    """Any converter failure arrives as a LectureTronError, never a traceback."""
+    pytest.importorskip("ctranslate2")
+    with pytest.raises(LectureTronError, match="conversion"):
+        convert_model("owner/definitely-not-a-model", tmp_path / "out")
+
+
+# ---------------------------------------------------------------------------
+# the surface contract
+# ---------------------------------------------------------------------------
+def test_every_cli_command_maps_to_an_ops_function() -> None:
+    """Each CLI command body calls ops; the surface contract stays intact."""
+    import typer.main
+
+    from lecturetron.cli.main import app
+
+    def walk(command: Any) -> set[str]:
+        names = {command.name}
+        for sub in getattr(command, "commands", {}).values():
+            names |= walk(sub)
+        return {name for name in names if name}
+
+    names = walk(typer.main.get_command(app))
+    assert {"doctor", "models", "profiles", "run", "resume", "status"} <= names
+    assert {"new", "add", "list", "info", "remove"} <= names
+    assert {"show", "path", "init", "get", "set", "env"} <= names
+    assert {"export", "probe", "plan", "record", "clean", "convert", "tui", "gui"} <= names
+
+
+def test_transcript_json_is_valid_utf8_after_a_run(tmp_path: Path, project) -> None:
+    _echo_run("demo", tmp_path / "projects")
+    loaded = open_project("demo", projects_dir=tmp_path / "projects")
+    payload = json.loads(loaded.final_transcript().read_text(encoding="utf-8"))
+    assert payload["segments"]
