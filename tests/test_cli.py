@@ -127,6 +127,17 @@ def test_list_projects(tmp_path: Path) -> None:
     assert names == {"p1", "p2"}
 
 
+def test_no_color_reaches_the_console() -> None:
+    """--no-color must set the rich consoles, not just ride along in options."""
+    from lecturetron.cli.common import console, error_console
+
+    _run("plan", "no-such-project", "--no-color")
+    assert console.no_color is True
+    assert error_console.no_color is True
+    console.no_color = False
+    error_console.no_color = False
+
+
 def test_config_set_and_get_roundtrip(tmp_path: Path) -> None:
     from lecturetron.config import config_file_path, load_settings
 

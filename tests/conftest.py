@@ -108,3 +108,28 @@ def fake_segments():
         return segments
 
     return build
+
+
+@pytest.fixture(scope="session")
+def cli_commands() -> set[str]:
+    """Every CLI command path, read from the Typer app itself.
+
+    A surface test walks this set, so deleting a CLI command or adding one
+    fails the parity test instead of drifting away unnoticed. The two
+    launcher commands are left out: opening a surface is not something a
+    surface does.
+    """
+    import typer.main
+
+    from lecturetron.cli.main import app
+
+    def walk(command, prefix: tuple[str, ...] = ()) -> set[str]:
+        found: set[str] = set()
+        for name, sub in getattr(command, "commands", {}).items():
+            path = (*prefix, name)
+            found.add(" ".join(path))
+            found |= walk(sub, path)
+        return found
+
+    everything = walk(typer.main.get_command(app))
+    return {path for path in everything if path not in {"tui", "gui"}}
