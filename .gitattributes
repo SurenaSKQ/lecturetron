@@ -2,7 +2,7 @@
 * text=auto eol=lf
 
 *.py    text diff=python
-*.md    text diff=markdown
+*.txt   text
 *.toml  text
 *.json  text
 *.yml   text

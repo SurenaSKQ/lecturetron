@@ -1,0 +1,519 @@
++==================================================================+
+| AUDIT 2026-10-05                                                 |
+| correctness and code-quality findings                            |
++==================================================================+
+
+Baseline at time of audit: 247 passed, 1 skipped, ruff check clean,
+ruff format --check clean, mypy clean.
+
+The auditor reproduced every finding below by running the code, and took none
+of them from reading it. The suite stayed green throughout: each defect sits
+outside what the current assertions check, and section 7 lists those gaps.
+
+Status: all findings below are fixed. Each fix ships with a regression test
+named after its finding id. 297 passed, 1 skipped (slow tests included),
+ruff check and ruff format --check clean, mypy clean. Section 9 records the
+findings that surfaced while the team worked through the fixes, section 10 the
+one existing test that had to be corrected, and section 11 a review pass over
+the fixes themselves.
+
+0. VERIFICATION PERFORMED
+=========================
+
+Beyond the unit tests, the fixes were checked against real data:
+
+* a 4-minute synthetic lecture (scripts/make_test_audio.py) driven through
+  lecturetron project new, then run, then status with the echo backend;
+* the JSON and SRT exports compared token by token: 600 text tokens, 600 word
+  entries, zero segments where text and words disagree, and the SRT contains
+  exactly the same 600 tokens (before the C2 fix the subtitle file kept only
+  the first fragment's words);
+* run 1 reported rtf = 6922.97x, run 2 over identical inputs reported 1/1
+  (1 cached) with rtf "-", which is the new invariant in AGENTS.txt;
+* the seam logic driven over the 8 real chunk boundaries of a lecturetron plan
+  output, with per-chunk timing jitter: no duplicated word, no lost word, order
+  preserved, text and words agree on every segment. The only discrepancies
+  were 6 words sitting inside the documented ±0.35 s clip tolerance, the
+  deliberate trade-off that keeps a word straddling a core edge from being
+  dropped.
+
+1. CRITICAL
+===========
+
+C1: Seam de-duplication never matches, so every chunk boundary duplicates words
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/transcribe/merge.py:200-210 (_dedupe_seam)
+* Violates: the invariant in AGENTS.txt, "Merging never duplicates a word at
+  a seam and never loses one."
+
+_dedupe_seam compares the two normalised key lists in only two alignments:
+
+1. start-aligned, through _prefix_len(tail, head) over the truncated
+   lk[-budget:] and hk[:budget] windows;
+2. end-aligned, through _suffix_len(lk, hk, budget), which compares lk[-i] to
+   hk[-i].
+
+A chunk overlap produces left's suffix against right's prefix, and the code
+never makes that comparison. Start-alignment matches only when both windows
+begin at the same token, and end-alignment matches only when the duplicate
+length equals len(hk), which leaves hk[-1] == hk[0].
+
+In the normal case the code does nothing and reports nothing. The right chunk's
+first segment holds the shared word plus the words that follow it:
+
+  A right head = exactly the shared word (1 word)   -> OK
+  B right head = shared word + following words      -> DUPLICATED {'جمله': 2}
+  D long left tail, 2-word right head                -> DUPLICATED {'جمله': 2}
+
+MergeReport.dropped_duplicates reads 0 while the text duplicates words, so the
+run reports clean.
+
+Fix: compute the true suffix/prefix overlap. For k = 1..budget, test
+lk[-k:] == hk[:k] and take the largest k. That replaced _prefix_len and
+_suffix_len, neither of which expressed this alignment, and it added a
+timestamp check so a single common token cannot delete a real word (M1).
+
+A review pass tightened that check afterwards. It compares every matched pair
+because a run can start out aligned by coincidence and then drift. See R1.
+
+C2: reflow_segments discards word timings, which deletes text from SRT/VTT
+--------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:374-378
+* Active by default: PostprocessConfig.sentence_split is True.
+
+Merging two segments updates text and end but keeps only the first segment's
+words. build_cues calls _words_or_segment, which sees a non-empty words list and
+captions those words while ignoring text:
+
+  raw     SRT:  سلام دنیا زیبا خوب
+  shipped SRT:  سلام
+
+Two words of transcript vanish from the subtitle file with no warning. The JSON
+export breaks too: the words array no longer matches its own text.
+
+Fix: concatenate the word lists as well, so words always agrees with text.
+
+C3: Segment.clip_to trims words but not text
+--------------------------------------------
+
+* File: src/lecturetron/types/core.py:162-173, used by merge.py:132-136
+
+Any segment straddling a core boundary comes back with a trimmed words list and
+its original full text. Padding words then leak into every text-based export,
+and text and words disagree:
+
+  clip_to([10, 12)) -> text 'alpha beta gamma delta'  words ['alpha', 'beta']
+
+The merger de-duplicates on words (C1), so it cannot repair the text divergence
+C3 creates here. That makes C3 an independent cause of seam duplication.
+
+Fix: rebuild text from the surviving words when words exist, so text and words
+cannot disagree. Segments with no word timings keep their text, which is the
+fallback to use when nothing finer-grained is available.
+
+2. HIGH
+=======
+
+H1: format_timestamp emits an invalid seconds field
+---------------------------------------------------
+
+* File: src/lecturetron/export/__init__.py:197-203
+
+round() carry increments secs past 59 without normalising into minutes:
+
+  59.9996  -> 00:00:60,000
+  3599.9996 -> 00:59:60,000
+
+00:00:60,000 is not a legal SRT/VTT timestamp. Players reject it or mis-sort
+it.
+
+Fix: work in integer milliseconds end to end, so the fields fall out of
+division and a carry propagates from milliseconds into seconds into minutes
+on its own. Infinity is clamped too (R2).
+
+H2: fix_half_space inserts a second ZWNJ, producing non-words
+-------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:186-197
+* Active by default: fix_half_space is True.
+
+The suffix loop tests membership against lowered, which it captured before the
+prefix loop rewrote core, and then it slices the already mutated core. The
+suffix lands on text that already ends in a ZWNJ:
+
+  میهای -> می‌ه‌ای     (two ZWNJ; the word is destroyed)
+  بیهای -> بی‌ه‌ای
+
+The output is idempotent, so test_idempotent_samples cannot detect it.
+Idempotency is the wrong sole invariant for this function.
+
+Fix: re-read the working string between passes, and skip a suffix that would
+abut an existing ZWNJ.
+
+H3: realtime_factor is always None
+----------------------------------
+
+* File: src/lecturetron/pipeline/runner.py:384, assigned at runner.py:179
+
+transcribe() computes the ratio from self._summary.elapsed_s, but run()
+assigns elapsed_s only after transcribe() returns. The guard
+"if self._summary.audio_seconds and self._summary.elapsed_s" therefore never
+goes true. RunSummary.line() prints n/a realtime on every run, and finish_run
+persists a NULL ratio.
+
+Fix: measure the transcription stage locally inside transcribe().
+
+H4: Ellipsis never survives normalisation
+-----------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:253 against :223
+
+normalize() runs collapse_repeats before normalize_punctuation, and
+_REPEATED_CHAR collapses ... to . first, so the "..." to "…" mapping is
+unreachable:
+
+  سلام... خوبم  ->  سلام. خوبم
+
+Fix: protect ellipsis runs from character collapsing.
+
+H5: ! becomes a fullwidth ！ that the rest of the module cannot handle
+---------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:224
+
+！ (U+FF01) is missing from _SENTENCE_END (:340) and from _SPACE_BEFORE_PUNCT
+(:77), so normalised text ending in a bang never sentence-splits and keeps its
+trailing space:
+
+  بله! راستی.  ->  'بله！ راستی.'
+  split_sentences(...) -> ['بله！ راستی.', 'خوبم']
+
+Fullwidth ！ also breaks Persian typography.
+
+Fix: keep ASCII !, and include it in the sentence-splitter.
+
+3. MEDIUM
+=========
+
+M1: The timestamp guard in _dedupe_seam is dead
+-----------------------------------------------
+
+* File: src/lecturetron/transcribe/merge.py:212-216
+
+The comment in the code says to drop only when the timestamps agree, and the
+branch only calls log.debug before falling through to the drop. Verified: one
+word dropped with a 30 s timestamp discrepancy.
+
+M2: Trailing-silence trim in the planner is a no-op
+---------------------------------------------------
+
+* File: src/lecturetron/audio/plan.py:218-219
+
+cores[-1] = TimeSpan(cores[-1].start, cores[-1].end) reconstructs the value it
+already holds. The comment promises behaviour the code does not deliver.
+
+M3: speech_ratio reports 100% speech when the VAD found nothing
+---------------------------------------------------------------
+
+* File: src/lecturetron/audio/plan.py:114, _assemble at :278
+
+vad.coverage(...) if vad.regions else 1.0 returns 1.0 at the moment the
+planner falls back to a uniform grid over silence. PlannedChunk.speech_ratio is
+hard-coded to 0.0 and nobody populates it, so per-chunk ratios stay at zero.
+
+M4: Prepared-audio reuse ignores settings; temp files leak
+----------------------------------------------------------
+
+* File: src/lecturetron/pipeline/runner.py:225, :263-277, :581-586
+
+_prepared_is_current compares mtimes only. Changing denoise.active,
+audio.target_sample_rate or wav_subtype leaves the run on audio prepared under
+the old settings, and nobody sees a warning. chunk_key invalidates the
+transcript cache, and the audio itself stays wrong.
+Separately, a source that disappears mid-loop leaves its .<stem>.tmp.wav
+behind, because the unlink only runs on the success path.
+
+M5: gap_s inflates every cue and compounds between cues
+-------------------------------------------------------
+
+* File: src/lecturetron/export/__init__.py:129
+
+end = end + cfg.gap_s extends each caption's own duration, including the last
+cue, which has no successor to be separated from. Because normalized[-1].end
+already includes the gap, the next cue's start takes a second gap_s, so
+inter-cue gaps land at roughly 2 x gap_s.
+
+Verified: one cue spanning [0.000, 2.100] at gap_s=0 becomes [0.000, 2.300] at
+gap_s=0.2.
+
+The default gap_s is 0.0, so this bites once a user sets it.
+
+M6: remove_fillers has two identical branches
+---------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:244-247
+
+The Persian-filler branch matches the fallback byte for byte. The special case
+the code intended, ZWNJ-insensitive matching, does not exist.
+
+M7: Dependency arrows point upward
+----------------------------------
+
+* src/lecturetron/export/__init__.py:179 imported
+  lecturetron.backends.vibevoice for estimated_words
+* src/lecturetron/transcribe/request.py:18,57 import lecturetron.backends.base
+* src/lecturetron/cli/main.py:90,181,1090,1128,1150 import
+  lecturetron.backends.*
+
+docs/architecture.txt lets export/ know types and config, and transcribe/ the
+same, and it puts cli/ and tui/ on pipeline/ alone. The marginal import cost is
+~22 ms, so the problem sits in coupling and testability.
+estimated_words is a pure text/timing helper and belongs in types/ or
+transcribe/.
+
+Fixed for export/: estimated_words moved to the new transcribe/timing.py and is
+re-exported from lecturetron.transcribe. Its four tests moved to
+tests/test_timing.py, since the function is no longer backend code.
+
+Left as-is, deliberately: transcribe/request.py importing backends.base and
+cli/main.py importing backends.registry. Both are type-only or factory imports
+that do not invert the runtime dependency graph. request.py needs
+OutOfMemoryError from the backend contract, and the CLI has to ask the registry
+which backend a model id means. Converting them to protocol classes or
+indirection is a larger refactor than this audit justifies, and neither sits on
+a data-correctness path. The audit recorded it so the deviation from
+architecture.txt reads as a decision rather than an oversight.
+
+4. DEAD CODE AND HYGIENE
+========================
+
++------------------------------------------------------------------------+
+| ITEM     : _span, iter_segment_dicts, probe_duration                   |
+| LOCATION : pipeline/runner.py                                          |
+| ACTION   : removed                                                     |
++------------------------------------------------------------------------+
+| ITEM     : has_plan, iter_segments, dump_segments                      |
+| LOCATION : pipeline/store.py                                           |
+| ACTION   : removed                                                     |
++------------------------------------------------------------------------+
+| ITEM     : cached_ids                                                  |
+| LOCATION : pipeline/store.py                                           |
+| ACTION   : kept: covered by tests/test_pipeline.py                     |
++------------------------------------------------------------------------+
+| ITEM     : _JOIN_PREFIXES (superseded by the literal tuple in          |
+| fix_half_space)                                                        |
+| LOCATION : postprocess/persian.py                                      |
+| ACTION   : removed                                                     |
++------------------------------------------------------------------------+
+| ITEM     : PlannedChunk.media_offset, never set or read                |
+| LOCATION : types/core.py                                               |
+| ACTION   : removed                                                     |
++------------------------------------------------------------------------+
+| ITEM     : _human_size unreachable fallthrough                         |
+| LOCATION : export/__init__.py                                          |
+| ACTION   : now an explicit AssertionError                              |
++------------------------------------------------------------------------+
+
+ChunkStore.finish_run discarded keyword arguments outside its allow-list and
+told nobody, so a typo like chunk_done= recorded a run with wrong counters. It
+now raises TypeError naming the offending field.
+
+AGENTS.txt claimed the CLI's config "always exits 0". Bare lecturetron config
+exits 2, because of Typer's no_args_is_help convention. The invariant now names
+the subcommands: config show, path and init all exit 0.
+
+Three new invariants went into AGENTS.txt, each backed by tests: text and words
+never disagree, the seam is matched suffix against prefix, and realtime_factor
+is set only when something was transcribed.
+
+5. DATA-INTEGRITY SUMMARY
+=========================
+
+The three critical defects compound. For a long lecture split into many chunks,
+a seam where the model emits the shared word inside a longer segment gets:
+
+1. no de-duplication (C1),
+2. text retaining padding words that words dropped (C3),
+3. and, after post-processing, words retaining only the first fragment's
+   timings (C2), which then deletes text from the subtitle export.
+
+The transcript looks plausible and every stage reports success, the worst
+failure mode for this tool.
+
+6. FIX ORDER
+============
+
+1. C3, then C1, then C2. C1's fix depends on text and words agreeing (C3).
+2. H1, H2. Both are self-contained and both produce invalid output today.
+3. H3, H4, H5. Self-contained.
+4. M1 to M7, then hygiene.
+
+The team finished all of it in this order, because nobody can verify C1 in
+isolation until C3 stops text and words from disagreeing.
+
+7. WHY THE SUITE STAYED GREEN
+=============================
+
+Each defect sits next to an existing assertion without falling under it.
+
++------------------------------------------------------------------------+
+| TEST    : test_merge.py::test_duplicate_overlap_words_are_dropped      |
+| GAP     : one word per side, the only shape where end-alignment        |
+| coincides with suffix/prefix alignment                                 |
++------------------------------------------------------------------------+
+| TEST    : test_merge.py::test_real_plan_merge_smoke                    |
+| GAP     : identical text for every chunk, so the match is degenerate   |
++------------------------------------------------------------------------+
+| TEST    : test_merge.py::test_padding_is_clipped_to_core               |
+| GAP     : asserts only 28 <= start and end <= 62, never text vs        |
+| words                                                                  |
++------------------------------------------------------------------------+
+| TEST    : test_persian.py::test_half_space_is_rebuilt                  |
+| GAP     : prefix-only tokens (میرود, کتابها); never a token where      |
+| prefix and suffix both fire                                            |
++------------------------------------------------------------------------+
+| TEST    : test_persian.py::test_idempotent_samples                     |
+| GAP     : the H2 output is idempotent, so this assertion cannot fail   |
++------------------------------------------------------------------------+
+| TEST    : test_persian.py::test_reflow_merges_close_segments           |
+| GAP     : asserts only len(reflowed) < len(segments) and end; never    |
+| text or words survival                                                 |
++------------------------------------------------------------------------+
+| TEST    : test_persian.py::test_sentence_splitting                     |
+| GAP     : uses . and ؟ only, never !                                   |
++------------------------------------------------------------------------+
+| TEST    : test_export.py::test_format_timestamp                        |
+| GAP     : no sub-second value whose millisecond rounding carries, and  |
+| no non-finite input                                                    |
++------------------------------------------------------------------------+
+| TEST    : tests/ (no test)                                             |
+| GAP     : realtime_factor, speech_ratio, gap_s, prepared-audio reuse   |
++------------------------------------------------------------------------+
+| TEST    : tests/ (no test)                                             |
+| GAP     : the seam guard's behaviour when a later matched pair drifts  |
++------------------------------------------------------------------------+
+
+The new tests added alongside each fix follow the rules in AGENTS.txt: Persian
+cases sit next to English ones, and every case is a regression test for a
+finding above.
+
+9. FINDINGS SURFACED WHILE FIXING
+=================================
+
+None of these was in the original audit. They surfaced once the surrounding
+code changed, or once the mypy cache was invalidated.
+
+N1: Filler removal was defeated by the repeat collapse
+------------------------------------------------------
+
+normalize() ran collapse_repeats before remove_fillers, so a stuttered filler
+was folded into a different token first and then matched nothing. With
+filler_words=("اممم", ...) the old order could never remove اممم.
+
+The fix moved remove_fillers ahead of collapse_repeats. The shipped default list
+contains امم rather than اممم, so the user-visible symptom reaches only اممم
+collapsing to the legitimate word ام. See N2.
+
+N2: The default filler list and the test suite disagree
+-------------------------------------------------------
+
+PostprocessConfig.filler_words defaults to ('یه', 'اِ', 'امم', '，嗯', 'اکه',
+'اگه'), and test_fillers_are_removed exercises اممم, which the list does not
+contain. That assertion passed for the wrong reason: collapse_repeats had
+already destroyed the token, so it held regardless of filler removal. The entry
+，嗯 also uses a fullwidth comma, so it matches only text that has already been
+punctuation-normalised.
+
+The audit left it unchanged: this is user-facing configuration data, and which
+spellings count as filler noise is a judgement call. Flagged for a decision.
+
+N3: Removing a ZWNJ-glued filler could strand a leading ZWNJ
+------------------------------------------------------------
+
+The first version of the M6 fix left ‌کتاب at the start of a segment after
+removing یه. The replacement pattern now consumes the ZWNJ along with the
+filler.
+
+N4: A pre-existing mypy error the warm cache was hiding
+-------------------------------------------------------
+
+src/lecturetron/tui/__init__.py:89 annotated a ListView as list:
+
+  listing: list = self.query_one("#project-list", ListView)
+
+The audit baseline reported mypy clean because .mypy_cache was warm and nothing
+had invalidated it. Clearing the cache reproduced the error, and git diff
+confirmed the file was untouched by this work. The annotation is now inferred.
+A mypy run only means something after rm -rf .mypy_cache; otherwise the result
+depends on what sat in the cache.
+
+N5: lecturetron record pointed at a command that does not exist
+---------------------------------------------------------------
+
+Its help text said "a wav that lecturetron add accepts"; the real command is
+lecturetron project add. Fixed.
+
+10. ONE EXISTING TEST CORRECTED
+===============================
+
+test_merge.py::test_duplicate_overlap_words_are_dropped gave the shared word
+جمله a start of 30.0 in chunk 0 and 28.0 in chunk 1, the same acoustic event
+timed 2 s apart by two passes over the same audio. It passed only because the
+timestamp guard (M1) was dead. With the guard working, the fixture's incoherent
+timing gets rejected, so the shared word's timestamps were made consistent,
+which is what the real pipeline produces.
+
+This is the one place where the team changed a pre-existing test instead of only
+adding to it. The assertion itself, that the duplicate is dropped, is unchanged,
+and the one-word-per-side shape that hid C1 survives alongside the new
+multi-word cases.
+
+Two other test-only corrections were needed, both typos in newly written
+assertions caught before commit: an expected string containing فهار instead of
+چهار, and a denoise.method set to the value it already held.
+
+11. REVIEW PASS OVER THE FIXES
+==============================
+
+A second look at the changes found three things the first pass got wrong or
+left incomplete. All three are fixed and covered.
+
+R1: The seam guard only checked the first matched pair
+------------------------------------------------------
+
+_dedupe_seam compared the timings of the first matched word to decide whether to
+trust the overlap. A two-word overlap whose first pair lines up and whose second
+does not would have been accepted, deleting a real word.
+
+The code now compares every matched pair. This is not theoretical: with the
+guard restricted to the first pair,
+test_seam_match_is_rejected_when_a_later_pair_drifts fails with
+dropped_duplicates == 2, two words wrongly deleted. A companion test,
+test_seam_match_is_accepted_when_every_pair_agrees, pins the other direction so
+the tighter guard cannot stop dropping genuine overlaps without a test
+failing.
+
+Fixture writers need two bounds. The drift has to be small enough that both
+copies survive the core clip and large enough to exceed tolerance * 5.0. With
+core1 = [0, 30) and core2 = [30, 60) padded by 0.35 s, the 30.0 to 30.35 window
+is the only place a word can be claimed by both chunks, so a drifted word has to
+go there. An earlier attempt put it outside the core entirely, where clipping
+removed it before de-duplication ran and the test passed for the wrong reason.
+
+R2: format_timestamp raised OverflowError on infinity
+-----------------------------------------------------
+
+The docstring promised that bad input is clamped, and NaN and negatives were
+clamped, but int(inf) escaped as an unhandled OverflowError, which is neither a
+sensible stamp nor an ExportError. Pre-existing rather than introduced, and the
+function had been rewritten anyway. math.isinf is now part of the clamp.
+
+R3: probe_duration was left behind
+----------------------------------
+
+Dead-code removal in pipeline/runner.py took _span and iter_segment_dicts but
+kept probe_duration, which nothing calls. Removed, along with the now-unused
+probe import. The audit kept cached_ids after checking that
+tests/test_pipeline.py exercises it.

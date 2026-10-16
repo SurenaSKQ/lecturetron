@@ -1,0 +1,845 @@
++==================================================================+
+| AUDIT 2026-10-06                                                 |
+| parallel path, chunk padding, and Persian idempotency            |
++==================================================================+
+
+Follow-up to docs/audit-2026-10-05.txt. The auditor re-verified the baseline
+independently before recording any finding: 297 passed, 1 skipped, ruff check
+clean, ruff format --check clean, mypy clean after rm -rf .mypy_cache. N4 in
+the previous audit was right that a warm cache reports clean regardless.
+
+The team re-checked the 2026-10-05 fixes and found no regression in them.
+Everything below is new.
+
+Status: all Critical and High findings fixed. Section 8 records what is fixed
+and what is not.
+
+0. VERIFICATION PERFORMED
+=========================
+
+The auditor reproduced every finding in sections 1, 2 and 3 by running the code
+and inferred none of them from reading it. The suite stayed green throughout:
+each defect sits outside what the current assertions check, and section 7 lists
+those gaps.
+
+These cross-checks came back clean. Recording them keeps a later audit from
+repeating them.
+
+* Lazy imports (AGENTS.txt rule #4) hold. An AST scan of all 44 modules finds
+  module-level imports of torch, numpy, soundfile, transformers, ctranslate2,
+  faster_whisper, llama_cpp, httpx, scipy, librosa, noisereduce and pyloudnorm
+  only inside if TYPE_CHECKING: blocks. With a sys.meta_path blocker rejecting
+  all 20 of them, import lecturetron.cli.main succeeds in 0.64 s, and
+  --version, --help, models, doctor, profiles, config show and config path all
+  exit 0.
+* No fabricated model repo ids (rule #2). The auditor queried all 16 Hub ids in
+  CATALOG and found all of them present.
+* Yesterday's fixes hold. The auditor fuzzed Segment.clip_to,
+  format_timestamp, the gap_s correction and estimated_words: 11,639 cues over
+  3,000 random segment lists produced 0 invalid and 0 non-monotonic timestamps
+  and 0 word loss, and format_timestamp survives a 200k-value sweep plus nan,
+  ±inf, negatives and 1e15.
+* The backend contract is complete. All 10 registered backends implement every
+  method, capabilities agrees with ModelSpec everywhere, and exception
+  conversion to LectureTronError is sound. KeyboardInterrupt and SystemExit
+  propagate as they should.
+* ChunkPlan.fingerprint is deterministic, stable across
+  PYTHONHASHSEED=0/1/12345/random.
+
+1. CRITICAL
+===========
+
+C1: parallel_chunks > 1 fails every chunk; the documented CPU path is dead
+--------------------------------------------------------------------------
+
+* Files: src/lecturetron/pipeline/store.py:149,
+  src/lecturetron/pipeline/runner.py:449, :520
+
+ChunkStore.__init__ opens its connection with sqlite3's default
+check_same_thread=True:
+
+  self._conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
+
+_transcribe_parallel submits _transcribe_one to a ThreadPoolExecutor, and
+_transcribe_one calls self.store.put_chunk(...) on that connection from a
+worker thread. Python refuses cross-thread use of a connection.
+
+The auditor reproduced this against the real ChunkStore, calling put_chunk
+exactly as runner.py:520 does:
+
+  --- main thread, serial ---
+  serial put_chunk: OK
+  --- ThreadPoolExecutor(max_workers=4, thread_name_prefix="lt-chunk") ---
+    chunk 0: ProgrammingError: SQLite objects created in a thread can only be used in that same thread
+    chunk 1: ProgrammingError: (same)
+    chunk 2: ProgrammingError: (same)
+    chunk 3: ProgrammingError: (same)
+  rows stored: []
+
+Every chunk fails, nothing is cached, and the run reports FAILED with an empty
+transcript and the note "all N chunk(s) failed; no transcript was produced".
+
+The documented, shipped workflow reaches this path:
+
++------------------------------------------------------------------------+
+| PATH    : config/profiles.py:78                                        |
+| CONTENT : the cpu-only profile sets parallel_chunks: 4                 |
++------------------------------------------------------------------------+
+| PATH    : docs/configuration.txt:93                                    |
+| CONTENT : "workers; >1 only helps on CPU"                              |
++------------------------------------------------------------------------+
+| PATH    : docs/chunking.txt:96                                         |
+| CONTENT : "CPU-only, want throughput -> parallel_chunks=2..4"          |
++------------------------------------------------------------------------+
+| PATH    : README.txt:267                                               |
+| CONTENT : "no GPU: small quantized model, several workers"             |
++------------------------------------------------------------------------+
+
+The only test that drives the pipeline pins the value to 1
+(tests/test_pipeline.py:240). That single line is the entire reason the suite
+is green.
+
+The same block has a secondary effect. ThreadPoolExecutor.__exit__ joins, so a
+Ctrl-C during a parallel run waits for every in-flight chunk instead of stopping
+promptly.
+
+Fix: check_same_thread=False on the connect. SQLite compiles serialized by
+default, so the connection stays safe. The alternative, returning results to
+the main thread and writing there, is better but a larger change.
+
+2. HIGH
+=======
+
+H1: _pad_cores overlaps chunk cores, which silently disables seam de-duplication
+--------------------------------------------------------------------------------
+
+* Files: src/lecturetron/audio/plan.py:236, :106-107;
+  src/lecturetron/transcribe/merge.py:300-302
+
+  return [TimeSpan(max(0.0, c.start - pad), min(total_duration, c.end + pad)) for c in cores]
+
+Each core is padded by speech_pad_ms (default 200 ms) on both sides with no
+clamp against its neighbour. Adjacent cores are contiguous, so every core after
+the first begins 2 x pad before its predecessor ends.
+
+The merger only de-duplicates a seam when the next core starts at or after the
+previous one ends:
+
+  overlap_context = chunk.core.start - previous_chunk.core.end
+  if 0.0 <= overlap_context <= chunk.overlap_before + 0.5:
+
+With overlapping cores overlap_context is negative, the branch never runs, and
+the duplicated words survive into every export while MergeReport
+.dropped_duplicates reads 0. That is the worst failure mode that section 5 of
+the previous audit warns about.
+
+Measured on the VAD-fallback path, 600 s of audio, default config:
+
++------------------------------------------------------------------------+
+| filter                  : default (speech_pad_ms=200)                  |
+| chunks                  : 47                                           |
+| overlapping cores       : 23 of 46 seams, each 0.4 s                   |
+| covered_seconds         : 609.2                                        |
+| audio through the model : 792.3 s                                      |
++------------------------------------------------------------------------+
+| filter                  : control (speech_pad_ms=0)                    |
+| chunks                  : 24                                           |
+| overlapping cores       : 0                                            |
+| covered_seconds         : 600.0                                        |
+| audio through the model : 691.0 s                                      |
++------------------------------------------------------------------------+
+
+covered_seconds over-reports by 9.2 s against 600 s of audio, and 23 of 46
+seams skip de-duplication outright. That breaks the AGENTS.txt invariant that
+chunk cores are ordered and non-overlapping.
+
+Fix: clamp each padded core against its neighbours, and run _enforce_max_length
+after padding (H2).
+
+H2: Padding runs before the max-length split, so padding alone doubles the chunk count
+--------------------------------------------------------------------------------------
+
+* File: src/lecturetron/audio/plan.py:106-107, :228
+
+_build_cores already pads at :228, and plan() then applies
+_enforce_max_length at :107. A 26.0 s core becomes 26.2 s, which exceeds
+effective_max = 26.0, so the planner splits it into two 13.1 s pieces, and its
+already padded neighbour is then padded into it, which is H1's overlap.
+
+Instrumented, same 600 s input:
+
+  effective_max = 26.0
+  uniform grid regions : 24  ->  [0,26) [26,52) ...
+  after _build_cores    : 24  durations [2.2, 26.2, 26.4]
+  after _pad_cores      : 24  durations [2.4, 26.4, 26.8]   <-- exceeds effective_max
+  after _enforce_max    : 47  durations [2.4, 13.2, 13.4]
+
+That is 1.96x the chunks, 1.15x the audio and twice the seams, all of it from
+speech_pad_ms being non-zero. The configured target_seconds never holds on this
+path.
+
+H3: _blend_seam breaks the text/words invariant and deletes half the words from subtitles
+-----------------------------------------------------------------------------------------
+
+* File: src/lecturetron/transcribe/merge.py:242-259
+
+  if last.text.strip()[-1:] in {"،", ",", "؛", ";", ":", "-", "–", "—"}:
+      joined = last.model_copy(
+          update={"text": f"{last.text.strip()} {first.text.strip()}",
+                  "end": max(last.end, first.end)}
+      )
+      return [*left[:-1], joined], right[1:]
+
+text gains first's words, words keeps only last.words, and first leaves right
+entirely, so those words exist in no segment's words.
+
+Reproduced through the public merge_chunk_results with blend_seams=True, the
+default:
+
+  words before merge: 6
+    text  = 'در این جسمان، که وجود دارد'
+    words = ['در', 'این', 'جسمان،']
+    AGREE? False
+  report: words_in=6, words_out=3, dropped_padding=0, dropped_duplicates=0
+  SRT/VTT caption: 'در این جسمان،'
+
+'که', 'وجود' and 'دارد' vanish from the subtitle files while remaining in text,
+and the JSON words array no longer describes its own text. The report gives no
+hint that anything was lost.
+
+This is the C2 defect from the previous audit on the sibling join path. C2
+fixed reflow_segments and added a docstring claiming that words is carried
+along with text on both paths. _blend_seam is the other such path, and nobody
+touched it. It fires at every chunk boundary whose left tail ends in a comma,
+semicolon, colon or dash, which is ordinary lecture speech.
+
+H4: normalize is not idempotent on the default config, and pass one emits a duplicated word
+-------------------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:320-323
+
+  if cfg.collapse_repeats:
+      out = collapse_repeats(out, cfg.max_word_repeat)
+  if cfg.fix_half_space:
+      out = fix_half_space_text(out)
+
+collapse_repeats compares tokens before ZWNJ repair, so a bare word and its
+already-repaired twin differ at the moment the de-duplication runs, and
+fix_half_space then makes them equal. Stage trace of
+normalize('میرود می‌رود'):
+
+  unicode      -> 'میرود می‌رود'
+  letters      -> 'میرود می‌رود'
+  punctuation  -> 'میرود می‌رود'
+  fillers      -> 'میرود می‌رود'
+  collapse_rep -> 'میرود می‌رود'   <-- both words still present
+  half_space   -> 'می‌رود می‌رود'   <-- NOW they are identical
+  spaces       -> 'می‌رود می‌رود'
+
+  collapse_repeats('میرود می‌رود') = 'میرود می‌رود'    <- nothing to do
+  collapse_repeats('می‌رود می‌رود') = 'می‌رود'          <- what pass 2 gets
+
+ZWNJ (U+200C) is category Cf, so \w does not match it and the two spellings
+never compare equal. After one pass the shipped transcript contains a
+duplicated word:
+
++------------------------------------------------------------------------+
+| INPUT  : میرود می‌رود                                                   |
+| PASS 1 : می‌رود می‌رود                                                   |
+| PASS 2 : می‌رود                                                         |
++------------------------------------------------------------------------+
+| INPUT  : کتابها کتاب‌ها                                                 |
+| PASS 1 : کتاب‌ها کتاب‌ها                                                 |
+| PASS 2 : کتاب‌ها                                                        |
++------------------------------------------------------------------------+
+| INPUT  : نمیکنیم نمی‌کنیم                                               |
+| PASS 1 : نی‌کنیم نمی‌کنیم                                                |
+| PASS 2 : نمی‌کنیم                                                       |
++------------------------------------------------------------------------+
+| INPUT  : میام می‌ام                                                     |
+| PASS 1 : می‌ام می‌ام                                                     |
+| PASS 2 : می‌ام                                                          |
++------------------------------------------------------------------------+
+| INPUT  : همی همیای                                                     |
+| PASS 1 : همی همی‌ای                                                     |
+| PASS 2 : همی‌ای                                                         |
++------------------------------------------------------------------------+
+| INPUT  : بی بیهای                                                      |
+| PASS 1 : بی بی‌های                                                      |
+| PASS 2 : بی‌های                                                         |
++------------------------------------------------------------------------+
+
+process_segment calls normalize once per segment, so nothing downstream removes
+the duplicate. Fuzzing 30,000 generated inputs found 522 non-idempotent cases
+before the fix.
+
+This is the same class as N1 in the previous audit, which moved remove_fillers
+ahead of collapse_repeats for this reason. A stuttered اممم was folded to ام
+first and matched nothing afterwards. fix_half_space sat on the wrong side of
+the same line.
+
+The module docstring at persian.py:16-17 claims that every transform is
+idempotent and that the test suite asserts the property. The suite asserts it
+for five fixed samples, none of which is a mixed-ZWNJ adjacent pair. The claim
+describes the intent of the code, and the code does not match it.
+
+Fix: run fix_half_space_text before collapse_repeats. The auditor verified that
+all 522 fuzz cases become idempotent and that the 10 already-correct behaviours
+(... to …, !, اممم to ام) stay unchanged.
+
+H5: Two fabricated library APIs (AGENTS.txt rule #2)
+----------------------------------------------------
+
+* File: src/lecturetron/audio/vad.py:216-223
+
+  from faster_whisper.vad import get_speech_timestamps, load_silero_vad
+
+load_silero_vad does not exist in faster-whisper 1.2.1. Verified against the
+installed package:
+
+  faster_whisper.vad exports: ['SileroVADModel', 'SpeechTimestampsMap', 'VadOptions',
+    'bisect', 'collect_chunks', 'get_assets_path', 'get_speech_timestamps',
+    'get_vad_model', ...]
+  has load_silero_vad: False
+  has get_vad_model   : True
+
+The real factory is get_vad_model. So vad.backend="silero" and the shipped
+noisy profile (config/profiles.py:97) are silent no-ops: one WARNING, then
+_SILERO_FAILED latches and the code never retries. The call site has two further
+defects that the failed import hides. get_speech_timestamps takes a numpy array
+and this code passes a str path, and the options are VadOptions fields rather
+than a model= argument.
+
+* File: src/lecturetron/backends/whisper.py:279-280
+
+  if self.model_config.max_vram_gb:
+      kwargs["max_vram"] = self.model_config.max_vram_gb
+
+WhisperModel.transcribe() has no max_vram parameter and no **kwargs:
+
+  WhisperModel.transcribe has max_vram param: False
+    has **kwargs: False
+
+So with model.max_vram_gb set, every chunk raises TypeError and gets retried
+three times before BackendError. docs/configuration.txt documents max_vram_gb as
+the artificial VRAM ceiling, which is the setting a 4 GB-card user is most
+likely to reach for.
+
+* File: src/lecturetron/backends/whisper.py:174-176. offload_directory and
+  offload_speed_ratio are also not accepted by ctranslate2.models.Whisper, which
+  has no **kwargs, and model.offload_folder becomes a ModelLoadError at load
+  time.
+
+H6: Project.save() is not atomic, so one crash permanently bricks a project
+---------------------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/project.py:202-208
+
+  self.manifest_path.write_text(
+      json.dumps(self._manifest, ensure_ascii=False, indent=2) + "\n",
+      encoding="utf-8",
+  )
+
+No temp file, no os.replace, no fsync. write_text truncates first, so a crash
+between truncate and write leaves a partial manifest, and Project.open then
+refuses to load the project at all, converting JSONDecodeError to ConfigError.
+In a loop where a writer dies mid-write, 1513 of 2000 Project.open calls failed.
+
+This is the most damaging durability bug in the project. The manifest holds
+prepare_fingerprint and the run journal, so recovery means hand-editing JSON.
+The store.py module docstring promises the design "survive a crash, a Ctrl-C, or
+a laptop lid". The SQLite half delivers, through per-chunk autocommit under WAL.
+The JSON half does not. The same bare-write_text pattern appears at runner.py:704
+and export/__init__.py:220.
+
+H7: Schema drift bricks the cache instead of invalidating it
+------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/store.py:275-291
+
+  try:
+      raw = json.loads(zlib.decompress(row["payload"]).decode("utf-8"))
+  except (zlib.error, json.JSONDecodeError) as exc:
+      log.warning("corrupt chunk payload %s (%s); ignoring", row["chunk_id"], exc)
+      return None
+  return ChunkResult(..., segments=[Segment.model_validate(item) for item in raw])
+
+The guard covers a broken zlib stream and bad JSON, but Segment.model_validate
+sits outside the try. Segment is extra="forbid" with required start/end/text, so
+any payload written by a different code version, whether a field was added,
+removed or renamed, raises a raw pydantic.ValidationError. It escapes
+collect, then transcribe, then run's except LectureTronError, which does not
+catch it, then the CLI decorator, and the project cannot proceed at all.
+
+_SCHEMA_VERSION is written at store.py:159 and read nowhere in the repo, which
+is the missing half of this.
+
+H8: Settings.fingerprint() includes llm and postprocess, discarding the whole ASR cache
+---------------------------------------------------------------------------------------
+
+* File: src/lecturetron/config/settings.py:370-379
+
+  "llm": self.llm.model_dump(mode="json"),
+  "postprocess": self.postprocess.model_dump(mode="json"),
+
+Neither affects a chunk's transcription. build_request reads only
+settings.model, and post-processing runs later in write_transcripts with no
+cache around it. Verified: with a fixed WAV and the echo backend, changing
+postprocess.filler_words, postprocess.persian_digits or llm.enabled on its own
+drops chunks_cached from 2/2 to 0/2, while build_request(...) output stays
+byte-identical across all three.
+
+So toggling --raw, which sets postprocess.enabled = False, invalidates every
+cached chunk, and toggling it back re-transcribes the whole lecture. runtime.*
+and export.* are excluded correctly, so the hash is inconsistent rather than a
+deliberate choice. chunking.parallel_chunks, a pure concurrency knob, and
+chunking.overlap_dedup_tokens, consumed at runner.py:402 after the cache, sit
+inside the hashed dict as well.
+
+On a 3-hour job the extra work runs to hours.
+
+H9: _overlap_len returns the largest k, so repeated keys delete real words
+--------------------------------------------------------------------------
+
+* File: src/lecturetron/transcribe/merge.py:156-158
+
+  for k in range(limit, 0, -1):
+      if list(left[-k:]) == list(right[:k]):
+          return k
+
+When the words around a boundary repeat, k is ambiguous and the largest
+candidate extends past the true overlap. Deterministic repro with a true 2-word
+overlap:
+
+  ground truth : ['در','وجود','وجود','وجود','وجود','وجود','با','می‌بینم']
+  chunk 0 words: ['در','وجود','وجود','وجود','وجود']
+  chunk 1 words: ['وجود','وجود','وجود','با','می‌بینم']
+
+  2 chunks -> 10 -> 6 words  (padding -0, seam -3, empty -0)
+  after merge : ['در','وجود','وجود','وجود','با','می‌بینم']   # two real words deleted
+
+_overlap_len(['A','X','X','X'], ['X','X','X','X','B']) returns 3 where the
+truth is 2. Repeated و / که / است around a chunk boundary is ordinary Persian
+disfluency.
+
+The timestamp guard cannot help. Repeated identical words belong at
+adjacent times, so the drift stays inside the window.
+
+H10: Seam de-duplication is structurally impossible for segments without word timings
+-------------------------------------------------------------------------------------
+
+* File: src/lecturetron/transcribe/merge.py:92-95
+
+  def _words_of(segment: Segment) -> list[Word]:
+      if segment.words:
+          return list(segment.words)
+      return [Word(start=segment.start, end=segment.end, word=segment.text.strip())]
+
+An untimed segment becomes one Word holding the entire text, so _keyed yields a
+single key containing internal spaces and _overlap_len can compare only
+whole-segment strings:
+
+  left  untimed 'پایان جمله آخر'  ->  _keyed = ['پایان جمله اخر']  (1 key)
+  right timed     'پایان جمله بعد'  ->  _keyed = ['پایان','جمله','بعد']  (3 keys)
+  _dedupe_seam -> dropped=0     # the duplicate survives
+
+transcribe/timing.py:19 states that VibeVoice emits utterance-level Start/End
+only, so every segment from that backend arrives with words == [] and no seam
+is ever de-duplicated. Segment.clip_to preserves text in this case too, so C3's
+fix does not help.
+
+H11: energy_profile raises a raw ValueError for audio shorter than one frame
+----------------------------------------------------------------------------
+
+* File: src/lecturetron/audio/vad.py:117-119
+
+  frame = max(1, round(sample_rate * window_ms / 1000.0))
+  count = max(1, samples.size // frame)
+  trimmed = samples[: count * frame].reshape(count, frame)
+
+When samples.size < frame, max(1, ...) forces count = 1 and the slice comes up
+short, so the reshape raises:
+
+  n=    0 -> ValueError: cannot reshape array of size 0 into shape (1,480)
+  n=    1 -> ValueError: cannot reshape array of size 1 into shape (1,480)
+  n=  100 -> ValueError: cannot reshape array of size 100 into shape (1,480)
+  n=  479 -> ValueError: cannot reshape array of size 479 into shape (1,480)
+  n=  480 -> ok
+
+The function raises a raw stdlib ValueError on a sub-30 ms file, where
+AGENTS.txt requires errors to inherit from LectureTronError so the CLI renders
+them without a traceback. sample_rate=0 gives a ZeroDivisionError at vad.py:171
+and :300. plan() already handles an empty VADResult, so returning one is the
+answer.
+
+3. MEDIUM
+=========
+
++------------------------------------------------------------------------+
+| ID      : M1                                                           |
+| FINDING : A truncated prepared.wav is accepted silently and reported   |
+| DONE. Reuse checks existence, prepare_fingerprint and                  |
+| mtime, never duration. A prepare killed mid-write leaves a             |
+| valid-looking 44-byte-header WAV, and the next run reports             |
+| audio_seconds=4.0 against a 20 s source.                               |
+| LOCATION: runner.py:226-230, :306-311                                  |
+| NOTE    : cheap guard: compare store.duration against summed source    |
+| durations                                                              |
++------------------------------------------------------------------------+
+| ID      : M2                                                           |
+| FINDING : On interrupt the run journal records                         |
+| chunks_done=0, chunks_cached=0 although chunks were                    |
+| cached; the counters are only populated at the end of                  |
+| transcribe(). chunks_cached is known early at runner.py:378.           |
+| LOCATION: runner.py:404, :637                                          |
+| NOTE    : status/bench under-report exactly the runs resumability      |
+| exists for                                                             |
++------------------------------------------------------------------------+
+| ID      : M3                                                           |
+| FINDING : A non-LectureTronError failure leaves the run row and the    |
+| project in state pending, never failed. The finally still              |
+| writes self._summary.state, which is the default PENDING.              |
+| LOCATION: runner.py:201-207                                            |
+| NOTE    : also stores raw time.perf_counter() as elapsed_s (188424 s   |
+| observed), and reporter.on_error is never called                       |
++------------------------------------------------------------------------+
+| ID      : M4                                                           |
+| FINDING : The OOM retry shrinks nothing:                               |
+| TranscribeRequest.scaled copies audio=self.audio unchanged,            |
+| yet the log says "retrying with a smaller window". Audio               |
+| sizes passed to _transcribe: [480000, 480000, 480000].                 |
+| LOCATION: backends/base.py:99-116, :294-302                            |
+| NOTE    : on a 4 GB card the retry cannot recover                      |
++------------------------------------------------------------------------+
+| ID      : M5                                                           |
+| FINDING : OOM recovery allocates the replacement model before releasing|
+| the old one, and base _free() is an explicit no-op that                |
+| does not clear self._handle (only WhisperBackend._free()               |
+| does). Peak VRAM ~2x weights when memory is scarcest. It               |
+| also switches fp16 to fp32, which doubles memory.                      |
+| LOCATION: backends/base.py:329-340, :361-362                           |
+| NOTE    : affects qwen3, vibevoice, http-asr                           |
++------------------------------------------------------------------------+
+| ID      : M6                                                           |
+| FINDING : The runner never calls backend.unload(), so VibeVoice's      |
+| per-chunk temp WAVs are never unlinked. 172.8 MB PCM_16 at             |
+| 24 kHz sits in %TEMP% after a single-pass run.                         |
+| LOCATION: runner.py:159-211, backends/vibevoice.py:385-399             |
+| NOTE    : 'unload' appears 0 times in runner.py and tui/__init__.py    |
++------------------------------------------------------------------------+
+| ID      : M7                                                           |
+| FINDING : read_slice and AudioStore.slice return the wrong audio       |
+| silently when the file rate differs from the requested rate:           |
+| frames/start_frame are computed at the target rate but                 |
+| sf.read counts them in the file's rate. Asking for                     |
+| [10,13) s of a 48 kHz file at 16 kHz returns 1.0 s,                    |
+| starting at file time 0.0541 s.                                        |
+| LOCATION: audio/io.py:281-295                                          |
+| NOTE    : same bug in iter_blocks; latent only because prepared.wav is |
+| normally 16 kHz, which M8 breaks                                       |
++------------------------------------------------------------------------+
+| ID      : M8                                                           |
+| FINDING : With ffmpeg absent, decode_to_wav on a .wav source is a      |
+| byte-for-byte shutil.copy2 presented as a conversion: the              |
+| caller asks for 16 kHz mono and gets 48 kHz stereo, with no            |
+| error. runner.prepare() calls it directly when there is one            |
+| source and denoise is off, so this is the production path,             |
+| and it makes M7 reachable.                                             |
+| LOCATION: audio/io.py:212-218                                          |
++------------------------------------------------------------------------+
+| ID      : M9                                                           |
+| FINDING : decode_to_wav catches only TimeoutExpired, not OSError, while|
+| _probe_ffprobe catches both. A corrupt ffmpeg binary gives a           |
+| raw OSError and a traceback instead of the clean AudioError            |
+| panel.                                                                 |
+| LOCATION: audio/io.py:244-252                                          |
++------------------------------------------------------------------------+
+| ID      : M10                                                          |
+| FINDING : detect_speech decodes the whole file via load_audio, against |
+| the audio/io.py promise that hour-long files are never                 |
+| loaded whole. Measured 153.9 MB peak for 20 minutes, against           |
+| 7.7 MB for AudioStore.iter_blocks; extrapolates to ~1.4 GB             |
+| for a 3-hour lecture.                                                  |
+| LOCATION: audio/vad.py:294-296                                         |
+| NOTE    : iter_blocks exists for exactly this                          |
++------------------------------------------------------------------------+
+| ID      : M11                                                          |
+| FINDING : The fullwidth comma ， to , is the only entry in             |
+| normalize_punctuation that does not round-trip, because                |
+| "," to "،" runs first and reverses it.                                 |
+| normalize('，مساء') to ',مساء' to '،مساء'.                             |
+| LOCATION: persian.py:216-237                                           |
+| NOTE    : tests/test_persian.py:175 covers ！ and 。 but not ，        |
++------------------------------------------------------------------------+
+| ID      : M12                                                          |
+| FINDING : Consequence of M11: the default filler "，嗯" is unreachable |
+| inside normalize(). Punctuation normalisation rewrites ，              |
+| to , before filler removal runs, so                                    |
+| remove_fillers('，嗯 مساء') matches while                              |
+| normalize('，嗯 مساء') does not.                                       |
+| LOCATION: persian.py:315 against :319, settings.py:292                 |
+| NOTE    : N2 flagged this entry as suspect and left it as a judgement  |
+| call; this audit pinned the mechanism, and the entry is                |
+| dead configuration                                                     |
++------------------------------------------------------------------------+
+| ID      : M13                                                          |
+| FINDING : reflow_segments' split path keeps text slices but            |
+| redistributes words by character weight, so they disagree.             |
+| With the faster-whisper shape (punctuation emitted as its              |
+| own word token): text has 14 tokens, words has 17, and                 |
+| captions render as 'در این جسمان ، که وجود دارد ،',                    |
+| a space before each comma, a Persian typography violation.             |
+| LOCATION: persian.py:460-475, :399-415                                 |
+| NOTE    : C2 fixed the merge path; the split path was left             |
++------------------------------------------------------------------------+
+| ID      : M14                                                          |
+| FINDING : remove_fillers' lookahead omits U+200C from                  |
+| [\w\u0600-\u06FF], so a filler followed by ZWNJ plus a                 |
+| space, or at end of text, is never removed: 'یه‌', 'بما یه‌',            |
+| 'یه‌ کتاب' all survive.                                                 |
+| LOCATION: persian.py:260                                               |
+| NOTE    : N3's fix consumes the ZWNJ only when a word follows, so the  |
+| orphan case survives                                                   |
++------------------------------------------------------------------------+
+| ID      : M15                                                          |
+| FINDING : A corrupt state.sqlite3 (sqlite3.DatabaseError) and a lock   |
+| timeout past the 30 s busy timeout                                     |
+| (sqlite3.OperationalError) both escape as tracebacks. A                |
+| corrupt state file is exactly when a clean "delete                     |
+| state.sqlite3 and re-run" matters, since chunks are                    |
+| recomputable.                                                          |
+| LOCATION: store.py:149-151, :231                                       |
++------------------------------------------------------------------------+
+
+4. LOW
+======
+
++------------------------------------------------------------------------+
+| ITEM     : _coerce_env raises a raw ValueError, so a malformed env var |
+| produces a full Rich traceback:                                        |
+| LECTURETRON_CHUNKING__TARGET_SECONDS=1-2                               |
+| LOCATION : config/settings.py:535-536                                  |
++------------------------------------------------------------------------+
+| ITEM     : Env overrides only reach two levels, so all ten             |
+| chunking.vad.* fields are unreachable:                                 |
+| LECTURETRON_CHUNKING__VAD__SPEECH_PAD_MS=0 gives                       |
+| ConfigError: Extra inputs are not permitted                            |
+| LOCATION : config/settings.py:511-524                                  |
++------------------------------------------------------------------------+
+| ITEM     : Dead config: runtime.checkpoint_every ("chunks per DB       |
+| commit") is never read; chunking.min_seconds and                       |
+| chunking.vad.max_silence_ratio are validated but never                 |
+| used. docs/configuration.txt:86 documents min_seconds as               |
+| "lower bound for splitting"                                            |
+| LOCATION : settings.py:331, :142, :154                                 |
++------------------------------------------------------------------------+
+| ITEM     : ChunkStore.mark_failed, .prune and .vacuum are unreachable. |
+| There is no lecturetron prune or clean command, so the                 |
+| attempts column is permanently 1                                       |
+| LOCATION : store.py:262, :415, :418                                    |
++------------------------------------------------------------------------+
+| ITEM     : fix_half_space's docstring claims "At most one ZWNJ is      |
+| inserted per token", and 220 of 300 prefix x suffix x stem             |
+| combinations produce two (میرهای to می‌ر‌های). The H2 fix                |
+| itself is correct, since the two ZWNJs never abut and                  |
+| every real word is right, so the docstring and                         |
+| tests/test_persian.py:141-152 (6 tokens, all with                      |
+| 1-character stems) should be corrected, not the code                   |
+| LOCATION : persian.py:170-176                                          |
++------------------------------------------------------------------------+
+| ITEM     : segments_from_words never sorts its input, so a backend     |
+| returning words out of order yields scrambled caption text             |
+| LOCATION : merge.py:321-341                                            |
+| NOTE     : merge_chunk_results sorts segments, never words within one  |
++------------------------------------------------------------------------+
+| ITEM     : _SPACE_BEFORE_PUNCT manufactures duplicate punctuation      |
+| runs ('خوبم ، ، بله' to 'خوبم،، بله') that only the next               |
+| pass collapses, a second independent idempotency violation             |
+| LOCATION : persian.py:78, :132                                         |
++------------------------------------------------------------------------+
+| ITEM     : _active_compute_type() reads self._handle.model_type,       |
+| which faster-whisper never sets, so info()["compute_type"]             |
+| is always "unknown"                                                    |
+| LOCATION : backends/whisper.py:340-342                                 |
++------------------------------------------------------------------------+
+| ITEM     : probe() and AudioStore raise a raw wave.Error on a corrupt  |
+| .wav (not a WAVE file)                                                 |
+| LOCATION : audio/io.py:93-94, :109-121                                 |
++------------------------------------------------------------------------+
+| ITEM     : http_asr._load leaks the probe httpx.Client on failure      |
+| (no with, no try/finally)                                              |
+| LOCATION : backends/http_asr.py:131-137                                |
++------------------------------------------------------------------------+
+| ITEM     : VADResult.coverage double-counts overlapping regions        |
+| ([0,10),[5,15) in 30 s gives "20 s of speech in a 30 s                 |
+| file"). detect_speech does not reach this, since it emits              |
+| disjoint regions                                                       |
+| LOCATION : vad.py:67-73                                                |
++------------------------------------------------------------------------+
+| ITEM     : The final partial VAD frame is discarded, so up to 29 ms    |
+| goes unanalysed (16400 samples to 34 frames, 80 samples                |
+| dropped)                                                               |
+| LOCATION : vad.py:118-119                                              |
++------------------------------------------------------------------------+
+| ITEM     : read_slice of a zero-length span returns 1 sample           |
+| (max(1, round(0.0)))                                                   |
+| LOCATION : audio/io.py:284                                             |
++------------------------------------------------------------------------+
+| ITEM     : to_mono_16k cache invalidation is mtime-only                |
+| LOCATION : audio/io.py:345                                             |
++------------------------------------------------------------------------+
+| ITEM     : A manifest with an unknown state or a source with an        |
+| unexpected key raises a raw ValueError/TypeError                       |
+| LOCATION : project.py:225, :238                                        |
++------------------------------------------------------------------------+
+| ITEM     : PipelineRunner opens the store in __init__ and closes it    |
+| only inside run(), so constructing one without running                 |
+| leaks the handle; calling run() twice raises                           |
+| ProgrammingError: Cannot operate on a closed database                  |
+| LOCATION : runner.py:152, :211                                         |
++------------------------------------------------------------------------+
+| ITEM     : .commitmsg.txt, a scratch commit-message pad, is tracked    |
+| in git                                                                 |
+| LOCATION : repo root                                                   |
+| NOTE     : currently deleted in the working tree; should be            |
+| gitignored or removed from history                                     |
++------------------------------------------------------------------------+
+
+5. DATA-INTEGRITY SUMMARY
+=========================
+
+H1, H3, H9 and H10 all end where the previous audit said the worst failure mode
+sits: the transcript is silently wrong and every stage reports success.
+
+* H1 lets duplicated words through at 23 of 46 seams while
+  dropped_duplicates reads 0.
+* H3 deletes 3 of 6 words from the subtitle files while the report reads
+  words_in=6, words_out=3, dropped_duplicates=0.
+* H9 deletes real words at a seam.
+* H10 disables seam de-duplication entirely for a shipped backend.
+
+H4 is the only one that damages the text a user reads, and it does so on the
+default config. A mixed-ZWNJ repetition comes out of normalize duplicated, and
+normalize runs once per segment.
+
+6. FIX ORDER
+============
+
+1. C1. One line, and it unblocks a documented, shipped workflow.
+2. H4. One reorder; 522 fuzz cases become idempotent, with no behaviour change
+   elsewhere.
+3. H3. Concatenate words in _blend_seam, as C2 did for reflow_segments.
+4. H1, H2. One clamp and one reordering in the planner; the chunking tests
+   have to be re-derived because they encode the current behaviour.
+5. H5. Remove the three fabricated APIs or implement them correctly.
+6. H6, H7, H8. Durability and cache correctness.
+7. H9, H10, H11. Seam correctness and error typing.
+8. M1 to M15, then section 4.
+
+H1 must not be fixed without H2. Clamping the pad alone still lets
+_enforce_max_length split padded cores.
+
+7. WHY THE SUITE STAYED GREEN
+=============================
+
++------------------------------------------------------------------------+
+| TEST    : tests/test_pipeline.py:240                                   |
+| GAP     : pins parallel_chunks = 1, which is the only thing hiding C1  |
++------------------------------------------------------------------------+
+| TEST    : tests/test_persian.py:50-62 test_idempotent_samples          |
+| GAP     : five fixed samples; none is a mixed-ZWNJ adjacent pair, and  |
+| none contains a fullwidth comma                                        |
++------------------------------------------------------------------------+
+| TEST    : tests/test_persian.py:141-152                                |
+| GAP     : six fix_half_space tokens, all with 1-character stems, so    |
+| the two-ZWNJ combinations are never exercised                          |
++------------------------------------------------------------------------+
+| TEST    : tests/test_chunking.py:40-42                                 |
+| GAP     : checks core non-overlap only on the region-driven path,      |
+| never on the uniform-grid fallback                                     |
++------------------------------------------------------------------------+
+| TEST    : tests/test_chunking.py:109-114                               |
+| GAP     : asserts covered_seconds >= 45.0, which accepts the H1        |
+| over-report and never checks overlap                                   |
++------------------------------------------------------------------------+
+| TEST    : tests/test_merge.py (no test)                                |
+| GAP     : _blend_seam with a comma-terminated left tail; text vs       |
+| words after blending                                                   |
++------------------------------------------------------------------------+
+| TEST    : tests/ (no test)                                             |
+| GAP     : seam behaviour with repeated keys (H9); seam behaviour with  |
+| untimed segments (H10)                                                 |
++------------------------------------------------------------------------+
+| TEST    : tests/ (no test)                                             |
+| GAP     : parallel_chunks > 1; project.json write atomicity;           |
+| schema-drifted chunk payloads                                          |
++------------------------------------------------------------------------+
+
+8. FIX LOG
+==========
+
+Updated as fixes land.
+
++------------------------------------------------------------------------+
+| ID      : C1                                                           |
+| STATUS  : fixed. Store writes moved to the pipeline thread via         |
+| _cache_chunk.                                                          |
+| test_parallel_workers_only_transcribe_and_pipeline_thread_             |
+| caches                                                                 |
++------------------------------------------------------------------------+
+| ID      : H4                                                           |
+| STATUS  : fixed. fix_half_space_text moved ahead of collapse_repeats.  |
+| test_mixed_zwnj_repetition_collapses_in_one_pass,                      |
+| test_normalize_is_idempotent_over_generated_inputs                     |
++------------------------------------------------------------------------+
+| ID      : H3                                                           |
+| STATUS  : fixed. _blend_seam concatenates words.                       |
+| test_blended_seam_keeps_words_in_step_with_text,                       |
+| test_blended_seam_does_not_lose_words_from_the_report                  |
++------------------------------------------------------------------------+
+| ID      : H1, H2                                                       |
+| STATUS  : fixed. _pad_cores clamps against neighbours,                 |
+| _enforce_max_length runs before padding.                               |
+| test_silent_fallback_has_disjoint_bounded_cores,                       |
+| test_speech_padding_uses_gaps_without_overlapping_cores                |
++------------------------------------------------------------------------+
+| ID      : H5                                                           |
+| STATUS  : fixed. load_silero_vad became get_vad_model plus VadOptions. |
+| max_vram and offload_folder are rejected at load with an               |
+| actionable message.                                                    |
+| test_silero_backend_decodes_16k_audio_and_uses_vad_options,            |
+| test_whisper_rejects_unsupported_memory_settings_early                 |
++------------------------------------------------------------------------+
+| ID      : H6                                                           |
+| STATUS  : fixed. Project.save() uses an atomic temp-file replace.      |
+| test_project_save_preserves_manifest_if_replace_fails                  |
++------------------------------------------------------------------------+
+| ID      : H7                                                           |
+| STATUS  : fixed. get_chunk wraps Segment.model_validate in             |
+| try/except.                                                            |
+| test_old_chunk_payload_is_recomputed_instead_of_crashing               |
++------------------------------------------------------------------------+
+| ID      : H8                                                           |
+| STATUS  : fixed. Settings.fingerprint() excludes llm, postprocess,     |
+| parallel_chunks and overlap_dedup_tokens.                              |
+| test_asr_fingerprint_ignores_postprocess_and_planning_                 |
+| settings, test_downstream_changes_reuse_asr_chunks                     |
++------------------------------------------------------------------------+
+| ID      : H9                                                           |
+| STATUS  : fixed. _overlap_len chooses the temporally closest           |
+| alignment when repeated words allow multiple match lengths.            |
+| test_repeated_words_choose_the_temporally_aligned_overlap              |
++------------------------------------------------------------------------+
+| ID      : H10                                                          |
+| STATUS  : fixed. Untimed segments get estimated word boundaries for    |
+| matching, subtitles are marked estimated, and there is no              |
+| blending across timing modes.                                          |
+| test_untimed_overlap_drops_only_the_shared_token,                      |
+| test_mixed_timing_at_seam_keeps_words_and_text                         |
++------------------------------------------------------------------------+
+| ID      : H11                                                          |
+| STATUS  : fixed. energy_profile and detect_speech raise AudioError     |
+| for an invalid sample_rate or sub-frame audio.                         |
+| test_energy_vad_handles_subframe_audio,                                |
+| test_energy_vad_reports_invalid_sample_rate_cleanly                    |
++------------------------------------------------------------------------+

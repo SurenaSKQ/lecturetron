@@ -1,0 +1,136 @@
++==================================================================+
+| PERSIAN (FARSI) SUPPORT                                          |
++==================================================================+
+
+LECTURETRON treats Persian as a first-class target. ASR output for Persian has
+specific, predictable defects, and fixing them deterministically is worth more
+than a larger model.
+
+  >>> from lecturetron.postprocess import PersianNormalizer
+  >>> PersianNormalizer().normalize("كــتاب هاي نـمي دانم ، سال 2024")
+  'کتاب‌های نمی‌دانم، سال ۲۰۲۴'
+
+WHAT THE NORMALIZER DOES
+========================
+
+postprocess/persian.py applies these steps in order:
+
++-----------------------------+-------------------------------------------+
+| step                        | example in → out                          |
++-----------------------------+-------------------------------------------+
+| NFC normalization           | decomposed alef + hamza → composed        |
+| tatweel removal             | مــدرسه  → مدرسه                          |
+| Arabic → Persian letters    | كتاب → کتاب, ي → ی, ة → ه, أ → ا          |
+| Persian digits              | 2024 → ۲۰۲۴, ٢٠٢٤ → ۲۰۲۴                  |
+| invisible character removal | zero-width, bidi controls, ﻿               |
+| diacritic stripping         | مُحَمَّد → محمد                               |
+| stutter collapse            | موووود → مود, خوب خوب خوب خوب → خوب       |
+| filler removal              | یه, اممم, اِ                               |
+| punctuation localisation    | , → ،, ? → ؟, ; → ؛, ... → …              |
+| ZWNJ repair                 | میرود → می‌رود, کتابها → کتاب‌ها            |
+| whitespace collapse         | multiple spaces, space before punctuation |
++-----------------------------+-------------------------------------------+
+
+Every transform is idempotent: normalize(normalize(x)) == normalize(x). The
+test suite asserts it on a set of adversarial samples.
+
+THE ZWNJ PROBLEM
+================
+
+نیم‌فاصله is invisible, so models get it wrong in both directions. They drop it
+(می رود, کتاب ها) or invent it. Since the ZWNJ carries meaning in Persian
+orthography, fix_half_space_text rebuilds it per token.
+
+  prefixes joined with ZWNJ: می, نمی, همی, بی, نم
+  suffixes joined with ZWNJ: های, ها, تر, تری, ای, ام, ات, اش, مان, تان, شان
+
+Tokens whose predecessor is a particle that keeps a space (و, یا, که, را, با,
+از, تا, بر, در) stay as they are, and sentinels protect Latin/number runs from
+the affix logic.
+
+The table is curated rather than a full morphological analyser. It covers the
+high-frequency cases. A term that needs adding goes into _SUFFIX_PRONOUNS in
+postprocess/persian.py with a test.
+
+HALLUCINATION FILTERING
+=======================
+
+Whisper-family models produce junk on silence and low-energy noise:
+
+  [Music]  (موسیقی)  ...  !!!
+
+PersianNormalizer.should_drop() removes segments matching
+postprocess.hallucination_patterns and postprocess.music_tag_patterns, plus any
+segment with no letters at all. On noisy lecture audio the model can hallucinate
+a paragraph of plausible Persian fiction during a 20-second pause.
+
+LANGUAGE ROUTING
+================
+
+postprocess/persian.py::is_persian does a cheap script check that picks the
+post-process path and the LLM prompt language. persian_ratio returns the
+Arabic-script fraction, and PostProcessor records it in final.json as
+meta.postprocess.persian_ratio. A Persian lecture that comes out at 0.31 means
+something upstream is wrong.
+
+MODEL CHOICE FOR PERSIAN
+========================
+
++--------------------------+---------+-------------------------------------------+
+| model                    | persian | notes                                     |
++--------------------------+---------+-------------------------------------------+
+| nezamisafa-whisper-fa-v4 | native  | Persian-only finetune; expected to win on |
+|                          |         | Persian lectures                          |
+| whisper-large-v3(-turbo) | strong  | good baseline; benefits most from         |
+|                          |         | normalization                             |
+| qwen3-asr-1.7b           | unknown | confirm against the model card            |
+| llm-corrector            | strong  | prompt-driven; see Glossary support under |
+|                          |         | The LLM pass                              |
++--------------------------+---------+-------------------------------------------+
+
+backends/nezamisafa.py pins language="fa", locks task="transcribe" and sends a
+Persian academic-lecture prompt as initial_prompt, a cheap and strong steer for
+small models.
+
+THE LLM CORRECTION PASS
+=======================
+
+Text-only and multimodal correction both go through postprocess/llm.py. Four
+design points matter for Persian.
+
+* Persian prompt by default (GLOSSARY_PROMPT) when the draft contains
+  Arabic-script characters, English prompt otherwise.
+* Glossary support: --config llm.glossary_path=terms.txt, one term per line,
+  with # for comments. University jargon (course codes, professor names, local
+  terms) is where a general model errs most.
+* Timing preservation: the corrector re-aligns corrected text to the original
+  word timings. Below 55 % alignment it discards the correction.
+* Chunked with sentence overlap so cross-sentence context survives the context
+  window.
+
+Run it against any OpenAI-compatible endpoint:
+
+  lecturetron config set llm.enabled true
+  lecturetron config set llm.role corrector
+  lecturetron config set llm.base_url http://127.0.0.1:8080/v1
+  lecturetron config set llm.model qwen2.5-7b-instruct
+  lecturetron run my-lecture
+
+TERMINAL ENCODING ON WINDOWS
+============================
+
+Persian output on a default Windows console (cp1252) raises UnicodeEncodeError.
+cli/common.py::ensure_utf8_console reconfigures sys.stdout and sys.stderr to
+UTF-8 at CLI start, which is sufficient for rich, the exporters and tracebacks.
+
+WHAT THIS DOC LEAVES OUT
+========================
+
+* Persian digit-to-word conversion. The models already emit spoken numbers as
+  words (سیصد) because that is what was said; converting digits to words
+  would be wrong. If a domain needs it, add a toggle.
+* Full morphological analysis. hazm and spacy style segmenters are a large
+  dependency for a project that must also install a GPU stack. The curated
+  affix table covers the cases that occur.
+* Diacritisation. Diacritics in ASR output are rarely correct, so stripping
+  them is safer than inventing them.

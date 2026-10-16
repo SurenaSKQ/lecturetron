@@ -11,8 +11,8 @@ indent_size = 4
 [*.{yaml,yml,json,jsonc,toml}]
 indent_size = 2
 
-[*.md]
-trim_trailing_whitespace = false
+[*.txt]
+indent_size = 2
 
 [Makefile]
 indent_style = tab

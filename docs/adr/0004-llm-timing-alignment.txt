@@ -1,0 +1,40 @@
++==================================================================+
+| ADR 0004                                                         |
+| The LLM corrector may reject its own output                      |
++==================================================================+
+
+Status: accepted
+
+CONTEXT
+=======
+
+The corrector rewrites text that already has word timings. Subtitles depend on
+those timings. A rewrite that cannot be re-aligned to the original word
+timings would produce captions that drift out of sync, which is worse than no
+correction at all.
+
+DECISION
+========
+
+realign_segments() re-attaches timings with a two-pointer match on the
+Persian/Arabic-aware compare_key(). When fewer than 55 % of corrected tokens
+align, the corrector discards the correction, keeps the ASR draft, writes a log
+line, and records the ratio in final.json.
+
+CONSEQUENCES
+============
+
+* The correction pass cannot desynchronise the subtitles.
+* Sometimes the system throws away a good correction. The 55 % threshold is a
+  compromise, and it is a single constant that is easy to tune.
+* llm_alignment in the output tells you how often that happens, so the
+  threshold can be set from evidence.
+
+ALTERNATIVES CONSIDERED
+=======================
+
+* Trust the LLM and interpolate timings. Faster, sometimes fine, and wrong in
+  a way a subtitle file hides.
+* Require sentence-level alignment only. Too loose: a single dropped sentence
+  shifts everything after it.
+* No timings for corrected text. Loses subtitle output entirely.

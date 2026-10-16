@@ -1,0 +1,140 @@
++==================================================================+
+| CHUNKING                                                         |
++==================================================================+
+
+The planner in audio/plan.py and the stitch in transcribe/merge.py make
+hour-long and multi-hour input tractable.
+
+VOCABULARY
+==========
+
++---------------+--------------------------------------------------------------+
+| term          | meaning                                                      |
++---------------+--------------------------------------------------------------+
+| speech region | an interval the VAD believes contains speech                 |
+| core          | the slice of the recording we want text for                  |
+| audio span    | what the model receives: core padded with context            |
+| plan          | the ordered list of chunks, plus a deterministic fingerprint |
++---------------+--------------------------------------------------------------+
+
+WHY FIXED-LENGTH CHUNKS FAIL
+============================
+
+Naive ffmpeg -f segment -segment_time 30 slicing cuts mid-word. The cost shows
+up on every seam:
+
+* the model gets no acoustic warm-up at the start of a chunk,
+* the first and last syllables go wrong or drop out,
+* word timestamps at boundaries mean nothing,
+* duplicates or gaps appear at every seam.
+
+LECTURETRON cuts between words instead, then pads.
+
+THE ALGORITHM
+=============
+
+ChunkPlanner.plan(vad, total_duration) runs six steps.
+
+1. Normalise regions. Clip to [0, duration), merge touching regions, drop
+   anything shorter than 50 ms.
+2. Greedy packing toward the target. Walk the speech regions in order and
+   extend the current core while both tests hold:
+   * the silence gap to the next region is <= max_gap_seconds (default 6 s),
+   * growing would not exceed max_seconds.
+
+   Either test failing closes the core. The planner also closes a core as soon
+   as it reaches target_seconds (default 30 s).
+
+   max_gap_seconds is the "skip the pause" knob. At 6 s, a lecture's
+   inter-lecture silence drops out entirely. At 60 s, long pauses stay inside a
+   chunk so the model keeps its context across a silence.
+3. Split anything over max_seconds into equal pieces. max_seconds doubles as
+   the model's per-forward window (30 s for the Whisper family), so exceeding it
+   is an error, not a preference.
+4. Pad cores by speech_pad_ms (default 200 ms) into any available silence,
+   without overlapping neighbouring cores or exceeding the backend window.
+5. Compute the audio span. left_pad = min(context_before, 0.5 × previous core
+   duration), same on the right. The audio span therefore reaches into the
+   neighbouring core, and that overlap is what the merger removes later.
+6. Fingerprint. digest(source_digest, planning config, backend window,
+   boundaries). Concurrency and seam-merging settings do not invalidate
+   transcription.
+
+Worked example
+--------------
+
+Input: 6 speech bursts, 18 s each, starting every 20 s (2 s gaps), with
+target_seconds=20, max_seconds=30, context_before/after=3, speech_pad_ms=200.
+
+  core       0.0-18.2 | 19.8-38.2 | 39.8-58.2 | 59.8-78.2 | 79.8-98.2  | 99.8-118.2
+  audio span 0.0-21.2 | 16.8-41.2 | 36.8-61.2 | 56.8-81.2 | 76.8-101.2 | 96.8-118.2
+                        ^^^ overlap                                      ^^^^^^^^^^ overlap
+
+The middle 1.6 s of each gap is not in a core. Each chunk still gets 3 s of
+the previous chunk's tail, so the model knows how the sentence ended.
+
+MERGING
+=======
+
+merge_chunk_results(results, plan) takes the per-chunk results and the plan:
+
+1. Clip every segment to core ± tolerance. Tolerance defaults to 0.35 s, so a
+   word straddling the boundary survives.
+2. Rebase. The merge step shifts segment times from chunk-local to project
+   time.
+3. Sort by midpoint within each chunk.
+4. De-duplicate the seam. Compare the tail of what we have so far against the
+   head of the new chunk with a normalised suffix/prefix match (lowercase,
+   Persian letter unification, ZWNJ and punctuation removed). When repeated
+   words permit several matching lengths, choose the closest timestamp
+   alignment. For untimed utterances, approximate word boundaries while
+   matching, but keep their subtitle timings marked as estimated. Drop up to
+   overlap_dedup_tokens words.
+5. Blend. When the left side ends in ، ; : -, the merge joins the two segments
+   so a sentence split by the boundary reads as one sentence.
+6. Renumber ids in timeline order.
+
+The de-dup carries a guard. If any matched timestamps disagree by more than
+five times the clip tolerance (1.75 s by default), the merge rejects that
+alignment and keeps a repeated word rather than dropping text.
+
+TUNING
+======
+
++--------------------------------------+-------------------------------------------+
+| symptom                              | setting                                   |
++--------------------------------------+-------------------------------------------+
+| Words cut at boundaries, first words | raise context_before/after to 3-4         |
+| of chunks wrong                      |                                           |
+| Chunks too slow (speed < 1×          | lower target_seconds to 15-20, or         |
+| realtime)                            | beam_size=1                               |
+| OOM on the GPU                       | lower max_seconds to 25-30, batch_size=1, |
+|                                      | quantise                                  |
+| Duplicated phrases at seams          | lower overlap_dedup_tokens, raise         |
+|                                      | context_*                                 |
+| Missing text in pauses               | raise max_gap_seconds                     |
+| CPU-only, want throughput            | parallel_chunks=2..4 with a small model   |
+| VAD skipping quiet speech            | chunking.vad.backend="silero", lower      |
+|                                      | threshold                                 |
++--------------------------------------+-------------------------------------------+
+
+CHOOSING CHUNK LENGTH
+=====================
+
+The Whisper family is trained on 30 s windows and its max_audio_seconds is 30.
+Keep max_seconds at or below 30 for those models. Larger values help only
+engines that accept longer audio, and the catalog records
+requirements.max_audio_seconds so backends can validate it.
+
+target_seconds below max_seconds is the knob that trades context continuity
+against per-chunk overhead.
+
+INSPECTING A PLAN
+=================
+
+  lecturetron plan my-lecture --chunk-seconds 25
+  lecturetron run my-lecture --plan
+
+Both commands print the core, the audio span, the padding and the plan
+fingerprint with no model loaded. lecturetron plan is the fastest way to
+sanity-check VAD behaviour on a recording before spending GPU time.
