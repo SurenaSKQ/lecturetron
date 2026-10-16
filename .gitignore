@@ -17,6 +17,7 @@ env/
 .coverage
 htmlcov/
 coverage.xml
+uv.lock
 uv.lock.bak
 
 # --- project data / weights ------------------------------------------------
