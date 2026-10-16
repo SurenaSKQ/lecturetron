@@ -67,7 +67,7 @@ class RichReporter(ProgressReporter):
         self._audio_total = plan.total_audio_seconds
         self._progress = Progress(
             SpinnerColumn(style="cyan"),
-            TextColumn("[bold]{task.description}"),
+            TextColumn("[bold]{task.description}[/]"),
             BarColumn(bar_width=28),
             MofNCompleteColumn(),
             TaskProgressColumn(),
