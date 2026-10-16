@@ -133,7 +133,7 @@ def test_http_asr_is_a_catalog_entry() -> None:
     spec = get_spec("http-asr")
     assert spec.stack == "http"
     assert spec.long_form is True
-    assert spec.docs == "docs/research/gguf-ecosystem.md"
+    assert spec.docs == "docs/research/gguf-ecosystem.txt"
 
 
 def test_http_served_runtimes_are_enumerated() -> None:

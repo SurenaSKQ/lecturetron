@@ -179,7 +179,7 @@ CATALOG: tuple[ModelSpec, ...] = (
         ),
         upstream_repo="openai/whisper-large-v3",
         upstream_license=_WHISPER_UPSTREAM_LICENSE,
-        docs="docs/research/whisper.md",
+        docs="docs/research/whisper.txt",
     ),
     ModelSpec(
         id="whisper-large-v3-turbo",
@@ -206,7 +206,7 @@ CATALOG: tuple[ModelSpec, ...] = (
         ),
         upstream_repo="openai/whisper-large-v3-turbo",
         upstream_license=_WHISPER_UPSTREAM_LICENSE,
-        docs="docs/research/whisper.md",
+        docs="docs/research/whisper.txt",
     ),
     ModelSpec(
         id="whisper-small",
@@ -231,7 +231,7 @@ CATALOG: tuple[ModelSpec, ...] = (
         ),
         upstream_repo="openai/whisper-small",
         upstream_license=_WHISPER_UPSTREAM_LICENSE,
-        docs="docs/research/whisper.md",
+        docs="docs/research/whisper.txt",
     ),
     ModelSpec(
         id="nezamisafa-whisper-fa-v4",
@@ -259,7 +259,7 @@ CATALOG: tuple[ModelSpec, ...] = (
             max_audio_seconds=30.0,
             quantization="int8_float16",
         ),
-        docs="docs/research/nezamisafa.md",
+        docs="docs/research/nezamisafa.txt",
     ),
     # -- VibeVoice ----------------------------------------------------------
     ModelSpec(
@@ -346,7 +346,7 @@ CATALOG: tuple[ModelSpec, ...] = (
                 "(hop length); default 1440000 = 60 s @ 24 kHz. Shrink on small cards.",
             ),
         ),
-        docs="docs/research/vibevoice.md",
+        docs="docs/research/vibevoice.txt",
     ),
     # -- Qwen3 --------------------------------------------------------------
     ModelSpec(
@@ -399,7 +399,7 @@ CATALOG: tuple[ModelSpec, ...] = (
             max_audio_seconds=1200.0,
             notes=("bf16 weights ~3.4 GB before KV cache; use a GGUF variant on 4 GB",),
         ),
-        docs="docs/research/qwen3-asr.md",
+        docs="docs/research/qwen3-asr.txt",
     ),
     ModelSpec(
         id="qwen3-asr-0.6b",
@@ -453,7 +453,7 @@ CATALOG: tuple[ModelSpec, ...] = (
             min_ram_gb=3.0,
             max_audio_seconds=1200.0,
         ),
-        docs="docs/research/qwen3-asr.md",
+        docs="docs/research/qwen3-asr.txt",
     ),
     # -- candidates awaiting verification ------------------------------------
     ModelSpec(
@@ -480,7 +480,7 @@ CATALOG: tuple[ModelSpec, ...] = (
             recommended_vram_gb=8.0,
             max_audio_seconds=1200.0,
         ),
-        docs="docs/research/qwen3-asr.md",
+        docs="docs/research/qwen3-asr.txt",
     ),
     ModelSpec(
         id="echo",
@@ -524,7 +524,7 @@ CATALOG: tuple[ModelSpec, ...] = (
             min_ram_gb=0.5,
             max_audio_seconds=3600.0,
         ),
-        docs="docs/research/gguf-ecosystem.md",
+        docs="docs/research/gguf-ecosystem.txt",
     ),
     ModelSpec(
         id="llm-corrector",
@@ -546,7 +546,7 @@ CATALOG: tuple[ModelSpec, ...] = (
             "any OpenAI-compatible endpoint: llama.cpp, vLLM, Ollama, LM Studio."
         ),
         requirements=ModelRequirements(min_vram_gb=0.0, min_ram_gb=4.0),
-        docs="docs/research/llm.md",
+        docs="docs/research/llm.txt",
     ),
 )
 

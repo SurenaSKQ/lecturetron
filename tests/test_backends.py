@@ -74,7 +74,7 @@ def test_unimplemented_backend_refuses_to_build(settings) -> None:
         create_backend(settings).load()
     message = str(exc.value)
     assert "no checkpoint id" in message
-    assert "docs/research/nezamisafa.md" in message
+    assert "docs/research/nezamisafa.txt" in message
 
 
 def test_vibevoice_backend_constructs_without_loading(settings) -> None:
