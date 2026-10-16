@@ -156,7 +156,7 @@ class ChunkingConfig(_Base):
     context_before: float = Field(default=2.0, ge=0.0, le=30.0)
     context_after: float = Field(default=2.0, ge=0.0, le=30.0)
     max_gap_seconds: float = Field(
-        default=6.0, gt=0.0, description="max silence tolerated inside one chunk"
+        default=6.0, gt=0.0, description="max silence a single chunk may span"
     )
     align_to_silence: bool = True
     keep_silence_chunks: bool = False
@@ -215,7 +215,7 @@ class ModelConfig(_Base):
     task: Literal["transcribe", "translate"] = "transcribe"
     offload_folder: Path | None = None
     max_vram_gb: float | None = Field(
-        default=None, description="requested VRAM ceiling; unsupported by CTranslate2 Whisper"
+        default=None, description="requested VRAM ceiling; CTranslate2 Whisper ignores it"
     )
     compile_model: bool = False
     retries: int = Field(default=2, ge=0, le=10)
@@ -322,7 +322,7 @@ class ExportConfig(_Base):
 
 
 class RuntimeConfig(_Base):
-    jobs: int = Field(default=1, ge=1, le=8, description="projects processed at once")
+    jobs: int = Field(default=1, ge=1, le=8, description="how many projects run at once")
     log_level: str = "INFO"
     log_file: Path | None = None
     keep_chunks: bool = False

@@ -37,7 +37,7 @@ PROFILES: dict[str, Profile] = {
             "chunking": {"target_seconds": 30.0, "max_seconds": 45.0, "parallel_chunks": 1},
             "model": {"beam_size": 5, "device": "auto", "language": "fa"},
         },
-        description="Good defaults for a single mid-range GPU.",
+        description="Settings for one mid-range GPU.",
     ),
     "fast": Profile(
         {
@@ -45,7 +45,7 @@ PROFILES: dict[str, Profile] = {
             "model": {"beam_size": 1, "best_of": 1, "word_timestamps": False},
             "postprocess": {"enabled": True},
         },
-        description="Greedy decoding, short chunks. Rough draft fast.",
+        description="Greedy decoding and short chunks. Drafts come out fast.",
     ),
     "accurate": Profile(
         {
@@ -57,7 +57,7 @@ PROFILES: dict[str, Profile] = {
             },
             "model": {"beam_size": 8, "best_of": 8, "temperature": 0.0},
         },
-        description="Wider beams and longer context. Highest fidelity, slowest.",
+        description="Wider beams and longer context. Highest fidelity, slowest runs.",
     ),
     "tiny-vram": Profile(
         {
@@ -164,7 +164,7 @@ PROFILES: dict[str, Profile] = {
         },
         description=(
             "One pass for a whole lecture on a 60-minute-capable model. "
-            "Slow without a big GPU, but no chunk seams."
+            "Needs a large GPU for usable speed; chunk seams never appear."
         ),
     ),
 }
