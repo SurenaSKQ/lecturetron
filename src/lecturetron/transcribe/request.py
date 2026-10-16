@@ -1,7 +1,6 @@
-"""Build a :class:`~lecturetron.backends.base.TranscribeRequest` from settings.
+"""Build a lecturetron.backends.base.TranscribeRequest from settings.
 
-Kept separate from the backends so the mapping from config to inference
-parameters lives in exactly one place.
+The backends stay out of this so the config-to-inference mapping has one home.
 """
 
 from __future__ import annotations
@@ -30,9 +29,9 @@ _ENGLISH_PROMPT = "University lecture recording. Transcribe verbatim with correc
 def prompt_for_language(language: str | None, hotwords: Sequence[str] = ()) -> str | None:
     """A short style prompt, with the glossary folded in.
 
-    Small models drift badly without a prompt, and hotwords (proper nouns,
-    course jargon, lecturer names) are where the biggest accuracy wins are.
-    Whisper takes this as ``initial_prompt``; VibeVoice takes it as ``prompt=``.
+    Small models drift without a prompt, and hotwords (proper nouns, course
+    jargon, lecturer names) carry the largest accuracy gains. Whisper takes this
+    as initial_prompt; VibeVoice takes it as prompt=.
     """
     terms = [t.strip() for t in hotwords if t and t.strip()]
     suffix = f" اصطلاحات و اسامی مهم: {', '.join(terms)}." if terms else ""

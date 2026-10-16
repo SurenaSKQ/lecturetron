@@ -2,13 +2,13 @@
 
 Two backends:
 
-* ``energy``  - dependency-free, frame RMS with a relative dB floor. Fast, works
-  on any machine, good enough to find cut points.
-* ``silero`` - faster-whisper's ONNX VAD, useful on noisy lecture recordings
-  with background murmur. Loaded lazily so its runtime is not a hard dependency.
+- energy: dependency-free, frame RMS with a relative dB floor. It runs on any
+  machine and finds cut points well enough to chunk on.
+- silero: faster-whisper's ONNX VAD, for noisy lecture recordings with
+  background murmur. It loads lazily so its runtime is not a hard dependency.
 
-The VAD output is used for two things: skipping silence entirely, and giving the
-chunk planner *cut points* so it never slices through the middle of a word.
+Callers use the VAD output for two things: skipping silence, and giving the
+chunk planner cut points so it never slices through the middle of a word.
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ class VADResult:
         return [(r.start, r.end) for r in self.regions]
 
     def coverage(self, start: float, end: float) -> float:
-        """Fraction of ``[start, end)`` covered by speech."""
+        """Fraction of [start, end) covered by speech."""
         span = max(1e-9, end - start)
         covered = 0.0
         for region in self.regions:
@@ -112,7 +112,7 @@ def energy_profile(
     sample_rate: int,
     window_ms: int = 30,
 ) -> tuple[np.ndarray, int]:
-    """Frame RMS in dBFS. Returns ``(rms_db, frame_length_in_samples)``."""
+    """Frame RMS in dBFS. Returns (rms_db, frame_length_in_samples)."""
     import numpy as np
 
     if sample_rate <= 0 or window_ms <= 0:
@@ -186,9 +186,9 @@ def _frame_flags_to_regions(
         if end > start:
             raw.append(SpeechRegion(start=start, end=end))
 
-    # Order matters: bridge short gaps *before* dropping short regions, otherwise
-    # a syllable-rate signal (each voiced burst is ~100 ms) is discarded entirely
-    # instead of being read as continuous speech.
+    # Order matters: bridge short gaps before dropping short regions, otherwise a
+    # syllable-rate signal (each voiced burst runs about 100 ms) gets discarded
+    # instead of reading as continuous speech.
     bridged = merge_regions(raw, min_gap=min_silence, pad=0.0)
 
     out: list[SpeechRegion] = []
@@ -240,8 +240,8 @@ def _silero_regions(
     try:
         from lecturetron.audio.io import load_audio
 
-        # faster-whisper's get_speech_timestamps() loads and caches its ONNX
-        # model internally; it requires mono samples at 16 kHz, not a file path.
+        # faster-whisper's get_speech_timestamps() loads and caches its own ONNX
+        # model, and it wants mono samples at 16 kHz rather than a file path.
         vad_rate = 16_000
         samples = load_audio(path, sample_rate=vad_rate, mono=True)
         timestamps = get_timestamps(

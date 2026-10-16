@@ -1,18 +1,17 @@
 """Noise handling for bad lecture recordings.
 
-Stages, in order, each individually switchable through :class:`DenoiseConfig`:
+The stages run in order, and DenoiseConfig switches each one on its own:
+highpass, preemphasis, spectral gate, loudness, clip guard.
 
-``highpass -> preemphasis -> spectral gate -> loudness stage -> clip guard``
+The default spectral gate runs on plain numpy FFT, so it needs no noisereduce
+install. Setting method to "noisereduce" uses that library's stationary and
+non-stationary reducers.
 
-The default spectral gate is implemented with plain numpy FFT so it works
-without ``noisereduce``. When ``noisereduce`` *is* installed, ``method=
-"noisereduce"`` uses its stationary/non-stationary reducers instead.
-
-Why this matters for ASR: a lecture hall recording is dominated by broadband
-HVAC noise and low-frequency rumble. Whisper-family decoders hallucinate on long
-low-energy noise, and Persian models suffer more because vowel information is
-carried by low-energy formants. A gentle gate plus consistent loudness is worth
-more than a bigger model.
+Lecture hall audio sits under broadband HVAC noise and low-frequency rumble.
+Whisper-family decoders hallucinate on long stretches of low-energy noise, and
+Persian models suffer more because vowel information rides on low-energy
+formants. A gentle gate plus consistent loudness recovers more than a bigger
+model does.
 """
 
 from __future__ import annotations
@@ -40,7 +39,7 @@ log = get_logger(__name__)
 # filters
 # ---------------------------------------------------------------------------
 def _highpass(x: np.ndarray, sample_rate: int, cutoff: float) -> np.ndarray:
-    """One-pole-ish first-order highpass, implemented in the frequency domain."""
+    """First-order highpass, built in the frequency domain."""
     import numpy as np
 
     if cutoff <= 0 or x.size == 0:
@@ -140,7 +139,7 @@ def spectral_gate(
     mixed[:take] = (acc[:take] / counts[:take])[nonzero[:take]]
     out[:] = mixed.astype("float32")
 
-    # normalize the gain back to unity so loudness does not drift
+    # normalise the gain to unity so loudness does not drift
     in_rms = float(np.sqrt(np.mean(np.square(x))) + 1e-9)
     out_rms = float(np.sqrt(np.mean(np.square(out))) + 1e-9)
     if out_rms > 0:
@@ -254,8 +253,8 @@ def _noisereduce(
 class AudioProcessor:
     """Stateful wrapper so the noise profile is estimated once per project.
 
-    The profile is estimated from the quietest frames of the first block, which
-    on a lecture recording is essentially the room tone between sentences.
+    Estimation reads the quietest frames of the first block. In a lecture
+    recording those frames hold the room tone between sentences.
     """
 
     def __init__(self, sample_rate: int, cfg: DenoiseConfig) -> None:

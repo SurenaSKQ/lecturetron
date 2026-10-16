@@ -1,7 +1,7 @@
 """Qwen3-ASR backend (1.7B / 0.6B and community finetunes).
 
-Implemented from the official model card (``docs/research/models_and_usage_guides/
-Qwen3-ASR-1.7B/README.md``):
+Implemented from the official model card at
+docs/research/models_and_usage_guides/Qwen3-ASR-1.7B/README.txt:
 
     from qwen_asr import Qwen3ASRModel
 
@@ -16,13 +16,13 @@ Qwen3-ASR-1.7B/README.md``):
 
 Two facts from the card shape this file:
 
-* ``max_new_tokens`` **must scale with audio length**. A constant truncates a
-  30 s chunk mid-sentence, so the runner derives it from the chunk duration via
-  :meth:`ModelConfig.decode_budget`.
-* Timestamps come from a *separate* model, ``Qwen/Qwen3-ForcedAligner-0.6B``,
-  which covers 11 languages and **not Persian**. Asking for timestamps on a
-  Persian lecture would silently produce nothing useful, so
-  :meth:`_transcribe` refuses and explains. Persian runs are text-only.
+- max_new_tokens must scale with audio length. A constant truncates a 30 s
+  chunk mid-sentence, so the runner derives it from the chunk duration via
+  ModelConfig.decode_budget.
+- Timestamps come from a separate model, Qwen/Qwen3-ForcedAligner-0.6B, which
+  covers 11 languages and not Persian. Asking for timestamps on a Persian
+  lecture returns nothing usable and raises no error, so _transcribe refuses and
+  explains. Persian runs are text-only.
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ __all__ = ["ALIGNER_LANGUAGES", "QwenASRBackend", "aligner_supports"]
 
 log = get_logger(__name__)
 
-#: From the model card's released-models table. Note the absence of ``fa``.
+#: From the model card's released-models table. Note the absence of fa.
 ALIGNER_LANGUAGES = frozenset(
     {
         "zh",
@@ -68,7 +68,7 @@ ALIGNER_MAX_SECONDS = 300.0
 
 
 def aligner_supports(language: str | None) -> bool:
-    """Can the forced aligner time this language? Persian: no."""
+    """Report whether the forced aligner can time this language. Persian: no."""
     if not language:
         return False
     return language.split("-")[0].lower() in ALIGNER_LANGUAGES
@@ -233,9 +233,9 @@ class QwenASRBackend(ASRBackend):
     def _to_segments(self, result: Any, with_stamps: bool) -> list[Segment]:
         """Turn one result object into segments.
 
-        The card documents ``.text`` plus optional ``.time_stamps``. Without the
-        aligner there is no timing, so the whole chunk becomes a single
-        timestamp-free segment and the exporter must not pretend otherwise.
+        The card documents .text plus optional .time_stamps. Without the aligner
+        there is no timing, so the whole chunk becomes a single timestamp-free
+        segment and the exporter must not pretend otherwise.
         """
         text = (getattr(result, "text", "") or "").strip()
         if not text:
@@ -262,9 +262,9 @@ class QwenASRBackend(ASRBackend):
         """Coerce the aligner's output into (start, end, words) groups.
 
         The exact object shape is not documented in the card beyond
-        ``results[0].time_stamps[0]``, so this handles dicts, tuples and
-        objects, and silently returns ``[]`` for anything unrecognised rather
-        than inventing timings.
+        results[0].time_stamps[0], so this handles dicts, tuples and objects,
+        and returns an empty list for anything unrecognised rather than
+        inventing timings.
         """
         raw = getattr(result, "time_stamps", None)
         if not raw:
@@ -285,7 +285,7 @@ class QwenASRBackend(ASRBackend):
 
     @staticmethod
     def _map_language(code: str | None) -> str | None:
-        """The card takes language *names* ("English") or ``None`` to auto-detect."""
+        """The card takes language names ("English") or None to auto-detect."""
         if not code:
             return None
         names = {

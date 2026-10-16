@@ -1,11 +1,11 @@
 """Audio I/O.
 
-Everything downstream assumes **mono, 16 kHz, float32** in ``[-1, 1]``. This
+Everything downstream assumes mono, 16 kHz, float32 samples in [-1, 1]. This
 module is the only place allowed to touch the filesystem for audio.
 
-Hour-long files are never loaded whole unless they are already 16 kHz mono wav;
-otherwise they are streamed and sliced, so peak memory stays in the tens of MB
-even for multi-hour lectures.
+An hour-long file loads whole only when it is already 16 kHz mono wav.
+Otherwise it streams and slices, so peak memory stays in the tens of MB even
+for multi-hour lectures.
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ def probe(path: str | Path, ffprobe_binary: str = "ffprobe") -> MediaInfo:
         raise AudioError(msg)
 
     # Prefer in-process decoding: soundfile reads wav/flac/ogg/opus, so the
-    # common cases need no external binary at all. ffprobe is the fallback for
+    # common cases need no external binary. ffprobe is the fallback for
     # containers only it understands (m4a, mp3, mkv, ...).
     native = _probe_soundfile(p)
     if native is not None:
@@ -185,7 +185,8 @@ def _to_float(value: Any) -> float | None:
         out = float(value)
     except (TypeError, ValueError):
         return None
-    return None if out != out else out  # filter NaN
+    # NaN is the only float that differs from itself
+    return None if out != out else out
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +203,7 @@ def decode_to_wav(
     extra_args: list[str] | None = None,
     overwrite: bool = True,
 ) -> Path:
-    """Normalize any input into a PCM wav usable by ``soundfile``."""
+    """Normalize any input into a PCM wav usable by soundfile."""
     src_p, dst_p = Path(src), Path(dst)
     dst_p.parent.mkdir(parents=True, exist_ok=True)
     if dst_p.exists() and not overwrite:
@@ -263,7 +264,7 @@ def load_audio(
 ) -> np.ndarray:
     """Load (a slice of) an audio file as float32.
 
-    ``offset``/``duration`` are in seconds. Slicing happens while decoding, so
+    offset and duration are in seconds. Slicing runs inside the decode, so
     asking for 30 s out of a 3 h file does not read 3 h into memory.
     """
     try:
@@ -333,7 +334,7 @@ def to_mono_16k(
     target: str | Path | None = None,
     ffmpeg_binary: str = "ffmpeg",
 ) -> Path:
-    """Ensure a 16 kHz mono wav exists for ``path`` and return its path."""
+    """Ensure a 16 kHz mono wav exists for path and return its path."""
     src = Path(path)
     if target is not None:
         dst = Path(target)
@@ -358,8 +359,8 @@ def to_mono_16k(
 def resample_for(audio: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
     """Resample a mono float32 block to a backend's native rate.
 
-    Used by every backend whose model does not want 16 kHz: VibeVoice wants
-    24 kHz, most others 16 kHz.
+    Callers pass the backend's own rate: VibeVoice wants 24 kHz, most others
+    16 kHz.
     """
     import numpy as np
 
@@ -376,7 +377,7 @@ def write_wav(
     sample_rate: int = 16_000,
     subtype: str = "PCM_16",
 ) -> Path:
-    """Write float samples to disk, converting to mono float32 first."""
+    """Write float samples to disk, converting multi-channel input to mono float32."""
     import numpy as np
 
     try:
@@ -399,7 +400,7 @@ def read_slice(
     span: TimeSpan,
     sample_rate: int = 16_000,
 ) -> np.ndarray:
-    """Load exactly ``span`` from a wav, clamped to the file bounds."""
+    """Load exactly span from a wav, clamped to the file bounds."""
     return load_audio(
         path,
         sample_rate=sample_rate,
@@ -415,9 +416,9 @@ def read_slice(
 class AudioStore:
     """Random access over a normalized wav, plus block iteration.
 
-    Used by the chunk planner and the runner. Keeps a decoded copy in memory
-    only when the file is small enough (see ``memory_threshold_s``), otherwise
-    reads slices on demand.
+    The chunk planner and the runner use this class. It holds a decoded copy in
+    memory only while the file is shorter than memory_threshold_s, and reads
+    slices on demand otherwise.
     """
 
     def __init__(
@@ -442,10 +443,10 @@ class AudioStore:
         return round(self.duration * self.sample_rate)
 
     def slice(self, span: TimeSpan, *, sample_rate: int | None = None) -> np.ndarray:
-        """Read ``span``, optionally resampled for a backend's native rate.
+        """Read span, optionally resampled for a backend's native rate.
 
         VibeVoice wants 24 kHz, most engines 16 kHz. Resampling here rather than
-        per backend keeps ``prepared.wav`` canonical at 16 kHz so the cache key
+        per backend keeps prepared.wav canonical at 16 kHz so the cache key
         does not change with the model.
         """
         target = sample_rate or self.sample_rate
@@ -470,7 +471,7 @@ class AudioStore:
     def iter_blocks(
         self, block_seconds: float, *, start: float = 0.0
     ) -> Iterator[tuple[float, np.ndarray]]:
-        """Yield ``(offset_seconds, block)`` for streaming stages such as VAD."""
+        """Yield (offset_seconds, block) for streaming stages such as VAD."""
         step = max(1, round(block_seconds * self.sample_rate))
         pos = 0
         total = len(self)

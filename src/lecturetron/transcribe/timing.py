@@ -1,9 +1,9 @@
 """Word-timing helpers shared by the merger and the exporters.
 
-These live in ``transcribe`` rather than in a backend because they are pure
-functions over a :class:`~lecturetron.types.Segment`. ``export`` needs the
-segment-to-words direction, and reaching into ``backends`` for it inverted the
-dependency arrows in ``docs/architecture.md``.
+These live in transcribe rather than in a backend because they are pure
+functions over a lecturetron.types.Segment. export needs the
+segment-to-words direction, and reaching into backends for it inverted the
+dependency arrows in docs/architecture.txt.
 """
 
 from __future__ import annotations
@@ -16,10 +16,10 @@ __all__ = ["estimated_words"]
 def estimated_words(segment: Segment) -> list[Word]:
     """Word timings for a segment that has none, distributed by character count.
 
-    VibeVoice emits utterance-level ``Start``/``End`` only. A 40-character
-    utterance rendered as one caption is unreadable, so the exporter needs
-    *some* internal boundaries. Weighting by character count is an estimate, not
-    a measurement, and the caller marks the result as such.
+    VibeVoice emits utterance-level Start/End only. One caption for a
+    40-character utterance is unreadable, so the exporter needs internal
+    boundaries. Character-count weighting is an estimate rather than a
+    measurement, and the caller marks the result as such.
     """
     text = segment.text.strip()
     if not text or segment.end <= segment.start:

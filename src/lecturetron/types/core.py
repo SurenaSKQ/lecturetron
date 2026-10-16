@@ -1,13 +1,13 @@
 """Core data types shared by every layer of the pipeline.
 
-Design notes
-------------
-* Timestamps are always ``float`` **seconds**, relative to the *project*
-  timeline (not to the chunk that produced them).
-* :class:`Segment` is the atom of the whole system. Exporters, the merger and
-  the post-processors all operate on ``list[Segment]``.
-* Nothing in this module imports torch or numpy, so it stays cheap to load and
-  safe to import from the CLI startup path.
+Design notes:
+
+* Timestamps are always float seconds, relative to the project timeline rather
+  than the chunk that produced them.
+* Segment is the atom of the whole system. Exporters, the merger and the
+  post-processors all operate on lists of Segment.
+* This module imports neither torch nor numpy, so importing it costs nothing
+  on the CLI startup path.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ class ChunkKind(str, enum.Enum):
 
 @dataclass(frozen=True, slots=True)
 class TimeSpan:
-    """Half-open interval ``[start, end)`` in seconds."""
+    """Half-open interval [start, end) in seconds."""
 
     start: float
     end: float
@@ -93,7 +93,7 @@ class TimeSpan:
 class Word(BaseModel):
     """A single recognized word with its timing.
 
-    ``confidence`` is optional because not every backend exposes it.
+    The probability field is optional because not every backend reports one.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -142,7 +142,7 @@ class Segment(BaseModel):
         return self.model_copy(update={"flags": merged})
 
     def offset(self, delta: float) -> Segment:
-        """Shift every timestamp by ``delta`` seconds."""
+        """Shift every timestamp by delta seconds."""
         return self.model_copy(
             update={
                 "start": max(0.0, self.start + delta),
@@ -160,14 +160,14 @@ class Segment(BaseModel):
         )
 
     def clip_to(self, span: TimeSpan) -> Segment | None:
-        """Clip to ``span``; returns ``None`` if nothing remains.
+        """Clip to span; returns None if nothing remains.
 
-        When word timings are present, ``text`` is rebuilt from the surviving
-        words. Leaving the original text in place would keep words whose
-        timestamps the clip removed, and the merger de-duplicates on ``words`` —
-        so a segment straddling the boundary would leak padding words into every
-        text-based export while ``text`` and ``words`` disagreed. Segments with
-        no word timings keep their text: nothing finer-grained exists to trim it.
+        When word timings are present, text is rebuilt from the surviving words.
+        Leaving the original text in place would keep words whose timestamps the
+        clip removed, and the merger de-duplicates on words, so a segment
+        straddling the boundary would leak padding words into every text-based
+        export while text and words disagreed. Segments with no word timings keep
+        their text: nothing finer-grained exists to trim it.
         """
         if span.start >= self.end or span.end <= self.start:
             return None
@@ -270,9 +270,9 @@ class ChunkPlan:
 class PlannedChunk:
     """One unit of transcription work.
 
-    ``core`` is the part whose text we keep. ``audio`` is what we actually feed
-    the model: it is padded with a little extra context on both sides so the
-    model has acoustic warm-up and the first/last words do not get clipped.
+    core is the part whose text we keep. audio is what we feed the model: it is
+    padded with extra context on both sides so the model has acoustic warm-up and
+    the first and last words do not get clipped.
     """
 
     index: int

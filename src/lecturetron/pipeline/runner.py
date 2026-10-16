@@ -6,9 +6,9 @@
            -> post-process (Persian normalize, optional LLM)
            -> export
 
-Everything expensive happens between ``prepare`` and ``transcribe_chunks`` and
-is checkpointed per chunk, so an interrupted run resumes rather than restarts.
-Progress is reported through :class:`ProgressReporter`, which the CLI renders with
+Every stage between prepare and transcribe_chunks checkpoints per chunk, so an
+interrupted run resumes where it stopped.
+Progress is reported through ProgressReporter, which the CLI renders with
 rich and the TUI renders in its own widget.
 """
 
@@ -180,10 +180,11 @@ class PipelineRunner:
             self._summary.elapsed_s = time.perf_counter() - started
             self._summary.segments = len(segments)
 
-            # Per-chunk failures are tolerated (a 1% loss beats losing a three
-            # hour lecture), so `done` is not wrong here. But a run where every
-            # chunk failed produced an empty transcript, and recording that as
-            # `done` means `status` and any scripting around it report success.
+            # Per-chunk failures are tolerated (losing 1% of a three-hour lecture
+            # beats losing all of it), so done is not wrong here. A run where
+            # every chunk failed produced an empty transcript, and recording
+            # that as done makes status and any scripting around it report
+            # success.
             if plan.chunks and self._summary.chunks_failed >= len(plan.chunks):
                 self._summary.state = JobState.FAILED
                 self._summary.notes.append(
@@ -293,8 +294,8 @@ class PipelineRunner:
                     pending.append(processor.process(block))
                 writer.write_many(pending)
             finally:
-                # Without this a decode or denoise failure leaves multi-hundred-MB
-                # scratch files behind, and nothing ever collects them.
+                # Without this unlink, a decode or denoise failure leaves multi-hundred-MB
+                # scratch files behind and no code collects them.
                 scratch.unlink(missing_ok=True)
             pending = []
         writer.close()
@@ -405,11 +406,11 @@ class PipelineRunner:
         )
         self._summary.chunks_done = len(ordered)
         self._summary.words = sum(len(s.words) for s in segments)
-        # Measured against the transcribe stage's own clock. run() only fills in
-        # _summary.elapsed_s after this method returns, so reading it here always
-        # yielded 0.0 and the ratio was never reported. Only the audio actually
+        # Measured against the transcribe stage's own clock. run() fills in
+        # _summary.elapsed_s only after this method returns, so reading it here
+        # always yielded 0.0 and the ratio never got reported. Only the audio
         # transcribed this pass counts, and a fully cached run has no throughput
-        # to report, so the factor is left unset rather than guessed.
+        # to report, so the factor stays unset.
         fresh = [c.id for c in plan if c.id in results and c.id not in cached]
         audio_done = sum(results[cid].audio_seconds for cid in fresh)
         if fresh and audio_done > 0:
@@ -451,8 +452,8 @@ class PipelineRunner:
                 for chunk in pending
             }
             # The pool only transcribes. Reading each future back in submission
-            # order lets every cache write happen on this thread, which is what
-            # keeps the store single-threaded -- see _cache_chunk.
+            # order puts every cache write on this thread, which keeps the store
+            # single-threaded. See _cache_chunk.
             for future, chunk in futures.items():
                 try:
                     result = future.result()
@@ -468,14 +469,14 @@ class PipelineRunner:
                 self.reporter.on_chunk(chunk, result)
 
     def _cache_chunk(self, chunk: PlannedChunk, result: ChunkResult) -> None:
-        """Persist one finished chunk. Only ever called on the pipeline's thread.
+        """Persist one finished chunk. Only the pipeline's thread calls this.
 
         ChunkStore owns a single sqlite3 connection, and a connection is not safe
-        for *concurrent* use even with ``check_same_thread=False``: two threads
-        calling ``execute()`` on the same Connection raise "bad parameter or other
-        API misuse". Letting the transcribe pool write its own results therefore
-        fails some chunks nondeterministically, which is worse than the original
-        ProgrammingError because it only shows up under real concurrency.
+        for concurrent use even with check_same_thread=False: two threads calling
+        execute() on the same Connection raise "bad parameter or other API
+        misuse". Letting the transcribe pool write its own results then fails
+        some chunks nondeterministically, and that failure only surfaces under
+        real concurrency.
         """
         if not self.settings.runtime.use_cache:
             return

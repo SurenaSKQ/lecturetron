@@ -2,9 +2,9 @@
 
 One class per engine family. A backend is responsible for exactly two things:
 
-* ``load()``  - get weights onto the resolved device,
-* ``transcribe()`` - turn one audio block into :class:`~lecturetron.types.Segment`
-  objects with timestamps **relative to the start of that block**.
+* load(): get weights onto the resolved device,
+* transcribe(): turn one audio block into lecturetron.types.Segment objects with
+  timestamps relative to the start of that block.
 
 Everything above a backend (chunking, retries, OOM recovery, merging,
 post-processing, export) is backend-agnostic. That is what makes "swap Whisper
@@ -45,7 +45,7 @@ log = get_logger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class BackendCapabilities:
-    """What a backend can actually do, used for validation and UI hints."""
+    """What a backend can do, used for validation and UI hints."""
 
     word_timestamps: bool = False
     diarization: bool = False
@@ -59,8 +59,8 @@ class BackendCapabilities:
     #: True when the model accepts a whole lecture in one call, which lets the
     #: planner emit a single chunk and skip overlap merging entirely.
     long_form: bool = False
-    #: Sample rate the model actually wants. 24 kHz for VibeVoice, 16 kHz for
-    #: the Whisper and Qwen families.
+    #: Sample rate the model wants. 24 kHz for VibeVoice, 16 kHz for the Whisper
+    #: and Qwen families.
     native_sample_rate: int = 16_000
     languages: tuple[str, ...] = ()
     persian: str = "unknown"
@@ -77,8 +77,8 @@ class TranscribeRequest:
     task: str = "transcribe"
     prompt: str | None = None
     #: Engine-level context: proper nouns, course jargon, lecturer names. Fed to
-    #: Whisper's ``initial_prompt``, VibeVoice's ``prompt=``, and the LLM
-    #: corrector's glossary.
+    #: Whisper's initial_prompt, VibeVoice's prompt=, and the LLM corrector's
+    #: glossary.
     hotwords: tuple[str, ...] = ()
     previous_text: str | None = None
     word_timestamps: bool = True
@@ -142,7 +142,7 @@ class TranscribeResult:
 
 
 def torch_oom_is_recoverable(exc: BaseException) -> bool:
-    """Recognise the various ways torch reports VRAM exhaustion."""
+    """Recognise the ways torch reports VRAM exhaustion."""
     if isinstance(exc, OutOfMemoryError):
         return True
     name = type(exc).__name__.lower()
@@ -154,12 +154,12 @@ def torch_oom_is_recoverable(exc: BaseException) -> bool:
 class ASRBackend(abc.ABC):
     """Base class for every engine.
 
-    Subclasses must implement :meth:`_load`, :meth:`_transcribe` and may override
-    :meth:`unload`. The public :meth:`load` / :meth:`transcribe` wrappers add
-    logging, device resolution and OOM-aware retries that every backend wants.
+    Subclasses must implement _load and _transcribe, and may override unload.
+    The public load and transcribe wrappers add logging, device resolution and
+    OOM-aware retries that every backend wants.
     """
 
-    #: catalog id, e.g. ``"whisper-large-v3-turbo"``
+    #: catalog id, e.g. "whisper-large-v3-turbo"
     model_id: str = ""
     capabilities: BackendCapabilities = BackendCapabilities()
 
@@ -173,14 +173,14 @@ class ASRBackend(abc.ABC):
     # -- catalog-derived properties ----------------------------------------
     @property
     def spec(self) -> Any:
-        """The :class:`~lecturetron.types.model.ModelSpec` this backend implements."""
+        """The ModelSpec in lecturetron.types.model this backend implements."""
         from lecturetron.types.model import get_spec
 
         return get_spec(self.model_id)
 
     @property
     def variant(self) -> Any:
-        """The resolved :class:`QuantSpec`, if one was selected."""
+        """The resolved QuantSpec, if one was selected."""
         return self._variant
 
     @variant.setter
@@ -194,7 +194,7 @@ class ASRBackend(abc.ABC):
         """Sample rate this backend wants. The runner resamples chunks to it.
 
         The catalog is authoritative: a class may override it, but the default
-        comes from ``ModelSpec.native_sample_rate`` so there is one place to fix
+        comes from ModelSpec.native_sample_rate so there is one place to fix
         when a model's input rate is wrong.
         """
         override = getattr(self, "_sample_rate", None)
@@ -352,11 +352,11 @@ class ASRBackend(abc.ABC):
     # -- subclass hooks ----------------------------------------------------
     @abc.abstractmethod
     def _load(self) -> Any:
-        """Fetch and prepare weights. Return whatever ``_transcribe`` needs."""
+        """Fetch and prepare weights. Return whatever _transcribe needs."""
 
     @abc.abstractmethod
     def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:
-        """Run inference on ``request.audio``."""
+        """Run inference on request.audio."""
 
     def _free(self) -> None:  # noqa: B027 - optional hook, no-op by default
         """Release weights. Default implementation is generic."""

@@ -1,16 +1,16 @@
-"""Whisper backends via ``faster-whisper`` (CTranslate2).
+"""Whisper backends via faster-whisper (CTranslate2).
 
-Covers upstream ``large-v3``, ``large-v3-turbo`` and ``small``. The Nezamisafa
-Persian finetune reuses this class (see :mod:`lecturetron.backends.nezamisafa`).
+Covers upstream large-v3, large-v3-turbo and small. The Nezamisafa Persian
+finetune reuses this class (see lecturetron.backends.nezamisafa).
 
 VRAM notes for the 4 GB target
 ------------------------------
-``large-v3`` fp16 is ~4.5 GB of weights alone, so on a 4 GB card the only
-practical mode is ``int8`` with ``beam_size=1`` and a short chunk window.
-``large-v3-turbo`` in ``int8_float16`` fits comfortably and is the default.
+large-v3 fp16 is ~4.5 GB of weights alone, so on a 4 GB card the only
+practical mode is int8 with beam_size=1 and a short chunk window.
+large-v3-turbo in int8_float16 fits with room to spare and is the default.
 
 TODO(docs): confirm the CTranslate2 conversion path for any custom repo and
-whether ``faster-whisper`` accepts a local directory of ``model.bin``.
+whether faster-whisper accepts a local directory of model.bin.
 """
 
 from __future__ import annotations
@@ -61,12 +61,12 @@ def convert_to_ctranslate2(
     """Convert a Hugging Face Whisper checkpoint into CTranslate2 format.
 
     This is the step a Whisper finetune needs. faster-whisper loads CTranslate2
-    builds, which are identified by a ``model.bin``; a plain ``transformers``
-    checkpoint ships ``model.safetensors`` and will not load. Verified on
-    faster-whisper 1.2.1: ``WhisperModel("owner/model")`` is treated as a
-    repository id verbatim, and only ``model.bin`` is read for weights.
+    builds, which are identified by a model.bin; a plain transformers checkpoint
+    ships model.safetensors and will not load. Verified on faster-whisper 1.2.1:
+    WhisperModel("owner/model") is treated as a repository id verbatim, and only
+    model.bin is read for weights.
 
-    Conversion is CPU-only and needs ``transformers``, not a GPU.
+    Conversion is CPU-only and needs transformers, not a GPU.
     """
     target = Path(out_dir).expanduser()
     if (target / "model.bin").is_file() and not force:
@@ -205,14 +205,15 @@ class WhisperBackend(ASRBackend):
         return model
 
     def _compute_type(self) -> str:
-        """CTranslate2 compute type derived from ``model.quantization``.
+        """CTranslate2 compute type derived from model.quantization.
 
-        Two vocabularies meet here. Catalog variant ids (``gguf-q6_k_xl``) are
-        irrelevant to Whisper; CTranslate2 compute types (``int8_float16``) are
-        exactly what it wants. Only names CTranslate2 actually supports are
-        passed through, and everything else — including the catalog's ``none``,
-        which means "no quantisation", not "no compute type" — degrades to a
-        device-appropriate default instead of raising at inference time.
+        Two vocabularies meet here. Catalog variant ids (gguf-q6_k_xl) are
+        irrelevant to Whisper; CTranslate2 compute types (int8_float16) are
+        exactly what it wants. Only names CTranslate2 supports pass through.
+        Everything else falls back to a device-appropriate default rather than
+        raising at inference time, and the catalog's none needs that fallback
+        as well: it means no quantisation, while a compute type still decides
+        how the weights run.
         """
         requested = (self.model_config.quantization or "auto").strip()
         supported = self._supported_compute_types()
@@ -232,7 +233,7 @@ class WhisperBackend(ASRBackend):
         return default
 
     def _supported_compute_types(self) -> set[str]:
-        """What this CTranslate2 build can actually run."""
+        """What this CTranslate2 build can run."""
         try:
             import ctranslate2
 
@@ -315,9 +316,9 @@ class WhisperBackend(ASRBackend):
             text=(getattr(raw, "text", "") or "").strip(),
             words=self._to_words(raw),
             language=language,
-            # avg_logprob is a log probability and is legitimately negative;
-            # exp() turns it into a 0..1 per-token probability proxy. Storing the
-            # raw value in `confidence` used to trip the pydantic bound.
+            # avg_logprob is a log probability and goes negative; exp() turns
+            # it into a 0..1 per-token probability proxy. Storing the raw value in
+            # confidence used to trip the pydantic bound.
             confidence=_logprob_to_prob(avg_logprob),
             avg_logprob=avg_logprob,
             no_speech_prob=_opt_float(getattr(raw, "no_speech_prob", None)),
@@ -344,7 +345,7 @@ class WhisperBackend(ASRBackend):
         self._handle = None
 
     def _active_compute_type(self) -> str:
-        """What CTranslate2 actually loaded."""
+        """What CTranslate2 loaded."""
         return str(getattr(self._handle, "model_type", "unknown"))
 
     def info(self) -> dict[str, Any]:
@@ -363,8 +364,8 @@ def _opt_float(value: Any) -> float | None:
 def _prob(value: float | None) -> float | None:
     """Clamp an already-probabilistic float into [0, 1].
 
-    ``Word.probability`` from faster-whisper is a real probability, but backends
-    occasionally hand back values just outside the range.
+    Word.probability from faster-whisper is a real probability, but backends do
+    hand back values just outside the range.
     """
     if value is None:
         return None
@@ -374,9 +375,9 @@ def _prob(value: float | None) -> float | None:
 def _logprob_to_prob(value: float | None) -> float | None:
     """Turn a log probability into a bounded probability.
 
-    Whisper reports ``avg_logprob``, which is a natural log and therefore
-    negative. Storing it straight into ``Segment.confidence`` (bounded to
-    [0, 1]) used to raise a pydantic ValidationError on every single segment.
+    Whisper reports avg_logprob, which is a natural log and therefore negative.
+    Storing it straight into Segment.confidence (bounded to [0, 1]) used to
+    raise a pydantic ValidationError on every single segment.
     """
     if value is None:
         return None
@@ -393,7 +394,7 @@ class WhisperTurbo(WhisperBackend):
     model_id = "whisper-large-v3-turbo"
 
     def _extra_transcribe_kwargs(self) -> dict[str, Any]:
-        # turbo is distilled: beam 1 keeps it fast without hurting accuracy much
+        # turbo is distilled, so beam 1 costs little accuracy
         if self.model_config.beam_size <= 1:
             return {"best_of": self.model_config.best_of}
         return {}

@@ -65,8 +65,8 @@ def test_describe_registry_has_expected_columns() -> None:
 def test_unimplemented_backend_refuses_to_build(settings) -> None:
     """A catalog entry with no checkpoint id must fail without touching weights.
 
-    nezamisafa is the only remaining entry with `repo=None`: we refuse rather
-    than guess, and the error must name the research doc that answers it.
+    nezamisafa is the only remaining entry with repo=None. We refuse rather than
+    guess, and the error must name the research doc that answers it.
     """
     settings.model.backend = "nezamisafa"
     settings.model.model_id = "nezamisafa-whisper-fa-v4"

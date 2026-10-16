@@ -1,20 +1,20 @@
 """SQLite-backed chunk store.
 
-This is what makes a 3-hour job survive a crash, a Ctrl-C, or a laptop lid.
+With the cache enabled, each chunk result commits as soon as the chunk finishes,
+so a crash or a Ctrl-C costs the chunk in flight and nothing earlier.
 
 Design:
 
-* ``chunks`` holds one row per chunk keyed by ``chunk_key`` - a digest of the
-  audio slice *and* the settings fingerprint. If any of that changes, the key
-  changes and the stale row is simply never read again.
-* WAL mode plus ``synchronous=NORMAL``: fast enough to commit after every chunk
-  without fsync storms, still crash-safe.
-* Results are stored as compressed JSON so a whole lecture's segments fit in a
-  few hundred KB.
-* ``runs`` is an append-only journal for ``lecturetron status`` and ``bench``.
+- chunks holds one row per chunk, keyed by chunk_key: a digest of the audio
+  slice and the settings fingerprint. A change to either changes the key, and
+  the stale row is never read again.
+- WAL mode plus synchronous=NORMAL commits after every chunk without fsync
+  storms and stays crash-safe.
+- Results are stored as compressed JSON, so a whole lecture's segments fit in
+  a few hundred KB.
+- runs is an append-only journal for lecturetron status and bench.
 
-Nothing here is specific to a model, so switching engines simply misses the
-cache.
+No table depends on a model, so a new engine takes a cache miss on every chunk.
 """
 
 from __future__ import annotations
@@ -148,12 +148,11 @@ class ChunkStore:
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # check_same_thread is left at its default True on purpose. The runner
-        # keeps every store call on its own thread -- _transcribe_parallel's pool
-        # transcribes and the parent thread writes, via PipelineRunner
-        # ._cache_chunk -- so a cross-thread use here is a bug and should raise
-        # loudly rather than be silently permitted. Setting it to False does not
-        # make the connection concurrency-safe anyway: two threads calling
+        # check_same_thread stays at its default True on purpose. The runner keeps
+        # every store call on the pipeline thread: _transcribe_parallel's pool
+        # transcribes, then the parent thread writes through PipelineRunner
+        # ._cache_chunk. A cross-thread call here is a bug and must raise.
+        # check_same_thread=False does not fix that: two threads calling
         # execute() on one Connection still raise ProgrammingError.
         self._conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
@@ -161,8 +160,8 @@ class ChunkStore:
 
     # -- lifecycle ---------------------------------------------------------
     def _init(self) -> None:
-        # executescript() issues its own COMMIT, so it must not run inside our
-        # explicit transaction.
+        # executescript() issues its own COMMIT, so it must not run inside the
+        # explicit transaction opened by transaction().
         self._conn.executescript(_SCHEMA)
         self._conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
@@ -356,8 +355,8 @@ class ChunkStore:
             "realtime_factor",
             "notes",
         }
-        # Silently ignoring an unknown field let a typo such as chunk_done= record
-        # a run with stale counters and no warning at all.
+        # Ignoring an unknown field let a typo such as chunk_done= record a run
+        # with stale counters and no warning.
         unknown = sorted(set(fields) - allowed)
         if unknown:
             msg = (

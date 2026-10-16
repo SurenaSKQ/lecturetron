@@ -146,7 +146,7 @@ def test_window_is_capped_by_the_backend() -> None:
 
 
 def test_padded_audio_never_exceeds_the_backend_window() -> None:
-    """The invariant that actually matters: what we send must fit."""
+    """The invariant that matters: what we send must fit."""
     from lecturetron.audio.plan import ChunkPlanner
     from lecturetron.audio.vad import SpeechRegion, VADResult
 

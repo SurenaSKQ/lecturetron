@@ -1,4 +1,4 @@
-"""LECTURETRON: terminal-first transcription pipeline for very long lectures."""
+"""LECTURETRON: terminal-first transcription pipeline for multi-hour lectures."""
 
 from __future__ import annotations
 

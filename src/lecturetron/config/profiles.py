@@ -1,9 +1,8 @@
 """Named settings profiles.
 
-A profile is a partial :class:`~lecturetron.config.settings.Settings` tree that
-``--profile <name>`` overlays on top of the user config. It is the fastest way
-to encode the trade-offs that matter for this project: 4 GB VRAM, noisy lecture
-recordings, Persian output, multi-hour inputs.
+A profile is a partial Settings tree that --profile <name> overlays on top of
+the user config. The profiles shipped here encode the trade-offs this project
+runs on: 4 GB VRAM, noisy lecture recordings, Persian output, multi-hour inputs.
 """
 
 from __future__ import annotations
@@ -19,8 +18,8 @@ __all__ = ["PROFILES", "Profile", "apply_profile", "profile_names"]
 class Profile(dict):
     """A plain dict of section -> field overrides, plus a description.
 
-    Subclassing ``dict`` is deliberate: profiles are consumed like mappings and
-    can be merged with :func:`lecturetron.config.settings.Settings.model_dump`.
+    Subclassing dict is deliberate: profiles are consumed like mappings and
+    can be merged with Settings.model_dump.
     """
 
     def __init__(self, data: dict[str, Any] | None = None, *, description: str = "") -> None:
@@ -175,7 +174,7 @@ def profile_names() -> tuple[str, ...]:
 
 
 def apply_profile(settings: Settings, name: str) -> Settings:
-    """Overlay a profile onto ``settings``."""
+    """Overlay a profile onto settings."""
     key = name.strip().lower()
     if key not in PROFILES:
         msg = f"unknown profile {name!r}; available: {', '.join(profile_names())}"

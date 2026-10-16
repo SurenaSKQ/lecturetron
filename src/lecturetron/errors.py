@@ -1,7 +1,7 @@
 """Exception hierarchy.
 
-Everything raised on purpose by LECTURETRON inherits from :class:`LectureTronError`
-so the CLI can render a clean message instead of a traceback.
+Everything LECTURETRON raises on purpose inherits from LectureTronError, so the CLI
+can render a clean message instead of a traceback.
 """
 
 from __future__ import annotations
@@ -62,8 +62,8 @@ class OutOfMemoryError(BackendError):
 class NonRetryableError(BackendError):
     """A failure that will not improve on a second attempt.
 
-    Retrying a 400, a malformed response or a missing model just wastes three
-    times the wall clock and produces three identical log lines.
+    Retrying a 400, a malformed response or a missing model burns three times the
+    wall clock and adds three identical log lines.
     """
 
 

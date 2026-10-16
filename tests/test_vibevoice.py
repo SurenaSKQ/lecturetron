@@ -1,7 +1,7 @@
 """VibeVoice backend: output parsing, capability gating, and the long-form path.
 
 No 7B checkpoint is downloaded here, so the transcription call itself is
-untested. Everything that can be verified without weights *is* verified: the
+untested. Everything that can be verified without weights is verified: the
 parsing of the documented Who/When/What shape, the fallbacks when the card's
 "parsed" mode fails, capability negotiation, tokenizer-chunk arithmetic, and the
 single-chunk plan a 60-minute window enables.
@@ -47,7 +47,7 @@ def test_catalog_entry_matches_the_model_card() -> None:
 
 
 def test_word_timestamps_are_not_claimed() -> None:
-    """The card gives utterance Start/End only. Claiming words would be a lie."""
+    """The card gives utterance Start/End only, so the catalog claims no words."""
     spec = get_spec("vibevoice-asr")
     assert spec.word_timestamps is False
 

@@ -1,17 +1,16 @@
 """Persian/Farsi text normalization.
 
-This module is deliberately opinionated and dependency-free. Persian ASR output
-is noisy in predictable ways, and fixing them deterministically is worth more
-than any prompt:
+This module has no dependencies and makes its own choices. Persian ASR output is
+noisy in predictable ways, and the fixes below are deterministic:
 
-* Arabic vs Persian letter forms: ``ي ك ى ه ة أ إ آ`` -> ``ی ک ه ا``
-* ZWNJ (نیم‌فاصله) is invisible and models insert/drop it inconsistently, so we
-  rebuild it from a curated affix table: ``می + رود`` -> ``می‌رود``
-* Arabic-Indic digits -> Persian digits
-* tatweel (kashida) is decoration that breaks search and diffing
-* zero-width non-joiners and bidi control characters that break terminals
-* repeated-character stutter produced by decoder collapse
-* filler words (``یه``, ``اممم``) and non-speech noise tags left by the model
+- Arabic vs Persian letter forms: ي ك ى ه ة أ إ آ -> ی ک ه ا
+- ZWNJ (نیم‌فاصله) is invisible and models insert and drop it without a
+  consistent rule, so we rebuild it from a curated affix table: می + رود -> می‌رود
+- Arabic-Indic digits -> Persian digits
+- tatweel (kashida) is decoration that breaks search and diffing
+- zero-width non-joiners and bidi control characters that break terminals
+- repeated-character stutter produced by decoder collapse
+- filler words (یه, اممم) and non-speech noise tags left by the model
 
 Every transform is idempotent: running the normalizer twice equals running it
 once. The test suite asserts that property.
@@ -169,10 +168,10 @@ def _strip_edges(token: str) -> tuple[str, str, str]:
 def fix_half_space(token: str) -> str:
     """Rebuild the ZWNJ inside a single token.
 
-    At most one ZWNJ is inserted per token: a word like ``میهای`` matches both
-    the ``می`` prefix and the ``های`` suffix, and inserting for both produced
-    ``می‌ه‌ای``, which is not a word. The second pass therefore re-reads the
-    string it just rewrote and refuses to abut another ZWNJ.
+    At most one ZWNJ is inserted per token: a word like میهای matches both the می
+    prefix and the های suffix, and inserting for both produced می‌ه‌ای, which is
+    not a word. The second pass therefore re-reads the string it just rewrote and
+    leaves a second ZWNJ alone.
     """
     if not token or ZWNJ in token:
         return token
@@ -220,9 +219,9 @@ def normalize_punctuation(text: str) -> str:
         "?": "؟",
         "%": "٪",
         "...": "…",
-        # Fullwidth forms are folded back to ASCII rather than produced: the
-        # sentence splitter and the space-before-punctuation rule both key on
-        # ASCII, and the fullwidth exclamation mark is not Persian typography.
+        # Fullwidth forms fold back to ASCII: the sentence splitter and the
+        # space-before-punctuation rule both key on ASCII, and the fullwidth
+        # exclamation mark is not Persian typography.
         "！": "!",
         "？": "؟",
         "。": ".",
@@ -244,9 +243,9 @@ def remove_fillers(text: str, fillers: tuple[str, ...]) -> str:
     """Strip standalone filler tokens.
 
     Persian fillers are frequently emitted glued to the following word with a
-    ZWNJ (``یه‌کتاب``), so a trailing ZWNJ is accepted as a token boundary. The
-    Persian and non-Persian branches used to be byte-identical, which made the
-    special case do nothing.
+    ZWNJ (یه‌کتاب), so a trailing ZWNJ is accepted as a token boundary. The
+    Persian and non-Persian branches used to be byte-identical, which left the
+    special case with nothing to do.
     """
     out = text
     for filler in fillers:
@@ -265,7 +264,7 @@ def remove_fillers(text: str, fillers: tuple[str, ...]) -> str:
 
 
 def collapse_repeats(text: str, max_repeat: int = 3) -> str:
-    """Fix decoder stutter: ``مـوووود`` -> ``مورد`` and ``من من من`` -> ``من``."""
+    """Fix decoder stutter: مـوووود -> مورد and من من من -> من."""
     out = _REPEATED_CHAR.sub(r"\1", text)
     out = _REPEATED_WORD.sub(lambda m: m.group(1), out)
     words = out.split(" ")
@@ -309,8 +308,8 @@ class PersianNormalizer:
             out = normalize_digits(out)
         out = strip_invisible(out)
         out = _DIACRITICS.sub("", out)
-        # Punctuation runs before the repeat collapse: `_REPEATED_CHAR` folds
-        # "..." into "." , which made the ellipsis mapping below unreachable.
+        # Punctuation runs before the repeat collapse: _REPEATED_CHAR folds
+        # "..." into ".", which left the ellipsis mapping unreachable.
         if cfg.persian_normalize:
             out = normalize_punctuation(out)
         # Fillers go before the repeat collapse: a stuttered "اممم" used to be
@@ -319,11 +318,10 @@ class PersianNormalizer:
             out = remove_fillers(out, cfg.filler_words)
         # ZWNJ repair goes before the repeat collapse too, for the same reason.
         # The collapse compares tokens for exact equality, and ZWNJ is category
-        # Cf so `\w` does not match it: "میرود" and "می‌رود" are unequal while
-        # the collapse runs, and only become equal once the repair below makes
-        # them so. Collapsing first therefore shipped a duplicated word --
-        # "میرود می‌رود" came out as "می‌رود می‌رود" -- and only a second pass
-        # removed it.
+        # Cf so \w does not match it: "میرود" and "می‌رود" compare unequal while
+        # the collapse runs, and only the repair below makes them equal.
+        # Collapsing first therefore shipped a duplicated word: "میرود می‌رود"
+        # came out as "می‌رود می‌رود", and a second pass removed it.
         if cfg.fix_half_space:
             out = fix_half_space_text(out)
         if cfg.collapse_repeats:
@@ -383,7 +381,7 @@ def split_sentences(text: str, max_chars: int = 180) -> list[str]:
 
 
 def _distribute_words(words: Sequence[Word], pieces: Sequence[str]) -> list[list[Word]]:
-    """Assign ``words`` to text ``pieces`` so ``text`` and ``words`` stay in step.
+    """Assign words to text pieces so text and words stay in step.
 
     Word-timed output maps one word onto one whitespace-separated token, so a
     running token count places every word exactly. When the counts disagree
@@ -427,9 +425,8 @@ def reflow_segments(
 ) -> list[Segment]:
     """Merge adjacent fragments and split long ones, keeping timestamps.
 
-    ``words`` is carried along with ``text`` on both paths. Exporters caption
-    from ``words`` when it is present, so dropping it here would delete merged
-    text from the subtitle files.
+    Both paths carry words alongside text. Exporters caption from words when it is
+    present, so dropping it here would delete merged text from the subtitle files.
     """
     if not segments:
         return []

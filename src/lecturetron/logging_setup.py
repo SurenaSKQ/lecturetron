@@ -43,7 +43,7 @@ def setup_logging(
     log_file: str | os.PathLike[str] | None = None,
     quiet: bool = False,
 ) -> logging.Logger:
-    """Configure the ``lecturetron`` logger tree. Safe to call repeatedly."""
+    """Configure the lecturetron logger tree. Safe to call repeatedly."""
     global _configured
 
     logger = logging.getLogger(_ROOT_NAME)

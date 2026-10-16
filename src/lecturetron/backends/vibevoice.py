@@ -1,32 +1,33 @@
 """VibeVoice-ASR backend.
 
 Implemented from the upstream material in
-``docs/research/models_and_usage_guides/VibeVoice-ASR/README.md`` plus the two
-documents it links (``github.com/microsoft/VibeVoice/blob/main/docs/vibevoice-asr.md``
-and the Hugging Face card for ``microsoft/VibeVoice-ASR-HF``).
+docs/research/models_and_usage_guides/VibeVoice-ASR/README.txt, the design
+document it links at
+github.com/microsoft/VibeVoice/blob/main/docs/vibevoice-asr.md, and the
+Hugging Face card for microsoft/VibeVoice-ASR-HF.
 
 Why this engine is interesting
 ------------------------------
-It is the only candidate that removes two of our hard problems at once:
+It is the only candidate in the catalog that removes two of our hard problems
+at once:
 
-* **60 minutes in a single pass** within a 64K token budget, so a lecture needs
-  no chunk seams, no context padding and no overlap de-duplication.
-  ``capabilities.long_form`` makes the planner emit one chunk.
-* **Who / When / What.** Its output parses to
-  ``{"Start", "End", "Speaker", "Content"}``, which is already our
-  :class:`~lecturetron.types.Segment` shape. Speaker labels come from the model,
-  so there is no diarization dependency.
+- 60 minutes in a single pass within a 64K token budget, so a lecture needs no
+  chunk seams, no context padding and no overlap de-duplication.
+  capabilities.long_form makes the planner emit one chunk.
+- Who / When / What. Its output parses to {"Start", "End", "Speaker",
+  "Content"}, which is already our lecturetron.types.Segment shape. Speaker
+  labels come from the model, so there is no diarization dependency.
 
 The cost is size: 7B does not fit a 4 GB card unquantised. Use a variant
-(``--model vibevoice-asr@nf4``) or CPU with offload.
+(--model vibevoice-asr@nf4) or CPU with offload.
 
 Unverified on this machine
 --------------------------
-The class name, call signature and output format come from the model card and
-were transcribed carefully, but no 7B checkpoint was downloaded here, so the first
-real run may need small adjustments. Every assumption is marked ``verified:
-False`` or ``unverified`` below, and the two places most likely to need a fix
-(:meth:`_decode` and ``_audio_input``) are isolated for that reason.
+The class name, call signature and output format come from the model card, but
+no 7B checkpoint was downloaded here, so the first real run may need small
+adjustments. Every assumption is marked verified: False or unverified below, and
+the two places most likely to need a fix (_decode and _audio_input) are
+isolated for that reason.
 """
 
 from __future__ import annotations
@@ -59,7 +60,7 @@ MODEL_ID = "microsoft/VibeVoice-ASR-HF"
 #: states are cached between them. 1440000 samples = 60 s @ 24 kHz.
 DEFAULT_TOKENIZER_CHUNK = 1_440_000
 
-#: "the `tokenizer_chunk_size` argument ... should be a multiple of the hop
+#: "the tokenizer_chunk_size argument ... should be a multiple of the hop
 #: length (3200 for the original acoustic tokenizer)". The card's own
 #: small-memory example uses 64000, i.e. 2 s.
 HOP_LENGTH = 3_200
@@ -87,10 +88,10 @@ def is_available() -> bool:
 def parse_transcription(rows: Any) -> list[Segment]:
     """Map the parsed output onto segments.
 
-    The card is explicit that ``return_format="parsed"`` *tries* to produce a
-    list of dicts and that "if they fail, the generated output is returned as-is".
-    So a bare string is a real possibility, not a theoretical one, and this
-    handles it rather than exploding.
+    The card is explicit that return_format="parsed" tries to produce a list of
+    dicts and that "if they fail, the generated output is returned as-is". So a
+    bare string is a real possibility, not a theoretical one, and this handles it
+    rather than raising.
     """
     if rows is None:
         return []
@@ -117,9 +118,9 @@ def parse_transcription(rows: Any) -> list[Segment]:
         if not text:
             continue
 
-        # Missing timings are normal for a failed parse; keep the row rather than
-        # dropping text, but leave the timestamps at zero so nothing downstream
-        # invents them.
+        # A failed parse leaves the timings out; keep the row rather than dropping
+        # text, but leave the timestamps at zero so nothing downstream invents
+        # them.
         out.append(
             Segment(
                 start=max(0.0, _number(start) or 0.0),
@@ -179,13 +180,13 @@ class VibeVoiceBackend(ASRBackend):
         notes="60 min single pass; Who/When/What. 7B needs a quantized variant.",
     )
 
-    #: The card only documents a path/URL for `audio`. Writing the block to a
-    #: temporary wav is the predictable option; switch to True if the processor
-    #: is ever confirmed to accept a raw array.
+    #: The card only documents a path/URL for audio. Writing the block to a
+    #: temporary wav is the documented option; switch to True if the processor
+    #: is confirmed to accept a raw array.
     audio_input_as_file: bool = True
 
     #: bfloat16 is what the card uses and what a 60K-context model wants; fp16
-    #: is not obviously safe over that context length.
+    #: has no evidence of holding up over that context length.
     preferred_dtype: str = "bfloat16"
 
     def __init__(self, settings: Any, device: Any = None) -> None:
@@ -346,9 +347,9 @@ class VibeVoiceBackend(ASRBackend):
         )
 
     def _hotword_prompt(self, request: TranscribeRequest) -> str | None:
-        """The card's ``prompt=`` is the hotword / context channel.
+        """The card's prompt= is the hotword / context channel.
 
-        Example from the model card: ``prompt="About VibeVoice"`` changes
+        Example from the model card: prompt="About VibeVoice" changes
         "Revevoices" into "VibeVoice". Ours is the project glossary.
         """
         terms = [t.strip() for t in request.hotwords if t and t.strip()]
@@ -373,9 +374,9 @@ class VibeVoiceBackend(ASRBackend):
     def _audio_input(self, request: TranscribeRequest, processor: Any) -> Any:
         """Hand the processor something it is documented to accept.
 
-        The card only shows a URL and a path for ``audio``, so the safe default
+        The card only shows a URL and a path for audio, so the documented default
         is a temporary wav at the model's 24 kHz. Unverified: whether the
-        processor also takes a raw ``(np.ndarray, sr)``.
+        processor also takes a raw (np.ndarray, sr).
         """
         if not self.audio_input_as_file:
             return request.audio
@@ -409,7 +410,7 @@ class VibeVoiceBackend(ASRBackend):
 
 
 def torch_no_grad() -> Any:
-    """``torch.no_grad()`` without importing torch at module scope."""
+    """torch.no_grad() without importing torch at module scope."""
     import torch
 
     return torch.no_grad()

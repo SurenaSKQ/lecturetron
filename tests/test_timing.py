@@ -1,9 +1,9 @@
 """Estimated word timings for engines that report utterance boundaries only.
 
-These moved out of ``tests/test_vibevoice.py`` when ``estimated_words`` moved from
-``backends/vibevoice.py`` to ``transcribe/timing.py``: it is a pure function over a
-``Segment`` with no backend-specific behaviour, and ``export`` was reaching into
-``backends`` for it.
+These moved out of tests/test_vibevoice.py when estimated_words moved from
+backends/vibevoice.py to transcribe/timing.py: it is a pure function over a
+Segment with no backend-specific behaviour, and export was reaching into
+backends for it.
 """
 
 from __future__ import annotations

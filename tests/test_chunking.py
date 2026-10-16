@@ -161,7 +161,7 @@ def test_vad_detects_speech_in_synthetic_audio(wav_factory) -> None:
 
 
 # ---------------------------------------------------------------------------
-# regressions: docs/audit-2026-10-05.md
+# regressions: docs/audit-2026-10-05.txt
 # ---------------------------------------------------------------------------
 def test_speech_ratio_is_zero_when_the_vad_found_nothing() -> None:
     """M3: the no-speech case reported 1.0 - 100% speech over a silent grid."""
@@ -177,7 +177,7 @@ def test_speech_ratio_matches_detected_speech() -> None:
 
 
 def test_per_chunk_speech_ratio_is_populated() -> None:
-    """M3: PlannedChunk.speech_ratio was hard-coded to 0.0 and never set."""
+    """M3: PlannedChunk.speech_ratio was hard-coded to 0.0, so the planner never set it."""
     plan = ChunkPlanner(cfg=ChunkingConfig(), source_digest="d").plan(
         _vad([(0.0, 50.0), (100.0, 150.0)], 600.0), 600.0
     )
@@ -187,7 +187,7 @@ def test_per_chunk_speech_ratio_is_populated() -> None:
 
 
 def test_single_pass_plan_reports_real_coverage() -> None:
-    """M3: the single-pass plan claimed speech_ratio 1.0 unconditionally."""
+    """M3: the single-pass plan returned speech_ratio 1.0 whatever the VAD found."""
     planner = ChunkPlanner(
         cfg=ChunkingConfig(), source_digest="d", window_seconds=3600.0, single_pass=True
     )

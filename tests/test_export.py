@@ -140,7 +140,7 @@ def test_persian_text_survives_the_round_trip(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# regressions: docs/audit-2026-10-05.md
+# regressions: docs/audit-2026-10-05.txt
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize(
     ("seconds", "expected"),
@@ -149,7 +149,7 @@ def test_persian_text_survives_the_round_trip(tmp_path: Path) -> None:
         (3599.9996, "01:00:00,000"),  # ...and into minutes
         (7199.9999, "02:00:00,000"),
         (0.9996, "00:00:01,000"),
-        (59.99949, "00:00:59,999"),  # just below the carry
+        (59.99949, "00:00:59,999"),  # one step below the carry
     ],
 )
 def test_millisecond_rounding_never_yields_sixty_seconds(seconds: float, expected: str) -> None:
@@ -215,8 +215,8 @@ def test_subtitles_keep_every_word_after_reflow(tmp_path: Path) -> None:
 def test_non_finite_timestamps_are_clamped() -> None:
     """The clamp promised by the docstring also has to cover infinity.
 
-    ``int(inf)`` raised OverflowError, which escaped as neither ExportError nor
-    a sensible stamp.
+    int(inf) raised OverflowError, which surfaced as neither ExportError nor a
+    sensible stamp.
     """
     assert format_timestamp(float("inf")) == "00:00:00,000"
     assert format_timestamp(float("-inf")) == "00:00:00,000"

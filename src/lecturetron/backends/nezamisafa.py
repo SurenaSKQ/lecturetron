@@ -1,18 +1,17 @@
 """Nezamisafa Whisper Persian finetune.
 
-A Whisper-architecture finetune, so the whole
-:class:`~lecturetron.backends.whisper.WhisperBackend` machinery applies
+A Whisper-architecture finetune, so the whole WhisperBackend machinery applies
 (CTranslate2 conversion, int8 quantisation, word timestamps, temperature
 ladder). The differences are:
 
-* language is pinned to Persian and ``task`` is locked to ``transcribe``,
-* ``initial_prompt`` defaults to a Persian lecture-style prompt, which steers
-  the decoder towards formal academic Persian instead of transliterated speech,
-* post-processing runs harder (see the ``persian`` profile).
+- language is pinned to Persian and task is locked to transcribe,
+- initial_prompt defaults to a Persian lecture-style prompt, which steers the
+  decoder towards formal academic Persian instead of transliterated speech,
+- post-processing runs harder (see the persian profile).
 
-TODO(docs): set the exact repo id in :mod:`lecturetron.types.model`
-(``nezamisafa-whisper-fa-v4``) and confirm whether the author ships a
-CTranslate2 build or whether `scripts/convert_model.py` must produce one.
+TODO(docs): set the exact repo id in lecturetron.types.model
+(nezamisafa-whisper-fa-v4) and confirm whether the author ships a CTranslate2
+build or whether scripts/convert_model.py must produce one.
 """
 
 from __future__ import annotations
@@ -53,7 +52,7 @@ class NezamisafaPersianBackend(WhisperBackend):
 
     def _extra_load_kwargs(self, spec: Any) -> dict[str, Any]:
         # finetunes are often published as a full precision HF checkpoint that
-        # has to be converted first; see docs/research/nezamisafa.md
+        # has to be converted first; see docs/research/nezamisafa.txt
         return dict(spec.load_kwargs)
 
     def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:

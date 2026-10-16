@@ -1,10 +1,9 @@
 """Exporters.
 
-Every writer takes a list of :class:`~lecturetron.types.Segment` plus the
+Every writer takes a list of lecturetron.types.Segment plus the
 project metadata and returns the path it wrote. Subtitle writers share
-:func:`build_cues`, which is where the real work happens: reading speed is
-clamped, cues are split at word boundaries, and durations are floored so a
-player never flashes a caption for 80 ms.
+build_cues, which clamps reading speed, splits cues at word boundaries,
+and floors durations so a player never flashes a caption for 80 ms.
 
 Text is always written as UTF-8 without a BOM, and Persian text keeps its ZWNJ
 so downstream tooling (Subtitle Edit, Aegisub, players) sees real نیم‌فاصله.
@@ -36,7 +35,7 @@ __all__ = [
 
 log = get_logger(__name__)
 
-#: characters per second a comfortable subtitle reader manages
+#: characters per second that a comfortable subtitle reader manages
 READING_SPEED_CPS = 17.0
 
 
@@ -125,10 +124,10 @@ def build_cues(
         start = cue.start
         end = max(start + cfg.min_caption_duration_s, cue.start + duration)
         if normalized:
-            # gap_s is the silence *between* captions. It pushes this cue's start
-            # and must not be added to the previous cue's own end, which both
-            # inflated every caption's duration (including the last one, which has
-            # no successor) and made consecutive gaps come out at ~2x gap_s.
+            # gap_s is the silence between captions. It pushes this cue's start
+            # and must stay out of the previous cue's own end. Adding it to both
+            # inflated every caption's duration, including the last one, which has
+            # no successor, and made consecutive gaps come out at ~2x gap_s.
             start = max(start, normalized[-1].end + cfg.gap_s)
             end = max(end, start + cfg.min_caption_duration_s)
         normalized.append(Cue(start=start, end=end, lines=cue.lines, estimated=cue.estimated))
@@ -172,10 +171,10 @@ def _wrap_words(words: Sequence[Word], max_chars: int, max_lines: int) -> list[s
 def _words_or_segment(segment: Segment) -> list[Word]:
     """Words for captioning, estimating boundaries when the engine gave none.
 
-    VibeVoice returns utterance-level Start/End only. Rendering a 40-character
-    utterance as one cue is unreadable, so we distribute the duration across the
-    tokens by character count. That is an estimate, not a measurement, so the
-    cue carries an ``estimated-timing`` flag.
+    VibeVoice returns utterance-level Start/End only. One cue for a
+    40-character utterance is unreadable, so we distribute the duration across
+    the tokens by character count. That is an estimate rather than a
+    measurement, so the cue carries an estimated-timing flag.
     """
     if segment.words:
         return list(segment.words)
@@ -187,12 +186,12 @@ def _words_or_segment(segment: Segment) -> list[Word]:
 
 
 def format_timestamp(seconds: float, *, separator: str = ",", millis: bool = True) -> str:
-    """SRT/VTT timestamp. Negative, NaN and infinite inputs are clamped."""
+    """SRT/VTT timestamp. Negative, NaN and infinite inputs read as zero."""
     try:
         value = float(seconds)
     except (TypeError, ValueError) as exc:
         raise ExportError(f"invalid timestamp {seconds!r}") from exc
-    if value != value or math.isinf(value):  # NaN or infinite
+    if value != value or math.isinf(value):  # NaN never equals itself
         value = 0.0
     value = max(0.0, value)
 
@@ -413,7 +412,7 @@ def export(
     *,
     stem: str | None = None,
 ) -> list[Path]:
-    """Write ``segments`` in every requested format. Returns written paths."""
+    """Write segments in each requested format. Returns written paths."""
     directory = Path(out_dir)
     directory.mkdir(parents=True, exist_ok=True)
     base = stem or ctx.project_name

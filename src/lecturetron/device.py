@@ -1,8 +1,8 @@
 """Hardware detection and device / dtype resolution.
 
-LECTURETRON targets a 4 GB VRAM consumer GPU first, so the resolver is biased
-towards *fitting the model on the GPU* (reduced batch, smaller window, dtype
-change, layer offload) before it falls back to CPU.
+LECTURETRON targets a 4 GB VRAM consumer GPU first, so the resolver tries to fit
+the model on the GPU (reduced batch, smaller window, dtype change, layer
+offload) before it falls back to CPU.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ DTYPE_ALIASES = _DTYPES
 
 
 class DevicePreference(str):
-    """Accepted values for the ``--device`` flag."""
+    """Accepted values for the --device flag."""
 
     AUTO = "auto"
     CUDA = "cuda"
@@ -83,11 +83,11 @@ def torch_cuda_status() -> dict[str, object]:
 
 @lru_cache(maxsize=1)
 def cuda_runtimes() -> tuple[str, ...]:
-    """Which installed runtimes can actually use the GPU.
+    """Installed runtimes that can use the GPU.
 
-    Deliberately not torch-only. CTranslate2 (faster-whisper) and ggml do not
-    use torch at all, and requiring a CUDA-enabled torch build to decide whether
-    a CTranslate2 model may sit on the GPU is both wrong and unhelpful — the two
+    The list covers more than torch. CTranslate2 (faster-whisper) and ggml never
+    load torch, and requiring a CUDA-enabled torch build to decide whether a
+    CTranslate2 model may sit on the GPU is both wrong and unhelpful: the two
     often ship mismatched CUDA versions, so plenty of machines can run
     faster-whisper on the GPU with no torch installed whatsoever.
     """
@@ -117,7 +117,7 @@ def has_cuda() -> bool:
 
 @lru_cache(maxsize=4)
 def query_nvidia_smi() -> list[dict[str, object]]:
-    """Parse ``nvidia-smi`` for GPU names and VRAM. Empty list when absent."""
+    """Parse nvidia-smi for GPU names and VRAM. Empty list when absent."""
     exe = shutil.which("nvidia-smi")
     if exe is None:
         return []
@@ -150,7 +150,7 @@ def query_nvidia_smi() -> list[dict[str, object]]:
 
 
 def _cpu_device() -> DeviceSpec:
-    """CPU device spec. Deliberately does not import torch."""
+    """CPU device spec. It never imports torch."""
     return DeviceSpec(
         kind="cpu",
         name=platform.processor() or platform.machine(),
@@ -162,7 +162,7 @@ def _cpu_device() -> DeviceSpec:
 
 
 def _cuda_device(index: int) -> DeviceSpec:
-    """Describe CUDA device ``index``, with or without torch installed."""
+    """Describe CUDA device index, with or without torch installed."""
     try:
         import torch
 
@@ -218,11 +218,11 @@ def resolve_device(
     index: int | None = None,
     allow_cpu_fallback: bool = True,
 ) -> DeviceSpec:
-    """Pick the best device that can run ``requirements``.
+    """Pick the best device that can run requirements.
 
-    ``auto``  -> CUDA if it exists and the model nominally fits, else CPU.
-    ``cuda``  -> CUDA, raising if it is not available.
-    ``cpu``   -> CPU always.
+    auto  -> CUDA if it exists and the model nominally fits, else CPU.
+    cuda  -> CUDA, raising if it is not available.
+    cpu   -> CPU always.
     """
     reqs = requirements or ModelRequirements()
     pref = (preference or "auto").lower()
@@ -320,7 +320,7 @@ def system_ram_gb() -> float:
 
 
 def cuda_dll_dirs() -> list[Path]:
-    """Where pip-installed NVIDIA runtime DLLs live, if they are installed."""
+    """The directories holding pip-installed NVIDIA runtime DLLs, when present."""
     import sysconfig
 
     roots: list[Path] = []
@@ -341,22 +341,22 @@ def cuda_dll_dirs() -> list[Path]:
     return sorted(found)
 
 
-#: Handles returned by ``os.add_dll_directory`` must outlive the process entry,
+#: Handles returned by os.add_dll_directory must outlive the process entry,
 #: otherwise the directory drops out of the search path as soon as they are
 #: garbage collected. Keeping them at module scope is the whole trick.
 _DLL_HANDLES: list[object] = []
 
 
 def ensure_cuda_runtime_on_path() -> list[Path]:
-    """Make ``nvidia-cublas-cu12`` / ``nvidia-cudnn-cu12`` loadable.
+    """Make nvidia-cublas-cu12 and nvidia-cudnn-cu12 loadable.
 
-    CTranslate2 sees the GPU through the driver but cannot actually run without
-    the CUDA runtime libraries, which the PyPI ``ctranslate2`` wheel does not
-    bundle on Windows. Installing the NVIDIA pip packages is enough — they just
-    have to be on the DLL search path before the first CUDA call.
+    CTranslate2 sees the GPU through the driver but cannot run without the CUDA
+    runtime libraries, which the PyPI ctranslate2 wheel does not bundle on
+    Windows. Installing the NVIDIA pip packages is enough: they have to sit on
+    the DLL search path before the first CUDA call.
 
-    On Linux and macOS this is a no-op: the loader consults ``LD_LIBRARY_PATH``
-    and ``DYLD_LIBRARY_PATH``, and the manylinux wheels bundle what they need.
+    On Linux and macOS this is a no-op: the loader consults LD_LIBRARY_PATH and
+    DYLD_LIBRARY_PATH, and the manylinux wheels bundle what they need.
     """
     if sys.platform != "win32":
         return []
@@ -384,7 +384,7 @@ def ensure_cuda_runtime_on_path() -> list[Path]:
 
 
 def ctranslate2_cuda_status() -> dict[str, object]:
-    """What CTranslate2 can actually do here, as opposed to what it can see."""
+    """CTranslate2's runnable hardware here, next to the devices it can see."""
     info: dict[str, object] = {"installed": False, "devices": 0, "compute_types": []}
     try:
         import ctranslate2
@@ -408,7 +408,7 @@ def ctranslate2_cuda_status() -> dict[str, object]:
 
 
 def describe_environment() -> dict[str, object]:
-    """Snapshot used by ``lecturetron doctor`` and bug reports."""
+    """Snapshot used by lecturetron doctor and bug reports."""
     import sys
 
     info: dict[str, object] = {

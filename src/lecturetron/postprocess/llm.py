@@ -1,20 +1,20 @@
 """LLM post-processing: text-only corrector and multimodal corrector.
 
-The client is intentionally thin and speaks the OpenAI chat-completions wire
-format, so it works unchanged against llama.cpp's server, vLLM, Ollama's
-compat endpoint, LM Studio, or a hosted API. That keeps the project usable with
-a fully local stack on a 4 GB machine.
+The client speaks the OpenAI chat-completions wire format, so it works unchanged
+against llama.cpp's server, vLLM, Ollama's compat endpoint, LM Studio or a hosted
+API. A fully local stack on a 4 GB machine needs nothing else.
 
 Two roles:
 
-``corrector``    text in, better text out. Fixes Persian orthography, restores
-                 punctuation, removes disfluencies, enforces a glossary.
-``multimodal``   audio + draft text in, better text out. Can hear terminology
-                 that a text-only model cannot.
+  corrector     text in, better text out. Fixes Persian orthography, restores
+                punctuation, removes disfluencies, enforces a glossary.
+  multimodal    audio and draft text in, better text out. Hears terminology that
+                a text-only model cannot.
 
 Both preserve word timestamps: LECTURETRON re-aligns the corrected text to the
-original word timings by token matching, and *refuses* the correction if the
-alignment confidence is too low (a silent no-op beats corrupted subtitles).
+original word timings by token matching, and refuses the correction when the
+alignment confidence is too low, because an unchanged transcript beats corrupted
+subtitles.
 """
 
 from __future__ import annotations
@@ -356,11 +356,11 @@ class TextCorrector:
 
 
 class MultimodalCorrector:
-    """Audio + draft transcript correction.
+    """Audio and draft transcript correction.
 
-    Enabled with ``llm.role = "multimodal"``. Audio is sent base64-encoded as a
-    WAV payload in the OpenAI-compatible ``input_audio`` shape, which llama.cpp,
-    vLLM and several hosted providers accept for audio-capable models.
+    Enabled with llm.role = "multimodal". Audio is sent base64-encoded as a WAV
+    payload in the OpenAI-compatible input_audio shape, which llama.cpp, vLLM
+    and several hosted providers accept for audio-capable models.
     """
 
     def __init__(
@@ -470,7 +470,7 @@ def _strip_wrappers(text: str) -> str:
 
 
 def _pack(segments: Sequence[Segment], max_chars: int, overlap: int) -> list[list[Segment]]:
-    """Group segments into blocks under ``max_chars``, with sentence overlap."""
+    """Group segments into blocks under max_chars, with sentence overlap."""
     blocks: list[list[Segment]] = []
     current: list[Segment] = []
     length = 0

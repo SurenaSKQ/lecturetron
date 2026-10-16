@@ -65,9 +65,9 @@ def test_idempotent_samples() -> None:
 def test_mixed_zwnj_repetition_collapses_in_one_pass() -> None:
     """H4: the repeat collapse ran before the ZWNJ repair that makes twins equal.
 
-    ``collapse_repeats`` compares tokens for exact equality and ZWNJ is category
-    Cf, so ``\\w`` does not match it: "میرود" and "می‌رود" were unequal while
-    the collapse ran, and only became equal once ``fix_half_space`` ran
+    collapse_repeats compares tokens for exact equality and ZWNJ is category
+    Cf, so the pattern \\w does not match it: "میرود" and "می‌رود" were unequal while
+    the collapse ran, and only became equal once fix_half_space ran
     afterwards. The shipped transcript therefore carried a duplicated word and
     only a second pass removed it.
     """
@@ -180,7 +180,7 @@ def test_reflow_merges_close_segments(fake_segments) -> None:
 
 
 # ---------------------------------------------------------------------------
-# regressions: docs/audit-2026-10-05.md
+# regressions: docs/audit-2026-10-05.txt
 # ---------------------------------------------------------------------------
 def test_half_space_is_inserted_at_most_once() -> None:
     """H2: "میهای" matched both the می prefix and the های suffix.
@@ -188,7 +188,7 @@ def test_half_space_is_inserted_at_most_once() -> None:
     The suffix pass tested a string captured before the prefix pass rewrote it,
     then appended to text that already ended in a ZWNJ, producing "می‌ه‌ای" -
     two ZWNJs and not a word. The output was idempotent, so
-    ``test_idempotent_samples`` could not see it.
+    test_idempotent_samples could not see it.
     """
     assert fix_half_space("میهای") == f"می{ZWNJ}های"
     assert fix_half_space("بیهای") == f"بی{ZWNJ}های"
@@ -206,7 +206,7 @@ def test_ellipsis_survives_normalization() -> None:
 def test_exclamation_mark_stays_ascii_and_splits_sentences() -> None:
     """H5: "!" was mapped to fullwidth "！", which nothing else handles.
 
-    ``_SENTENCE_END`` and ``_SPACE_BEFORE_PUNCT`` both key on ASCII, so a bang
+    _SENTENCE_END and _SPACE_BEFORE_PUNCT both key on ASCII, so a bang
     sentence never split and kept its trailing space.
     """
     normalized = _norm("بله! راستی.")

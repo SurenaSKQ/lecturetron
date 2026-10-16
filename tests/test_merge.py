@@ -139,10 +139,10 @@ def test_real_plan_merge_smoke() -> None:
 
 
 # ---------------------------------------------------------------------------
-# regressions: docs/audit-2026-10-05.md
+# regressions: docs/audit-2026-10-05.txt
 # ---------------------------------------------------------------------------
 def _timed(*entries: tuple[str, float, float]) -> Segment:
-    """Segment from explicit ``(word, start, duration)`` triples."""
+    """Segment from explicit (word, start, duration) triples."""
     words = [Word(start=start, end=start + dur, word=word) for word, start, dur in entries]
     return Segment(
         start=words[0].start,
@@ -164,7 +164,7 @@ def test_shared_word_inside_a_longer_head_segment_is_dropped() -> None:
 
     The shared word sits at the head of a multi-word segment, which is the
     normal shape. The old code compared the key lists start-aligned and
-    end-aligned, found no match, and reported ``dropped_duplicates == 0`` while
+    end-aligned, found no match, and reported dropped_duplicates == 0 while
     the word appeared twice.
     """
     results = {
@@ -212,9 +212,9 @@ def test_long_overlap_run_is_dropped() -> None:
 
 
 def test_seam_match_is_rejected_when_timestamps_disagree() -> None:
-    """M1: the timestamp guard must actually prevent the drop.
+    """M1: the timestamp guard has to prevent the drop.
 
-    It used to ``log.debug`` and fall through, deleting a word whose two
+    It used to log.debug and fall through, deleting a word whose two
     transcriptions placed it seconds apart.
     """
     results = {
@@ -229,7 +229,7 @@ def test_seam_match_is_rejected_when_timestamps_disagree() -> None:
 
 
 def test_clipped_segment_text_matches_its_words() -> None:
-    """C3: ``clip_to`` trimmed ``words`` but left the full ``text`` behind."""
+    """C3: clip_to trimmed words but left the full text behind."""
     segment = _timed(("alpha", 10.0, 1.0), ("beta", 11.0, 1.0), ("gamma", 12.0, 1.0))
     clipped = segment.clip_to(TimeSpan(10.0, 12.0))
 
@@ -263,7 +263,7 @@ def test_merged_text_and_words_never_disagree() -> None:
 
 
 def test_no_word_is_lost_across_a_seam() -> None:
-    """AGENTS.md invariant: merging never loses a word either."""
+    """AGENTS.txt invariant: merging never loses a word either."""
     results = {
         "c0": [_timed(("الف", 1.0, 0.5), ("ب", 2.0, 0.5)), _timed(("جمله", 29.6, 0.8))],
         "c1": [_timed(("جمله", 29.6, 0.8), ("پ", 31.0, 0.5))],
@@ -295,7 +295,7 @@ def _two_word_overlap(right_beta_start: float) -> dict[str, object]:
 def test_seam_match_is_rejected_when_a_later_pair_drifts() -> None:
     """The guard checks every matched pair, not only the first.
 
-    ``alpha`` lines up and ``beta`` does not. Accepting on the first pair alone
+    alpha lines up and beta does not. Accepting on the first pair alone
     would delete a real word, so the whole overlap has to be rejected.
     """
     segments, report = merge_chunk_results(_two_word_overlap(33.0), _seam_plan(), overlap_budget=8)
@@ -318,11 +318,11 @@ def test_seam_match_is_accepted_when_every_pair_agrees() -> None:
 
 
 def test_blended_seam_keeps_words_in_step_with_text() -> None:
-    """H3: _blend_seam joined `text` but kept only `last.words`.
+    """H3: _blend_seam joined text but kept only last.words.
 
-    `first` is dropped from the right-hand side, so its words ended up in no
-    segment's `words` and vanished from every subtitle export, which captions
-    from `words`. Same defect C2 fixed in reflow_segments' merge path.
+    The right-hand side drops first, so its words ended up in no segment's
+    word list and vanished from every subtitle export, which captions from
+    the word list. Same defect C2 fixed in the reflow_segments merge path.
     """
     plan = _seam_plan()
     results = {

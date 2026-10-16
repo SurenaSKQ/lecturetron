@@ -1,8 +1,8 @@
 """Backend registry.
 
-Backends register themselves on import. :func:`ensure_loaded` imports every
-module in this package once, which is cheap because each backend defers its
-heavy imports to ``_load()``.
+Backends register themselves on import. ensure_loaded imports every module in
+this package once, which is cheap because each backend defers its heavy imports
+to _load().
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ _loaded = False
 
 
 def register(cls: type[ASRBackend]) -> type[ASRBackend]:
-    """Class decorator: map ``cls.model_id`` to ``cls``."""
+    """Class decorator: map cls.model_id to cls."""
     model_id = getattr(cls, "model_id", "")
     if not model_id:
         msg = f"{cls.__name__} must define a non-empty model_id"
@@ -75,11 +75,11 @@ def available_backends() -> tuple[str, ...]:
 
 
 def resolve_model_id(model_id: str | None = None, *, backend: str | None = None) -> str:
-    """Resolve a user-supplied ``--model``/``--backend`` to a catalog id.
+    """Resolve a user-supplied --model or --backend to a catalog id.
 
-    Accepts ``id``, ``id@variant`` (``qwen3-asr-1.7b@gguf-q6_k_xl``) or a family
-    name. The ``@variant`` part is validated here so a typo fails immediately,
-    before any weights are downloaded.
+    Accepts id, id@variant (qwen3-asr-1.7b@gguf-q6_k_xl) or a family name. The
+    @variant part is validated here so a typo fails immediately, before any
+    weights are downloaded.
     """
     ensure_loaded()
     if model_id:
@@ -120,11 +120,10 @@ def resolve_variant(
     backend: str | None = None,
     quantization: str | None = "auto",
 ) -> tuple[Any, Any]:
-    """Resolve ``(spec, variant)`` for a requested model and quantization.
+    """Resolve (spec, variant) for a requested model and quantization.
 
-    ``quantization`` may be a variant id, ``auto`` (the smallest declared
-    variant, which is what a 4 GB card wants), or ``None``/``none`` to keep the
-    base checkpoint.
+    quantization may be a variant id, auto (the smallest declared variant, which
+    is what a 4 GB card wants), or None or none to keep the base checkpoint.
     """
     from lecturetron.types.model import get_spec
 
@@ -157,10 +156,10 @@ def create_backend(
     model_id: str | None = None,
     backend: str | None = None,
 ) -> ASRBackend:
-    """Instantiate (but do not load) the backend for ``settings``.
+    """Instantiate (but do not load) the backend for settings.
 
     Also resolves the quantization variant and pins it onto the backend, so
-    ``backend.variant`` tells it which repo to open.
+    backend.variant tells it which repo to open.
     """
     ensure_loaded()
     requested = model_id or settings.model.model_id
@@ -175,8 +174,8 @@ def create_backend(
 
     if settings.model.runtime == "http":
         # One transport for every HTTP-served runtime, including the GGUF ones.
-        # The model id still selects *what the server is running*; it does not
-        # select a loader.
+        # The model id still selects what the server runs; it does not select a
+        # loader.
         cls = REGISTRY.get("http-asr")
         if cls is None:  # pragma: no cover - module always registers
             msg = "the HTTP backend failed to register"
@@ -218,7 +217,7 @@ def spec_for(model_id: str) -> ModelSpec:
 
 
 def describe_registry() -> list[dict[str, Any]]:
-    """Rows for ``lecturetron models``."""
+    """Rows for the lecturetron models command."""
     ensure_loaded()
     rows: list[dict[str, Any]] = []
     for spec in list_specs():

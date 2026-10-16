@@ -2,33 +2,31 @@
 
 Why this exists
 ---------------
-GGUF is a delivery format, not a model feature. The Hub search in
-``docs/research/gguf-ecosystem.md`` turned up **five** runtimes that load ASR
-checkpoints (``transcribe.cpp``, ``ggml``, ``crispasr``, ``audio.cpp``,
-``parakeet.cpp``, plus ``llama.cpp``), and most of them expose an
-OpenAI-compatible HTTP surface. So instead of writing one loader per GGUF
-checkpoint, LECTURETRON writes one transport and lets the catalog name the
-runtime.
+GGUF is a delivery format. The model features live in the checkpoint. The Hub
+search in docs/research/gguf-ecosystem.txt turned up five runtimes that load
+ASR checkpoints (transcribe.cpp, ggml, crispasr, audio.cpp, parakeet.cpp, plus
+llama.cpp), and most of them expose an OpenAI-compatible HTTP surface.
+LECTURETRON writes one transport and lets the catalog name the runtime, which
+covers every GGUF checkpoint without one loader each.
 
 That means the same code path serves:
 
-- ``llama-server`` with a Qwen3-ASR GGUF
+- llama-server with a Qwen3-ASR GGUF
 - a ggml or audio.cpp server with a VibeVoice GGUF
-- ``faster-whisper``'s own OpenAI-compatible server
-- vLLM, and anything else that speaks ``POST /v1/audio/transcriptions``
+- faster-whisper's own OpenAI-compatible server
+- vLLM, and anything else that speaks POST /v1/audio/transcriptions
 
-Enable it with ``model.runtime = "http"`` and point ``model.base_url`` at the
-server. The model id selects *what* the server is running; this backend only
-speaks HTTP.
+Enable it with model.runtime = "http" and point model.base_url at the server.
+The model id selects what the server runs; this backend only speaks HTTP.
 
 Timestamps
 ----------
-``POST /v1/audio/transcriptions`` returns ``{"text": ...}`` — no timings. Whisper.cpp
-style servers add ``response_format=verbose_json`` with segments; whether the
-GGUF ASR servers do is **unverified**. This backend requests ``verbose_json``
-opportunistically, uses segments when they come back, and otherwise returns a
-single untimed segment flagged ``no-timestamps`` so the subtitle path falls back
-to estimated word boundaries instead of inventing them.
+POST /v1/audio/transcriptions returns {"text": ...} with no timings. Whisper.cpp
+style servers add response_format=verbose_json with segments; whether the GGUF
+ASR servers do is unverified. This backend asks for verbose_json on every
+call, uses segments when they come back, and otherwise returns a single untimed
+segment flagged no-timestamps so the subtitle path falls back to estimated word
+boundaries instead of inventing them.
 """
 
 from __future__ import annotations
@@ -54,9 +52,9 @@ __all__ = ["RUNTIME_ROUTES_HERE", "HttpAsrBackend", "is_available"]
 
 log = get_logger(__name__)
 
-#: Runtimes whose checkpoints are normally reached over an HTTP server rather
-#: than an in-process binding. Kept here so the catalog and the CLI can explain
-#: why a variant routes to this backend.
+#: Runtimes whose checkpoints are reached over an HTTP server rather than an
+#: in-process binding. Kept here so the catalog and the CLI can explain why a
+#: variant routes to this backend.
 RUNTIME_ROUTES_HERE = frozenset(
     {
         "llama.cpp",
@@ -81,7 +79,7 @@ def is_available() -> bool:
 
 @register
 class HttpAsrBackend(ASRBackend):
-    """Transcribe by calling an OpenAI-compatible ``/v1/audio/transcriptions``."""
+    """Transcribe by calling an OpenAI-compatible /v1/audio/transcriptions."""
 
     family = "http"
     model_id = "http-asr"
@@ -232,16 +230,16 @@ class HttpAsrBackend(ASRBackend):
     def _parse(self, payload: Any) -> tuple[list[Segment], bool]:
         """Return (segments, whether real timings came back).
 
-        Handles the two documented response shapes:
-        ``{"text": ...}`` and ``{"segments": [{"start","end","text"}]}``, plus
-        the text-key variants whisper.cpp uses.
+        Handles the two documented response shapes: {"text": ...} and
+        {"segments": [{"start","end","text"}]}, plus the text-key variants
+        whisper.cpp uses.
         """
         if not isinstance(payload, dict):
             text = str(payload or "").strip()
             return ([Segment(start=0.0, end=0.0, text=text)] if text else []), False
 
         # Some servers answer 200 with an error object. Treat that as a failure
-        # rather than silently producing an empty transcript.
+        # rather than returning an empty transcript.
         error = payload.get("error")
         if error and not (payload.get("text") or payload.get("segments") or payload.get("chunks")):
             detail = error.get("message") if isinstance(error, dict) else error
@@ -316,7 +314,7 @@ def _words(raw: Any) -> list[Word]:
 
 
 def server_hint(base_url: str, model: str) -> str:
-    """One-line hint for `doctor` when the endpoint is unreachable."""
+    """One-line hint for doctor when the endpoint is unreachable."""
     return (
         f"no ASR server at {base_url} serving {model}. "
         "For a GGUF checkpoint start one, e.g. `llama-server -m <file>.gguf --port 8080`, "

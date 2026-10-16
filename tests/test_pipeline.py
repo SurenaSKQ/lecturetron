@@ -258,8 +258,8 @@ def _result():
 def test_parallel_chunks_run_completes(tmp_path: Path, wav_factory, settings, monkeypatch) -> None:
     """C1: a parallel run used to fail every chunk and cache nothing.
 
-    The cpu-only profile ships parallel_chunks=4, so this is the documented
-    CPU workflow, not an exotic configuration.
+    The cpu-only profile ships parallel_chunks=4, so this covers the documented
+    CPU workflow.
     """
     pytest.importorskip("soundfile")
     pytest.importorskip("numpy")
@@ -567,9 +567,9 @@ def test_a_run_where_every_chunk_failed_is_not_done(
 ) -> None:
     """An empty transcript must not be recorded as success.
 
-    Per-chunk failures are tolerated, so a partial result is legitimately `done`.
-    But a run where every chunk failed produced nothing at all, and reporting
-    `done` meant `status` and any scripting around it claimed success.
+    Per-chunk failures are tolerated, so a partial result is legitimately done.
+    A run where every chunk failed produced nothing at all, yet run() still
+    reported done, so status and any scripting around it reported success.
     """
     pytest.importorskip("soundfile")
     pytest.importorskip("numpy")
@@ -667,7 +667,7 @@ def test_a_partial_run_is_still_done(tmp_path, wav_factory, settings, monkeypatc
 
 
 # ---------------------------------------------------------------------------
-# regressions: docs/audit-2026-10-05.md
+# regressions: docs/audit-2026-10-05.txt
 # ---------------------------------------------------------------------------
 def test_realtime_factor_is_reported(tmp_path: Path, wav_factory, settings) -> None:
     """H3: transcribe() read _summary.elapsed_s, which run() fills in afterwards.

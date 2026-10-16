@@ -324,7 +324,7 @@ class Project:
 
     @property
     def prepare_fingerprint(self) -> str:
-        """Settings digest ``prepared.wav`` was built under, or ``""`` if unknown."""
+        """Settings digest prepared.wav was built under, or an empty string if unknown."""
         return str(self._manifest.get("prepare_fingerprint") or "")
 
     @prepare_fingerprint.setter
@@ -347,7 +347,7 @@ class Project:
         return base.with_overrides(**overrides) if overrides else base
 
     def fingerprint(self, settings: Settings) -> str:
-        """Digest that invalidates cached chunks when anything meaningful changes."""
+        """Digest that invalidates cached chunks when audio, settings or model change."""
         return digest_of(
             self.audio_digest(),
             settings.fingerprint(),
@@ -356,13 +356,12 @@ class Project:
         )
 
     def sources_digest(self) -> str:
-        """Stable digest of the *inputs*.
+        """Stable digest of the inputs.
 
-        Derived from name, size and mtime of each source file. This is what makes
-        the chunk cache work across runs: identical inputs give an identical
-        digest, and touching or replacing a file invalidates exactly the work
-        that depended on it. Deliberately not stored in the manifest, because a
-        cached value would drift from the filesystem.
+        Derived from name, size and mtime of each source file. Identical inputs
+        give an identical digest, and touching or replacing one file invalidates
+        exactly the chunks that depended on it. The digest stays out of the
+        manifest: a stored value would drift from the filesystem.
         """
         parts: list[tuple[str, int, int]] = []
         for source in self.sources:

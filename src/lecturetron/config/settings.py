@@ -3,9 +3,9 @@
 Resolution order (later wins):
 
 1. dataclass defaults
-2. user config file: ``<platformdirs user_config>/lecturetron/config.toml``
-3. project config file: ``<project>/lecturetron.toml``
-4. ``LECTURETRON_*`` environment variables
+2. user config file: <platformdirs user_config>/lecturetron/config.toml
+3. project config file: <project>/lecturetron.toml
+4. LECTURETRON_* environment variables
 5. explicit CLI flags
 """
 
@@ -49,7 +49,7 @@ class _Base(BaseModel):
 # paths
 # ---------------------------------------------------------------------------
 class Paths(_Base):
-    """Where LECTURETRON reads and writes."""
+    """The directories LECTURETRON reads and writes."""
 
     data_dir: Path = Field(default_factory=lambda: Path(user_data_dir("lecturetron")))
     cache_dir: Path = Field(default_factory=lambda: Path(user_cache_dir("lecturetron")))
@@ -64,7 +64,7 @@ class Paths(_Base):
 
     @property
     def models_dir(self) -> Path:
-        """Where HF snapshots are pinned so weights survive cache cleanup."""
+        """HF snapshots are pinned here so weights survive cache cleanup."""
         return self.data_dir / self.models_dirname
 
     @property
@@ -103,7 +103,7 @@ class AudioConfig(_Base):
 
 
 class DenoiseConfig(_Base):
-    """Recording-noise handling. Every stage is individually switchable."""
+    """Recording-noise handling. Each stage has its own switch."""
 
     enabled: bool = True
     method: Literal["none", "spectral_gate", "noisereduce", "afftdn"] = "spectral_gate"
@@ -143,11 +143,12 @@ class VADConfig(_Base):
 
 
 class ChunkingConfig(_Base):
-    """The heart of hour-long-input support.
+    """Chunk planning policy for inputs longer than one window.
 
-    ``target_seconds`` is the *goal* length of a chunk. The planner grows and
-    shrinks it around silence so that cuts land between words, then pads each
-    chunk with ``context_before/after`` seconds of audio for acoustic warm-up.
+    target_seconds is the goal length of a chunk. The planner moves each
+    boundary towards silence so cuts land between words, then pads every chunk
+    with context_before and context_after seconds of audio for acoustic
+    warm-up.
     """
 
     target_seconds: float = Field(default=30.0, gt=1.0, le=1800.0)
@@ -181,23 +182,22 @@ class ChunkingConfig(_Base):
 # model / inference
 # ---------------------------------------------------------------------------
 class ModelConfig(_Base):
-    """Which engine to run and how hard to push it."""
+    """The inference engine and how hard to push it."""
 
     backend: str = "auto"
     model_id: str | None = None
-    #: ``None`` uses the base repo; ``auto`` picks the smallest variant that has a
-    #: backend; otherwise a :class:`~lecturetron.types.model.QuantSpec` id such as
-    #: ``gguf-q6_k_xl``.
+    #: None uses the base repo; auto picks the smallest variant that has a
+    #: backend; otherwise a QuantSpec id such as gguf-q6_k_xl.
     quantization: str | None = "auto"
-    #: Terms injected into the decoder as a prompt / hotword list. This is the
-    #: same concept for every engine: Whisper ``initial_prompt``, VibeVoice
-    #: ``prompt=``, the LLM corrector glossary.
+    #: Terms injected into the decoder as a prompt / hotword list. Every engine
+    #: calls this by another name: Whisper initial_prompt, VibeVoice prompt=,
+    #: the LLM corrector glossary.
     hotwords: tuple[str, ...] = ()
     glossary_path: Path | None = None
-    #: How to reach the weights. ``auto`` loads in-process through the model's own
-    #: stack (transformers, CTranslate2, qwen-asr). ``http`` speaks to an
-    #: OpenAI-compatible server instead, which is how most GGUF runtimes are
-    #: consumed and therefore how a dozen checkpoints share one transport.
+    #: How to reach the weights. auto loads in-process through the model's own
+    #: stack (transformers, CTranslate2, qwen-asr). http speaks to an
+    #: OpenAI-compatible server instead. Most GGUF runtimes are consumed that
+    #: way, so a dozen checkpoints share one transport.
     runtime: Literal["auto", "http"] = "auto"
     base_url: str = "http://127.0.0.1:8080/v1"
     api_key_env: str = "LECTURETRON_ASR_API_KEY"
@@ -221,16 +221,17 @@ class ModelConfig(_Base):
     retries: int = Field(default=2, ge=0, le=10)
     retry_backoff_s: float = Field(default=5.0, ge=0.0)
     #: Decode budget for generative ASR, in output tokens per second of audio.
-    #: Qwen3 needs this: `max_new_tokens=256` truncates anything longer than
-    #: roughly half a minute, so it must scale with the chunk, not be a constant.
+    #: Qwen3 needs this: max_new_tokens=256 truncates anything longer than
+    #: roughly half a minute, so the budget has to scale with the chunk instead
+    #: of staying at 256.
     tokens_per_second: float = Field(default=8.0, gt=0.0, le=200.0)
     min_new_tokens: int = Field(default=16, ge=0, le=4096)
     #: Acoustic-tokenizer window for models that chunk internally (VibeVoice:
-    #: must be a multiple of 3200). ``None`` keeps the model default.
+    #: must be a multiple of 3200). None keeps the model default.
     tokenizer_chunk_size: int | None = None
 
     def hotword_list(self) -> tuple[str, ...]:
-        """Glossary file entries merged with explicit ``hotwords``."""
+        """Glossary file entries merged with explicit hotwords."""
         terms: list[str] = list(self.hotwords)
         if self.glossary_path:
             try:
@@ -243,19 +244,19 @@ class ModelConfig(_Base):
         return tuple(terms)
 
     def decode_budget(self, audio_seconds: float) -> int:
-        """``max_new_tokens`` for a chunk of the given length."""
+        """max_new_tokens for a chunk of the given length."""
         import math
 
         return max(self.min_new_tokens, math.ceil(audio_seconds * self.tokens_per_second))
 
 
 class LLMConfig(_Base):
-    """Optional post-processing / correction pass.
+    """Optional post-processing and correction pass.
 
-    Two roles: ``corrector`` (text only) and ``multimodal`` (audio + transcript,
-    used by the omni/LLM backends). The HTTP client is OpenAI-compatible so it
+    Two roles: corrector (text only) and multimodal (audio + transcript, used by
+    the omni/LLM backends). The HTTP client speaks the OpenAI protocol, so it
     works against llama.cpp's server, vLLM, Ollama's compat endpoint, LM Studio
-    and the hosted APIs alike.
+    and the hosted APIs.
     """
 
     enabled: bool = False
@@ -376,13 +377,13 @@ class Settings(_Base):
         }
 
     def prepare_fingerprint(self) -> str:
-        """Digest of the settings that shape ``prepared.wav``.
+        """Digest of the settings that shape prepared.wav.
 
-        Narrower than :meth:`fingerprint` on purpose. The chunk cache covers
-        transcript work, but reusing a prepared-audio file is a separate decision:
-        it is only safe while the decode settings are unchanged, so changing
-        ``denoise.active`` or the target sample rate has to invalidate the file
-        itself and not merely the chunks derived from it.
+        Narrower than fingerprint() on purpose. The chunk cache covers
+        transcript work, while reusing a prepared-audio file is a separate
+        decision: reuse is only safe while the decode settings are unchanged,
+        so changing denoise.active or the target sample rate has to invalidate
+        the file itself and not merely the chunks derived from it.
         """
         return digest_of(
             self.audio.model_dump(mode="json"),
@@ -396,10 +397,10 @@ def load_settings(
     overrides: dict[str, Any] | None = None,
     use_env: bool = True,
 ) -> Settings:
-    """Build :class:`Settings` from files, env vars and explicit overrides.
+    """Build Settings from files, env vars and explicit overrides.
 
-    ``config_path`` points at the user config file; ``project_dir`` (a project
-    root) picks up its ``lecturetron.toml`` on top of that.
+    config_path points at the user config file. project_dir, a project root,
+    picks up its lecturetron.toml on top of that.
     """
     data: dict[str, Any] = {}
 
@@ -433,8 +434,11 @@ def load_settings(
 def dump_toml(data: dict[str, Any]) -> str:
     """Serialize a config tree to TOML.
 
-    Uses ``tomli_w`` when installed and falls back to a small writer that covers
-    the shapes this project produces (nested tables of scalars and lists).
+    Uses tomli_w when installed, otherwise falls back to a small writer that
+    covers the shapes this project produces (nested tables of scalars and
+    lists). The fallback emits every level of nesting as its own table, so a
+    section such as chunking.vad survives a rewrite instead of collapsing into
+    a quoted string that no longer loads.
     """
     try:
         import tomli_w
@@ -508,7 +512,7 @@ _ENV_SECTIONS = {
 
 
 def _env_overrides() -> dict[str, Any]:
-    """Translate ``LECTURETRON_MODEL__DEVICE=cuda`` style vars."""
+    """Translate LECTURETRON_MODEL__DEVICE=cuda style vars."""
     out: dict[str, Any] = {}
     for raw_key, raw_value in os.environ.items():
         if not raw_key.startswith(ENV_PREFIX) or "__" not in raw_key:

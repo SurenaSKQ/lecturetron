@@ -51,9 +51,8 @@ def probe_raw(model: str, device: str, compute_type: str) -> int:
     )
     print(f"loaded {model} on {device}/{compute_type} in {time.perf_counter() - t0:.1f}s")
 
-    # faster-whisper 1.2.1 + PyAV 19 cannot decode a *path* (av.open lost
-    # metadata_errors), so feed it the decoded array, which is what our backend
-    # does anyway.
+    # faster-whisper 1.2.1 + PyAV 19 cannot decode a path (av.open lost
+    # metadata_errors), so feed it the decoded array, the way our backend does.
     audio, _rate = sf.read(str(audio_path), dtype="float32", always_2d=True)
     audio = audio.mean(axis=1)
 

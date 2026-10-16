@@ -1,9 +1,8 @@
 """The runtime-agnostic HTTP ASR transport, against a real local HTTP server.
 
 This is the piece that makes GGUF a delivery format rather than a per-model
-loader: one transport, any OpenAI-compatible server. It is fully testable
-without weights, so unlike the VibeVoice and Qwen inference paths it is actually
-exercised here.
+loader: one transport, any OpenAI-compatible server. It runs without weights, so
+this file exercises it where the VibeVoice and Qwen paths get no coverage.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
-"""What we verified about faster-whisper 1.2.1 / CTranslate2 4.8.2 on real hardware.
+"""Facts we verified about faster-whisper 1.2.1 / CTranslate2 4.8.2 on real hardware.
 
 These are not guesses: every assertion here corresponds to something observed
-while running ``scripts/probe_whisper.py`` on an RTX 2050 with Windows, or read
+while running scripts/probe_whisper.py on an RTX 2050 with Windows, or read
 directly out of the installed library's source.
 """
 
@@ -28,9 +28,9 @@ MODEL_BIN = "model.bin"
 def test_download_model_only_fetches_ctranslate2_files() -> None:
     """A repo id is used verbatim, but only CTranslate2 files are fetched.
 
-    This is the whole answer to "can faster-whisper load a finetune": the weights
-    file it looks for is `model.bin`, which only a converted build has. A plain
-    `transformers` checkpoint ships `model.safetensors`.
+    The weights file faster-whisper looks for is model.bin, which only a
+    converted build has. A plain transformers checkpoint ships
+    model.safetensors instead.
     """
     import inspect
 
@@ -53,7 +53,7 @@ def test_repo_ids_are_used_verbatim() -> None:
 
 
 def test_a_directory_is_loaded_as_is() -> None:
-    """`os.path.isdir(...)` short-circuits the download, so a local build works."""
+    """os.path.isdir(...) short-circuits the download, so a local build works."""
     import inspect
 
     from faster_whisper import WhisperModel
@@ -112,7 +112,7 @@ def test_detect_language_exists() -> None:
 
 
 # ---------------------------------------------------------------------------
-# catalog must point at what actually loads
+# catalog must point at models that load
 # ---------------------------------------------------------------------------
 def test_whisper_repos_are_ctranslate2_builds() -> None:
     from lecturetron.types.model import get_spec
@@ -156,7 +156,7 @@ def test_compute_type_passes_through_only_when_supported(settings) -> None:
 # runtime helpers we had to add because of what we found
 # ---------------------------------------------------------------------------
 def test_avg_logprob_becomes_a_bounded_probability() -> None:
-    """Whisper's avg_logprob is negative; it must never land in `confidence`."""
+    """Whisper's avg_logprob is negative; it must never land in confidence."""
     from lecturetron.backends.whisper import _logprob_to_prob, _prob
     from lecturetron.types import Segment
 
@@ -237,8 +237,8 @@ def test_ensure_cuda_runtime_is_idempotent() -> None:
 def test_device_resolution_does_not_require_torch() -> None:
     """CTranslate2 can use the GPU on a machine with no torch at all.
 
-    This is the bug that made `--device cuda` fail on a machine that runs
-    faster-whisper perfectly well: `has_cuda()` used to mean "torch sees CUDA".
+    This is the bug that made --device cuda fail on a machine that runs
+    faster-whisper perfectly well: has_cuda() used to mean "torch sees CUDA".
     """
     from lecturetron.device import cuda_runtimes, has_cuda
 

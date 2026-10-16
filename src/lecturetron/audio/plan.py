@@ -3,13 +3,13 @@
 Rules, in priority order:
 
 1. Never cut through a detected speech region when a silence gap is nearby.
-2. Grow each chunk towards ``target_seconds``; hard-cap at ``max_seconds`` (also
-   the model's per-forward window).
+2. Grow each chunk towards target_seconds, hard-capped at max_seconds (also the
+   model's per-forward window).
 3. Skip silence entirely when it is long enough to be worth its own skip, unless
-   ``keep_silence_chunks`` is set.
-4. Pad every chunk with ``context_before/after`` seconds of real audio so the
-   model has acoustic warm-up. That padding *is* the overlap that
-   :mod:`lecturetron.transcribe.merge` later de-duplicates.
+   keep_silence_chunks is set.
+4. Pad every chunk with context_before/context_after seconds of real audio so the
+   model has acoustic warm-up. That padding is the overlap that
+   lecturetron.transcribe.merge later de-duplicates.
 
 The plan is deterministic: same audio digest + same config => same chunk ids, so
 an interrupted run resumes exactly where it stopped.
@@ -35,15 +35,15 @@ log = get_logger(__name__)
 class ChunkPlanner:
     """Turns speech regions into transcript work items for a specific backend.
 
-    ``window_seconds`` is the backend's ceiling (from its capabilities). It
-    overrides ``chunking.max_seconds`` because the two answer different
-    questions: the config says how long we *want* a chunk, the backend says how
-    long one *may* be.
+    window_seconds is the backend's ceiling, taken from its capabilities. It
+    overrides chunking.max_seconds because the two answer different questions:
+    the config sets how long we want a chunk, the backend caps how long one may
+    be.
 
-    When the backend can take the whole recording in one call and
-    ``single_pass`` is allowed, the plan is a single ``kind="only"`` chunk with
-    no padding. That is the VibeVoice case: 60 minutes in one pass means no
-    chunk seams, no overlap to de-duplicate, and one coherent speaker track.
+    When the backend takes the whole recording in one call and single_pass is
+    allowed, the plan becomes a single kind="only" chunk with no padding. That
+    is the VibeVoice case: 60 minutes in one pass leaves no chunk seams, no
+    overlap to de-duplicate, and one coherent speaker track.
     """
 
     cfg: ChunkingConfig
@@ -55,16 +55,15 @@ class ChunkPlanner:
     def _pad_allowance(self) -> float:
         """Worst-case context padding a chunk can pick up from its neighbours.
 
-        A middle chunk may reach ``context_before`` to the left *and*
-        ``context_after`` to the right. The window limit applies to the audio we
-        actually send, so the core budget has to give this much back or the
-        backend rejects the call.
+        A middle chunk may reach context_before to the left and context_after to
+        the right. The window limit applies to the audio we send, so the core
+        budget has to give this much back or the backend rejects the call.
         """
         return max(0.0, self.cfg.context_before) + max(0.0, self.cfg.context_after)
 
     @property
     def effective_max(self) -> float:
-        """Longest core we will *choose* to emit, config- and window-constrained."""
+        """Longest core we choose to emit, constrained by config and window."""
         ceiling = self.cfg.max_seconds
         if self.window_seconds and self.window_seconds > 0:
             ceiling = min(ceiling, self.window_seconds - self._pad_allowance)
@@ -74,9 +73,9 @@ class ChunkPlanner:
     def backend_window(self) -> float:
         """Longest audio the backend accepts in one call.
 
-        Deliberately *not* min'd with ``cfg.max_seconds``: a 60-minute-capable
-        model must still be offered the whole lecture, because that is the point
-        of it. ``chunking.max_seconds`` bounds chunked mode, not single pass.
+        Deliberately not min'd with cfg.max_seconds: a 60-minute-capable model
+        still gets offered the whole lecture, which is the point of it.
+        chunking.max_seconds bounds chunked mode, not single pass.
         """
         return float(self.window_seconds or self.cfg.max_seconds)
 
@@ -113,8 +112,8 @@ class ChunkPlanner:
             raise ChunkPlanError(msg)
 
         # A plan with no VAD regions is a uniform grid over whatever the VAD
-        # rejected, so the honest ratio is 0.0 - not the 1.0 that used to be
-        # reported for exactly the case where nothing was detected.
+        # rejected, so the honest ratio is 0.0. The old code reported 1.0 for
+        # exactly the case where nothing was detected.
         speech_ratio = vad.coverage(0.0, total_duration)
         fingerprint = digest_of(
             self.source_digest,
@@ -187,7 +186,7 @@ class ChunkPlanner:
     def _build_cores(
         self, regions: Sequence[SpeechRegion], total_duration: float, window: float
     ) -> list[TimeSpan]:
-        """Greedily pack speech regions into chunks close to ``target_seconds``."""
+        """Greedily pack speech regions into chunks close to target_seconds."""
         target = min(self.cfg.target_seconds, window)
         gap_budget = self.cfg.max_gap_seconds
         cores: list[TimeSpan] = []
@@ -274,9 +273,9 @@ class ChunkPlanner:
             prev_core = cores[index - 1] if index > 0 else None
             next_core = cores[index + 1] if index < count - 1 else None
 
-            # Deliberately reach *into* the neighbour's core (up to half of it):
-            # this is the acoustic context that keeps the first and last words
-            # from being clipped, and the overlap the merger de-duplicates.
+            # Deliberately reach into the neighbour's core, up to half of it: this
+            # is the acoustic context that keeps the first and last words from
+            # being clipped, and the overlap the merger de-duplicates.
             left_pad = min(before, prev_core.duration * 0.5) if prev_core else 0.0
             right_pad = min(after, next_core.duration * 0.5) if next_core else 0.0
 
@@ -316,5 +315,5 @@ def plan_chunks(
     total_duration: float,
     source_digest: str = "",
 ) -> ChunkPlan:
-    """Functional wrapper around :class:`ChunkPlanner`."""
+    """Functional wrapper around ChunkPlanner."""
     return ChunkPlanner(cfg=cfg, source_digest=source_digest).plan(vad, total_duration)

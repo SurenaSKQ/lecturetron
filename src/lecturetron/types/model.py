@@ -1,25 +1,25 @@
 """Model catalog.
 
-A model is not just a name: it is **(checkpoint, runtime, quantization)**. This
-module therefore describes two things.
+A model names three things: a checkpoint, a runtime and a quantization. This
+module describes two levels of that.
 
-:class:`ModelSpec`
-    The logical model — family, language coverage, how long a single audio
+ModelSpec
+    The logical model: family, language coverage, how long a single audio
     window may be, whether it does diarization, which runtimes exist.
 
-:class:`QuantSpec`
-    One concrete way of loading it — a repo, a file format, a runtime, an
-    approximate weights footprint, and whether that claim has been *verified*.
+QuantSpec
+    One concrete way of loading it: a repo, a file format, a runtime, an
+    approximate weights footprint, and whether that footprint claim has been
+    verified.
 
-``--model`` accepts ``id`` or ``id@quant`` (for example
-``qwen3-asr-1.7b@gguf-q6_k_xl``). The registry resolves it before anything is
-downloaded, so a wrong or nonexistent variant fails immediately and loudly
-rather than after a 1.4 GB transfer.
+--model accepts id or id@quant (for example qwen3-asr-1.7b@gguf-q6_k_xl). The
+registry resolves it before anything is downloaded, so a wrong or nonexistent
+variant fails before the 1.4 GB transfer starts.
 
-Provenance rule: ``repo_verified`` / ``verified`` are only ``True`` when a human
-read the upstream card or the Hub API. Every ``approx_weights_gb`` is an
-*estimate to be measured* — ``scripts/bench.py`` records real peak VRAM so these
-stop being guesses. See ``docs/adr/0003-no-guessed-model-ids.md``.
+Provenance rule: repo_verified and verified are only True when a human read the
+upstream card or the Hub API. Every approx_weights_gb value is an estimate to be
+measured. scripts/bench.py records real peak VRAM so these stop being guesses.
+See docs/adr/0003-no-guessed-model-ids.txt.
 """
 
 from __future__ import annotations
@@ -95,8 +95,8 @@ class ModelSpec:
     stack: Stack
     repo: str | None = None
     repo_verified: bool = False
-    #: The original checkpoint this was derived from, when ``repo`` is a
-    #: converted build. Provenance only - never passed to a runtime constructor.
+    #: The original checkpoint this was derived from, when repo is a converted
+    #: build. Provenance only, never passed to a runtime constructor.
     upstream_repo: str | None = None
     upstream_license: str | None = None
     params: str | None = None
@@ -110,7 +110,7 @@ class ModelSpec:
     streaming: bool = False
     #: True when the model can be handed a whole lecture in one call.
     long_form: bool = False
-    #: Sample rate the model actually wants. 24 kHz for VibeVoice, 16 kHz for most.
+    #: Sample rate the model wants. 24 kHz for VibeVoice, 16 kHz for most.
     native_sample_rate: int = 16_000
     needs_audio: bool = True
     notes: str = ""
@@ -125,7 +125,7 @@ class ModelSpec:
         return self.repo is not None or bool(self.quantizations)
 
     def variant(self, quant: str | None) -> QuantSpec | None:
-        """Resolve ``quant`` against this model. ``None``/``default`` = the base repo."""
+        """Resolve quant against this model. None and default mean the base repo."""
         if not quant or quant in {"auto", "none", "default"}:
             return None
         for candidate in self.quantizations:
@@ -143,8 +143,8 @@ class ModelSpec:
 # catalog
 # ---------------------------------------------------------------------------
 # The OpenAI weights are apache-2.0 per the HF model card YAML. The CTranslate2
-# builds we actually load are Systran's, published under MIT. Both are recorded
-# so the NOTICE can state which applies to what.
+# builds this code loads are Systran's, published under MIT. Both licences are
+# recorded so the NOTICE can state which applies to what.
 _WHISPER_UPSTREAM_LICENSE = "apache-2.0"
 _WHISPER_CT2_LICENSE = "mit"
 
@@ -577,10 +577,10 @@ def specs_for_stack(stack: Stack) -> tuple[ModelSpec, ...]:
 
 
 def resolve_variant(model_ref: str) -> tuple[ModelSpec, QuantSpec | None]:
-    """Resolve ``id`` or ``id@quant`` to a model and an optional variant.
+    """Resolve id or id@quant to a model and an optional variant.
 
-    ``quant="auto"`` picks the smallest-footprint variant whose runtime has a
-    backend, which is what a 4 GB card wants. ``quant=None`` keeps the base repo.
+    quant="auto" picks the smallest-footprint variant whose runtime has a
+    backend, which is what a 4 GB card wants. quant=None keeps the base repo.
     """
     model_id, _, quant = model_ref.partition("@")
     spec = get_spec(model_id)

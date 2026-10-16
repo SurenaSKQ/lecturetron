@@ -1,19 +1,18 @@
 """Chunk merging: stitch per-chunk transcripts back into one timeline.
 
-Chunks overlap by design (``context_before`` / ``context_after``), so naive
+Chunks overlap by design (context_before / context_after), so naive
 concatenation duplicates words at every boundary. The merger:
 
 1. rebases each chunk's timestamps onto the project timeline,
-2. drops segments that fall entirely inside the *context padding* of their own
-   chunk (we only keep text for the core region), keeping a short tolerance so
-   a word straddling the boundary is not lost,
-3. de-duplicates the seam using a normalised longest-common-affix match,
-4. re-flows words into readable sentences with sane subtitle durations.
+2. drops segments that fall inside the context padding of their own chunk, since
+   we keep text for the core region only, with a short tolerance so a word
+   straddling the boundary survives,
+3. de-duplicates the seam with a normalised longest-common-affix match,
+4. re-flows words into readable sentences, grouping by pause length.
 
-Matching is done on a *comparison key*: lowercase, Arabic/Persian letter
-unified, diacritics and punctuation dropped. That makes the join robust to the
-ZWNJ and digit differences that models produce between two passes over the same
-audio.
+Matching runs on a comparison key: lowercase, Arabic/Persian letters unified,
+diacritics and punctuation dropped. The key absorbs the ZWNJ and digit
+differences that models produce between two passes over the same audio.
 """
 
 from __future__ import annotations
@@ -109,8 +108,8 @@ def _with_words(segment: Segment, words: Sequence[Word]) -> Segment:
             "text": text,
             "start": start,
             "end": end,
-            # Estimated boundaries let us trim untimed text, but they must not
-            # masquerade as measured word timestamps in JSON or subtitles.
+            # Estimated boundaries let us trim untimed text, but JSON and
+            # subtitles read them as measured word timestamps.
             "words": list(words) if segment.words else [],
         }
     )
@@ -164,11 +163,11 @@ def _overlap_len(
 ) -> int:
     """Temporally closest suffix/prefix match, preferring longer exact ties.
 
-    A chunk overlap means the *tail* of the finished chunk is repeated at the
-    *head* of the next one, so the comparison has to be suffix-against-prefix.
-    Repeated words can make several lengths match textually; the longest one may
-    include real, distinct words. Choose the alignment whose paired timestamps
-    agree most closely, keeping a shorter match when timing evidence is weak.
+    A chunk overlap repeats the tail of the finished chunk at the head of the
+    next one, so the comparison has to be suffix against prefix. Repeated words
+    can make several lengths match textually, and the longest one may swallow
+    distinct words. This picks the alignment whose paired timestamps agree
+    closest, keeping a shorter match when timing evidence is weak.
     """
     limit = min(budget, len(left), len(right))
     best_size = 0
@@ -203,7 +202,7 @@ def _dedupe_seam(
     budget: int,
     tolerance: float = 1.0,
 ) -> tuple[list[Segment], int]:
-    """Remove from ``right`` any leading words that repeat the tail of ``left``."""
+    """Remove from right any leading words that repeat the tail of left."""
     if budget <= 0 or not left or not right:
         return right, 0
 
@@ -250,10 +249,10 @@ def _dedupe_seam(
 # seam blending
 # ---------------------------------------------------------------------------
 def _blend_seam(left: list[Segment], right: list[Segment]) -> tuple[list[Segment], list[Segment]]:
-    """Join a sentence that was split by the chunk boundary.
+    """Join a sentence that the chunk boundary split.
 
-    Returns the two sides separately so the caller can still extend ``left``
-    with whatever is left of ``right``.
+    Returns the two sides separately so the caller can still extend left with
+    whatever remains of right.
     """
     if not left or not right:
         return left, right
@@ -267,10 +266,10 @@ def _blend_seam(left: list[Segment], right: list[Segment]) -> tuple[list[Segment
             update={
                 "text": f"{last.text.strip()} {first.text.strip()}",
                 "end": max(last.end, first.end),
-                # `first` is dropped from the right-hand side below, so its
-                # words have to travel with the text or they exist in no
-                # segment's `words` and vanish from every subtitle export,
-                # which captions from `words`. Same defect C2 fixed in
+                # The first segment is dropped from the right-hand side below, so
+                # its words have to travel with the text. Otherwise they sit in
+                # no segment's words list and vanish from every subtitle export,
+                # which captions from words. Same defect C2 fixed in
                 # reflow_segments' merge path.
                 "words": [*last.words, *first.words],
             }
