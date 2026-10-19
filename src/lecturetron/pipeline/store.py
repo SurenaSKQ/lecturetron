@@ -32,6 +32,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from lecturetron.errors import ConfigError
 from lecturetron.logging_setup import get_logger
 from lecturetron.types import ChunkPlan, JobState, Segment, digest_of
 
@@ -154,9 +155,27 @@ class ChunkStore:
         # ._cache_chunk. A cross-thread call here is a bug and must raise.
         # check_same_thread=False does not fix that: two threads calling
         # execute() on one Connection still raise ProgrammingError.
-        self._conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
-        self._conn.row_factory = sqlite3.Row
-        self._init()
+        try:
+            self._conn = sqlite3.connect(str(self.path), timeout=30.0, isolation_level=None)
+            self._conn.row_factory = sqlite3.Row
+            self._init()
+        except sqlite3.OperationalError as exc:
+            # A locked state file is another process holding it. The advice
+            # differs from a corrupt one, so the two are told apart.
+            msg = (
+                f"the state file {self.path.name} is locked ({exc}). "
+                "Another running process holds it. Close it and try again."
+            )
+            raise ConfigError(msg) from exc
+        except sqlite3.DatabaseError as exc:
+            # A corrupt state file is the moment a clean message matters, and
+            # the chunks in it are recomputable, so the answer names the file
+            # to delete.
+            msg = (
+                f"the state file {self.path.name} is unreadable ({exc}). "
+                "Delete it and run again; the chunks are recomputed."
+            )
+            raise ConfigError(msg) from exc
 
     # -- lifecycle ---------------------------------------------------------
     def _init(self) -> None:
@@ -185,9 +204,21 @@ class ChunkStore:
             if self._conn.in_transaction:
                 self._conn.execute("COMMIT")
 
+    def begin_group(self) -> None:
+        """Open a write transaction that a checkpoint group will close."""
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN")
+
+    def commit_group(self) -> None:
+        """Commit an open checkpoint group."""
+        if self._conn.in_transaction:
+            self._conn.execute("COMMIT")
+
     def close(self) -> None:
         with contextlib.suppress(sqlite3.Error):  # pragma: no cover
             self._conn.execute("PRAGMA optimize")
+        with contextlib.suppress(sqlite3.Error):
+            self.commit_group()
         self._conn.close()
 
     def __enter__(self) -> ChunkStore:

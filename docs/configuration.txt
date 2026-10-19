@@ -97,7 +97,8 @@ switch.
 | key                  | default   | meaning                               |
 +----------------------+-----------+---------------------------------------+
 | target_seconds       | 30.0      | goal length of a core                 |
-| min_seconds          | 8.0       | lower bound for splitting             |
+| min_seconds          | 8.0       | lower bound for a core; a shorter     |
+|                      |           | core joins its neighbour              |
 | max_seconds          | 45.0      | hard cap; must not exceed the model's |
 |                      |           | window                                |
 | context_before /     | 2.0 / 2.0 | acoustic padding, creates the merge   |
@@ -265,7 +266,9 @@ sockets stay retryable.
 | resume           | true    | reuse cached chunks                  |
 | use_cache        | true    | --no-cache forces recomputation      |
 | keep_chunks      | false   | write per-chunk wavs (--keep-chunks) |
-| checkpoint_every | 1       | chunks per SQLite commit             |
+| checkpoint_every | 1       | chunks per SQLite commit; above 1    |
+|                  |         | trades the open group for fewer      |
+|                  |         | commits                              |
 | progress         | true    | rich live display                    |
 +------------------+---------+--------------------------------------+
 

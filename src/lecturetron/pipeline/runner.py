@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from lecturetron.audio.denoise import AudioProcessor
-from lecturetron.audio.io import AudioStore, decode_to_wav
+from lecturetron.audio.io import AudioStore, decode_to_wav, probe
 from lecturetron.audio.plan import ChunkPlanner
 from lecturetron.audio.vad import detect_speech
 from lecturetron.config.settings import Settings
@@ -156,6 +156,7 @@ class PipelineRunner:
         self._store: AudioStore | None = None
         self._run_id: int | None = None
         self._run_record: Any = None
+        self._chunks_since_commit = 0
 
     # -- public API --------------------------------------------------------
     def run(
@@ -208,6 +209,9 @@ class PipelineRunner:
             self.reporter.on_error(exc)
             raise
         finally:
+            # A checkpoint group holds its writes until it closes, so the
+            # results are made durable before the run journal is written.
+            self.store.commit_group()
             if self._run_id is not None:
                 self._finalize_run()
             self.store.close()
@@ -218,7 +222,7 @@ class PipelineRunner:
         self.reporter.on_phase("prepare", "normalising audio")
         sources = self.project.sources
         if not sources:
-            msg = "project has no audio sources; add one with `lecturetron add`"
+            msg = "project has no audio sources; add one with `lecturetron project add`"
             raise LectureTronError(msg)
 
         target = self.project.prepared_audio
@@ -395,6 +399,9 @@ class PipelineRunner:
                 self._transcribe_serial(pending, results, backend, store)
             else:
                 self._transcribe_parallel(pending, results, backend, store, workers)
+            # The chunk results are durable before the merge and the export,
+            # which can take longer than the transcription did.
+            self.store.commit_group()
 
         ordered: dict[str, list[Segment]] = {
             chunk.id: results[chunk.id].segments for chunk in plan if chunk.id in results
@@ -477,9 +484,16 @@ class PipelineRunner:
         misuse". Letting the transcribe pool write its own results then fails
         some chunks nondeterministically, and that failure only surfaces under
         real concurrency.
+
+        runtime.checkpoint_every groups the commits. The default of 1 commits
+        every chunk, so a crash costs the chunk in flight. A higher value
+        trades the chunks of the open group for fewer commits.
         """
         if not self.settings.runtime.use_cache:
             return
+        every = max(1, self.settings.runtime.checkpoint_every)
+        if every > 1:
+            self.store.begin_group()
         self.store.put_chunk(
             key=self._keys[chunk.id],
             chunk_id=chunk.id,
@@ -490,6 +504,11 @@ class PipelineRunner:
             result=result,
             project=self.project.name,
         )
+        if every > 1:
+            self._chunks_since_commit += 1
+            if self._chunks_since_commit >= every:
+                self._chunks_since_commit = 0
+                self.store.commit_group()
 
     def _transcribe_one(
         self,
@@ -623,11 +642,30 @@ class PipelineRunner:
         return self._backend
 
     def _prepared_is_current(self, sources: Sequence[SourceEntry], target: Path) -> bool:
+        """Whether the prepared audio still stands for the sources.
+
+        A prepared file truncated by a killed write keeps a valid wav header,
+        so the mtime alone accepts it and the run reports a twenty second
+        source as four. The duration tells the two apart.
+        """
         newest = 0.0
         for source in sources:
             if source.resolved.is_file():
                 newest = max(newest, source.resolved.stat().st_mtime)
-        return target.stat().st_mtime >= newest
+        if target.stat().st_mtime < newest:
+            return False
+
+        expected = sum(s.duration for s in sources)
+        if expected <= 0.0:
+            return True
+        try:
+            actual = probe(target).duration
+        except LectureTronError:
+            return False
+        # A second of slack covers the rounding a resample leaves behind, and
+        # a tenth of a percent covers a container whose duration metadata is
+        # imprecise.
+        return abs(actual - expected) <= max(1.0, expected * 0.001)
 
     def _mark(self, state: JobState, note: str = "") -> None:
         self._summary.state = state

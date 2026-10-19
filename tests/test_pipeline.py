@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from lecturetron.errors import LectureTronError
 from lecturetron.pipeline.project import Project, SourceEntry, slugify
 from lecturetron.pipeline.runner import PipelineRunner, ProgressReporter
 from lecturetron.pipeline.store import ChunkStore, open_store
@@ -202,6 +203,20 @@ def test_store_survives_reopen(tmp_path: Path) -> None:
         )
     with open_store(path) as store:
         assert store.get_chunk(_key()) is not None
+
+
+def test_a_corrupt_state_file_reports_the_file_to_delete(tmp_path: Path) -> None:
+    """M15: a corrupt state file must not reach the user as a traceback.
+
+    The chunks in it are recomputable, so the message names the file.
+    """
+    path = tmp_path / "state.sqlite3"
+    path.write_bytes(b"this is not a database" * 64)
+    with pytest.raises(LectureTronError) as exc:
+        open_store(path)
+    message = str(exc.value)
+    assert "state.sqlite3" in message
+    assert "Delete it and run again" in message
 
 
 @pytest.mark.parametrize("text", ["hello world", "سلام دنیا"])
@@ -809,3 +824,86 @@ def test_prepare_fingerprint_tracks_denoise_settings() -> None:
     assert base.denoise.method == "spectral_gate", "default changed; pick another field"
     base.denoise.method = "none"
     assert base.prepare_fingerprint() != before
+
+
+def test_a_truncated_prepared_file_is_prepared_again(tmp_path: Path, wav_factory, settings) -> None:
+    """M1: a prepared file cut short by a killed write must not be reused.
+
+    A truncated wav keeps a valid header, so the mtime check alone accepts
+    it and the run reports a twenty second source as four.
+    """
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+    import soundfile as sf
+
+    audio = wav_factory(seconds=20.0)
+    project = Project.create(tmp_path / "cut", name="cut")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=20.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 10.0
+    settings.chunking.max_seconds = 12.0
+    settings.chunking.min_seconds = 4.0
+
+    PipelineRunner(project, settings).run(formats=["json"])
+    prepared = project.prepared_audio
+    assert prepared.is_file()
+    assert sf.info(str(prepared)).duration == pytest.approx(20.0, abs=0.5)
+
+    # Cut the file to a fifth of its length and leave the mtime alone, so
+    # only the duration tells the two apart.
+    frames = sf.info(str(prepared)).frames
+    cut = frames // 5
+    sf.write(str(prepared), sf.read(str(prepared))[0][:cut], 16_000, subtype="PCM_16")
+    assert sf.info(str(prepared)).duration < 5.0
+
+    PipelineRunner(project, settings).run(formats=["json"])
+    assert sf.info(str(prepared)).duration == pytest.approx(20.0, abs=0.5)
+
+
+def test_checkpoint_every_groups_the_commits(
+    tmp_path: Path, wav_factory, settings, monkeypatch
+) -> None:
+    """The setting says chunks per DB commit, so it must do that.
+
+    The default of 1 commits every chunk, which is the safe behaviour. A
+    higher value holds the writes of a group until it closes, and the last
+    group is committed before the run ends.
+    """
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    from lecturetron.backends.echo import EchoBackend
+
+    # echo takes a whole lecture in one pass, which would plan a single chunk
+    # and never reach the cache.
+    monkeypatch.setattr(EchoBackend, "accepts_whole_lecture", property(lambda self: False))
+    monkeypatch.setattr(EchoBackend, "window_seconds", property(lambda self: 6.0))
+
+    audio = wav_factory(seconds=20.0)
+    project = Project.create(tmp_path / "group", name="group")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=20.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.model.quantization = "none"
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+    settings.runtime.checkpoint_every = 3
+
+    summary = PipelineRunner(project, settings).run(formats=["txt"])
+    assert summary.chunks_done >= 2
+    assert summary.chunks_cached == 0
+
+    # Every chunk reached the store, so a second run finds them all.
+    second = PipelineRunner(project, settings).run(formats=["txt"])
+    assert second.chunks_cached == second.chunks_total

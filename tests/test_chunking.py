@@ -51,6 +51,28 @@ def test_chunks_respect_max_seconds() -> None:
     assert all(c.audio.duration <= limit for c in plan.chunks)
 
 
+def test_a_short_core_is_folded_into_its_neighbour() -> None:
+    """min_seconds is a lower bound for a core, not a setting that does nothing.
+
+    A two second speech region produced a two second chunk, which costs a
+    full decode for two seconds of text.
+    """
+    cfg = ChunkingConfig(target_seconds=30.0, max_seconds=45.0, min_seconds=8.0)
+    vad = _vad([(0.0, 2.0), (10.0, 40.0)], 40.0)
+    plan = ChunkPlanner(cfg=cfg).plan(vad, 40.0)
+    assert len(plan) == 1
+    assert plan.chunks[0].core.duration >= 8.0
+
+
+def test_the_lower_bound_never_passes_the_window() -> None:
+    """A merge that would pass the window is refused."""
+    cfg = ChunkingConfig(target_seconds=30.0, max_seconds=45.0, min_seconds=20.0)
+    vad = _vad([(0.0, 2.0), (50.0, 90.0)], 90.0)
+    plan = ChunkPlanner(cfg=cfg).plan(vad, 90.0)
+    assert len(plan) == 2
+    assert all(c.core.duration <= 45.0 + 1e-6 for c in plan.chunks)
+
+
 def test_context_padding_overlaps_neighbours() -> None:
     cfg = ChunkingConfig(
         target_seconds=20.0, max_seconds=30.0, context_before=3.0, context_after=3.0
@@ -158,6 +180,39 @@ def test_vad_detects_speech_in_synthetic_audio(wav_factory) -> None:
     result = detect_speech(path, cfg=None, total_duration=6.0)
     assert result.backend == "energy"
     assert 0 < len(result.regions) <= 6
+
+
+def test_vad_reads_a_file_in_blocks_rather_than_whole(wav_factory, monkeypatch) -> None:
+    """M10: loading a three-hour file whole cost 1.4 GB.
+
+    The VAD only needs the frames, so the file is read a block at a time and
+    the result matches the in-memory path.
+    """
+    import lecturetron.audio.io as io_mod
+    from lecturetron.audio.vad import detect_speech
+
+    seconds = 150.0
+    path = wav_factory(seconds=seconds, silence=False)
+    samples = io_mod.load_audio(path, sample_rate=16_000, mono=True)
+    expected = detect_speech(samples, sample_rate=16_000, total_duration=seconds)
+
+    calls: list[float | None] = []
+    original = io_mod.load_audio
+
+    def spy(*args: object, **kwargs: object):
+        calls.append(kwargs.get("duration"))
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(io_mod, "load_audio", spy)
+    result = detect_speech(path, cfg=None, total_duration=seconds)
+
+    assert result.backend == "energy"
+    assert [r.start for r in result.regions] == [r.start for r in expected.regions]
+    assert [r.end for r in result.regions] == [r.end for r in expected.regions]
+    # Every read was a slice, and no slice covered the whole file.
+    assert calls, "the VAD read nothing"
+    assert all(call is not None for call in calls)
+    assert max(call for call in calls if call is not None) < seconds
 
 
 # ---------------------------------------------------------------------------

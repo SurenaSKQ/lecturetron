@@ -100,6 +100,8 @@ WHERE THINGS GO
   +--------------------+----------------------------------------------------+
   | new command        | ops/, then cli/, tui/ and gui/ to expose it        |
   +--------------------+----------------------------------------------------+
+  | a shared command   | ops/, and the surface renders it                   |
+  +--------------------+----------------------------------------------------+
 
 INVARIANTS THE TESTS PROTECT
 ============================
@@ -129,6 +131,19 @@ INVARIANTS THE TESTS PROTECT
   a rewrite on a machine without tomli-w.
 * A Ctrl+C that no RunControl asked for reaches the caller, so lecturetron exits
   130 on an interrupt.
+* The chunk plan a surface shows comes from the same settings resolution a run
+  uses, under the profile in effect. ops.plan_for owns that resolution, and
+  the TUI and the window call it.
+* A blank device means "keep the profile's device". The tiny-vram profile asks
+  for CUDA, the cpu-only profile asks for the CPU, and a surface that always
+  sent a device discarded both.
+* A message that names a command names one that exists. tests/test_cli.py
+  reads every message string in src/ and checks the name against the Typer
+  app.
+* Prepared audio whose duration does not match the sources is prepared again.
+  A truncated file keeps a valid wav header, so the mtime alone accepts it.
+* A corrupt state file names the file to delete, because the chunks in it are
+  recomputable.
 
 COMMANDS
 ========

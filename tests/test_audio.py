@@ -100,6 +100,60 @@ def test_decode_mp3(tmp_path: Path) -> None:
     assert out.is_file()
 
 
+def test_a_wav_that_already_matches_is_copied_without_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wav_factory
+) -> None:
+    """M8: a byte-for-byte copy may stand in for a conversion at the target format."""
+    from lecturetron.audio.io import decode_to_wav
+
+    monkeypatch.setattr("lecturetron.audio.io.shutil.which", lambda _name: None)
+    source = wav_factory(seconds=1.0, sample_rate=16_000, channels=1)
+    out = decode_to_wav(source, tmp_path / "out.wav", sample_rate=16_000, channels=1)
+    assert out.is_file()
+    assert probe(out).sample_rate == 16_000
+    assert probe(out).channels == 1
+
+
+def test_a_wav_at_another_rate_is_refused_without_ffmpeg(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wav_factory
+) -> None:
+    """M8: a copy of a 48 kHz stereo file is not a 16 kHz mono conversion.
+
+    The copy used to pass for a conversion, so the planner cut a 48 kHz
+    source as if it were 16 kHz mono.
+    """
+    from lecturetron.audio.io import decode_to_wav
+
+    monkeypatch.setattr("lecturetron.audio.io.shutil.which", lambda _name: None)
+    source = wav_factory(seconds=1.0, sample_rate=48_000, channels=2)
+    with pytest.raises(AudioError) as exc:
+        decode_to_wav(source, tmp_path / "out.wav", sample_rate=16_000, channels=1)
+    message = str(exc.value)
+    assert "48000" in message
+    assert "ffmpeg" in message
+
+
+def test_a_broken_ffmpeg_reports_an_audio_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M9: a binary that cannot run gave a raw OSError and a traceback."""
+    from lecturetron.audio.io import decode_to_wav
+
+    def broken_which(_name: str) -> str:
+        return "/nonexistent/ffmpeg"
+
+    def broken_run(*_args: object, **_kwargs: object) -> None:
+        raise OSError("Exec format error")
+
+    monkeypatch.setattr("lecturetron.audio.io.shutil.which", broken_which)
+    monkeypatch.setattr("lecturetron.audio.io.subprocess.run", broken_run)
+    source = tmp_path / "src.wav"
+    write_wav(source, pytest.importorskip("numpy").zeros(16_000, dtype="float32"), 16_000)
+    with pytest.raises(AudioError) as exc:
+        decode_to_wav(source, tmp_path / "out.wav")
+    assert "could not run" in str(exc.value)
+
+
 # ---------------------------------------------------------------------------
 # denoise
 # ---------------------------------------------------------------------------

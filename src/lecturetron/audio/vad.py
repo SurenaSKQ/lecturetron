@@ -134,6 +134,17 @@ def _energy_regions(
 ) -> VADResult:
 
     db, frame = energy_profile(samples, sample_rate, cfg.window_ms)
+    return _regions_from_profile(db, frame, sample_rate, cfg, total_duration)
+
+
+def _regions_from_profile(
+    db: np.ndarray,
+    frame: int,
+    sample_rate: int,
+    cfg: VADConfig,
+    total_duration: float,
+) -> VADResult:
+    """Turn a frame energy profile into speech regions."""
     peak = float(db.max()) if db.size else 0.0
     threshold = max(cfg.energy_floor_db, peak - cfg.energy_rel_db)
     voiced = db > threshold
@@ -151,10 +162,45 @@ def _energy_regions(
     speech = sum(r.duration for r in regions)
     return VADResult(
         regions=regions,
-        total_duration=total_duration or float(samples.size) / sample_rate,
+        total_duration=total_duration,
         backend="energy",
         silence_ratio=1.0 - (speech / max(1e-9, total_duration)),
     )
+
+
+def _energy_profile_from_store(
+    store: Any,
+    sample_rate: int,
+    window_ms: int,
+) -> tuple[np.ndarray, int]:
+    """Frame RMS in dBFS, read one block at a time.
+
+    Loading a three-hour file whole cost 1.4 GB, and the frames are all the
+    VAD needs. The blocks hold whole frames, so the profile matches the
+    in-memory path sample for sample.
+    """
+    import numpy as np
+
+    frame = max(1, round(sample_rate * window_ms / 1000.0))
+    # A block of whole frames keeps every frame boundary on a block boundary.
+    block_frames = max(1, (1 << 20) // frame)
+    block_seconds = block_frames * frame / sample_rate
+
+    levels: list[np.ndarray] = []
+    pending = np.empty(0, dtype="float32")
+    for _offset, block in store.iter_blocks(block_seconds):
+        if pending.size:
+            block = np.concatenate((pending, block))
+        usable = (block.size // frame) * frame
+        if usable:
+            trimmed = block[:usable].reshape(-1, frame)
+            rms = np.sqrt(np.mean(np.square(trimmed), axis=1) + 1e-12)
+            levels.append(20.0 * np.log10(rms + 1e-12))
+        pending = block[usable:].copy()
+
+    if levels:
+        return np.concatenate(levels), frame
+    return np.empty(0, dtype="float32"), frame
 
 
 def _frame_flags_to_regions(
@@ -300,9 +346,18 @@ def detect_speech(
         result = _silero_regions(str(source), cfg, duration) if cfg.backend == "silero" else None
         if result is not None:
             return result
-        from lecturetron.audio.io import load_audio
 
-        samples = load_audio(source, sample_rate=sample_rate, mono=True)
+        from lecturetron.audio.io import AudioStore, load_audio
+
+        path = Path(source)
+        # The prepared audio already sits at the target rate, so the frames
+        # can be read one block at a time instead of holding the whole file.
+        store = AudioStore(path, sample_rate=sample_rate, memory_threshold_s=0.0)
+        if store.info.sample_rate == sample_rate:
+            db, frame = _energy_profile_from_store(store, sample_rate, cfg.window_ms)
+            span = duration or store.duration
+            return _regions_from_profile(db, frame, sample_rate, cfg, span)
+        samples = load_audio(path, sample_rate=sample_rate, mono=True)
     else:
         samples = source
 

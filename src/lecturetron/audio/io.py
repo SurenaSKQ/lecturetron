@@ -213,8 +213,9 @@ def decode_to_wav(
     exe = shutil.which(ffmpeg_binary)
     if exe is None:
         if src_p.suffix.lower() == ".wav":
-            shutil.copy2(src_p, dst_p)
-            return dst_p
+            return _copy_wav_that_already_matches(
+                src_p, dst_p, sample_rate, channels, ffmpeg_binary
+            )
         msg = f"{ffmpeg_binary} not found on PATH; cannot decode {src_p.name}"
         raise AudioError(msg)
 
@@ -247,10 +248,46 @@ def decode_to_wav(
     except subprocess.TimeoutExpired as exc:
         msg = f"ffmpeg timed out decoding {src_p.name}"
         raise AudioError(msg) from exc
+    except OSError as exc:
+        # A binary that exists but cannot run gives a raw OSError otherwise.
+        msg = f"could not run {ffmpeg_binary}: {exc}"
+        raise AudioError(msg) from exc
 
     if proc.returncode != 0 or not dst_p.is_file():
         msg = f"ffmpeg failed to decode {src_p.name}: {proc.stderr.strip()[:600]}"
         raise AudioError(msg)
+    return dst_p
+
+
+def _copy_wav_that_already_matches(
+    src_p: Path,
+    dst_p: Path,
+    sample_rate: int,
+    channels: int,
+    ffmpeg_binary: str,
+) -> Path:
+    """Copy a wav that already has the target format, or refuse.
+
+    A byte-for-byte copy used to stand in for a conversion, so a 48 kHz
+    stereo source reached the planner as if it were 16 kHz mono, and the
+    chunk boundaries landed in the wrong place.
+    """
+    try:
+        info = probe(src_p)
+    except AudioError as exc:
+        msg = f"could not read {src_p.name}: {exc}"
+        raise AudioError(msg) from exc
+
+    if info.sample_rate != sample_rate or info.channels != channels:
+        msg = (
+            f"{ffmpeg_binary} not found on PATH and {src_p.name} is "
+            f"{info.sample_rate} Hz {info.channels} ch, while the run needs "
+            f"{sample_rate} Hz {channels} ch. Install ffmpeg, or use a source "
+            "that already matches."
+        )
+        raise AudioError(msg)
+
+    shutil.copy2(src_p, dst_p)
     return dst_p
 
 

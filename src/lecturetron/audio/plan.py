@@ -225,7 +225,44 @@ class ChunkPlanner:
         # against. An earlier version of this block rebuilt the span from its own
         # fields, which was an identity that silently did nothing.
 
-        return cores
+        return self._apply_minimum_length(cores, window)
+
+    def _apply_minimum_length(self, cores: list[TimeSpan], window: float) -> list[TimeSpan]:
+        """Fold a core shorter than min_seconds into its neighbour.
+
+        A short speech region produces a short core, and a two second chunk
+        costs a full decode for two seconds of text. The floor keeps the
+        chunks worth decoding. A merge that would pass the window is refused,
+        because the window is the hard limit.
+        """
+        floor = self.cfg.min_seconds
+        if floor <= 0 or len(cores) < 2:
+            return cores
+
+        out: list[TimeSpan] = []
+        index = 0
+        while index < len(cores):
+            core = cores[index]
+            if core.duration >= floor:
+                out.append(core)
+                index += 1
+                continue
+            if out:
+                merged = TimeSpan(out[-1].start, core.end)
+                if merged.duration <= window + 1e-6:
+                    out[-1] = merged
+                    index += 1
+                    continue
+            if index + 1 < len(cores):
+                following = cores[index + 1]
+                merged = TimeSpan(core.start, following.end)
+                if merged.duration <= window + 1e-6:
+                    out.append(merged)
+                    index += 2
+                    continue
+            out.append(core)
+            index += 1
+        return out
 
     def _pad_cores(self, cores: list[TimeSpan], total_duration: float) -> list[TimeSpan]:
         """Pad into silence without overlapping another core or exceeding the window."""
