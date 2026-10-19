@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -52,8 +53,8 @@ from lecturetron.gui.dialogs import (
     RunDialog,
     TranscriptRangeDialog,
 )
-from lecturetron.gui.views import ChunkGrid, TranscriptView
-from lecturetron.gui.worker import BackgroundTask, SignalReporter
+from lecturetron.gui.views import ChunkGrid, RunProgressPanel, TranscriptView
+from lecturetron.gui.worker import BackgroundTask, ChunkProgress, RunStarted, SignalReporter
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops import (
     ConvertResult,
@@ -183,9 +184,30 @@ class LectureTronWindow(QMainWindow):
         splitter.addWidget(sidebar)
         splitter.addWidget(self.tabs)
         splitter.setStretchFactor(1, 3)
-        self.setCentralWidget(splitter)
+
+        # The progress of a run belongs above everything, where it is
+        # seen without changing tabs. It is hidden until a run starts.
+        self.progress = RunProgressPanel()
+        self.progress.cancelRequested.connect(self.cancel_run)
+        self.progress.setVisible(False)
+
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self.progress)
+        central_layout.addWidget(splitter, 1)
+        self.setCentralWidget(central)
         self.status = QStatusBar()
         self.setStatusBar(self.status)
+
+        # The elapsed time and the estimate need a tick of their own, or
+        # they only move when a chunk finishes, which can be minutes.
+        self._clock = QTimer(self)
+        self._clock.setInterval(1_000)
+        self._clock.timeout.connect(self._tick_clock)
+        self._run_started_at = 0.0
+        self._run_total = 0
 
     def _build_menu(self) -> None:
         bar = self.menuBar()
@@ -282,6 +304,8 @@ class LectureTronWindow(QMainWindow):
             task = BackgroundTask(target, self)
         if reporter is not None:
             task.chunk.connect(self._on_chunk)
+            task.chunkFailed.connect(self._on_chunk)
+            task.runStarted.connect(self._run_begun)
         task.succeeded.connect(on_success)
         task.failed.connect(self._error)
         task.phase.connect(self._log)
@@ -293,6 +317,7 @@ class LectureTronWindow(QMainWindow):
         self._run_control = None
         self._record_stop = None
         self._task = None
+        self._run_ended()
         self._close_when_idle()
 
     def _running_tasks(self) -> list[BackgroundTask]:
@@ -351,9 +376,44 @@ class LectureTronWindow(QMainWindow):
         self._close_requested = False
         super().closeEvent(event)
 
-    def _on_chunk(self, stamp: str, state: str, speed: float) -> None:
-        rate = f" {speed:.1f}x" if speed else ""
-        self._log(f"  {stamp} {state}{rate}")
+    def _on_chunk(self, progress: ChunkProgress) -> None:
+        """A chunk of the run finished."""
+        self.progress.chunk_done(progress.index, progress.state)
+        if progress.state == "failed":
+            self._log(f"  chunk {progress.index} failed: {progress.error}")
+            return
+        # The transcript fills in as the chunks arrive, so a three hour
+        # run shows its text while it is still going.
+        self.transcript.append_segments(progress.segments)
+        rate = f" {progress.realtime_factor:.1f}x" if progress.realtime_factor else ""
+        self._log(f"  {progress.start / 60:.1f}m {progress.state}{rate}")
+
+    def _run_begun(self, info: RunStarted) -> None:
+        """The run told the window how big the job is."""
+        self._run_started_at = time.monotonic()
+        self._run_total = info.total_chunks
+        self.progress.begin(info.total_chunks, info.total_seconds)
+        self.progress.setVisible(True)
+        self._clock.start()
+
+    def _tick_clock(self) -> None:
+        """Say how long the run has taken and how long it will take."""
+        if not self._run_started_at:
+            return
+        elapsed = time.monotonic() - self._run_started_at
+        done = self.progress.grid.done()
+        remaining: float | None = None
+        if done > 0 and self._run_total > done:
+            remaining = elapsed * (self._run_total - done) / done
+        self.progress.set_elapsed(elapsed, remaining)
+
+    def _run_ended(self) -> None:
+        """The run is over, so the progress panel goes away."""
+        self._clock.stop()
+        self._run_started_at = 0.0
+        self._run_total = 0
+        self.progress.setVisible(False)
+        self.progress.grid.clear()
 
     def _refresh_after_change(self) -> None:
         self.refresh_projects()

@@ -379,12 +379,16 @@ class RecordingReporter(ProgressReporter):
     def __init__(self) -> None:
         self.phases: list[str] = []
         self.chunks: list[str] = []
+        self.failed: list[str] = []
 
     def on_start(self, plan, *, model_id: str, device: str) -> None:
         self.phases.append(f"start:{model_id}:{device}")
 
     def on_chunk(self, chunk, result) -> None:
         self.chunks.append(chunk.id)
+
+    def on_chunk_failed(self, chunk, exc=None) -> None:
+        self.failed.append(chunk.id)
 
     def on_phase(self, phase: str, message: str = "") -> None:
         self.phases.append(phase)
@@ -673,12 +677,16 @@ def test_a_partial_run_is_still_done(tmp_path, wav_factory, settings, monkeypatc
     settings.chunking.max_seconds = 6.0
     settings.chunking.min_seconds = 2.0
 
-    runner = PipelineRunner(project, settings, reporter=RecordingReporter())
+    reporter = RecordingReporter()
+    runner = PipelineRunner(project, settings, reporter=reporter)
     summary = runner.run()
 
     assert summary.chunks_failed == 1
     assert summary.segments > 0, "the surviving chunks should still produce text"
     assert summary.state is JobState.DONE
+    # The failed chunk reaches the reporter, so a surface that draws the
+    # progress of a run can mark it rather than leaving it pending.
+    assert len(reporter.failed) == 1
 
 
 # ---------------------------------------------------------------------------

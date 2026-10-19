@@ -161,6 +161,8 @@ INVARIANTS THE TESTS PROTECT
   than printing the text.
 * A row of the transcript follows the script it is written in. A Persian line
   has its timestamp on the right and a Latin one on the left.
+* A failed chunk reaches the reporter. A surface that draws the progress of a
+  run cannot mark a chunk it was never told about.
 
 COMMANDS
 ========

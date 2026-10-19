@@ -381,6 +381,35 @@ def test_plan_only_fills_the_plan_tab(window) -> None:
     assert window.plan_table.rowCount() >= 1
 
 
+def test_the_window_shows_the_progress_of_a_run(window) -> None:
+    """A three hour run must show its progress, not only a log line."""
+    from lecturetron.gui.worker import ChunkProgress, RunStarted
+    from lecturetron.types import Segment
+
+    window._run_begun(RunStarted(model_id="echo", device="cpu", total_chunks=3, total_seconds=90.0))
+    assert window.progress.grid.total == 3
+    assert window.progress.counts.text() == "0 of 3 chunk(s)"
+
+    window._on_chunk(
+        ChunkProgress(
+            index=0,
+            start=0.0,
+            end=30.0,
+            state="transcribed",
+            segments=[Segment(start=0.0, end=30.0, text="متن")],
+        )
+    )
+    assert window.progress.grid.done() == 1
+    # The transcript fills in as the chunks arrive, not at the end.
+    assert window.transcript.model.rowCount() == 1
+
+    window._on_chunk(ChunkProgress(index=1, start=30.0, end=60.0, state="failed"))
+    assert window.progress.grid.counts()["failed"] == 1
+
+    window._run_ended()
+    assert window.progress.grid.total == 0
+
+
 def test_cancel_without_a_run_is_harmless(window) -> None:
     window.cancel_run()
     window.stop_recording()

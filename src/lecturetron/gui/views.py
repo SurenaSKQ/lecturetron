@@ -40,6 +40,8 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListView,
+    QProgressBar,
+    QPushButton,
     QSizePolicy,
     QStyle,
     QStyledItemDelegate,
@@ -54,9 +56,15 @@ from lecturetron.postprocess.persian import persian_ratio
 from lecturetron.types import ChunkPlan, PlannedChunk, Segment
 
 __all__ = [
+    "CACHED",
+    "FAILED",
     "LOW_SEGMENT_CONFIDENCE",
     "LOW_WORD_PROBABILITY",
+    "PENDING",
+    "TRANSCRIBED",
     "ChunkGrid",
+    "ChunkStateGrid",
+    "RunProgressPanel",
     "TranscriptModel",
     "TranscriptView",
     "word_spans",
@@ -187,6 +195,21 @@ class TranscriptModel(QAbstractListModel):
         """Show a different transcript."""
         self.beginResetModel()
         self._segments = list(segments)
+        self._apply_filter()
+        self.endResetModel()
+
+    def append_segments(self, segments: Sequence[Segment]) -> None:
+        """Add the segments of a chunk that has just been transcribed.
+
+        The rows stay in time order, because the chunks of a parallel run
+        arrive out of order and the reader wants the lecture, not the
+        order the workers finished in.
+        """
+        if not segments:
+            return
+        self.beginResetModel()
+        self._segments.extend(segments)
+        self._segments.sort(key=lambda segment: segment.start)
         self._apply_filter()
         self.endResetModel()
 
@@ -385,6 +408,13 @@ class TranscriptView(QWidget):
     def set_segments(self, segments: Sequence[Segment]) -> None:
         """Show a transcript."""
         self.model.set_segments(segments)
+        self._update_count()
+
+    def append_segments(self, segments: Sequence[Segment]) -> None:
+        """Add the segments of a chunk that has just been transcribed."""
+        if not segments:
+            return
+        self.model.append_segments(segments)
         self._update_count()
 
     def set_query(self, query: str) -> None:
@@ -664,6 +694,223 @@ class ChunkGrid(QWidget):
 
 
 # ---------------------------------------------------------------------------
+# the progress of a run
+# ---------------------------------------------------------------------------
+#: The state of a chunk that has not been reached yet.
+PENDING = "pending"
+
+#: The state of a chunk the engine transcribed.
+TRANSCRIBED = "transcribed"
+
+#: The state of a chunk that came out of the cache.
+CACHED = "cached"
+
+#: The state of a chunk that failed.
+FAILED = "failed"
+
+#: The smallest a chunk cell may be drawn, in pixels.
+MIN_CELL = 7.0
+
+
+class ChunkStateGrid(QWidget):
+    """The chunks of a run, one cell each, coloured by what became of them.
+
+    The cells share the width the widget has. A short job gets fat cells
+    and a long one gets a fine strip, which is what a progress display
+    wants: the shape of the job, at a glance.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._states: list[str] = []
+        self.setMinimumHeight(20)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    # -- content -----------------------------------------------------------
+    def set_total(self, count: int) -> None:
+        """Show a job of that many chunks."""
+        self._states = [PENDING] * max(0, count)
+        self._fit_height()
+        self.update()
+
+    def set_state(self, index: int, state: str) -> None:
+        """Record what became of one chunk."""
+        if not (0 <= index < len(self._states)):
+            return
+        self._states[index] = state
+        self.update()
+
+    def clear(self) -> None:
+        """Show no job."""
+        self._states = []
+        self._fit_height()
+        self.update()
+
+    @property
+    def total(self) -> int:
+        """How many chunks the job holds."""
+        return len(self._states)
+
+    def counts(self) -> dict[str, int]:
+        """How many chunks are in each state."""
+        counts = {PENDING: 0, TRANSCRIBED: 0, CACHED: 0, FAILED: 0}
+        for state in self._states:
+            counts[state] = counts.get(state, 0) + 1
+        return counts
+
+    def done(self) -> int:
+        """How many chunks are finished, however they ended."""
+        counts = self.counts()
+        return counts[TRANSCRIBED] + counts[CACHED] + counts[FAILED]
+
+    # -- painting ----------------------------------------------------------
+    def _layout(self) -> tuple[float, int]:
+        """The width of a cell and how many cells fit in a row.
+
+        A short job gets fat cells and a long one a fine strip. When the
+        cells can all fit in one row they do, rather than leaving the
+        last one on a line of its own.
+        """
+        count = len(self._states)
+        if not count:
+            return (0.0, 0)
+        gap = 1.0
+        available = max(1.0, self.width() - 2.0)
+        share = (available - gap * (count - 1)) / count
+        if share >= MIN_CELL:
+            return (max(1.0, share), count)
+        per_row = max(1, int((available + gap) // (MIN_CELL + gap)))
+        return (MIN_CELL, per_row)
+
+    def _rows(self) -> int:
+        """How many rows of cells the job needs."""
+        count = len(self._states)
+        if not count:
+            return 0
+        _cell, per_row = self._layout()
+        return (count + per_row - 1) // per_row
+
+    def _fit_height(self) -> None:
+        """Give the widget the height the rows need."""
+        rows = self._rows()
+        height = int(rows * (MIN_CELL + 1)) if rows else 20
+        self.setMinimumHeight(max(20, height))
+
+    def resizeEvent(self, event: object) -> None:
+        """Keep the height in step with the width."""
+        self._fit_height()
+        super().resizeEvent(event)  # type: ignore[arg-type]
+
+    def paintEvent(self, event: object) -> None:
+        painter = QPainter(self)
+        theme = theme_for(self.palette())
+        if not self._states:
+            return
+        cell, per_row = self._layout()
+        gap = 1.0
+        for index, state in enumerate(self._states):
+            row = index // per_row
+            column = index % per_row
+            x = 1.0 + column * (cell + gap)
+            y = row * (MIN_CELL + 1)
+            if y + MIN_CELL > self.height():
+                break
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(_chunk_state_colour(state, theme))
+            painter.drawRoundedRect(QRectF(x, y, cell, MIN_CELL), 1.5, 1.5)
+
+
+class RunProgressPanel(QWidget):
+    """The progress of a running job.
+
+    The bar says how far the job has got, the numbers say how long it
+    has taken and how long it will take, and the grid below shows what
+    became of each chunk. The cancel button sits next to them rather
+    than in a menu, because a run of three hours is exactly the moment
+    a person wants to stop it.
+    """
+
+    #: The reader asked to stop the run.
+    cancelRequested = pyqtSignal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setRange(0, 1)
+        self.bar.setValue(0)
+
+        self.counts = QLabel("waiting")
+        self.elapsed = QLabel("")
+        self.remaining = QLabel("")
+        self.summary = QLabel("")
+
+        self.grid = ChunkStateGrid()
+
+        self.cancel = QPushButton("Cancel")
+        self.cancel.clicked.connect(self.cancelRequested.emit)
+
+        numbers = QHBoxLayout()
+        numbers.setContentsMargins(0, 0, 0, 0)
+        numbers.setSpacing(12)
+        numbers.addWidget(self.counts)
+        numbers.addWidget(self.elapsed)
+        numbers.addWidget(self.remaining)
+        numbers.addStretch(1)
+        numbers.addWidget(self.cancel)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(8)
+        top.addWidget(self.bar, 1)
+        top.addLayout(numbers)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
+        layout.addLayout(top)
+        layout.addWidget(self.grid)
+        layout.addWidget(self.summary)
+
+    # -- content -----------------------------------------------------------
+    def begin(self, total_chunks: int, total_seconds: float = 0.0) -> None:
+        """Start showing a job."""
+        self.bar.setRange(0, max(1, total_chunks))
+        self.bar.setValue(0)
+        self.grid.set_total(total_chunks)
+        self._refresh(total_seconds)
+
+    def chunk_done(self, index: int, state: str) -> None:
+        """Record what became of one chunk."""
+        self.grid.set_state(index, state)
+        self.bar.setValue(min(self.bar.maximum(), self.grid.done()))
+        self._refresh(0.0)
+
+    def _refresh(self, total_seconds: float) -> None:
+        """Say how many chunks are done and what they were."""
+        counts = self.grid.counts()
+        done = self.grid.done()
+        total = self.grid.total
+        self.counts.setText(f"{done} of {total} chunk(s)")
+        parts = []
+        if counts[TRANSCRIBED]:
+            parts.append(f"{counts[TRANSCRIBED]} transcribed")
+        if counts[CACHED]:
+            parts.append(f"{counts[CACHED]} cached")
+        if counts[FAILED]:
+            parts.append(f"{counts[FAILED]} failed")
+        self.summary.setText(", ".join(parts))
+
+    def set_elapsed(self, seconds: float, remaining: float | None) -> None:
+        """Say how long the job has taken and how long it will take."""
+        self.elapsed.setText(f"{_duration_text(seconds)} elapsed")
+        if remaining is None:
+            self.remaining.setText("")
+        else:
+            self.remaining.setText(f"about {_duration_text(remaining)} left")
+
+
+# ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
 def _time_font() -> QFont:
@@ -684,6 +931,18 @@ def _minute_step(duration: float) -> int:
     while minutes // step > 8:
         step += 1
     return step
+
+
+def _duration_text(seconds: float) -> str:
+    """A duration, in seconds or in minutes.
+
+    A run that has just started says how many seconds, because "0m
+    elapsed" tells the reader nothing.
+    """
+    seconds = max(0.0, float(seconds))
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    return f"{seconds / 60:.0f}m"
 
 
 def _draw_text(
@@ -786,3 +1045,19 @@ def _confidence_colour(confidence: float, theme: Theme) -> QColor:
     if confidence >= LOW_SEGMENT_CONFIDENCE:
         return theme.warn
     return theme.bad
+
+
+def _chunk_state_colour(state: str, theme: Theme) -> QColor:
+    """The colour of a chunk in the progress grid.
+
+    The chunks that are still to come are drawn in a muted grey, so the
+    reader can see how much of the job is left rather than only how much
+    of it is done.
+    """
+    if state == TRANSCRIBED:
+        return theme.good
+    if state == CACHED:
+        return mix(theme.good, theme.track, 0.45)
+    if state == FAILED:
+        return theme.bad
+    return mix(theme.track, theme.rule, 0.55)

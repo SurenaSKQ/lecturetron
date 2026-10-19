@@ -402,7 +402,7 @@ than a place to read one.
 WHAT LANDED
 ===========
 
-Phases 1 and 2 shipped on 2026-10-19.
+Phases 1, 2 and 3 shipped on 2026-10-19.
 
 Phase 1, the transcript view:
 
@@ -447,6 +447,34 @@ one place, and they follow the platform's light and dark settings.
 Both views are covered by tests/test_gui_views.py. A painted widget
 that throws while painting passes every logic test, so the views were
 also rendered to a PNG and looked at.
+
+Phase 3, the progress of a run:
+
+  * The panel sits above the tabs, where it is seen without changing
+    tabs, and it appears when a run starts and goes away when the run
+    ends.
+  * A bar says how far the job has got, and the numbers beside it say
+    how many chunks are done, how long the job has taken and how long it
+    will take. The estimate is worked out from the chunks finished so
+    far, and a job that has just started says the seconds rather than
+    "0m".
+  * A grid of cells below shows what became of each chunk: transcribed,
+    cached, failed or still to come. The cells share the width the
+    widget has, so a short job gets fat cells and a long one a fine
+    strip, and the chunks that are still to come are drawn in a muted
+    grey rather than hidden.
+  * The cancel button sits next to the progress, because a run of three
+    hours is exactly the moment a person wants to stop it.
+  * The transcript fills in as the chunks arrive, so a three hour run
+    shows its text while it is still going. The rows stay in time order,
+    because the chunks of a parallel run arrive out of order and the
+    reader wants the lecture, not the order the workers finished in.
+
+The reporter now carries a record per chunk instead of three strings, so
+the window learns the chunk index, the span, the state and the segments
+of every chunk. A failed chunk had nowhere to go before, so the failed
+ones stayed pending for ever; the pipeline gained an on_chunk_failed
+hook, and a surface that does not care about it inherits a no-op.
 
 
 WHAT NOT TO DO

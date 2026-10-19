@@ -19,7 +19,13 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import QApplication
 
 from lecturetron.gui.views import (
+    CACHED,
+    FAILED,
+    PENDING,
+    TRANSCRIBED,
     ChunkGrid,
+    ChunkStateGrid,
+    RunProgressPanel,
     TranscriptModel,
     TranscriptView,
     segment_is_doubtful,
@@ -214,6 +220,138 @@ def test_the_view_with_nothing_selected_reports_no_time(qt_app) -> None:
     view.set_segments([_segment("اول")])
     assert view.selected_time() is None
     assert view.selected_text() == ""
+
+
+# ---------------------------------------------------------------------------
+# the progress of a run
+# ---------------------------------------------------------------------------
+def test_the_state_grid_starts_with_every_chunk_pending(qt_app) -> None:
+    grid = ChunkStateGrid()
+    grid.set_total(12)
+    assert grid.total == 12
+    assert grid.counts()[PENDING] == 12
+    assert grid.done() == 0
+
+
+def test_the_state_grid_records_what_became_of_a_chunk(qt_app) -> None:
+    grid = ChunkStateGrid()
+    grid.set_total(4)
+    grid.set_state(0, TRANSCRIBED)
+    grid.set_state(1, CACHED)
+    grid.set_state(2, FAILED)
+    counts = grid.counts()
+    assert counts[TRANSCRIBED] == 1
+    assert counts[CACHED] == 1
+    assert counts[FAILED] == 1
+    assert counts[PENDING] == 1
+    assert grid.done() == 3
+
+
+def test_the_state_grid_ignores_a_chunk_that_is_not_there(qt_app) -> None:
+    grid = ChunkStateGrid()
+    grid.set_total(2)
+    grid.set_state(9, TRANSCRIBED)
+    assert grid.counts()[TRANSCRIBED] == 0
+
+
+def test_the_state_grid_can_be_cleared(qt_app) -> None:
+    grid = ChunkStateGrid()
+    grid.set_total(3)
+    grid.clear()
+    assert grid.total == 0
+    assert grid.done() == 0
+
+
+def test_the_progress_panel_counts_the_chunks(qt_app) -> None:
+    panel = RunProgressPanel()
+    panel.begin(6)
+    assert panel.grid.total == 6
+    assert panel.bar.maximum() == 6
+    panel.chunk_done(0, TRANSCRIBED)
+    panel.chunk_done(1, CACHED)
+    assert panel.bar.value() == 2
+    assert panel.counts.text() == "2 of 6 chunk(s)"
+    assert "1 transcribed" in panel.summary.text()
+    assert "1 cached" in panel.summary.text()
+
+
+def test_the_progress_panel_says_how_long_the_job_takes(qt_app) -> None:
+    panel = RunProgressPanel()
+    panel.begin(4)
+    panel.set_elapsed(120.0, 360.0)
+    assert "2m elapsed" in panel.elapsed.text()
+    assert "6m left" in panel.remaining.text()
+    panel.set_elapsed(120.0, None)
+    assert panel.remaining.text() == ""
+
+
+def test_a_run_that_has_just_started_says_the_seconds(qt_app) -> None:
+    """ "0m elapsed" tells the reader nothing."""
+    panel = RunProgressPanel()
+    panel.begin(4)
+    panel.set_elapsed(12.0, 240.0)
+    assert "12s elapsed" in panel.elapsed.text()
+    assert "4m left" in panel.remaining.text()
+
+
+def test_the_progress_panel_asks_to_be_cancelled(qt_app) -> None:
+    panel = RunProgressPanel()
+    seen: list[bool] = []
+    panel.cancelRequested.connect(lambda: seen.append(True))
+    panel.cancel.click()
+    assert seen == [True]
+
+
+# ---------------------------------------------------------------------------
+# the worker records
+# ---------------------------------------------------------------------------
+def test_the_reporter_describes_the_run(qt_app) -> None:
+    """The window needs the size of the job to draw a progress bar."""
+    from lecturetron.gui.worker import BackgroundTask, SignalReporter
+    from lecturetron.types import ChunkPlan, PlannedChunk
+
+    task = BackgroundTask(lambda: None)
+    reporter = SignalReporter(task)
+    started: list[object] = []
+    task.runStarted.connect(started.append)
+
+    chunk = PlannedChunk(
+        index=0,
+        id="chunk-0",
+        kind=ChunkKind.ONLY,
+        core=TimeSpan(0.0, 30.0),
+        audio=TimeSpan(0.0, 30.0),
+    )
+    reporter.on_start(ChunkPlan(chunks=(chunk,)), model_id="whisper-small", device="cpu")
+    assert len(started) == 1
+    info = started[0]
+    assert info.total_chunks == 1
+    assert info.model_id == "whisper-small"
+    assert info.device == "cpu"
+
+
+def test_the_reporter_reports_a_failed_chunk(qt_app) -> None:
+    """A failed chunk must reach the window, or it stays pending for ever."""
+    from lecturetron.gui.worker import BackgroundTask, SignalReporter
+    from lecturetron.types import PlannedChunk
+
+    task = BackgroundTask(lambda: None)
+    reporter = SignalReporter(task)
+    failed: list[object] = []
+    task.chunkFailed.connect(failed.append)
+
+    chunk = PlannedChunk(
+        index=3,
+        id="chunk-3",
+        kind=ChunkKind.MIDDLE,
+        core=TimeSpan(90.0, 120.0),
+        audio=TimeSpan(89.0, 121.0),
+    )
+    reporter.on_chunk_failed(chunk, RuntimeError("out of memory"))
+    assert len(failed) == 1
+    assert failed[0].index == 3
+    assert failed[0].state == "failed"
+    assert "out of memory" in failed[0].error
 
 
 # ---------------------------------------------------------------------------

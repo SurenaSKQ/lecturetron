@@ -81,6 +81,16 @@ class ProgressReporter(abc.ABC):
     def on_error(self, exc: BaseException) -> None:  # noqa: B027 - optional hook
         pass
 
+    def on_chunk_failed(  # noqa: B027 - optional hook
+        self, chunk: PlannedChunk, exc: BaseException | None = None
+    ) -> None:
+        """One chunk could not be transcribed.
+
+        A surface that draws the progress of a run needs to know which
+        chunks failed, or the failed ones stay pending for ever.
+        """
+        pass
+
     # A null reporter keeps the runner free of None checks.
     @classmethod
     def null(cls) -> ProgressReporter:
@@ -443,6 +453,7 @@ class PipelineRunner:
             result = self._transcribe_one(chunk, backend, store, build_request)
             if result is None:
                 self._summary.chunks_failed += 1
+                self.reporter.on_chunk_failed(chunk)
                 continue
             self._cache_chunk(chunk, result)
             results[chunk.id] = result
@@ -472,9 +483,11 @@ class PipelineRunner:
                 except Exception as exc:
                     log.error("chunk %s failed: %s", chunk.id, exc)
                     self._summary.chunks_failed += 1
+                    self.reporter.on_chunk_failed(chunk, exc)
                     continue
                 if result is None:
                     self._summary.chunks_failed += 1
+                    self.reporter.on_chunk_failed(chunk)
                     continue
                 self._cache_chunk(chunk, result)
                 results[chunk.id] = result
