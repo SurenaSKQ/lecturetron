@@ -30,6 +30,21 @@ def test_arabic_letters_become_persian() -> None:
     assert normalize_letters("ة") == "ه"
 
 
+def test_the_persian_letters_stay_apart() -> None:
+    """The gaf and the keheh are different letters.
+
+    An earlier version of the letter map folded them together, so every
+    transcript came out with بزرگ as برک and گربه as کربه.
+    """
+    assert normalize_letters("بزرگ") == "بزرگ"
+    assert normalize_letters("گربه") == "گربه"
+    assert normalize_letters("بازیگر") == "بازیگر"
+    assert normalize_letters("کتاب") == "کتاب"
+    # The Arabic ghain is a third letter, and it stays as it is.
+    assert normalize_letters("غبار") == "غبار"
+    assert _norm("بزرگ") == "بزرگ"
+
+
 def test_digits_become_persian() -> None:
     assert normalize_digits("سال ۱۴۰۳ و 2024") == "سال ۱۴۰۳ و ۲۰۲۴"
     assert normalize_digits("0 1 9") == "۰ ۱ ۹"

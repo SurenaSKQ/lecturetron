@@ -102,6 +102,8 @@ WHERE THINGS GO
   +--------------------+----------------------------------------------------+
   | a shared command   | ops/, and the surface renders it                   |
   +--------------------+----------------------------------------------------+
+  | the quality metric | eval/, and scripts/eval_cer.py                     |
+  +--------------------+----------------------------------------------------+
 
 INVARIANTS THE TESTS PROTECT
 ============================
@@ -144,6 +146,16 @@ INVARIANTS THE TESTS PROTECT
   A truncated file keeps a valid wav header, so the mtime alone accepts it.
 * A corrupt state file names the file to delete, because the chunks in it are
   recomputable.
+* The letter map folds the Arabic letter forms into the Persian ones and
+  nothing else. The Persian gaf and the Persian keheh are two letters, and
+  the map must not touch either.
+* The character error rate is the optimal edit distance, split into
+  substitutions, deletions and insertions. tests/test_eval.py compares it
+  against the plain matrix over random inputs.
+* The window never closes while a worker thread runs. A QThread that is
+  destroyed while it runs aborts the process.
+* The prepared audio is written to a scratch file and renamed into place, so
+  a reader never sees a half-written wav.
 
 COMMANDS
 ========

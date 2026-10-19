@@ -53,7 +53,9 @@ _LETTER_MAP = {
     "\u06c0": "\u0647",  # HEH WITH YEH ABOVE -> HEH
     "\u06d5": "\u0647",  # AE -> HEH
     "\u0643": "\u06a9",  # ARABIC LETTER KAF -> KEHEH
-    "\u06af": "\u06a9",  # GAF -> KEHEH
+    # U+06AF is the Persian gaf. It is a different letter from the keheh,
+    # and an earlier version of this map folded the two together, which
+    # turned بزرگ into برک in every transcript.
     "\u0623": "\u0627",  # ALEF WITH HAMZA ABOVE -> ALEF
     "\u0625": "\u0627",  # ALEF WITH HAMZA BELOW -> ALEF
     "\u0622": "\u0627",  # ALEF WITH MADDA -> ALEF

@@ -1,0 +1,17 @@
+# The evaluation corpus.
+#
+# The recordings and the hand-corrected transcripts live outside this
+# repository. The paths are relative to this file.
+#
+# See docs/evaluation.txt for the format and the rules for writing a
+# reference. The corpus is empty today.
+
+name = "persian-lectures"
+
+# [[item]]
+# id = "lecture-01"
+# audio = "items/lecture-01/audio.wav"
+# reference = "items/lecture-01/reference.txt"
+# language = "fa"
+# seconds = 1800.0
+# notes = "one speaker, a lecture hall, recorded on a phone"

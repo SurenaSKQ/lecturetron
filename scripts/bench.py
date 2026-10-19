@@ -20,7 +20,6 @@ import argparse
 import json
 import sys
 import time
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -28,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lecturetron.config import apply_profile, load_settings
 from lecturetron.device import describe_environment
+from lecturetron.eval import character_error_rate as score_cer
 from lecturetron.pipeline.project import Project
 from lecturetron.pipeline.runner import PipelineRunner
 
@@ -221,26 +221,9 @@ def load_reference(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def normalise(text: str) -> list[str]:
-    text = unicodedata.normalize("NFKC", text)
-    table = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "‌": " ", " ": " ", "\t": " "})
-    text = text.translate(table)
-    return [ch for ch in text.lower() if not ch.isspace() and ch not in "،؛؟.,!?()[]\u200c"]
-
-
 def character_error_rate(reference: str, hypothesis: str) -> float:
-    """Levenshtein distance over characters, normalised by reference length."""
-    ref = normalise(reference)
-    hyp = normalise(hypothesis)
-    if not ref:
-        return 0.0
-    previous = list(range(len(hyp) + 1))
-    for i, r in enumerate(ref, start=1):
-        current = [i]
-        for j, h in enumerate(hyp, start=1):
-            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (r != h)))
-        previous = current
-    return previous[-1] / len(ref)
+    """The character error rate, from the shared metric in lecturetron.eval."""
+    return score_cer(reference, hypothesis).cer
 
 
 if __name__ == "__main__":

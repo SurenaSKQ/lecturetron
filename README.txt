@@ -304,6 +304,12 @@ and zero-width characters, repairs decoder stutter (مــوووود becomes م�
 filler words and drops hallucinated non-speech tags. Each transform is idempotent
 and the test suite asserts it. docs/persian.txt has the details.
 
+The engines are compared against a hand-corrected reference with the character
+error rate, which suits Persian because the word boundaries in a transcription
+are noisy. The metric and the corpus format are in docs/evaluation.txt, and the
+corpus is empty today, so no engine has been scored against a hand-corrected
+reference yet.
+
 
 CONFIGURATION
 =============
@@ -355,12 +361,14 @@ LAYOUT
     postprocess/   Persian normalizer, cleanup, LLM correction
     export/        txt / srt / vtt / md / json / csv / docx
     pipeline/      project layout, SQLite state, the runner
+    eval/          the character error rate, and the corpus it reads
     tui/           Textual app: keys, palette, forms
     gui/           PyQt6 window: menus, dialogs, background threads
   docs/
     architecture.txt  chunking.txt  persian.txt  configuration.txt
-    roadmap.txt       adr/          research/    per-engine findings
+    evaluation.txt    roadmap.txt   adr/          research/
     audit-2026-10-05.txt  audit-2026-10-06.txt  review-2026-10-19.txt
+  eval/            the corpus manifest, and the recordings it points at
   tests/
 
 

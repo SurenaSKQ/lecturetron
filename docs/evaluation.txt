@@ -1,0 +1,187 @@
++==================================================================+
+| EVALUATION                                                        |
+| the character error rate and the corpus it reads                  |
++==================================================================+
+
+WHAT THIS IS
+============
+
+The metric that decides which engine is the better one. A transcription
+of a three-hour lecture cannot be read by eye, so the engines are scored
+against a hand-corrected reference.
+
+The metric is the character error rate: the edit distance between the
+reference and the hypothesis, counted over characters, divided by the
+length of the reference. The alignment splits the distance into
+substitutions, deletions and insertions, so a report can say which one
+grew.
+
+CER rather than a word error rate, because the word boundaries in a
+transcription are noisy. Persian joins words with a ZWNJ, and the models
+place it differently, so a word error rate counts a correct sentence as
+several wrong words.
+
+WHAT THE COMPARISON IGNORES
+===========================
+
+The normalisation drops everything that carries no linguistic content:
+
+  +---------------------+-------------------------------------------------+
+  | dropped              | why                                         |
+  +---------------------+-------------------------------------------------+
+  | the letter form      | the Arabic ي and the Persian ی are one      |
+  |                      | letter to a reader                           |
+  +---------------------+-------------------------------------------------+
+  | the digit form      | 2024 and ۲۰۲۴ are the same year              |
+  +---------------------+-------------------------------------------------+
+  | the punctuation     | a comma costs nothing                       |
+  +---------------------+-------------------------------------------------+
+  | the diacritics      | the harakat are a reading habit              |
+  +---------------------+-------------------------------------------------+
+  | the tatweel         | a typesetting habit                          |
+  +---------------------+-------------------------------------------------+
+  | the spaces          | the metric counts the characters of speech   |
+  +---------------------+-------------------------------------------------+
+  | the ZWNJ            | it marks where a word joins, not a sound     |
+  +---------------------+-------------------------------------------------+
+
+The ZWNJ is the one a Persian reader would argue about. It goes because a
+metric that counted it would measure the reference writer's typing as much
+as the engine's accuracy. A reference written without a ZWNJ and a
+hypothesis written with one score the same.
+
+The letters that are genuinely different stay different. The Persian gaf
+(گ) and the Persian keheh (ک) are two letters, and the metric keeps them
+apart.
+
+THE CORPUS
+==========
+
+The corpus is not in this repository. The audio of a real lecture and the
+hand-corrected transcript of that lecture do not belong in it. The
+manifest describes the corpus and the paths are relative to it, so the
+corpus can live on a disk the repository does not know about.
+
+  eval/
+    manifest.toml
+    items/
+      lecture-01/
+        audio.wav
+        reference.txt
+
+A manifest:
+
+  name = "persian-lectures"
+
+  [[item]]
+  id = "lecture-01"
+  audio = "items/lecture-01/audio.wav"
+  reference = "items/lecture-01/reference.txt"
+  language = "fa"
+  seconds = 1800.0
+  notes = "one speaker, a lecture hall, recorded on a phone"
+
+  [[item]]
+  id = "lecture-02"
+  audio = "items/lecture-02/audio.wav"
+  reference = "items/lecture-02/reference.txt"
+  language = "fa"
+  seconds = 900.0
+
+THE REFERENCE
+=============
+
+A reference is a plain text file. The blank lines and the lines that start
+with a hash are dropped, so the file can carry notes beside the text.
+
+  # recorded on a phone in the back row
+  # the speaker is Iranian, the topic is thermodynamics
+
+  بسم الله الرحمن الرحیم. خوش آمدید به کلاس.
+  امروز می‌خواهیم درباره گرما و انتقال آن حرف بزنیم.
+
+The rules for writing one:
+
+* Write what was said, not what should have been said. A reference that
+  corrects the speaker measures the speaker.
+* Keep the words the speaker used, including the ones a model would
+  drop. The model is scored against the speech.
+* Keep the repetitions and the false starts. They are the error rate.
+* Mark the parts that are not speech with a tag in brackets, the way the
+  post-processor expects, and score them as they are.
+* Do not add punctuation the speaker did not use in a way that changes a
+  word. The punctuation does not count anyway.
+* Do not normalise the spelling. The letter form and the ZWNJ do not
+  count, so a reference may keep either.
+
+One person should write the reference, and someone else should check it.
+A reference written by the same person who tuned the prompt measures the
+prompt.
+
+HOW MANY MINUTES
+================
+
+The roadmap asks for about thirty minutes of lecture audio. Split it into
+several items rather than one long one:
+
+* The score of an item is a number of its own, so several items show
+  whether an engine is steady or lucky.
+* The alignment is quadratic in the length of the two texts. A reference
+  of thirty minutes in one piece takes about four minutes to score, and
+  the same thirty minutes in six pieces takes about the same time in
+  total.
+
+HOW TO SCORE
+============
+
+One reference against one transcript:
+
+  python scripts/eval_cer.py --reference ref.txt --hypothesis hyp.txt
+
+One line:
+
+  lecture-01: CER 6.42%  S 412  D 180  I 95  ref 10690  hyp 10595
+
+A whole corpus, with the transcripts in a directory named after the
+items:
+
+  python scripts/eval_cer.py --manifest eval/manifest.toml \
+      --hypothesis-dir out/
+  python scripts/eval_cer.py --manifest eval/manifest.toml \
+      --hypothesis-dir out/ --json
+
+The mean over a corpus is weighted by the length of the references, so a
+two minute item does not count as much as a thirty minute one.
+
+TO SCORE AN ENGINE
+==================
+
+Transcribe the corpus with the engine, then score the transcripts. The
+engine under test has to write the raw transcript, before the
+post-processing, because the post-processing changes the text.
+
+  for id in lecture-01 lecture-02; do
+    lecturetron run "$id" --model whisper-large-v3-turbo --raw
+    cp "$id/exports/$id.txt" "out/$id.txt"
+  done
+  python scripts/eval_cer.py --manifest eval/manifest.toml --hypothesis-dir out/
+
+The --raw flag matters. The normaliser rewrites the letter forms, the
+ZWNJ and the fillers, and a score taken after that measures the
+normaliser as much as the engine.
+
+WHAT THIS REPOSITORY DOES NOT HAVE
+===================================
+
+The corpus is empty. The tooling is here, the recordings and the
+references are not, and no engine has been scored against a hand-corrected
+reference yet. Every claim about Persian quality in this repository rests
+on the readme rather than on a number, and that is what this document
+exists to change.
+
+RELATED DOCUMENTS
+=================
+
+* docs/roadmap.txt names the evaluation set as the first item of phase 1.
+* docs/research/ holds the per-engine findings.
+* docs/persian.txt holds the normalisation rules.

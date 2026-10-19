@@ -13,7 +13,7 @@ them. This review covers the tree on 2026-10-19: the build, the open half of
 the 2026-10-06 audit, and the surface layer that arrived after it.
 
 Every finding below was reproduced by running the code. The runs used Python
-3.14.7 on Linux with the install the CI workflow performs, pip install -e
+3.15.7 on Linux with the install the CI workflow performs, pip install -e
 ".[audio,dev]", plus a second environment carrying the dsp, llm, tui and
 export extras. No finding comes from reading the source alone.
 
@@ -132,14 +132,50 @@ twenty second source as four seconds. detect_speech decodes the whole
 file, which extrapolates to 1.4 GB for a three-hour lecture.
 
 
-4. THE SURFACE LAYER
+4. THE POST-PROCESSOR FOLDED TWO PERSIAN LETTERS
+==================================================
+
+* File: src/lecturetron/postprocess/persian.py:56
+
+The letter map held this entry:
+
+  "گ": "ک",  # GAF -> KEHEH
+
+U+06AF is the Persian gaf and U+06A9 is the Persian keheh. They are two
+different letters, and the map rewrote the first into the second. Every
+transcript that went through the post-processor came out with the word
+changed:
+
+  "بزرگ" -> "برک"
+  "گربه" -> "کربه"
+  "بازیگر" -> "بازیکر"
+  "دگر" -> "دکر"
+
+The Arabic kaf beside it, "ك" to "ک", was correct. The gaf was not, and
+the two entries sat next to each other, which is where the mistake came
+from.
+
+The test suite never caught it, because none of the Persian samples
+carries a gaf. The four assertions in test_arabic_letters_become_persian
+cover the yeh, the kaf, the alef and the teh marbuta.
+
+The finding came out of the evaluation metric. The metric normalises both
+sides of the comparison with the same map, so it reported a clean score
+for a text the map had changed. A metric that hides a systematic error of
+its own normalisation is worse than no metric.
+
+Fix: the gaf stays a gaf. The regression test now covers the letters the
+map must not touch.
+
+
+5. THE SURFACE LAYER
 ====================
 
 The command layer, the TUI and the window are the newest code in the
 repository and the least reviewed. The findings below were confirmed by
 reading the two surfaces against ops/.
 
-4.1 The plan on screen is not the plan the run uses
+5.1 The plan on screen is not the plan the run uses
 ----------------------------------------------------
 
 * Files: src/lecturetron/tui/main.py:390, src/lecturetron/gui/main_window.py:385
@@ -163,7 +199,7 @@ settings_for_run, so it already shows the plan the run will use.
 Fix: route both surfaces through settings_for_run, so the plan and the run
 share one settings resolution.
 
-4.2 Both surfaces override the device the profile chose
+5.2 Both surfaces override the device the profile chose
 --------------------------------------------------------
 
 * Files: src/lecturetron/tui/main.py:674, :716, src/lecturetron/gui/dialogs.py:85, :144
@@ -189,7 +225,7 @@ when the profile already knows the answer.
 Fix: make an empty device mean "keep the profile's", and add that choice to
 both dropdowns.
 
-4.3 Two CLI commands bypass ops/
+5.3 Two CLI commands bypass ops/
 ---------------------------------
 
 * Files: src/lecturetron/cli/main.py:154, :174, :511
@@ -208,7 +244,7 @@ one place.
 Fix: the doctor command reads report.models, and the resume command calls
 resume_project.
 
-4.4 The resume command took nine options where run takes twenty-two
+5.4 The resume command took nine options where run takes twenty-two
 --------------------------------------------------------------------
 
 * File: src/lecturetron/cli/main.py:519
@@ -221,7 +257,7 @@ run they resumed under used whatever the config file said.
 Fix: the resume command takes the whole run option set, and ops
 .resume_project forwards it.
 
-4.5 The window can destroy a running thread
+5.5 The window can destroy a running thread
 --------------------------------------------
 
 * File: src/lecturetron/gui/main_window.py:286
@@ -235,7 +271,7 @@ process. The test that reproduces it prints that line.
 The same method waits on the plan task on the GUI thread, which freezes the
 window for the length of the wait.
 
-4.6 Plan workers are untracked in both surfaces
+5.6 Plan workers are untracked in both surfaces
 -------------------------------------------------
 
 * Files: src/lecturetron/tui/main.py:299, src/lecturetron/gui/main_window.py:401
@@ -250,7 +286,7 @@ one when it finishes, so closeEvent stops waiting for it.
 A plan prepares the audio, and a decode of a three-hour lecture takes
 minutes. Clicking through five projects queued five decodes.
 
-4.7 Two operations have no test at all
+5.7 Two operations have no test at all
 ----------------------------------------
 
 record_audio and resume_project appear nowhere in tests/. The window tests
@@ -264,7 +300,7 @@ from either one, and neither offers a projects-root override, so both see
 only the configured directory.
 
 
-5. DOCUMENTATION DRIFT
+6. DOCUMENTATION DRIFT
 ======================
 
 +-----------------------------+-------------------------------+
@@ -294,7 +330,7 @@ The README advertises the environment layer for the model section, where one
 level suffices, and the same limit applies everywhere else.
 
 
-6. THE PERSIAN CLAIM HAS NO MEASUREMENT
+7. THE PERSIAN CLAIM HAS NO MEASUREMENT
 ========================================
 
 The README sells Persian quality, and the repository cannot show it. There
@@ -302,13 +338,18 @@ is no evaluation set: no hand-corrected reference, no character error rate,
 no script that computes one. The roadmap names this as the first item of
 phase 1, and it is the gate on every later model decision.
 
+The metric and the tooling are here now, in lecturetron.eval and
+scripts/eval_cer.py, and the corpus is not. The recordings and the
+references need a speaker and a transcriber, and no engine has been
+scored against a hand-corrected reference yet.
+
 The Nezamisafa finetune, the engine with the highest expected gain, still
 has no checkpoint id, so it refuses to load by design. VibeVoice and
 Qwen3 are implemented and have never run. The repetition-loop detector that
 docs/implementation-plan.txt:213 asks for does not exist.
 
 
-7. PROPOSED ORDER
+8. PROPOSED ORDER
 =================
 
 +---+-----------------------------------------------------------------------+
@@ -317,20 +358,23 @@ docs/implementation-plan.txt:213 asks for does not exist.
 | 1 | the build fix, the width-dependent assertion, the three command names |
 | 2 | the two ops/ bypasses, the plan settings, the device override         |
 | 3 | M1, M8, M9, M10 and M15, the findings on the long-audio path          |
-| 4 | the Persian evaluation set and the CER script                         |
-| 5 | a review pass over ops/, the TUI and the window                       |
+| 4 | the thread safety of the window and the plan workers                  |
+| 5 | the character error rate and the corpus it reads                      |
+| 6 | a review pass over ops/, the TUI and the window                       |
 +---+-----------------------------------------------------------------------+
 
 Items 1 and 2 are small and reach the user directly. Item 3 protects a
-three-hour run. Item 4 turns a claim into a measurement. Item 5 covers the
-code that arrived after the last audit.
+three-hour run. Item 4 keeps a worker thread from taking the process
+down. Item 5 turns a claim into a measurement, and the corpus is the
+part that needs a person. Item 6 covers the code that arrived after the
+last audit.
 
 
-8. FIX LOG
+9. FIX LOG
 ==========
 
-Items 1, 2 and 3 of the order above landed on 2026-10-19. Each fix ships
-with a regression test named after the finding.
+Items 1, 2, 3, 4 and 5 of the order above landed on 2026-10-19. Each fix
+ships with a regression test named after the finding.
 
 +------+---------------------------------------------------------------+
 | id   | fix                                                           |
@@ -346,18 +390,18 @@ with a regression test named after the finding.
 |      | names lecturetron project add, and the Makefile watch target  |
 |      | is gone                                                       |
 +------+---------------------------------------------------------------+
-| 4.3  | the doctor command reads report.models, and ops gained the    |
+| 5.3  | the doctor command reads report.models, and ops gained the    |
 |      | label every surface prints                                    |
 +------+---------------------------------------------------------------+
-| 4.3  | the resume command calls ops.resume_project                   |
+| 5.3  | the resume command calls ops.resume_project                   |
 +------+---------------------------------------------------------------+
-| 4.4  | the resume command takes the whole run option set, and ops    |
+| 5.4  | the resume command takes the whole run option set, and ops    |
 |      | .resume_project forwards it                                   |
 +------+---------------------------------------------------------------+
-| 4.1  | ops.plan_for resolves the settings the way a run does, and    |
+| 5.1  | ops.plan_for resolves the settings the way a run does, and    |
 |      | both surfaces call it under the profile in effect             |
 +------+---------------------------------------------------------------+
-| 4.2  | a blank device means "keep the profile's device", and both    |
+| 5.2  | a blank device means "keep the profile's device", and both    |
 |      | dropdowns offer it                                            |
 +------+---------------------------------------------------------------+
 | M1   | the prepared audio is checked against the source durations,   |
@@ -376,17 +420,23 @@ with a regression test named after the finding.
 | 5    | runtime.checkpoint_every groups the commits, and              |
 |      | chunking.min_seconds folds a short core into its neighbour    |
 +------+---------------------------------------------------------------+
-| 4.5  | the window refuses to close while a worker thread runs, and   |
+| 5.5  | the window refuses to close while a worker thread runs, and   |
 |      | closes by itself when the thread ends                         |
 +------+---------------------------------------------------------------+
-| 4.6  | the prepared audio is written to a scratch file and renamed   |
+| 5.6  | the prepared audio is written to a scratch file and renamed   |
 |      | into place, and a per-project lock keeps a plan and a run     |
 |      | from writing the same file at once                            |
 +------+---------------------------------------------------------------+
-| 4.6  | the window tracks its plan task by identity, and the terminal |
+| 5.6  | the window tracks its plan task by identity, and the terminal |
 |      | coalesces the plan requests that arrive during a plan         |
 +------+---------------------------------------------------------------+
-| 4.7  | record_audio and resume_project have tests                    |
+| 5.7  | record_audio and resume_project have tests                    |
++------+---------------------------------------------------------------+
+| 4    | the Persian gaf stays a gaf, and the letter map no longer     |
+|      | folds it into the keheh                                       |
++------+---------------------------------------------------------------+
+| 7    | the character error rate moved into lecturetron.eval, with    |
+|      | tests, and scripts/bench.py uses it instead of its own copy   |
 +------+---------------------------------------------------------------+
 
 The baseline after the fixes:
@@ -394,17 +444,19 @@ The baseline after the fixes:
 +---------------------------+-------------------------------------------+
 | check                     | result                                    |
 +---------------------------+-------------------------------------------+
-| pytest (CI install)       | 351 passed, 6 skipped                     |
+| pytest (CI install)       | 356 passed, 6 skipped                     |
 +---------------------------+-------------------------------------------+
-| pytest (all light extras) | 426 passed, 3 skipped                     |
+| pytest (all light extras) | 431 passed, 3 skipped                     |
 +---------------------------+-------------------------------------------+
 | ruff check                | clean                                     |
 +---------------------------+-------------------------------------------+
 | ruff format --check       | clean                                     |
 +---------------------------+-------------------------------------------+
-| mypy, cache cleared       | clean, 58 source files                    |
+| mypy, cache cleared       | clean, 60 source files                    |
 +---------------------------+-------------------------------------------+
 
 Open from this review: neither surface offers JSON output or a projects-root
 override, the window tests leave the probe, remove, clean, record and convert
-actions unexercised, and the Persian evaluation set does not exist.
+actions unexercised, and the evaluation corpus holds no recordings. The
+metric is ready, and no engine has been scored against a hand-corrected
+reference yet.
