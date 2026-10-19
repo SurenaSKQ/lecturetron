@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QToolBar,
     QVBoxLayout,
     QWidget,
 )
@@ -51,9 +52,11 @@ from lecturetron.gui.dialogs import (
     ProbeDialog,
     RecordDialog,
     RunDialog,
+    TableDialog,
     TranscriptRangeDialog,
 )
-from lecturetron.gui.views import ChunkGrid, RunProgressPanel, TranscriptView
+from lecturetron.gui.theme import state_label
+from lecturetron.gui.views import ChunkGrid, ProjectDelegate, RunProgressPanel, TranscriptView
 from lecturetron.gui.worker import BackgroundTask, ChunkProgress, RunStarted, SignalReporter
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops import (
@@ -101,14 +104,6 @@ __all__ = ["LectureTronWindow"]
 #: How long closeEvent waits for a worker thread to notice a cancel.
 _CLOSE_WAIT_MS = 3_000
 
-STATE_MARKS = {
-    "done": "ok",
-    "running": "..",
-    "failed": "fail",
-    "interrupted": "part",
-    "broken": "broken",
-}
-
 
 class LectureTronWindow(QMainWindow):
     """Browse projects, run transcription, export and read transcripts."""
@@ -129,8 +124,11 @@ class LectureTronWindow(QMainWindow):
         # The profile the plan view and the run dialog both use, so the plan
         # on screen describes the run that follows it.
         self._profile: str = ""
+        # The catalog rows for the combo boxes of the run dialog.
+        self._catalog_rows: dict[str, Any] | None = None
 
         self._build_ui()
+        self._build_toolbar()
         self._build_menu()
         self.refresh_projects()
 
@@ -139,6 +137,7 @@ class LectureTronWindow(QMainWindow):
         self.projects = QListWidget()
         self.projects.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.projects.currentRowChanged.connect(self._on_project_selected)
+        self.projects.setItemDelegate(ProjectDelegate(self.projects))
 
         self.detail = QLabel("no project selected")
         self.detail.setWordWrap(True)
@@ -201,6 +200,15 @@ class LectureTronWindow(QMainWindow):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
 
+        # The status bar holds the state of the window, so a message that
+        # comes and goes does not wipe out what the reader needs to know.
+        self._state_project = QLabel("")
+        self._state_model = QLabel("")
+        self._state_device = QLabel("")
+        for label in (self._state_project, self._state_model, self._state_device):
+            label.setStyleSheet("padding: 0 10px; color: palette(mid);")
+            self.status.addPermanentWidget(label)
+
         # The elapsed time and the estimate need a tick of their own, or
         # they only move when a chunk finishes, which can be minutes.
         self._clock = QTimer(self)
@@ -208,6 +216,31 @@ class LectureTronWindow(QMainWindow):
         self._clock.timeout.connect(self._tick_clock)
         self._run_started_at = 0.0
         self._run_total = 0
+
+    def _build_toolbar(self) -> None:
+        """The actions a reader reaches for, on the window and not in a menu.
+
+        A reader who opens the application should be able to see that it
+        transcribes, and should not have to read the menu bar to find the
+        button that starts a run.
+        """
+        bar = QToolBar("Main", self)
+        bar.setObjectName("main-toolbar")
+        bar.setMovable(False)
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.addToolBar(bar)
+        self.toolbar = bar
+
+        _tool_action(bar, "New project", self.new_project, "Ctrl+N")
+        _tool_action(bar, "Add audio", self.add_sources, "Ctrl+A")
+        bar.addSeparator()
+        _tool_action(bar, "Run", self.run_project, "Ctrl+R")
+        _tool_action(bar, "Resume", self.resume_project, "Ctrl+Shift+R")
+        self.cancel_action = _tool_action(bar, "Cancel", self.cancel_run, "Ctrl+.")
+        bar.addSeparator()
+        _tool_action(bar, "Export", self.export_transcript, "Ctrl+E")
+        _tool_action(bar, "Refresh", self.refresh_projects, "F5")
+        self.cancel_action.setEnabled(False)
 
     def _build_menu(self) -> None:
         bar = self.menuBar()
@@ -263,7 +296,23 @@ class LectureTronWindow(QMainWindow):
 
     # -- plumbing ----------------------------------------------------------
     def _say(self, message: str) -> None:
-        self.status.showMessage(message)
+        """A message that comes and goes."""
+        self.status.showMessage(message, 8_000)
+
+    def _set_state(
+        self,
+        *,
+        project: str | None = None,
+        model: str | None = None,
+        device: str | None = None,
+    ) -> None:
+        """Say what the window is looking at and what is running."""
+        if project is not None:
+            self._state_project.setText(project)
+        if model is not None:
+            self._state_model.setText(f"model: {model}" if model else "")
+        if device is not None:
+            self._state_device.setText(f"device: {device}" if device else "")
 
     def _log(self, message: str) -> None:
         self.log_view.appendPlainText(message)
@@ -395,6 +444,8 @@ class LectureTronWindow(QMainWindow):
         self.progress.begin(info.total_chunks, info.total_seconds)
         self.progress.setVisible(True)
         self._clock.start()
+        self.cancel_action.setEnabled(True)
+        self._set_state(model=info.model_id, device=info.device)
 
     def _tick_clock(self) -> None:
         """Say how long the run has taken and how long it will take."""
@@ -414,6 +465,7 @@ class LectureTronWindow(QMainWindow):
         self._run_total = 0
         self.progress.setVisible(False)
         self.progress.grid.clear()
+        self.cancel_action.setEnabled(False)
 
     def _refresh_after_change(self) -> None:
         self.refresh_projects()
@@ -432,9 +484,15 @@ class LectureTronWindow(QMainWindow):
         self.projects.blockSignals(True)
         self.projects.clear()
         for row in self.project_rows:
-            mark = STATE_MARKS.get(row.state, "--")
-            item = QListWidgetItem(f"{mark:>6}  {row.name}   {row.total_hms}")
+            item = QListWidgetItem(row.name)
             item.setData(Qt.ItemDataRole.UserRole, row.name)
+            item.setData(ProjectDelegate.RowRole, row)
+            item.setToolTip(
+                f"{row.name}\n"
+                f"{state_label(row.state)}\n"
+                f"{row.total_hms} of audio in {row.source_count} file(s)\n"
+                f"updated {row.updated_at}"
+            )
             self.projects.addItem(item)
             if row.name == wanted:
                 self.projects.setCurrentRow(self.projects.count() - 1)
@@ -476,6 +534,7 @@ class LectureTronWindow(QMainWindow):
             f"{format_hms(project.total_duration)} | {len(project.sources)} file(s)\n"
             f"{project.root}"
         )
+        self._set_state(project=f"{project.name} ({state_label(project.state.value)})")
         self.render_transcript()
         self.render_status()
         self._load_plan(name)
@@ -633,7 +692,7 @@ class LectureTronWindow(QMainWindow):
         name = self._require_project()
         if name is None:
             return
-        dialog = RunDialog(name, self, self._profile)
+        dialog = RunDialog(name, self, self._profile, **self._catalog())
         if not dialog.exec():
             return
         values = dialog.options()
@@ -641,6 +700,27 @@ class LectureTronWindow(QMainWindow):
         # so the plan on screen keeps describing the run.
         self._profile = values.get("profile") or ""
         self._launch_run(values, resume=False)
+
+    def _catalog(self) -> dict[str, Any]:
+        """The catalog, for the combo boxes of the run dialog.
+
+        The rows are fetched once and kept, because the backend modules
+        are imported the first time the catalog is asked for and the
+        reader should not wait for that every time the dialog opens.
+        """
+        if self._catalog_rows is None:
+            try:
+                models = models_rows()
+            except LectureTronError as exc:
+                self._error(str(exc))
+                models = []
+            variants = [row.variant for row in variant_rows() if not row.base_checkpoint]
+            self._catalog_rows = {
+                "profiles": profiles_rows(),
+                "models": [row["id"] for row in models],
+                "variants": variants,
+            }
+        return self._catalog_rows
 
     def resume_project(self) -> None:
         if self._require_project() is None:
@@ -925,20 +1005,28 @@ class LectureTronWindow(QMainWindow):
             self._error("give at least one file")
             return
         rows = probe_files(paths)
-        lines: list[str] = []
+        table = []
         for row in rows:
             if row.error:
-                lines.append(f"{row.path}: {row.error}")
+                table.append([row.path.name, "error", row.error])
                 continue
             info = row.info
             if info is None:  # pragma: no cover - a row is one or the other
                 continue
-            lines.append(
-                f"{row.path.name}: {format_hms(info.duration)}, {info.channels}ch @ "
-                f"{info.sample_rate} Hz, {info.codec}, "
-                f"{info.size_bytes / 1024 / 1024:.1f} MiB"
+            table.append(
+                [
+                    row.path.name,
+                    format_hms(info.duration),
+                    f"{info.channels}ch @ {info.sample_rate} Hz",
+                    info.codec,
+                    f"{info.size_bytes / 1024 / 1024:.1f} MiB",
+                ]
             )
-        self._info("Probe", "\n".join(lines))
+        TableDialog(
+            "probe",
+            [("", ["file", "length", "format", "codec", "size"], table)],
+            self,
+        ).exec()
 
     def record(self) -> None:
         dialog = RecordDialog(self)
@@ -993,19 +1081,91 @@ class LectureTronWindow(QMainWindow):
     def show_doctor(self) -> None:
         self._start(
             lambda: doctor_report(RequestOptions(), log_to_console=False),
-            on_success=lambda report: self._info("doctor", _doctor_text(report)),
+            on_success=self._show_doctor_report,
         )
+
+    def _show_doctor_report(self, report: Any) -> None:
+        """The doctor output as two tables: the checks and the models."""
+        checks = [
+            [check.name, "ok" if check.ok else "missing", check.detail] for check in report.checks
+        ]
+        gpus = report.environment.get("gpus") or []
+        free = float(gpus[0]["total_mib"]) / 1024 if gpus else 0.0
+        models = []
+        for model in report.models:
+            needed = model.get("min_vram_gb")
+            fits = not needed or needed <= free
+            models.append(
+                [
+                    model.get("id", "-"),
+                    model.get("label", ""),
+                    f"{needed:.1f}G" if needed else "-",
+                    "fits" if fits else "tight" if needed else "-",
+                    "ready" if model.get("usable") else "no repository",
+                ]
+            )
+        TableDialog(
+            "doctor",
+            [
+                ("checks", ["check", "verdict", "detail"], checks),
+                (
+                    f"models for this machine ({free:.1f} GiB of VRAM)",
+                    ["model", "label", "vram", "fit", "state"],
+                    models,
+                ),
+            ],
+            self,
+        ).exec()
 
     def show_models(self) -> None:
-        self._start(
-            models_rows, on_success=lambda rows: self._info("model catalog", _models_text(rows))
-        )
+        self._start(models_rows, on_success=self._show_model_catalog)
+
+    def _show_model_catalog(self, rows: list[dict[str, Any]]) -> None:
+        """The catalog as a table, so the columns can be sorted."""
+        table = []
+        for row in rows:
+            if row["implemented"] and row["usable"]:
+                state = "ready"
+            elif row["implemented"]:
+                state = "no repository"
+            elif row["usable"]:
+                state = "not implemented"
+            else:
+                state = "skeleton"
+            vram = f"{row['min_vram_gb']:.1f}G" if row["min_vram_gb"] else "-"
+            table.append(
+                [
+                    row["id"],
+                    row["family"],
+                    "yes" if row["persian"] else "",
+                    vram,
+                    state,
+                ]
+            )
+        TableDialog(
+            "model catalog",
+            [("", ["model", "family", "persian", "min vram", "state"], table)],
+            self,
+        ).exec()
 
     def show_variants(self) -> None:
-        self._start(
-            variant_rows,
-            on_success=lambda rows: self._info("quantized variants", _variants_text(rows)),
-        )
+        self._start(variant_rows, on_success=self._show_variants_table)
+
+    def _show_variants_table(self, rows: list[Any]) -> None:
+        """The quantized variants as a table."""
+        table = []
+        for row in rows:
+            variant = (
+                "(base checkpoint)"
+                if row.base_checkpoint
+                else ("*" if row.verified else "") + row.variant
+            )
+            table.append([row.model, variant, row.format, row.bits, row.approx_gb, row.repo])
+        TableDialog(
+            "quantized variants",
+            [("", ["model", "variant", "format", "bits", "~GB", "repository"], table)],
+            self,
+        ).exec()
 
     def show_profiles(self) -> None:
         try:
@@ -1013,8 +1173,11 @@ class LectureTronWindow(QMainWindow):
         except LectureTronError as exc:
             self._error(str(exc))
             return
-        body = "\n\n".join(f"{name}\n    {description}" for name, description in rows)
-        self._info("profiles", body)
+        TableDialog(
+            "profiles",
+            [("", ["profile", "what it is for"], [[name, text] for name, text in rows])],
+            self,
+        ).exec()
 
     def show_config(self) -> None:
         try:
@@ -1031,16 +1194,22 @@ class LectureTronWindow(QMainWindow):
         except LectureTronError as exc:
             self._error(str(exc))
             return
-        self._info("config paths", "\n".join(f"{kind:<10}{path}" for kind, path in rows))
+        TableDialog(
+            "config paths",
+            [("", ["kind", "path"], [[kind, path] for kind, path in rows])],
+            self,
+        ).exec()
 
     def show_config_env(self) -> None:
         found = config_env_vars()
         if not found:
             self._info("env overrides", "no LECTURETRON_* variables set")
             return
-        self._info(
-            "env overrides", "\n".join(f"{key}={value}" for key, value in sorted(found.items()))
-        )
+        TableDialog(
+            "env overrides",
+            [("", ["variable", "value"], [[key, value] for key, value in sorted(found.items())])],
+            self,
+        ).exec()
 
     def show_config_get(self) -> None:
         dialog = ConfigGetDialog(self)
@@ -1118,59 +1287,18 @@ def _add_action(menu: QMenu, label: str, slot: Callable[[], Any], shortcut: str 
     return action
 
 
+def _tool_action(bar: QToolBar, label: str, slot: Callable[[], Any], shortcut: str = "") -> QAction:
+    """One button on the toolbar."""
+    action = QAction(label, bar)
+    action.triggered.connect(slot)
+    if shortcut:
+        action.setShortcut(shortcut)
+    bar.addAction(action)
+    return action
+
+
 def _read_only_view() -> QPlainTextEdit:
     view = QPlainTextEdit()
     view.setReadOnly(True)
     view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
     return view
-
-
-def _doctor_text(report: Any) -> str:
-    lines = [
-        f"{'ok  ' if check.ok else 'MISS'}  {check.name}: {check.detail}" for check in report.checks
-    ]
-    gpus = report.environment.get("gpus") or []
-    free = float(gpus[0]["total_mib"]) / 1024 if gpus else 0.0
-    ready = [model for model in report.models if model["usable"]]
-    if ready:
-        lines.append("")
-        lines.append(f"Available models for this machine (~{free:.1f} GiB VRAM)")
-        for model in ready:
-            needed = model["min_vram_gb"]
-            fits = not needed or needed <= free
-            lines.append(f"  {'fits' if fits else 'tight':<6} {model['id']:<26} {needed or '-'}")
-    lines.append("")
-    lines.append(f"config dir: {report.config_dir}")
-    return "\n".join(lines)
-
-
-def _models_text(rows: list[dict[str, Any]]) -> str:
-    lines = [f"{'id':<28}{'family':<12}{'persian':<10}{'min vram':<10}state"]
-    for row in rows:
-        if row["implemented"] and row["usable"]:
-            state = "ready"
-        elif row["implemented"]:
-            state = "no repo id"
-        elif row["usable"]:
-            state = "not implemented"
-        else:
-            state = "skeleton"
-        vram = f"{row['min_vram_gb']:.1f}G" if row["min_vram_gb"] else "-"
-        lines.append(f"{row['id']:<28}{row['family']:<12}{row['persian']:<10}{vram:<10}{state}")
-    return "\n".join(lines)
-
-
-def _variants_text(rows: list[Any]) -> str:
-    lines = [f"{'model':<28}{'variant':<20}{'format':<12}{'bits':<8}~GB repo"]
-    for row in rows:
-        variant = (
-            "(base checkpoint)"
-            if row.base_checkpoint
-            else ("*" if row.verified else " ") + row.variant
-        )
-        lines.append(
-            f"{row.model:<28}{variant:<20}{row.format:<12}{row.bits:<8}{row.approx_gb} {row.repo}"
-        )
-    lines.append("")
-    lines.append("* = repo checked against upstream docs or the Hub API.")
-    return "\n".join(lines)

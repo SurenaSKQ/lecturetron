@@ -18,7 +18,7 @@ pytest.importorskip("PyQt6", reason="the GUI needs `pip install 'lecturetron[gui
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QMenu
+from PyQt6.QtWidgets import QApplication, QMenu, QTableWidget
 
 from lecturetron.errors import LectureTronError
 from lecturetron.gui import build_window
@@ -30,6 +30,7 @@ from lecturetron.gui.dialogs import (
     RunDialog,
     path_list,
 )
+from lecturetron.gui.worker import RunStarted
 
 
 @pytest.fixture(scope="session")
@@ -206,7 +207,7 @@ def test_every_cli_command_reaches_the_menu(window, cli_commands) -> None:
 # dialogs
 # ---------------------------------------------------------------------------
 def test_run_dialog_carries_every_option(qt_app) -> None:
-    dialog = RunDialog("demo")
+    dialog = RunDialog("demo", profiles=[("tiny-vram", "for a small card")])
     values = dialog.options()
     for key in (
         "profile",
@@ -230,13 +231,44 @@ def test_run_dialog_carries_every_option(qt_app) -> None:
         assert key in values, key
     assert values["formats"] == ["txt", "srt", "vtt", "md", "json"]
 
-    dialog.profile.setText("tiny-vram")
+    dialog.profile.setCurrentIndex(dialog.profile.findData("tiny-vram"))
     dialog.chunk_seconds.setValue(20.0)
     dialog.no_cache.setChecked(True)
     updated = dialog.options()
     assert updated["profile"] == "tiny-vram"
     assert updated["chunk_seconds"] == 20.0
     assert updated["no_cache"] is True
+
+
+def test_the_run_dialog_offers_the_catalog(qt_app) -> None:
+    """The profile, the model and the quantization must not be free text.
+
+    A reader should not have to know the exact spelling of a profile name
+    or a model id to run a lecture.
+    """
+    dialog = RunDialog(
+        "demo",
+        profiles=[("tiny-vram", "for a small card"), ("persian", "for Persian")],
+        models=["whisper-small", "whisper-large-v3-turbo"],
+        variants=["gguf-q6_k_xl"],
+    )
+    assert dialog.profile.itemData(0) == ""
+    assert dialog.profile.itemData(dialog.profile.findData("persian")) == "persian"
+    assert dialog.model.findData("whisper-small") >= 0
+    assert dialog.quantization.findData("gguf-q6_k_xl") >= 0
+
+    # The first entry keeps whatever the configuration says.
+    assert dialog.options()["profile"] is None
+    assert dialog.options()["model"] is None
+    assert dialog.options()["quantization"] is None
+
+
+def test_the_advanced_settings_start_out_of_the_way(qt_app) -> None:
+    """Twenty fields make the four that matter look like the seven that do not."""
+    dialog = RunDialog("demo")
+    assert dialog.advanced.isChecked() is False
+    dialog.advanced.setChecked(True)
+    assert dialog.chunk_seconds.isVisibleTo(dialog) is True
 
 
 def test_export_dialog_returns_formats_and_paths(qt_app) -> None:
@@ -379,6 +411,55 @@ def test_plan_only_fills_the_plan_tab(window) -> None:
     assert pump(lambda: window._task is None)
     pump(lambda: window._plan_task is None)
     assert window.plan_table.rowCount() >= 1
+
+
+def test_the_window_has_a_toolbar_with_the_frequent_actions(window) -> None:
+    """A reader should not have to read the menu bar to find the run button."""
+    labels = {action.text() for action in window.toolbar.actions() if action.text()}
+    assert {"New project", "Add audio", "Run", "Resume", "Cancel", "Export"} <= labels
+
+
+def test_the_cancel_button_is_off_when_no_run_goes(window) -> None:
+    window.cancel_action.setEnabled(False)
+    assert window.cancel_action.isEnabled() is False
+    window._run_begun(RunStarted(model_id="echo", device="cpu", total_chunks=1, total_seconds=10.0))
+    assert window.cancel_action.isEnabled() is True
+    window._run_ended()
+    assert window.cancel_action.isEnabled() is False
+
+
+def test_the_status_bar_holds_the_state_of_the_window(window) -> None:
+    """A message that comes and goes must not wipe out the state."""
+    window._set_state(project="demo (transcribed)", model="whisper-small", device="cuda")
+    window._say("something happened")
+    assert "demo (transcribed)" in window._state_project.text()
+    assert "whisper-small" in window._state_model.text()
+    assert "cuda" in window._state_device.text()
+
+
+def test_the_project_list_shows_the_state_in_words(window) -> None:
+    """The state used to be two letters in a private vocabulary."""
+    item = window.projects.item(0)
+    assert item is not None
+    tooltip = item.toolTip()
+    assert "demo" in tooltip
+    assert "waiting to run" in tooltip or "transcribed" in tooltip
+
+
+def test_a_report_is_a_table_with_sortable_columns(qt_app) -> None:
+    """A report used to be fixed width text the reader had to align by eye."""
+    from lecturetron.gui.dialogs import TableDialog
+
+    dialog = TableDialog(
+        "catalog",
+        [("", ["model", "vram"], [["whisper-small", "2.0G"], ["whisper-large", "6.0G"]])],
+    )
+    table = dialog.findChild(QTableWidget)
+    assert table is not None
+    assert table.rowCount() == 2
+    assert table.columnCount() == 2
+    assert table.isSortingEnabled() is True
+    assert table.item(0, 0).text() == "whisper-small"
 
 
 def test_the_window_shows_the_progress_of_a_run(window) -> None:

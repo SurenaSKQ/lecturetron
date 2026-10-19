@@ -402,7 +402,7 @@ than a place to read one.
 WHAT LANDED
 ===========
 
-Phases 1, 2 and 3 shipped on 2026-10-19.
+Phases 1, 2, 3 and 4 shipped on 2026-10-19.
 
 Phase 1, the transcript view:
 
@@ -475,6 +475,33 @@ the window learns the chunk index, the span, the state and the segments
 of every chunk. A failed chunk had nowhere to go before, so the failed
 ones stayed pending for ever; the pipeline gained an on_chunk_failed
 hook, and a surface that does not care about it inherits a no-op.
+
+Phase 4, the visual language:
+
+  * The project list draws a dot in the colour of the state instead of
+    two letters in a private vocabulary, and the tooltip spells the state
+    out. "ok", "part" and "fail" were a code the reader had to learn.
+  * The status bar holds the state of the window: the project and what
+    became of it, the model and the device. A message that comes and
+    goes used to overwrite the bar, so the bar never held state at all;
+    the messages now time out after eight seconds and the state stays.
+  * A toolbar carries the actions a reader reaches for: new project, add
+    audio, run, resume, cancel, export and refresh. The cancel button is
+    greyed out when no run is going.
+  * The reports are tables. The doctor output, the model catalog, the
+    quantized variants, the profiles, the configuration paths, the
+    environment overrides and the audio probe all arrive as tables with
+    sortable columns, because they were always tabular and printing them
+    as fixed width text meant the reader kept the columns aligned by eye.
+    The doctor report holds two tables, the checks and the models.
+  * The run dialog has a shape. The four settings a reader changes often
+    sit at the top, the rest are behind an "Advanced" disclosure that
+    starts closed, and the profile, the model and the quantization are
+    combo boxes filled from the catalog, so nobody has to know the exact
+    spelling of a profile name or a model id.
+  * The colours live in one module, and the state colours sit beside the
+    confidence tints and the chunk colours, so they all follow the
+    platform's light and dark settings.
 
 
 WHAT NOT TO DO

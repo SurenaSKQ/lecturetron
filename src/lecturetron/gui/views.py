@@ -50,7 +50,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from lecturetron.gui.theme import Theme, mix, theme_for
+from lecturetron.gui.theme import Theme, mix, state_colour, theme_for
 from lecturetron.ops.common import format_hms
 from lecturetron.postprocess.persian import persian_ratio
 from lecturetron.types import ChunkPlan, PlannedChunk, Segment
@@ -64,6 +64,7 @@ __all__ = [
     "TRANSCRIBED",
     "ChunkGrid",
     "ChunkStateGrid",
+    "ProjectDelegate",
     "RunProgressPanel",
     "TranscriptModel",
     "TranscriptView",
@@ -90,6 +91,74 @@ BAND_HEIGHT = 22
 
 #: The height of the strip that shows the padding around a chunk.
 PAD_HEIGHT = 4
+
+
+# ---------------------------------------------------------------------------
+# the project list
+# ---------------------------------------------------------------------------
+class ProjectDelegate(QStyledItemDelegate):
+    """A project row: a coloured state dot, the name and the length.
+
+    The state used to be two letters in a private vocabulary, so a reader
+    had to learn "ok" and "part" to know what the list was saying. A dot
+    in the colour of the state says it at a glance, and the tooltip
+    spells it out.
+    """
+
+    #: The project row behind a list item.
+    RowRole = int(Qt.ItemDataRole.UserRole) + 1
+
+    def paint(
+        self,
+        painter: QPainter | None,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        row = index.data(self.RowRole)
+        if painter is None or row is None:
+            super().paint(painter, option, index)
+            return
+
+        theme = theme_for(option.palette)
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        rect = option.rect
+
+        painter.save()
+        painter.setClipRect(rect)
+        painter.fillRect(
+            rect,
+            option.palette.color(QPalette.ColorRole.Highlight)
+            if selected
+            else option.palette.color(QPalette.ColorRole.Base),
+        )
+
+        dot_centre = QPointF(rect.left() + 12, rect.center().y())
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(state_colour(row.state, theme))
+        painter.drawEllipse(dot_centre, 4.0, 4.0)
+
+        name_colour = (
+            option.palette.color(QPalette.ColorRole.HighlightedText) if selected else theme.text
+        )
+        painter.setPen(name_colour)
+        painter.drawText(
+            QRectF(rect.left() + 24, rect.top(), rect.width() - 100, rect.height()),
+            int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
+            row.name,
+        )
+
+        painter.setPen(theme.dim)
+        painter.drawText(
+            QRectF(rect.right() - 72, rect.top(), 64, rect.height()),
+            int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter),
+            row.total_hms,
+        )
+        painter.restore()
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        """A row tall enough to read."""
+        size = super().sizeHint(option, index)
+        return QSize(size.width(), max(size.height(), 26))
 
 
 # ---------------------------------------------------------------------------

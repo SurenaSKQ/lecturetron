@@ -163,6 +163,10 @@ INVARIANTS THE TESTS PROTECT
   has its timestamp on the right and a Latin one on the left.
 * A failed chunk reaches the reporter. A surface that draws the progress of a
   run cannot mark a chunk it was never told about.
+* The status bar of the window holds the state. A message that comes and goes
+  must not overwrite it.
+* A report that is tabular is shown as a table. Fixed width text means the
+  reader keeps the columns aligned by eye.
 
 COMMANDS
 ========

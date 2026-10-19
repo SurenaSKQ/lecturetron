@@ -10,7 +10,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -22,6 +24,9 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -39,6 +44,7 @@ __all__ = [
     "ProbeDialog",
     "RecordDialog",
     "RunDialog",
+    "TableDialog",
     "TranscriptRangeDialog",
     "path_list",
 ]
@@ -74,14 +80,45 @@ class _Base(QDialog):
 
 
 class RunDialog(_Base):
-    """Every option lecturetron run accepts."""
+    """Every option lecturetron run accepts.
 
-    def __init__(self, project: str, parent: QWidget | None = None, profile: str = "") -> None:
+    The four settings a reader changes often sit at the top, and the rest
+    are behind a closed group, because a form of twenty fields makes the
+    four that matter look like the seven that do not.
+
+    The profile, the model and the quantization are combo boxes filled
+    from the catalog, so nobody has to know the exact spelling of a
+    profile name or a model id.
+    """
+
+    def __init__(
+        self,
+        project: str,
+        parent: QWidget | None = None,
+        profile: str = "",
+        *,
+        profiles: list[tuple[str, str]] | None = None,
+        models: list[str] | None = None,
+        variants: list[str] | None = None,
+    ) -> None:
         super().__init__(f"Run {project}", parent)
-        self.resize(520, 620)
+        self.resize(560, 640)
 
-        self.profile = QLineEdit(profile)
-        self.model = QLineEdit()
+        self.profile = QComboBox()
+        self.profile.addItem("the configured one", "")
+        for name, description in profiles or []:
+            self.profile.addItem(name, name)
+            self.profile.setItemData(
+                self.profile.count() - 1, description, Qt.ItemDataRole.ToolTipRole
+            )
+        self._select(self.profile, profile)
+
+        self.model = QComboBox()
+        self.model.addItem("the configured one", "")
+        for name in models or []:
+            self.model.addItem(name, name)
+        self.model.setEditable(True)
+
         self.device = QComboBox()
         self.device.addItem("keep the profile's", "")
         self.device.addItem("auto", "auto")
@@ -91,8 +128,20 @@ class RunDialog(_Base):
         self.language.setPlaceholderText("blank keeps the configured language")
         self.config = QLineEdit()
         self.config.setPlaceholderText("optional .toml path")
-        self.quantization = QLineEdit()
-        self.quantization.setPlaceholderText("blank keeps the configured one")
+        self.quantization = QComboBox()
+        self.quantization.addItem("the configured one", "")
+        for name in variants or []:
+            self.quantization.addItem(name, name)
+        self.quantization.setEditable(True)
+
+        self.body.addRow("profile", self.profile)
+        self.body.addRow("model", self.model)
+        self.body.addRow("device", self.device)
+        self.body.addRow("language", self.language)
+
+        self.formats = _FormatBox()
+        self.formats.set_defaults(("txt", "srt", "vtt", "md", "json"))
+
         self.chunk_seconds = QDoubleSpinBox()
         self.chunk_seconds.setRange(0.0, 1800.0)
         self.chunk_seconds.setDecimals(1)
@@ -114,20 +163,25 @@ class RunDialog(_Base):
         self.dry_run = QCheckBox("dry run with the echo backend")
         self.plan_only = QCheckBox("plan only, load no model")
 
-        self.formats = _FormatBox()
-        self.formats.set_defaults(("txt", "srt", "vtt", "md", "json"))
+        # The settings nobody changes on every run live behind a control
+        # that starts closed.
+        self.advanced = QToolButton()
+        self.advanced.setText("Advanced")
+        self.advanced.setCheckable(True)
+        self.advanced.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.advanced.setArrowType(Qt.ArrowType.RightArrow)
+        self.advanced.setAutoRaise(True)
+        self.advanced.toggled.connect(self._show_advanced)
 
-        self.body.addRow("profile", self.profile)
-        self.body.addRow("model", self.model)
-        self.body.addRow("device", self.device)
-        self.body.addRow("language", self.language)
-        self.body.addRow("config file", self.config)
-        self.body.addRow("quantization", self.quantization)
-        self.body.addRow("chunk seconds", self.chunk_seconds)
-        self.body.addRow("beam size", self.beam_size)
-        self.body.addRow("temperature", self.temperature)
-        self.body.addRow("parallel workers", self.parallel)
-        self.body.addRow("export formats", self.formats)
+        advanced_panel = QWidget()
+        advanced_form = QFormLayout(advanced_panel)
+        advanced_form.addRow("quantization", self.quantization)
+        advanced_form.addRow("config file", self.config)
+        advanced_form.addRow("chunk seconds", self.chunk_seconds)
+        advanced_form.addRow("beam size", self.beam_size)
+        advanced_form.addRow("temperature", self.temperature)
+        advanced_form.addRow("parallel workers", self.parallel)
+        advanced_form.addRow("export formats", self.formats)
         for box in (
             self.no_denoise,
             self.no_cache,
@@ -136,17 +190,45 @@ class RunDialog(_Base):
             self.dry_run,
             self.plan_only,
         ):
-            self._layout.insertWidget(self._layout.count() - 1, box)
+            advanced_form.addRow(box)
+        self.advanced_panel = advanced_panel
+
+        self._layout.insertWidget(1, self.advanced)
+        self._layout.insertWidget(2, advanced_panel)
+        self._layout.insertStretch(3)
+        self._show_advanced(False)
+
+    def _show_advanced(self, open_: bool) -> None:
+        """Show or hide the advanced settings."""
+        self.advanced_panel.setVisible(open_)
+        self.advanced.setArrowType(Qt.ArrowType.DownArrow if open_ else Qt.ArrowType.RightArrow)
+
+    @staticmethod
+    def _select(combo: QComboBox, value: str) -> None:
+        """Put a stored value into a combo box.
+
+        A value the catalog does not have is added to the list, so the
+        reader sees what the window is going to use rather than an empty
+        box that quietly means something else.
+        """
+        if not value:
+            combo.setCurrentIndex(0)
+            return
+        index = combo.findData(value)
+        if index < 0:
+            combo.addItem(value, value)
+            index = combo.count() - 1
+        combo.setCurrentIndex(index)
 
     def options(self) -> dict[str, Any]:
         """The values the window hands to lecturetron.ops."""
         return {
             "config": Path(self.config.text()) if self.config.text().strip() else None,
-            "profile": self.profile.text().strip() or None,
-            "model": self.model.text().strip() or None,
+            "profile": self._value(self.profile),
+            "model": self._value(self.model),
             "device": self.device.currentData() or None,
             "language": self.language.text().strip() or None,
-            "quantization": self.quantization.text().strip() or None,
+            "quantization": self._value(self.quantization),
             "chunk_seconds": self.chunk_seconds.value() or None,
             "beam_size": self.beam_size.value() or None,
             "temperature": self.temperature.value() if self.temperature.value() else None,
@@ -159,6 +241,22 @@ class RunDialog(_Base):
             "dry_run": self.dry_run.isChecked(),
             "plan_only": self.plan_only.isChecked(),
         }
+
+    @staticmethod
+    def _value(combo: QComboBox) -> str | None:
+        """The value of a combo box, or None when it keeps the default.
+
+        The first entry of each box means "whatever the configuration
+        says", so it hands back nothing. A value the reader typed into
+        an editable box is taken as it stands.
+        """
+        if combo.currentIndex() == 0:
+            return None
+        data = combo.currentData()
+        if data:
+            return str(data)
+        text = combo.currentText().strip()
+        return text or None
 
 
 class NewProjectDialog(_Base):
@@ -384,6 +482,57 @@ class InfoDialog(QDialog):
         buttons.accepted.connect(self.accept)
         layout.addWidget(buttons)
         self.body = body
+
+
+class TableDialog(QDialog):
+    """A report as one or more tables with sortable columns.
+
+    The doctor output, the model catalog, the quantized variants, the
+    configuration paths and the environment overrides are all tabular.
+    Printing them as fixed width text means the reader keeps the columns
+    aligned by eye, and it means the columns cannot be sorted.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        sections: list[tuple[str, list[str], list[list[str]]]],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.resize(960, 600)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+        for heading, columns, rows in sections:
+            if heading:
+                label = QLabel(heading)
+                label.setStyleSheet("font-weight: bold;")
+                layout.addWidget(label)
+            table = QTableWidget(len(rows), len(columns))
+            table.setHorizontalHeaderLabels(columns)
+            table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            table.setAlternatingRowColors(True)
+            header = table.verticalHeader()
+            if header is not None:
+                header.setVisible(False)
+            for row_index, row in enumerate(rows):
+                for column_index, value in enumerate(row):
+                    table.setItem(row_index, column_index, QTableWidgetItem(str(value)))
+            table.resizeColumnsToContents()
+            # The columns can be sorted, which is what a table is for. The
+            # sorting is turned on after the rows are in, or the table
+            # would reorder itself under the filling.
+            table.setSortingEnabled(True)
+            layout.addWidget(table, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
 
 
 class _FormatBox(QWidget):

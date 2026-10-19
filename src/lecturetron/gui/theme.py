@@ -11,7 +11,15 @@ from dataclasses import dataclass
 
 from PyQt6.QtGui import QColor, QPalette
 
-__all__ = ["Theme", "theme_for"]
+__all__ = [
+    "STATE_COLOURS",
+    "STATE_LABELS",
+    "Theme",
+    "mix",
+    "state_colour",
+    "state_label",
+    "theme_for",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,3 +66,35 @@ def mix(low: QColor, high: QColor, ratio: float) -> QColor:
         int(low.green() + (high.green() - low.green()) * ratio),
         int(low.blue() + (high.blue() - low.blue()) * ratio),
     )
+
+
+#: Which theme colour each project state wears.
+STATE_COLOURS = {
+    "done": "good",
+    "running": "accent",
+    "failed": "bad",
+    "interrupted": "warn",
+    "broken": "bad",
+    "pending": "dim",
+}
+
+#: How each project state is spelled out, since a coloured dot says nothing
+#: on its own.
+STATE_LABELS = {
+    "done": "transcribed",
+    "running": "running",
+    "failed": "failed",
+    "interrupted": "interrupted",
+    "broken": "broken",
+    "pending": "waiting to run",
+}
+
+
+def state_colour(state: str, theme: Theme) -> QColor:
+    """The colour of a project state."""
+    return getattr(theme, STATE_COLOURS.get(state, "dim"))
+
+
+def state_label(state: str) -> str:
+    """How a project state is spelled out."""
+    return STATE_LABELS.get(state, state)
