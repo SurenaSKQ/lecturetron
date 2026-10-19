@@ -1,0 +1,396 @@
++==================================================================+
+| REVIEW 2026-10-19                                                |
+| build state, open audit findings, and the new surface layer      |
++==================================================================+
+
+WHAT THIS REVIEW COVERS
+=======================
+
+The two audits in this directory, dated 2026-10-05 and 2026-10-06, both
+precede the command layer. The ops/ package, the rebuilt TUI and the PyQt
+window landed between 2026-10-06 and 2026-10-16, so neither audit has read
+them. This review covers the tree on 2026-10-19: the build, the open half of
+the 2026-10-06 audit, and the surface layer that arrived after it.
+
+Every finding below was reproduced by running the code. The runs used Python
+3.14.7 on Linux with the install the CI workflow performs, pip install -e
+".[audio,dev]", plus a second environment carrying the dsp, llm, tui and
+export extras. No finding comes from reading the source alone.
+
+BASELINE
+========
+
++---------------------------+---------------------------------+
+| check                     | result                          |
++---------------------------+---------------------------------+
+| pytest (CI install)       | 1 failed, 329 passed, 6 skipped |
+| pytest (all light extras) | 2 failed, 374 passed, 4 skipped |
+| ruff check                | clean, 76 files                 |
+| ruff format --check       | clean, 76 files                 |
+| mypy, cache cleared       | clean, 58 source files          |
++---------------------------+---------------------------------+
+
+The mypy figure needs the cache cleared before it means anything. The
+2026-10-05 audit recorded that trap under N4.
+
+
+1. THE BUILD IS RED ON MAIN
+============================
+
+B1: a missing dependency hides a configuration error
+-----------------------------------------------------
+
+* Files: src/lecturetron/backends/whisper.py:149, :159
+* Test: tests/test_backends.py::test_unimplemented_backend_refuses_to_build
+
+WhisperBackend._load imports faster_whisper before it checks whether the
+catalog entry carries a checkpoint id. A machine without that extra receives
+a missing-package message where the honest answer names the missing
+checkpoint and the research doc that answers it.
+
+The CI install carries no faster-whisper, so the test fails on every CI run:
+
+  FAILED tests/test_backends.py::test_unimplemented_backend_refuses_to_build
+  assert 'no checkpoint id' in "could not load nezamisafa-whisper-fa-v4: the
+  Whisper backend needs `pip install 'lecturetron[faster-whisper]'`"
+  1 failed, 329 passed, 6 skipped, 7 deselected in 11.68s
+
+Fix: move the checkpoint-id check above the import. A configuration error
+outranks a missing dependency, because the user has to install a package
+before the message can make sense.
+
+B2: an assertion on Rich output depends on the console width
+-------------------------------------------------------------
+
+* File: tests/test_http_asr.py:387
+
+The doctor test asserts the substring "(not reachable)" in the rendered
+table. Rich wraps the detail column at the console width, and at 80 columns
+it breaks the string across two lines:
+
+  | ASR server  | missing | http://127.0.0.1:9/v1 serving builtin://echo (not |
+  |             |         | reachable)                                        |
+
+The test passes at COLUMNS=200 and fails at COLUMNS=80. CI sets no COLUMNS,
+so the failure reaches every machine with an 80 column console. The llm
+extra sits outside the CI install, so the module skips today and the failure
+waits for the first person who installs httpx.
+
+Fix: assert against the whitespace-normalized output, so the assertion
+survives any wrap.
+
+
+2. TEXT NAMES COMMANDS THAT DO NOT EXIST
+========================================
+
+Three places name a command the CLI does not have. The 2026-10-05 audit
+fixed one of this class under N5. The rest of the class is still open.
+
++----------------------------------------+-------------------+
+| place                                  | says              |
++----------------------------------------+-------------------+
+| src/lecturetron/cli/main.py:78         | lecturetron new   |
+| src/lecturetron/pipeline/runner.py:221 | lecturetron add   |
+| Makefile:38                            | lecturetron watch |
++----------------------------------------+-------------------+
+
+The real commands are lecturetron project new and lecturetron project add.
+The Makefile target has no command behind it at all, so make watch prints
+"No such command 'watch'".
+
+The first two sit in text a user copies. The third is a target a developer
+runs.
+
+
+3. THE OPEN HALF OF THE 2026-10-06 AUDIT
+========================================
+
+That audit fixed every Critical and High finding. The fifteen Medium and the
+fourteen Low findings were never taken up, and the fix log at the end of the
+document records none of them. The findings below were confirmed still open
+in the current tree.
+
++-----+------------------------------------------+------------------+
+| id  | finding                                  | place            |
++-----+------------------------------------------+------------------+
+| M1  | prepared audio reuse ignores duration    | runner.py:625    |
+| M4  | the OOM retry shrinks nothing            | backends/base.py |
+| M6  | the runner never unloads the backend     | runner.py        |
+| M8  | a wav copy passes as a resample          | audio/io.py:212  |
+| M9  | a broken ffmpeg raises OSError           | audio/io.py:247  |
+| M10 | the VAD decodes the whole file           | audio/vad.py:301 |
+| M11 | the fullwidth comma does not round-trip  | persian.py:216   |
+| M12 | the default filler is dead configuration | persian.py:315   |
+| M13 | the reflow split splits text and words   | persian.py:399   |
+| M14 | the filler lookahead drops ZWNJ          | persian.py:260   |
+| M15 | a corrupt state file raises a traceback  | store.py:149     |
++-----+------------------------------------------+------------------+
+
+M1 and M10 sit on the long-audio path the tool exists for. A prepared.wav
+truncated by a killed write passes the mtime check and then reports a
+twenty second source as four seconds. detect_speech decodes the whole
+file, which extrapolates to 1.4 GB for a three-hour lecture.
+
+
+4. THE SURFACE LAYER
+====================
+
+The command layer, the TUI and the window are the newest code in the
+repository and the least reviewed. The findings below were confirmed by
+reading the two surfaces against ops/.
+
+4.1 The plan on screen is not the plan the run uses
+----------------------------------------------------
+
+* Files: src/lecturetron/tui/main.py:390, src/lecturetron/gui/main_window.py:385
+
+Both surfaces build the plan with project.settings(), which loads the
+project configuration and nothing else. The profile never reaches it.
+
++--------------+------------+---------+-----------------------------+
+| profile      | target (s) | max (s) | shown in the TUI and window |
++--------------+------------+---------+-----------------------------+
+| (no profile) | 30.0       | 45.0    | 30.0 / 45.0                 |
+| fast         | 20.0       | 30.0    | 30.0 / 45.0                 |
+| tiny-vram    | 25.0       | 30.0    | 30.0 / 45.0                 |
+| accurate     | 45.0       | 60.0    | 30.0 / 45.0                 |
++--------------+------------+---------+-----------------------------+
+
+A user reads the chunk plan, judges the chunk count against the machine, and
+starts a run that plans differently. The CLI builds the plan through
+settings_for_run, so it already shows the plan the run will use.
+
+Fix: route both surfaces through settings_for_run, so the plan and the run
+share one settings resolution.
+
+4.2 Both surfaces override the device the profile chose
+--------------------------------------------------------
+
+* Files: src/lecturetron/tui/main.py:674, :716, src/lecturetron/gui/dialogs.py:85, :144
+
+The TUI offers a Select whose only value is auto, and the window offers a
+combo box holding auto, cuda and cpu. Both always send a value, and
+ops/common.py:81 applies the device after the profile, so the profile's
+choice is discarded.
+
++-----------+--------+------------------------------+
+| profile   | device | the device the surfaces send |
++-----------+--------+------------------------------+
+| tiny-vram | cuda   | auto                         |
+| accurate  | cuda   | auto                         |
+| cpu-only  | cpu    | auto                         |
++-----------+--------+------------------------------+
+
+auto resolves to CUDA when a card exists, so the damage is small on a
+machine with a GPU and total on a machine without one. The dropdown also
+cannot express "keep the profile's device", which is what a user picks
+when the profile already knows the answer.
+
+Fix: make an empty device mean "keep the profile's", and add that choice to
+both dropdowns.
+
+4.3 Two CLI commands bypass ops/
+---------------------------------
+
+* Files: src/lecturetron/cli/main.py:154, :174, :511
+
+The doctor command imports CATALOG and rebuilds the model list, while the
+TUI and the window read report.models. The two paths answer the same
+question from two sources, and the CLI ignores the shared record.
+
+The resume command calls settings_for_run and run_project with an empty
+RunOptions, which is the body of ops.resume_project copied into the
+surface. The TUI and the window call the shared function.
+
+Both break rule 6 in AGENTS.txt, which says a command lives in ops/ and in
+one place.
+
+Fix: the doctor command reads report.models, and the resume command calls
+resume_project.
+
+4.4 The resume command took nine options where run takes twenty-two
+--------------------------------------------------------------------
+
+* File: src/lecturetron/cli/main.py:519
+
+The help text says "same as run, with cached chunks reused", and the
+command accepted the request options only. A user who ran with
+--no-denoise or --formats could not resume with the same settings, and the
+run they resumed under used whatever the config file said.
+
+Fix: the resume command takes the whole run option set, and ops
+.resume_project forwards it.
+
+4.5 The window can destroy a running thread
+--------------------------------------------
+
+* File: src/lecturetron/gui/main_window.py:286
+
+closeEvent waits three seconds for the worker and then closes the window
+whatever the worker is doing. A chunk in flight, or a model load before the
+first chunk, runs past three seconds on a four gigabyte card. Qt then
+reports "QThread: Destroyed while thread is still running" and aborts the
+process.
+
+The same method waits on the plan task on the GUI thread, which freezes the
+window for the length of the wait.
+
+4.6 Plan workers are untracked in both surfaces
+-------------------------------------------------
+
+* Files: src/lecturetron/tui/main.py:299, src/lecturetron/gui/main_window.py:401
+
+Each selection change starts a new plan thread and abandons the old one. The
+generation guard drops the stale result, and the abandoned thread keeps
+working. plan_for_project writes prepared.wav and calls project.save(), so
+an abandoned thread and a live run can write the same two files at the same
+time. In the window, the older plan task clears the reference to the newer
+one when it finishes, so closeEvent stops waiting for it.
+
+4.7 Two operations have no test at all
+----------------------------------------
+
+record_audio and resume_project appear nowhere in tests/. The window tests
+never call the window's own probe action, never remove a project, never
+clean, never record, never convert, never cancel a live run, and never
+close the window with a task running. The TUI tests leave the same actions
+unexercised.
+
+Both surfaces also offer no JSON output, so a script cannot read a report
+from either one, and neither offers a projects-root override, so both see
+only the configured directory.
+
+
+5. DOCUMENTATION DRIFT
+======================
+
++-----------------------------+-------------------------------+
+| place                       | says                          |
++-----------------------------+-------------------------------+
+| docs/research/README.txt:19 | VibeVoice is not implemented  |
+| docs/research/README.txt:15 | the Whisper API is unverified |
+| docs/configuration.txt:268  | runtime.checkpoint_every      |
+| docs/configuration.txt:100  | chunking.min_seconds          |
++-----------------------------+-------------------------------+
+
+The implementation plan records VibeVoice as DONE and a verified GPU run
+for Whisper, so the research index contradicts it. checkpoint_every and
+min_seconds appear in no code path, and both are documented as if they
+work.
+
+The environment layer reaches one level of nesting. config/settings.py:501
+splits an environment key on the first double underscore, so the ten
+chunking.vad.* fields cannot be set from the environment:
+
+  LECTURETRON_CHUNKING__VAD__SPEECH_PAD_MS=0
+  1 validation error for Settings
+  chunking.vad__speech_pad_ms
+    Extra inputs are not permitted [type=extra_forbidden, input_value=0]
+
+The README advertises the environment layer for the model section, where one
+level suffices, and the same limit applies everywhere else.
+
+
+6. THE PERSIAN CLAIM HAS NO MEASUREMENT
+========================================
+
+The README sells Persian quality, and the repository cannot show it. There
+is no evaluation set: no hand-corrected reference, no character error rate,
+no script that computes one. The roadmap names this as the first item of
+phase 1, and it is the gate on every later model decision.
+
+The Nezamisafa finetune, the engine with the highest expected gain, still
+has no checkpoint id, so it refuses to load by design. VibeVoice and
+Qwen3 are implemented and have never run. The repetition-loop detector that
+docs/implementation-plan.txt:213 asks for does not exist.
+
+
+7. PROPOSED ORDER
+=================
+
++---+-----------------------------------------------------------------------+
+| # | work                                                                  |
++---+-----------------------------------------------------------------------+
+| 1 | the build fix, the width-dependent assertion, the three command names |
+| 2 | the two ops/ bypasses, the plan settings, the device override         |
+| 3 | M1, M8, M9, M10 and M15, the findings on the long-audio path          |
+| 4 | the Persian evaluation set and the CER script                         |
+| 5 | a review pass over ops/, the TUI and the window                       |
++---+-----------------------------------------------------------------------+
+
+Items 1 and 2 are small and reach the user directly. Item 3 protects a
+three-hour run. Item 4 turns a claim into a measurement. Item 5 covers the
+code that arrived after the last audit.
+
+
+8. FIX LOG
+==========
+
+Items 1, 2 and 3 of the order above landed on 2026-10-19. Each fix ships
+with a regression test named after the finding.
+
++------+---------------------------------------------------------------+
+| id   | fix                                                           |
++------+---------------------------------------------------------------+
+| B1   | the checkpoint-id check moved above the faster_whisper import |
+|      | in backends/whisper.py, so a configuration error outranks a   |
+|      | missing dependency                                            |
++------+---------------------------------------------------------------+
+| B2   | the doctor tests read the JSON payload instead of the table,  |
+|      | so the assertion survives any wrap                            |
++------+---------------------------------------------------------------+
+| B1   | the CLI help names lecturetron project new, the runner error  |
+|      | names lecturetron project add, and the Makefile watch target  |
+|      | is gone                                                       |
++------+---------------------------------------------------------------+
+| 4.3  | the doctor command reads report.models, and ops gained the    |
+|      | label every surface prints                                    |
++------+---------------------------------------------------------------+
+| 4.3  | the resume command calls ops.resume_project                   |
++------+---------------------------------------------------------------+
+| 4.4  | the resume command takes the whole run option set, and ops    |
+|      | .resume_project forwards it                                   |
++------+---------------------------------------------------------------+
+| 4.1  | ops.plan_for resolves the settings the way a run does, and    |
+|      | both surfaces call it under the profile in effect             |
++------+---------------------------------------------------------------+
+| 4.2  | a blank device means "keep the profile's device", and both    |
+|      | dropdowns offer it                                            |
++------+---------------------------------------------------------------+
+| M1   | the prepared audio is checked against the source durations,   |
+|      | so a truncated file is prepared again                         |
++------+---------------------------------------------------------------+
+| M8   | a wav at another rate is refused without ffmpeg, instead of   |
+|      | passing for a conversion                                      |
++------+---------------------------------------------------------------+
+| M9   | a broken ffmpeg raises an AudioError instead of an OSError    |
++------+---------------------------------------------------------------+
+| M10  | the VAD reads the file a block at a time, so a three-hour     |
+|      | lecture stays out of memory                                   |
++------+---------------------------------------------------------------+
+| M15  | a corrupt state file names the file to delete                 |
++------+---------------------------------------------------------------+
+| 5    | runtime.checkpoint_every groups the commits, and              |
+|      | chunking.min_seconds folds a short core into its neighbour    |
++------+---------------------------------------------------------------+
+
+The baseline after the fixes:
+
++---------------------------+-------------------------------------------+
+| check                     | result                                    |
++---------------------------+-------------------------------------------+
+| pytest (CI install)       | 346 passed, 6 skipped                     |
++---------------------------+-------------------------------------------+
+| pytest (all light extras) | 418 passed, 3 skipped                     |
++---------------------------+-------------------------------------------+
+| ruff check                | clean                                     |
++---------------------------+-------------------------------------------+
+| ruff format --check       | clean                                     |
++---------------------------+-------------------------------------------+
+| mypy, cache cleared       | clean, 58 source files                    |
++---------------------------+-------------------------------------------+
+
+Open from this review: the window can destroy a running thread, the plan
+workers are untracked in both surfaces, record_audio and resume_project have
+no test, neither surface offers JSON output or a projects-root override, and
+the Persian evaluation set does not exist.

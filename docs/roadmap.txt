@@ -93,3 +93,12 @@ KNOWN ROUGH EDGES
 | _audio_blocks re-encodes per segment, which is slow for long | pipeline/runner.py           |
 | transcripts                                                  |                              |
 +--------------------------------------------------------------+------------------------------+
+| The window can close while a worker thread runs, and Qt      | gui/main_window.py           |
+| aborts the process. The plan workers are untracked, so a     |                              |
+| stale one can write the prepared audio during a live run     |                              |
++--------------------------------------------------------------+------------------------------+
+| Neither the TUI nor the window offers JSON output or a       | tui/main.py, gui/            |
+| projects-root override                                       | main_window.py               |
++--------------------------------------------------------------+------------------------------+
+| record_audio and resume_project have no test                 | tests/test_ops.py            |
++--------------------------------------------------------------+------------------------------+

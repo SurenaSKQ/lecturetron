@@ -261,7 +261,8 @@ Persian quality also depends on hotwords. model.glossary_path feeds Whisper's
 initial_prompt, VibeVoice's prompt= and the LLM corrector from one file.
 
 docs/implementation-plan.txt holds the current state. docs/research/ holds the
-per-engine findings.
+per-engine findings. docs/review-2026-10-19.txt records the state of the
+command layer and the TUI and the window, with the work it left open.
 
 GPU NOTES ON WINDOWS
 ====================
@@ -359,6 +360,7 @@ LAYOUT
   docs/
     architecture.txt  chunking.txt  persian.txt  configuration.txt
     roadmap.txt       adr/          research/    per-engine findings
+    audit-2026-10-05.txt  audit-2026-10-06.txt  review-2026-10-19.txt
   tests/
 
 

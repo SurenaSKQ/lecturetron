@@ -12,11 +12,11 @@ confirmed, so a wrong id can never be downloaded by accident.
   +----------------------------------+----------------+--------------------------------------+
   | engine                           | doc            | state                                |
   +----------------------------------+----------------+--------------------------------------+
-  | Whisper large-v3 / turbo / small | whisper.txt    | implemented, API surface unverified  |
+  | Whisper large-v3 / turbo / small | whisper.txt    | implemented, verified on the GPU      |
   +----------------------------------+----------------+--------------------------------------+
   | Nezamisafa Whisper Persian v4    | nezamisafa.txt | needs repo id                        |
   +----------------------------------+----------------+--------------------------------------+
-  | Microsoft VibeVoice-ASR          | vibevoice.txt  | fully specified, not implemented     |
+  | Microsoft VibeVoice-ASR          | vibevoice.txt  | implemented, never run                |
   +----------------------------------+----------------+--------------------------------------+
   | Qwen3-ASR-1.7B / 0.6B            | qwen3-asr.txt  | implemented against the qwen-asr API |
   +----------------------------------+----------------+--------------------------------------+
