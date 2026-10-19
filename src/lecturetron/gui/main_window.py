@@ -38,7 +38,9 @@ from PyQt6.QtWidgets import (
 )
 
 from lecturetron import __app_name__, __version__
+from lecturetron.audio.io import waveform_peaks
 from lecturetron.errors import LectureTronError
+from lecturetron.gui.audio import AudioPanel
 from lecturetron.gui.dialogs import (
     AddSourcesDialog,
     CleanDialog,
@@ -117,6 +119,7 @@ class LectureTronWindow(QMainWindow):
         self._plan_task: BackgroundTask | None = None
         self._plan_generation = 0
         self._loaded_project: str | None = None
+        self._project: Any = None
         self._run_control: RunControl | None = None
         self._record_stop: threading.Event | None = None
         # A close asked for while a task runs waits for the task to end.
@@ -126,6 +129,8 @@ class LectureTronWindow(QMainWindow):
         self._profile: str = ""
         # The catalog rows for the combo boxes of the run dialog.
         self._catalog_rows: dict[str, Any] | None = None
+        # How long the audio of the selected project is.
+        self._audio_seconds = 0.0
 
         self._build_ui()
         self._build_toolbar()
@@ -174,7 +179,23 @@ class LectureTronWindow(QMainWindow):
         plan_layout.addWidget(self.plan_table, 1)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.transcript, "Transcript")
+        # The audio sits above the transcript, because the two belong
+        # together: a reader clicks a line to hear it, and hears the
+        # audio to know which line to look at.
+        self.audio = AudioPanel()
+        self.audio.seekRequested.connect(self._play_from)
+        self.transcript.seekRequested.connect(self._play_from)
+        self.audio.positionChanged.connect(self._follow_audio)
+
+        transcript_pane = QWidget()
+        transcript_layout = QVBoxLayout(transcript_pane)
+        transcript_layout.setContentsMargins(8, 8, 8, 8)
+        transcript_layout.setSpacing(6)
+        transcript_layout.addWidget(self.audio)
+        transcript_layout.addWidget(self.transcript, 1)
+        self.transcript_pane = transcript_pane
+
+        self.tabs.addTab(transcript_pane, "Transcript")
         self.tabs.addTab(plan_pane, "Chunk plan")
         self.tabs.addTab(self.status_view, "Status")
         self.tabs.addTab(self.log_view, "Run log")
@@ -529,6 +550,7 @@ class LectureTronWindow(QMainWindow):
         except LectureTronError as exc:
             self.detail.setText(str(exc))
             return
+        self._project = project
         self.detail.setText(
             f"{project.title}\n{project.state.value} | "
             f"{format_hms(project.total_duration)} | {len(project.sources)} file(s)\n"
@@ -536,6 +558,7 @@ class LectureTronWindow(QMainWindow):
         )
         self._set_state(project=f"{project.name} ({state_label(project.state.value)})")
         self.render_transcript()
+        self._load_audio(project)
         self.render_status()
         self._load_plan(name)
 
@@ -843,6 +866,46 @@ class LectureTronWindow(QMainWindow):
             extra = f", {window.total_matches - len(window.segments)} more"
         self._say(f"{window.total_matches} segment(s) from {window.source.name} ({origin}){extra}")
 
+    def _play_from(self, seconds: float) -> None:
+        """Play the audio from a time, because a line of the transcript was picked."""
+        self.audio.seek(seconds)
+        self.audio.play()
+
+    def _follow_audio(self, seconds: float) -> None:
+        """Move the transcript to the line that is being heard."""
+        self.transcript.set_current_time(seconds)
+
+    def _load_audio(self, project: Any) -> None:
+        """Point the player at the prepared audio of the project.
+
+        The prepared file is the 16 kHz mono wav the pipeline works on, so
+        it is the one that matches the timings in the transcript.
+        """
+        path = project.prepared_audio
+        if not path.is_file():
+            self.audio.clear()
+            self._audio_seconds = 0.0
+            self._say("no prepared audio yet; run the project once")
+            return
+        self._audio_seconds = project.total_duration
+        self.audio.set_audio(path, project.total_duration)
+        self._load_peaks(path)
+
+    def _load_peaks(self, path: Any) -> None:
+        """Draw the waveform, off the GUI thread.
+
+        The envelope of a three hour lecture is a pass over the whole
+        file, which must not happen on the thread that draws the window.
+        """
+        self._start(
+            lambda: waveform_peaks(path),
+            on_success=self._peaks_loaded,
+        )
+
+    def _peaks_loaded(self, peaks: list[tuple[float, float]]) -> None:
+        """Show the envelope of the recording."""
+        self.audio.set_peaks(peaks, self._audio_seconds)
+
     def _on_chunk_picked(self, index: int) -> None:
         """Show the numbers behind a band of the plan."""
         if not (0 <= index < self.plan_grid.chunk_count):
@@ -915,14 +978,24 @@ class LectureTronWindow(QMainWindow):
         if info.needs_run_first:
             self.plan_table.setRowCount(0)
             self.plan_grid.clear_plan()
+            self.audio.set_chunks([])
             self._say("multi-file project: run it once to prepare the audio")
             return
         self.fill_plan(info.plan, note=info.describe(), duration=info.total_seconds)
+        # The plan prepares the audio, so a project that had none a moment
+        # ago has some now.
+        if self._project is not None and not self.audio.waveform.has_audio:
+            self._load_audio(self._project)
 
     def fill_plan(self, plan: Any, note: str = "", duration: float = 0.0) -> None:
         """Show a ChunkPlan in the plan tab."""
         chunks = plan.chunks
         self.plan_grid.set_plan(plan, duration)
+        # The same chunks are drawn behind the waveform, so the reader can
+        # see where the model found speech in the recording itself.
+        self.audio.set_chunks(
+            [(chunk.core.start, chunk.core.end, chunk.speech_ratio) for chunk in chunks]
+        )
         self.plan_table.setRowCount(len(chunks))
         for row, chunk in enumerate(chunks):
             cells = (

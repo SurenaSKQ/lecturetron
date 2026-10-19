@@ -462,6 +462,26 @@ def test_a_report_is_a_table_with_sortable_columns(qt_app) -> None:
     assert table.item(0, 0).text() == "whisper-small"
 
 
+def test_a_click_on_a_line_plays_the_audio_from_there(window) -> None:
+    """The transcript and the audio are the same object."""
+    window._play_from(2.0)
+    assert window.audio.player.position() == pytest.approx(2.0, abs=0.5)
+
+
+def test_the_transcript_follows_the_audio(window) -> None:
+    """A reader hears the audio and wants to know which line it is."""
+    from lecturetron.types import Segment
+
+    window.transcript.set_segments(
+        [
+            Segment(start=0.0, end=5.0, text="اول"),
+            Segment(start=5.0, end=10.0, text="دوم"),
+        ]
+    )
+    window._follow_audio(7.0)
+    assert window.transcript.list.currentIndex().row() == 1
+
+
 def test_the_window_shows_the_progress_of_a_run(window) -> None:
     """A three hour run must show its progress, not only a log line."""
     from lecturetron.gui.worker import ChunkProgress, RunStarted

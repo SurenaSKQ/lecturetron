@@ -402,7 +402,7 @@ than a place to read one.
 WHAT LANDED
 ===========
 
-Phases 1, 2, 3 and 4 shipped on 2026-10-19.
+All five phases shipped on 2026-10-19 and 2026-10-20.
 
 Phase 1, the transcript view:
 
@@ -502,6 +502,29 @@ Phase 4, the visual language:
   * The colours live in one module, and the state colours sit beside the
     confidence tints and the chunk colours, so they all follow the
     platform's light and dark settings.
+
+Phase 5, the audio:
+
+  * The audio sits above the transcript, because the two belong together.
+    A reader clicks a line to hear it, and hears the audio to know which
+    line to look at.
+  * The waveform is the peak envelope of the recording, drawn from the
+    prepared wav, which is the file the timings in the transcript refer
+    to. The envelope is a pass over the whole file, so it is read in
+    blocks on a worker thread; a three hour lecture never sits in
+    memory.
+  * The chunks of the plan are drawn behind the waveform, tinted by how
+    much of each chunk holds speech, so the reader sees where the model
+    found speech and where it found only room tone.
+  * The playhead moves with the audio, and the transcript follows it: the
+    line being spoken is selected and scrolled into view.
+  * Clicking the waveform plays from that point, and clicking a line of
+    the transcript plays from that moment.
+  * The playback goes through the platform's own media backend, which
+    ships with PyQt6, so the window needs no extra dependency for it. A
+    seek that arrives before the file has been read is kept and applied
+    when it is ready, so a reader who clicks a line at once still hears
+    from that point.
 
 
 WHAT NOT TO DO

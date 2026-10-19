@@ -3,7 +3,7 @@
 The package mirrors the TUI: nothing is imported from PyQt at module level,
 so lecturetron without the gui extra never pays for it. Only build_window and
 launch import PyQt, and build_window is the single place that assembles the
-window from the parts in main_window, dialogs and worker.
+window from the parts in main_window, dialogs, views, audio and worker.
 
 Every command routes through lecturetron.ops, the same layer the CLI and the
 TUI use, so the GUI reaches feature parity with both without duplicating a

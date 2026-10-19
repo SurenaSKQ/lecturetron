@@ -34,6 +34,7 @@ __all__ = [
     "read_slice",
     "resample_for",
     "to_mono_16k",
+    "waveform_peaks",
     "write_wav",
 ]
 
@@ -442,6 +443,48 @@ def write_wav(
     p.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(p), np.clip(arr, -1.0, 1.0), sample_rate, subtype=subtype)
     return p
+
+
+def waveform_peaks(path: str | Path, buckets: int = 2_000) -> list[tuple[float, float]]:
+    """The peak envelope of a wav, one (low, high) pair per bucket.
+
+    A waveform is drawn as a column per bucket, from the loudest and the
+    quietest sample in it. The file is read in blocks, so a three hour
+    lecture never sits in memory.
+    """
+    try:
+        import numpy as np
+        import soundfile as sf
+    except ImportError as exc:  # pragma: no cover - optional extra
+        msg = "audio support needs `pip install 'lecturetron[audio]'` (numpy + soundfile)"
+        raise AudioError(msg) from exc
+
+    file_path = Path(path)
+    if not file_path.is_file():
+        msg = f"no audio at {file_path}"
+        raise AudioError(msg)
+
+    buckets = max(1, buckets)
+    with sf.SoundFile(str(file_path)) as handle:
+        total = len(handle)
+        if total == 0:
+            return [(0.0, 0.0)] * buckets
+        edges = np.linspace(0, total, buckets + 1).astype("int64")
+        lows = np.zeros(buckets, dtype="float32")
+        highs = np.zeros(buckets, dtype="float32")
+        for first in range(0, buckets, 64):
+            last = min(buckets, first + 64)
+            start = int(edges[first])
+            end = int(edges[last])
+            handle.seek(start)
+            data = handle.read(end - start, dtype="float32", always_2d=True)
+            mono = data.mean(axis=1) if data.size else data.reshape(0)
+            for index in range(first, last):
+                piece = mono[int(edges[index]) - start : int(edges[index + 1]) - start]
+                if piece.size:
+                    lows[index] = piece.min()
+                    highs[index] = piece.max()
+    return [(float(low), float(high)) for low, high in zip(lows, highs, strict=True)]
 
 
 def read_slice(

@@ -126,10 +126,17 @@ In the TUI, press o for the palette and r to run the selected project with the
 full option set. The palette lists every command the CLI takes, from new
 project and export to doctor and config set.
 
-In the window those commands sit in the menus, and the long ones run on a
-background thread so the window keeps drawing. A run stops the way Ctrl+C
-stops it, from the CLI, from the TUI's cancel action or from Run > Cancel run,
-and every chunk committed before the stop stays cached.
+In the window those commands sit in the menus and on a toolbar, and the long
+ones run on a background thread so the window keeps drawing. A run stops the
+way Ctrl+C stops it, from the CLI, from the TUI's cancel action or from the
+Cancel button beside the progress, and every chunk committed before the stop
+stays cached.
+
+The window draws what the pipeline computed rather than printing it. The
+transcript tints the words the model was unsure of and shows the confidence of
+each segment, the chunk plan is a timeline of the recording, and a run shows
+its progress as a grid of chunks. The audio sits above the transcript: click a
+line to hear it, and the transcript follows the playhead.
 
 
 HOW A RUN WORKS
@@ -362,7 +369,7 @@ LAYOUT
     export/        txt / srt / vtt / md / json / csv / docx
     pipeline/      project layout, SQLite state, the runner
     eval/          the character error rate, and the corpus it reads
-    gui/           PyQt6 window: menus, dialogs, painted views, threads
+    gui/           PyQt6 window: menus, dialogs, painted views, audio, threads
     tui/           Textual app: keys, palette, forms
   docs/
     architecture.txt  chunking.txt  persian.txt  configuration.txt

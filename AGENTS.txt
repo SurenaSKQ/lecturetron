@@ -167,6 +167,9 @@ INVARIANTS THE TESTS PROTECT
   must not overwrite it.
 * A report that is tabular is shown as a table. Fixed width text means the
   reader keeps the columns aligned by eye.
+* The waveform is read in blocks on a worker thread. The envelope of a three
+  hour lecture must never sit in memory, and the pass over the file must not
+  happen on the thread that draws the window.
 
 COMMANDS
 ========

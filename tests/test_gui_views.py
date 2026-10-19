@@ -222,6 +222,45 @@ def test_the_view_with_nothing_selected_reports_no_time(qt_app) -> None:
     assert view.selected_text() == ""
 
 
+def test_the_model_finds_the_line_being_spoken(qt_app) -> None:
+    """The reader hears the audio and wants to know which line it is."""
+    model = TranscriptModel()
+    model.set_segments(
+        [
+            _segment("اول", start=0.0, end=5.0),
+            _segment("دوم", start=5.0, end=10.0),
+            _segment("سوم", start=10.0, end=15.0),
+        ]
+    )
+    assert model.row_at_time(0.0) == 0
+    assert model.row_at_time(4.9) == 0
+    assert model.row_at_time(5.0) == 1
+    assert model.row_at_time(12.0) == 2
+    assert model.row_at_time(99.0) == 2
+
+
+def test_the_view_moves_to_the_line_being_spoken(qt_app) -> None:
+    view = TranscriptView()
+    view.set_segments(
+        [
+            _segment("اول", start=0.0, end=5.0),
+            _segment("دوم", start=5.0, end=10.0),
+        ]
+    )
+    view.set_current_time(7.0)
+    assert view.list.currentIndex().row() == 1
+    view.set_current_time(1.0)
+    assert view.list.currentIndex().row() == 0
+
+
+def test_the_view_keeps_the_lines_in_time_order(qt_app) -> None:
+    """The chunks of a parallel run arrive out of order."""
+    model = TranscriptModel()
+    model.set_segments([_segment("دوم", start=5.0), _segment("اول", start=0.0)])
+    assert model.row_at_time(1.0) == 0
+    assert model.row_at_time(6.0) == 1
+
+
 # ---------------------------------------------------------------------------
 # the progress of a run
 # ---------------------------------------------------------------------------

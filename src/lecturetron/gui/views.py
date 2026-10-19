@@ -13,6 +13,7 @@ too.
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Sequence
 
 from PyQt6.QtCore import (
@@ -263,7 +264,7 @@ class TranscriptModel(QAbstractListModel):
     def set_segments(self, segments: Sequence[Segment]) -> None:
         """Show a different transcript."""
         self.beginResetModel()
-        self._segments = list(segments)
+        self._segments = sorted(segments, key=lambda segment: segment.start)
         self._apply_filter()
         self.endResetModel()
 
@@ -281,6 +282,20 @@ class TranscriptModel(QAbstractListModel):
         self._segments.sort(key=lambda segment: segment.start)
         self._apply_filter()
         self.endResetModel()
+
+    def row_at_time(self, seconds: float) -> int:
+        """The row that is being spoken at a time, or -1."""
+        starts = [segment.start for segment in self._segments]
+        index = bisect.bisect_right(starts, seconds) - 1
+        if index < 0:
+            return -1
+        visible = self._visible
+        if index >= len(self._segments):
+            return -1
+        try:
+            return visible.index(index)
+        except ValueError:
+            return -1
 
     def set_query(self, query: str) -> None:
         """Filter the rows by what the reader typed."""
@@ -520,6 +535,21 @@ class TranscriptView(QWidget):
             str(index.data(Qt.ItemDataRole.DisplayRole) or "")
             for index in self.list.selectedIndexes()
         )
+
+    def set_current_time(self, seconds: float) -> None:
+        """Move to the line that is being spoken.
+
+        The reader hears the audio and wants to know which line of the
+        transcript it belongs to.
+        """
+        row = self.model.row_at_time(seconds)
+        if row < 0:
+            return
+        index = self.model.index(row, 0)
+        if not index.isValid():
+            return
+        self.list.setCurrentIndex(index)
+        self.list.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def _on_activated(self, index: QModelIndex) -> None:
         """Report the time of the segment the reader picked."""
