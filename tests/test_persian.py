@@ -45,6 +45,15 @@ def test_the_persian_letters_stay_apart() -> None:
     assert _norm("بزرگ") == "بزرگ"
 
 
+def test_the_half_space_repair_sees_the_gaf() -> None:
+    """The ZWNJ repair runs after the letter map, so the gaf reaches it.
+
+    میگردد used to come out as می‌کردد, with the ZWNJ in the wrong place.
+    """
+    assert _norm("میگردد") == f"می{ZWNJ}گردد"
+    assert _norm("نمیگویم") == f"نمی{ZWNJ}گویم"
+
+
 def test_digits_become_persian() -> None:
     assert normalize_digits("سال ۱۴۰۳ و 2024") == "سال ۱۴۰۳ و ۲۰۲۴"
     assert normalize_digits("0 1 9") == "۰ ۱ ۹"
