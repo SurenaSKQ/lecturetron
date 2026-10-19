@@ -26,6 +26,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import unicodedata
 from collections.abc import Iterable
 from contextlib import suppress
@@ -39,13 +40,33 @@ from lecturetron.errors import ConfigError, ProjectNotFoundError
 from lecturetron.logging_setup import get_logger
 from lecturetron.types import JobState, MediaInfo, digest_of
 
-__all__ = ["MANIFEST_NAME", "Project", "slugify"]
+__all__ = ["MANIFEST_NAME", "Project", "prepare_lock", "slugify"]
 
 log = get_logger(__name__)
 
 MANIFEST_NAME = "project.json"
 _SLUG_STRIP = re.compile(r"[^a-z0-9\u0600-\u06ff]+")
 _ASCII_FALLBACK = re.compile(r"[^a-z0-9]+")
+
+
+_PREPARE_LOCKS: dict[str, threading.Lock] = {}
+_PREPARE_LOCKS_GUARD = threading.Lock()
+
+
+def prepare_lock(root: str | Path) -> threading.Lock:
+    """The lock that guards a project's prepared audio and its manifest.
+
+    The plan view prepares the audio on the spot, and a run prepares it
+    again. Two threads doing that at once write the same two files, so they
+    take the same lock.
+    """
+    key = str(Path(root).resolve())
+    with _PREPARE_LOCKS_GUARD:
+        lock = _PREPARE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PREPARE_LOCKS[key] = lock
+        return lock
 
 
 def slugify(text: str, *, max_length: int = 60) -> str:

@@ -155,6 +155,8 @@ class LectureTronTextualApp(App):
         self._run_thread: threading.Thread | None = None
         self._record_stop: threading.Event | None = None
         self._record_thread: threading.Thread | None = None
+        self._plan_thread: threading.Thread | None = None
+        self._plan_pending = False
         # The profile the plan view and the run form both use, so the plan on
         # screen describes the run that follows it.
         self._profile: str = ""
@@ -204,7 +206,7 @@ class LectureTronTextualApp(App):
         except RuntimeError:  # pragma: no cover - the app exited under the worker
             log.debug("dropped a UI update, the app is gone")
 
-    def _background(self, target: Any) -> None:
+    def _background(self, target: Any) -> threading.Thread:
         """Run target on a daemon thread, reporting anything it throws.
 
         The workers below each catch LectureTronError, so what reaches this
@@ -212,7 +214,9 @@ class LectureTronTextualApp(App):
         and end, or the interface sits on a spinner for a task nobody
         finished.
         """
-        threading.Thread(target=self._guard(target), daemon=True).start()
+        thread = threading.Thread(target=self._guard(target), daemon=True)
+        thread.start()
+        return thread
 
     def _guard(self, target: Any) -> Any:
         def runner() -> None:
@@ -303,8 +307,26 @@ class LectureTronTextualApp(App):
         self._render_detail(project)
         self._render_transcript()
         self._render_status()
+        self._start_plan()
+
+    def _start_plan(self) -> None:
+        """Build the plan for the selected project, one at a time.
+
+        A plan prepares the audio, which costs a decode of the whole
+        recording. Clicking through five projects must not queue five
+        decodes, so a plan asked for while one runs is coalesced into a
+        single follow-up.
+        """
+        name = self.selected_project
+        if not name:
+            return
+        if self._plan_thread is not None and self._plan_thread.is_alive():
+            self._plan_pending = True
+            return
+        self._plan_pending = False
         self._plan_generation += 1
-        self._background(functools.partial(self._plan_worker, name, self._plan_generation))
+        generation = self._plan_generation
+        self._plan_thread = self._background(functools.partial(self._plan_worker, name, generation))
 
     def _render_detail(self, project: Any) -> None:
         detail = self.query_one("#detail", Static)
@@ -404,12 +426,19 @@ class LectureTronTextualApp(App):
             )
         except LectureTronError as exc:
             self._post(self._show_error, str(exc))
-            return
         except Exception as exc:  # pragma: no cover - unexpected planner failure
             log.debug("plan unavailable: %s", exc, exc_info=True)
             self._post(self._set_status, f"chunk plan unavailable: {exc}")
+        else:
+            self._post(self._render_plan_if_current, name, generation, info)
+        self._post(self._plan_finished)
+
+    def _plan_finished(self) -> None:
+        """Start the plan that was asked for while this one was running."""
+        self._plan_thread = None
+        if not self._plan_pending:
             return
-        self._post(self._render_plan_if_current, name, generation, info)
+        self._start_plan()
 
     def _render_plan_if_current(self, name: str, generation: int, info: Any) -> None:
         if generation != self._plan_generation or name != self.selected_project:

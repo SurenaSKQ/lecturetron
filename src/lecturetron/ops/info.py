@@ -13,7 +13,7 @@ from lecturetron.audio.vad import detect_speech
 from lecturetron.config.settings import Settings
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops.common import RequestOptions, settings_for
-from lecturetron.pipeline.project import Project
+from lecturetron.pipeline.project import Project, prepare_lock
 from lecturetron.types import ChunkPlan, MediaInfo
 
 log = get_logger(__name__)
@@ -251,17 +251,7 @@ def plan_for_project(project: Project, settings: Settings) -> PlanInfo:
     """
     target = project.prepared_audio
     if not target.is_file():
-        if len(project.sources) == 1:
-            target = to_mono_16k(
-                project.sources[0].resolved,
-                target=target,
-                ffmpeg_binary=settings.audio.ffmpeg_binary,
-            )
-            # Record what the file was built under, otherwise the next run
-            # treats it as stale and decodes the source a second time.
-            project.prepare_fingerprint = settings.prepare_fingerprint()
-            project.save()
-        else:
+        if len(project.sources) != 1:
             return PlanInfo(
                 project=project.name,
                 plan=ChunkPlan(),
@@ -269,6 +259,20 @@ def plan_for_project(project: Project, settings: Settings) -> PlanInfo:
                 total_seconds=project.total_duration,
                 needs_run_first=True,
             )
+        # A run prepares the same audio, and the plan view can run at the
+        # same time as a run. The lock keeps one of them waiting, and the
+        # second check catches the file the other one wrote.
+        with prepare_lock(project.root):
+            if not target.is_file():
+                target = to_mono_16k(
+                    project.sources[0].resolved,
+                    target=target,
+                    ffmpeg_binary=settings.audio.ffmpeg_binary,
+                )
+                # Record what the file was built under, otherwise the next run
+                # treats it as stale and decodes the source a second time.
+                project.prepare_fingerprint = settings.prepare_fingerprint()
+                project.save()
 
     store = AudioStore(target, sample_rate=settings.audio.target_sample_rate)
     vad = detect_speech(

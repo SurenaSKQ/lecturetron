@@ -8,6 +8,7 @@ menu items call.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,13 @@ def pump(condition: Any, timeout_ms: int = 60_000) -> bool:
         waited += 10
     app.processEvents()
     return bool(condition())
+
+
+def _close_event() -> Any:
+    """A real QCloseEvent, so the base class accepts it."""
+    from PyQt6.QtGui import QCloseEvent
+
+    return QCloseEvent()
 
 
 @pytest.fixture
@@ -377,6 +385,48 @@ def test_cancel_without_a_run_is_harmless(window) -> None:
     window.cancel_run()
     window.stop_recording()
     assert window.statusBar().currentMessage()
+
+
+def test_the_window_waits_for_a_running_task_before_it_closes(window, monkeypatch) -> None:
+    """A QThread that is destroyed while it runs aborts the process.
+
+    The window used to wait three seconds and close anyway, so a chunk in
+    flight took the process down with it.
+    """
+    from PyQt6.QtWidgets import QMessageBox
+
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        staticmethod(lambda *_args, **_kwargs: QMessageBox.StandardButton.Yes),
+    )
+
+    release = threading.Event()
+    started = threading.Event()
+
+    def slow() -> str:
+        started.set()
+        release.wait(30)
+        return "done"
+
+    window._start(slow, on_success=lambda _result: None)
+    assert started.wait(5)
+
+    event = _close_event()
+    window.closeEvent(event)
+    # The task is still running, so the close is refused and remembered.
+    assert event.isAccepted() is False
+    assert window._close_requested is True
+
+    release.set()
+    assert pump(lambda: window._task is None)
+    pump(lambda: not window._close_requested)
+
+
+def test_the_window_closes_when_no_task_runs(window) -> None:
+    event = _close_event()
+    window.closeEvent(event)
+    assert event.isAccepted() is True
 
 
 def test_probe_reports_a_missing_file(window, tmp_path: Path) -> None:

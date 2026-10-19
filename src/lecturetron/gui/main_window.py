@@ -122,6 +122,8 @@ class LectureTronWindow(QMainWindow):
         self._loaded_project: str | None = None
         self._run_control: RunControl | None = None
         self._record_stop: threading.Event | None = None
+        # A close asked for while a task runs waits for the task to end.
+        self._close_requested = False
         # The profile the plan view and the run dialog both use, so the plan
         # on screen describes the run that follows it.
         self._profile: str = ""
@@ -277,18 +279,40 @@ class LectureTronWindow(QMainWindow):
         self._run_control = None
         self._record_stop = None
         self._task = None
+        self._close_when_idle()
+
+    def _running_tasks(self) -> list[BackgroundTask]:
+        """The worker threads that are still running."""
+        running = []
+        for task in (self._task, self._plan_task):
+            if task is not None and task.isRunning():
+                running.append(task)
+        return running
+
+    def _close_when_idle(self) -> None:
+        """Close the window once no worker thread is running.
+
+        A QThread that is destroyed while it runs aborts the process, so a
+        close asked for during a task waits for the task to end.
+        """
+        if not self._close_requested:
+            return
+        if self._running_tasks():
+            return
+        self._close_requested = False
+        self.close()
 
     def closeEvent(self, event: Any) -> None:
         """Ask before leaving a running task, then let it unwind.
 
-        Closing the window while a worker thread still holds a reference to
-        this window leaves Qt emitting into a deleted C++ object. A run
-        cancelled here keeps every chunk already committed, the same outcome
-        Ctrl+C gives in the terminal.
+        A QThread that is destroyed while it runs aborts the whole process,
+        so the window refuses to close until the workers have stopped. A
+        close asked for during a task is remembered, and the window closes by
+        itself when the task ends. A run cancelled here keeps every chunk
+        already committed, the same outcome Ctrl+C gives in the terminal.
         """
-        if self._plan_task is not None:
-            self._plan_task.wait(_CLOSE_WAIT_MS)
-        if not self._busy():
+        running = self._running_tasks()
+        if not running:
             super().closeEvent(event)
             return
         question = QMessageBox.question(
@@ -303,8 +327,14 @@ class LectureTronWindow(QMainWindow):
             self._run_control.request_cancel()
         if self._record_stop is not None:
             self._record_stop.set()
-        if self._task is not None:
-            self._task.wait(_CLOSE_WAIT_MS)
+        self._close_requested = True
+        for task in running:
+            task.wait(_CLOSE_WAIT_MS)
+        if self._running_tasks():
+            self._say("stopping the task; the window closes when it finishes")
+            event.ignore()
+            return
+        self._close_requested = False
         super().closeEvent(event)
 
     def _on_chunk(self, stamp: str, state: str, speed: float) -> None:
@@ -404,16 +434,25 @@ class LectureTronWindow(QMainWindow):
         self.render_plan(info)
 
     def _start_plan(self, target: Callable[[], Any], *, on_success: Callable[[Any], None]) -> None:
-        """Run a plan build on its own thread, independent of the busy task."""
+        """Run a plan build on its own thread, independent of the busy task.
+
+        A plan that is already running keeps going. Its result is dropped by
+        the generation check, and the prepared audio it writes is replaced
+        atomically, so a stale plan cannot tear the file a live run reads.
+        """
         task = BackgroundTask(target, self)
         task.succeeded.connect(on_success)
         task.failed.connect(self._plan_failed)
         self._plan_task = task
-        task.finished.connect(self._plan_task_finished)
+        task.finished.connect(lambda: self._plan_task_finished(task))
         task.start()
 
-    def _plan_task_finished(self) -> None:
-        self._plan_task = None
+    def _plan_task_finished(self, task: BackgroundTask) -> None:
+        # Only the task that is still the current one clears the reference.
+        # An older plan that finishes late must not hide the newer one.
+        if self._plan_task is task:
+            self._plan_task = None
+        self._close_when_idle()
 
     def _plan_failed(self, message: str) -> None:
         self.plan_table.setRowCount(0)

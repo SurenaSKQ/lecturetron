@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+import threading
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -377,6 +378,41 @@ def test_a_stale_plan_is_dropped(lecture) -> None:
         app.selected_project = demo.name
         app._render_plan_if_current(demo.name, app._plan_generation, info)
         assert app.query_one("#plan-table").row_count >= 1
+
+    drive(app, body)
+
+
+def test_a_second_plan_request_waits_for_the_first(lecture) -> None:
+    """Clicking through projects must not queue a decode for each one.
+
+    A plan prepares the audio, and a decode of a three-hour lecture takes
+    minutes. The requests that arrive while a plan runs become one
+    follow-up.
+    """
+    app = build_app(project_name="demo")
+
+    async def body(pilot: Any) -> None:
+        calls: list[int] = []
+        gate = threading.Event()
+
+        def fake_worker(name: str, generation: int) -> None:
+            calls.append(generation)
+            gate.wait(30)
+            app._post(app._plan_finished)
+
+        app._plan_worker = fake_worker  # type: ignore[method-assign]
+        app._start_plan()
+        assert await settle(pilot, lambda: len(calls) == 1)
+
+        app._start_plan()
+        app._start_plan()
+        await pilot.pause()
+        assert len(calls) == 1, "the extra requests started a second plan"
+
+        gate.set()
+        assert await settle(pilot, lambda: len(calls) == 2)
+        await pilot.pause()
+        assert len(calls) == 2, "the extra requests became more than one follow-up"
 
     drive(app, body)
 

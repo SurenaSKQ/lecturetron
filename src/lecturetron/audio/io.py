@@ -11,6 +11,7 @@ for multi-hour lectures.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import wave
@@ -219,13 +220,18 @@ def decode_to_wav(
         msg = f"{ffmpeg_binary} not found on PATH; cannot decode {src_p.name}"
         raise AudioError(msg)
 
+    # The decode lands in a scratch file and is renamed into place, so a
+    # reader never sees a half-written wav. The plan view and a live run can
+    # prepare the same project at the same time. The scratch keeps the
+    # suffix, because ffmpeg reads the format from it.
+    scratch = dst_p.with_name(f"{dst_p.stem}.part{dst_p.suffix}")
     cmd = [
         exe,
         "-hide_banner",
         "-loglevel",
         "error",
         "-nostdin",
-        "-y" if overwrite else "-n",
+        "-y",
         "-i",
         str(src_p),
         "-vn",
@@ -237,7 +243,7 @@ def decode_to_wav(
         str(sample_rate),
         "-c:a",
         "pcm_" + sample_fmt,
-        str(dst_p),
+        str(scratch),
     ]
     if extra_args:
         cmd[1:1] = extra_args
@@ -246,16 +252,20 @@ def decode_to_wav(
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3 * 3600, check=False)
     except subprocess.TimeoutExpired as exc:
+        scratch.unlink(missing_ok=True)
         msg = f"ffmpeg timed out decoding {src_p.name}"
         raise AudioError(msg) from exc
     except OSError as exc:
+        scratch.unlink(missing_ok=True)
         # A binary that exists but cannot run gives a raw OSError otherwise.
         msg = f"could not run {ffmpeg_binary}: {exc}"
         raise AudioError(msg) from exc
 
-    if proc.returncode != 0 or not dst_p.is_file():
+    if proc.returncode != 0 or not scratch.is_file():
+        scratch.unlink(missing_ok=True)
         msg = f"ffmpeg failed to decode {src_p.name}: {proc.stderr.strip()[:600]}"
         raise AudioError(msg)
+    os.replace(scratch, dst_p)
     return dst_p
 
 
@@ -287,7 +297,9 @@ def _copy_wav_that_already_matches(
         )
         raise AudioError(msg)
 
-    shutil.copy2(src_p, dst_p)
+    scratch = dst_p.with_name(f"{dst_p.stem}.part{dst_p.suffix}")
+    shutil.copy2(src_p, scratch)
+    os.replace(scratch, dst_p)
     return dst_p
 
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 import abc
 import contextlib
 import json
+import os
 import time
 from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -31,7 +32,7 @@ from lecturetron.audio.vad import detect_speech
 from lecturetron.config.settings import Settings
 from lecturetron.errors import LectureTronError
 from lecturetron.logging_setup import get_logger
-from lecturetron.pipeline.project import Project, SourceEntry, utcnow
+from lecturetron.pipeline.project import Project, SourceEntry, prepare_lock, utcnow
 from lecturetron.pipeline.store import ChunkResult, ChunkStore, open_store
 from lecturetron.transcribe.merge import MergeReport, merge_chunk_results
 from lecturetron.types import (
@@ -229,36 +230,40 @@ class PipelineRunner:
         duration = sum(s.duration for s in sources)
         fingerprint = self.settings.prepare_fingerprint()
 
-        reusable = (
-            target.is_file()
-            and self.project.prepare_fingerprint == fingerprint
-            and self._prepared_is_current(sources, target)
-        )
-        if reusable:
-            log.info("reusing prepared audio %s", target.name)
-            self.reporter.on_phase("prepare", "reusing prepared audio")
-            self._store = AudioStore(target, sample_rate=self.settings.audio.target_sample_rate)
-        else:
-            if target.is_file():
-                log.info(
-                    "re-preparing %s: prepare settings changed or sources are newer",
-                    target.name,
-                )
-            if len(sources) == 1 and not self.settings.denoise.active:
-                decoded = decode_to_wav(
-                    sources[0].resolved,
-                    target,
-                    sample_rate=self.settings.audio.target_sample_rate,
-                    channels=self.settings.audio.channels,
-                    ffmpeg_binary=self.settings.audio.ffmpeg_binary,
-                )
-                self._store = AudioStore(
-                    decoded, sample_rate=self.settings.audio.target_sample_rate
-                )
+        # The plan view prepares the audio on the spot, so a run and a plan
+        # can reach the same file at the same time. The lock keeps one of
+        # them waiting.
+        with prepare_lock(self.project.root):
+            reusable = (
+                target.is_file()
+                and self.project.prepare_fingerprint == fingerprint
+                and self._prepared_is_current(sources, target)
+            )
+            if reusable:
+                log.info("reusing prepared audio %s", target.name)
+                self.reporter.on_phase("prepare", "reusing prepared audio")
+                self._store = AudioStore(target, sample_rate=self.settings.audio.target_sample_rate)
             else:
-                self._store = self._prepare_with_denoise(sources, target, duration)
-            self.project.prepare_fingerprint = fingerprint
-            self.project.save()
+                if target.is_file():
+                    log.info(
+                        "re-preparing %s: prepare settings changed or sources are newer",
+                        target.name,
+                    )
+                if len(sources) == 1 and not self.settings.denoise.active:
+                    decoded = decode_to_wav(
+                        sources[0].resolved,
+                        target,
+                        sample_rate=self.settings.audio.target_sample_rate,
+                        channels=self.settings.audio.channels,
+                        ffmpeg_binary=self.settings.audio.ffmpeg_binary,
+                    )
+                    self._store = AudioStore(
+                        decoded, sample_rate=self.settings.audio.target_sample_rate
+                    )
+                else:
+                    self._store = self._prepare_with_denoise(sources, target, duration)
+                self.project.prepare_fingerprint = fingerprint
+                self.project.save()
 
         assert self._store is not None
         self._summary.audio_seconds = self._store.duration
@@ -715,7 +720,11 @@ class PipelineRunner:
 # small helpers
 # ---------------------------------------------------------------------------
 class _StreamingWavWriter:
-    """Append-only WAV writer, so multi-hour sources never sit in RAM."""
+    """Append-only WAV writer, so multi-hour sources never sit in RAM.
+
+    The frames land in a scratch file and the file is renamed into place
+    when the writer closes, so a reader never sees a half-written wav.
+    """
 
     def __init__(self, path: Path, sample_rate: int, subtype: str = "PCM_16") -> None:
         try:
@@ -725,8 +734,10 @@ class _StreamingWavWriter:
             raise LectureTronError(msg) from exc
         path.parent.mkdir(parents=True, exist_ok=True)
         self._sf = sf
+        self._path = path
+        self._scratch = path.with_name(f"{path.stem}.part{path.suffix}")
         self._handle = sf.SoundFile(
-            str(path),
+            str(self._scratch),
             mode="w",
             samplerate=sample_rate,
             channels=1,
@@ -744,8 +755,11 @@ class _StreamingWavWriter:
                 self.frames += int(arr.size)
 
     def close(self) -> None:
+        """Close the file and put it in place. Safe to call twice."""
         with contextlib.suppress(Exception):  # pragma: no cover
             self._handle.close()
+        if self._scratch.is_file():
+            os.replace(self._scratch, self._path)
 
 
 def _dump(path: Path, segments: Sequence[Segment], meta: dict[str, Any] | None = None) -> Path:

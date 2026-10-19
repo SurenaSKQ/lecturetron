@@ -7,11 +7,13 @@ here is a parity test: a command that behaves here behaves on all three.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from lecturetron.audio.io import probe
 from lecturetron.errors import ConfigError, LectureTronError
 from lecturetron.ops import (
     RequestOptions,
@@ -338,6 +340,46 @@ def test_a_cancelled_run_reports_cancelled(tmp_path: Path, project) -> None:
     assert control.cancelled is True
 
 
+def test_a_resume_reuses_the_cached_chunks(tmp_path: Path, project) -> None:
+    """A resume is a run under the same options, with the cache reused."""
+    from lecturetron.ops import resume_project
+
+    base = tmp_path / "projects"
+    first = _echo_run("demo", base)
+    assert first.summary is not None
+    assert first.summary.chunks_cached == 0
+
+    resumed = resume_project(
+        "demo",
+        options=RequestOptions(),
+        run=RunOptions(formats=("txt",), dry_run=True, no_denoise=True),
+        projects_dir=base,
+    )
+    assert resumed.summary is not None
+    assert resumed.summary.chunks_cached == resumed.summary.chunks_total
+    assert resumed.summary.realtime_factor is None
+
+
+def test_a_resume_forwards_the_run_options(tmp_path: Path, project) -> None:
+    """The chunk length a resume asks for reaches the planner."""
+    from lecturetron.ops import resume_project
+
+    base = tmp_path / "projects"
+    outcome = resume_project(
+        "demo",
+        options=RequestOptions(),
+        run=RunOptions(
+            formats=("txt",),
+            dry_run=True,
+            no_denoise=True,
+            chunk_seconds=4.0,
+        ),
+        projects_dir=base,
+    )
+    assert outcome.summary is not None
+    assert outcome.summary.state.value == "done"
+
+
 def test_a_control_that_never_asked_does_not_swallow_an_interrupt(tmp_path: Path, project) -> None:
     """Ctrl+C has to reach the surface, so a CLI can exit 130.
 
@@ -620,6 +662,87 @@ def test_convert_model_reports_a_failure(tmp_path: Path) -> None:
     pytest.importorskip("ctranslate2")
     with pytest.raises(LectureTronError, match="conversion"):
         convert_model("owner/definitely-not-a-model", tmp_path / "out")
+
+
+# ---------------------------------------------------------------------------
+# recording
+# ---------------------------------------------------------------------------
+def _fake_sounddevice(monkeypatch, *, blocks: int = 3) -> None:
+    """A stand-in for sounddevice that feeds a fixed number of blocks.
+
+    A build agent has no microphone, and the capture path still has to work:
+    the frames come in, the capture stops, and the wav is written.
+    """
+    import sys
+    import types
+
+    numpy = pytest.importorskip("numpy")
+    module = types.ModuleType("sounddevice")
+
+    class InputStream:
+        def __init__(
+            self,
+            samplerate: int = 16_000,
+            channels: int = 1,
+            device: int | None = None,
+            callback: Any = None,
+        ) -> None:
+            self._callback = callback
+            self._channels = channels
+
+        def __enter__(self) -> Any:
+            for _ in range(blocks):
+                self._callback(numpy.zeros((640, self._channels), dtype="float32"), 640, None, None)
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            return False
+
+    module.InputStream = InputStream  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sounddevice", module)
+
+
+def test_a_recording_writes_the_captured_frames(tmp_path: Path, monkeypatch) -> None:
+    """The wav a recording writes holds the frames the callback received."""
+    from lecturetron.ops import record_audio
+
+    _fake_sounddevice(monkeypatch)
+    stop = threading.Event()
+    stop.set()
+    result = record_audio(tmp_path / "take.wav", stop_event=stop)
+    assert result.path.is_file()
+    assert result.elapsed_s >= 0.0
+    info = probe(result.path)
+    assert info.sample_rate == 16_000
+    assert info.duration == pytest.approx(640 * 3 / 16_000, abs=0.01)
+
+
+def test_a_recording_stops_on_its_duration(tmp_path: Path, monkeypatch) -> None:
+    from lecturetron.ops import record_audio
+
+    _fake_sounddevice(monkeypatch)
+    result = record_audio(tmp_path / "take.wav", duration=0.05)
+    assert result.path.is_file()
+    assert result.elapsed_s < 5.0
+
+
+def test_a_recording_without_the_extra_says_so(tmp_path: Path, monkeypatch) -> None:
+    """A missing optional extra must arrive as a clean error."""
+    import builtins
+
+    from lecturetron.ops import record_audio
+
+    real_import = builtins.__import__
+
+    def blocked(name: str, *args: object, **kwargs: object) -> object:
+        if name == "sounddevice":
+            raise ImportError("no sounddevice")
+        return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.delitem(__import__("sys").modules, "sounddevice", raising=False)
+    monkeypatch.setattr(builtins, "__import__", blocked)
+    with pytest.raises(LectureTronError, match="lecturetron\\[live\\]"):
+        record_audio(tmp_path / "take.wav", duration=0.01)
 
 
 # ---------------------------------------------------------------------------

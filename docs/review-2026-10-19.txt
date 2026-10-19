@@ -230,7 +230,7 @@ closeEvent waits three seconds for the worker and then closes the window
 whatever the worker is doing. A chunk in flight, or a model load before the
 first chunk, runs past three seconds on a four gigabyte card. Qt then
 reports "QThread: Destroyed while thread is still running" and aborts the
-process.
+process. The test that reproduces it prints that line.
 
 The same method waits on the plan task on the GUI thread, which freezes the
 window for the length of the wait.
@@ -246,6 +246,9 @@ working. plan_for_project writes prepared.wav and calls project.save(), so
 an abandoned thread and a live run can write the same two files at the same
 time. In the window, the older plan task clears the reference to the newer
 one when it finishes, so closeEvent stops waiting for it.
+
+A plan prepares the audio, and a decode of a three-hour lecture takes
+minutes. Clicking through five projects queued five decodes.
 
 4.7 Two operations have no test at all
 ----------------------------------------
@@ -373,15 +376,27 @@ with a regression test named after the finding.
 | 5    | runtime.checkpoint_every groups the commits, and              |
 |      | chunking.min_seconds folds a short core into its neighbour    |
 +------+---------------------------------------------------------------+
+| 4.5  | the window refuses to close while a worker thread runs, and   |
+|      | closes by itself when the thread ends                         |
++------+---------------------------------------------------------------+
+| 4.6  | the prepared audio is written to a scratch file and renamed   |
+|      | into place, and a per-project lock keeps a plan and a run     |
+|      | from writing the same file at once                            |
++------+---------------------------------------------------------------+
+| 4.6  | the window tracks its plan task by identity, and the terminal |
+|      | coalesces the plan requests that arrive during a plan         |
++------+---------------------------------------------------------------+
+| 4.7  | record_audio and resume_project have tests                    |
++------+---------------------------------------------------------------+
 
 The baseline after the fixes:
 
 +---------------------------+-------------------------------------------+
 | check                     | result                                    |
 +---------------------------+-------------------------------------------+
-| pytest (CI install)       | 346 passed, 6 skipped                     |
+| pytest (CI install)       | 351 passed, 6 skipped                     |
 +---------------------------+-------------------------------------------+
-| pytest (all light extras) | 418 passed, 3 skipped                     |
+| pytest (all light extras) | 426 passed, 3 skipped                     |
 +---------------------------+-------------------------------------------+
 | ruff check                | clean                                     |
 +---------------------------+-------------------------------------------+
@@ -390,7 +405,6 @@ The baseline after the fixes:
 | mypy, cache cleared       | clean, 58 source files                    |
 +---------------------------+-------------------------------------------+
 
-Open from this review: the window can destroy a running thread, the plan
-workers are untracked in both surfaces, record_audio and resume_project have
-no test, neither surface offers JSON output or a projects-root override, and
-the Persian evaluation set does not exist.
+Open from this review: neither surface offers JSON output or a projects-root
+override, the window tests leave the probe, remove, clean, record and convert
+actions unexercised, and the Persian evaluation set does not exist.
