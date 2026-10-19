@@ -697,12 +697,18 @@ def show_cmd(
     projects_dir: ProjectsDirOpt = None,
     start: float = typer.Option(0.0, "--start", help="From this timestamp (seconds)."),
     end: float = typer.Option(None, "--end", help="Until this timestamp (seconds)."),
+    query: str = typer.Option("", "--query", "-q", help="Only the segments holding this text."),
     limit: int = typer.Option(30, "--limit", "-n"),
     as_json: bool = typer.Option(False, "--json"),
 ) -> None:
     """Print the transcript in the terminal; --start and --end bound the range."""
     window = transcript_window(
-        project, projects_dir=projects_dir, start=start, end=end, limit=limit
+        project,
+        projects_dir=projects_dir,
+        start=start,
+        end=end,
+        limit=limit,
+        query=query,
     )
     if as_json:
         json_out([s.model_dump(mode="json", exclude_none=True) for s in window.segments])

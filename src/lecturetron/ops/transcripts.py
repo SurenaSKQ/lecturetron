@@ -84,8 +84,14 @@ def transcript_window(
     start: float = 0.0,
     end: float | None = None,
     limit: int = 30,
+    query: str = "",
 ) -> TranscriptWindow:
-    """A page of the transcript, bounded by start and end in seconds."""
+    """A page of the transcript, bounded by start and end in seconds.
+
+    A query narrows the page to the segments whose text holds it. The
+    search lives here rather than in a surface, so the terminal, the
+    window and a script all find the same segments.
+    """
     project = open_project(name, projects_dir=projects_dir)
     source = project.final_transcript()
     from_final = True
@@ -102,6 +108,9 @@ def transcript_window(
         for segment in segments
         if segment.end >= start and (end is None or segment.start <= end)
     ]
+    needle = query.strip().casefold()
+    if needle:
+        windowed = [segment for segment in windowed if needle in segment.text.casefold()]
     return TranscriptWindow(
         project=project.name,
         source=source,

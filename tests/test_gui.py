@@ -294,7 +294,7 @@ def test_run_and_export_through_the_window(window) -> None:
     )
     assert pump(lambda: window._task is None)
     assert "chunks" in window.log_view.toPlainText()
-    assert window.transcript.toPlainText().strip()
+    assert window.transcript.model.rowCount() >= 1
 
 
 def test_a_stale_plan_is_dropped(window) -> None:

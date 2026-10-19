@@ -1,0 +1,475 @@
++==================================================================+
+| THE GRAPHICAL INTERFACE                                        |
+| a design review, and the changes it asks for                    |
++==================================================================+
+
+Written 2026-10-19, after the review of 2026-10-19. This one is about
+the window only: what it is, what it throws away, and what it could
+be.
+
+
+THE VERDICT
+===========
+
+The window is a good rendering of the terminal interface and a poor
+graphical interface. The two surfaces have the same shape: a list on the
+left, four tabs on the right, and every value printed as text.
+
+    tui/main.py    Horizontal > Vertical(#sidebar) + TabbedContent(4 tabs)
+    gui/main_window.py   QSplitter > QListWidget      + QTabWidget(4 tabs)
+
+The same four tabs, the same content, the same commands. The window adds
+a menu bar and a status bar, and that is where the graphical part ends.
+
+The complaint is not that the window is ugly. It is that the window
+throws away data the pipeline already computed and hands it to the
+reader as a wall of monospace text. The timings are in the transcript
+file. The confidences are in the transcript file. The chunk plan knows
+which parts of the recording are speech and which are silence, and
+whether that plan is drawn or tabulated changes how fast a person
+understands it.
+
+A graphical interface earns its keep by showing what text cannot. The
+current one does not try.
+
+
+WHAT THE DATA ALREADY HOLDS
+============================
+
+This is the part that decides everything else. The pipeline computes far
+more than the window shows.
+
+  +---------------------+-------------------------------------------+
+  | in the transcript    | what the window shows                    |
+  +---------------------+-------------------------------------------+
+  | segment.start, end   | the start, as a timestamp string          |
+  +---------------------+-------------------------------------------+
+  | segment.words[]     | nothing                                |
+  |   word.start, end    |                                         |
+  |   word.probability   |                                         |
+  +---------------------+-------------------------------------------+
+  | segment.confidence   | nothing                                |
+  +---------------------+-------------------------------------------+
+  | segment.avg_logprob  | nothing                                |
+  | segment.no_speech_   | nothing                                |
+  |   prob               |                                         |
+  +---------------------+-------------------------------------------+
+  | segment.chunk_id     | nothing                                |
+  +---------------------+-------------------------------------------+
+  | segment.speaker      | nothing                                |
+  +---------------------+-------------------------------------------+
+  | segment.flags        | nothing                                |
+  +---------------------+-------------------------------------------+
+  | segment.model        | nothing                                |
+  +---------------------+-------------------------------------------+
+
+The whisper backend fills the word timings, the word probabilities and
+the confidence (src/lecturetron/backends/whisper.py:316-327). VibeVoice
+fills the speaker. The post-processor fills the flags. The chunk id
+links a segment back to the chunk that produced it.
+
+So the word-level timings are on disk, in transcripts/final.json and in
+the SQLite payload column, and the window reads that file and prints
+the text.
+
+The chunk plan is no thinner. Each PlannedChunk carries its kind
+(speech or silence), the core span whose text is kept, the audio span
+that is fed to the model, the padding on both sides, and the speech
+ratio (src/lecturetron/types/core.py:270-289). The plan as a whole
+carries the speech ratio of the whole recording. That is a picture of
+the recording, and it is drawn as a table of five numeric columns.
+
+The run progress is richer than three strings. Every finished chunk
+reports its index, its span, whether it came from the cache, how long it
+took, how many segments and words it produced, and its realtime factor
+(pipeline/runner.py:449). The window reduces this to a log line
+"12.3m transcribed 1.4x" (gui/main_window.py:340-342).
+
+The machine report already says it should be a table. The doctor report
+carries a list of checks with a name, a verdict and a detail
+(ops/info.py:36-52), and a list of models with their ids, their
+families, their VRAM need and whether they fit. The window prints both
+as fixed-width text in a QPlainTextEdit (gui/main_window.py:1044-1060).
+
+
+THE FINDINGS
+============
+
+G1  The transcript throws away the timings it has
+--------------------------------------------------
+
+* File: src/lecturetron/gui/main_window.py:667-689
+
+The transcript tab renders one line per segment:
+
+    f"{format_hms(segment.start):>10}  {segment.text}"
+
+The end time, the word timings, the word probabilities, the confidence,
+the speaker, the flags and the chunk id are all in the object that is
+being formatted, and none of them reach the screen.
+
+This is the finding that matters most, because it is the one the user
+feels. A transcript is a timeline. The window shows a list.
+
+G2  The progress of a three-hour run is a log file
+---------------------------------------------------
+
+* Files: src/lecturetron/gui/main_window.py:340-342, 566-583
+
+A run reports its progress into the run log tab, one line per chunk.
+There is no progress bar, no counter, no estimate of the time left, and
+no indication of which part of the recording is done.
+
+The information for all of that exists. The reporter gets the chunk
+index, the chunk span, whether the chunk was cached, the elapsed time
+and the realtime factor, and the run summary carries chunks_done,
+chunks_cached, chunks_failed and the overall realtime factor
+(pipeline/runner.py:104).
+
+A three-hour run, watched through a scrolling log, is the worst of both
+worlds: the terminal interface and the graphical one.
+
+G3  The chunk plan is a table where a picture belongs
+------------------------------------------------------
+
+* File: src/lecturetron/gui/main_window.py:155-160, 759-778
+
+The plan tab is a five-column numeric table: index, core span, audio
+span, padding, kind. For a three-hour lecture with 300 chunks, that is
+300 rows of numbers.
+
+The same information as a timeline is one band per chunk along the
+length of the recording, with the speech chunks in one colour and the
+silence in another, and the padding drawn as the extension on either
+side of the core. That picture answers at a glance what 300 rows cannot:
+how much of this recording is actually speech, and where the pauses
+are.
+
+G4  Every report is monospace text
+-----------------------------------
+
+* Files: src/lecturetron/gui/dialogs.py:369-386, gui/main_window.py:1044-1092
+
+The doctor report, the model catalog, the quantized variants, the
+profile list, the configuration, the config paths, the environment
+overrides and the audio probe all arrive in the same place: an
+InfoDialog holding a QPlainTextEdit with a monospace font.
+
+Every one of those is tabular. The catalog is id, family, Persian flag,
+VRAM need, state. The doctor is check, verdict, detail. Rendering them
+as fixed-width text means the reader has to keep the columns aligned by
+eye, and it means the columns cannot be sorted, filtered or copied
+cell by cell.
+
+G5  The run form is twenty flat fields
+--------------------------------------
+
+* File: src/lecturetron/gui/dialogs.py:76-161
+
+The run dialog is one QFormLayout with eleven rows and seven checkboxes.
+The profile, the model, the quantization and the language are free-text
+QLineEdits, so the reader has to know the exact spelling of a profile
+name or a model id.
+
+The window already knows how to list them: profiles_rows, models_rows
+and variant_rows exist in ops/ and are already called by the machine
+menu. The same data that fills a dialog can fill a combo box.
+
+There is no hierarchy either. Everything is equally prominent, so the
+four settings a user changes often sit next to the seven they never
+touch, and the dialog has to be 520 by 620 pixels to fit.
+
+G6  The project list encodes its state in six characters
+---------------------------------------------------------
+
+* File: src/lecturetron/gui/main_window.py:102-108, 361-362
+
+    STATE_MARKS = {"done": "ok", "running": "..", "failed": "fail",
+                   "interrupted": "part", "broken": "broken"}
+
+    item = QListWidgetItem(f"{mark:>6}  {row.name}   {row.total_hms}")
+
+"ok", "..", "fail", "part". A reader has to learn a private vocabulary
+to read a list of projects. The colours of the platform are not used,
+and there is no tooltip that spells the state out.
+
+G7  There is no audio anywhere in the window
+--------------------------------------------
+
+* Files: src/lecturetron/gui/main_window.py (all), src/lecturetron/gui/ (all)
+
+There is no playback, no waveform, no position. Grepping the whole
+package for a player or a waveform finds nothing but the recording
+capture in ops/recording.py.
+
+The audio is right there: project.prepared_audio, project.chunk_wav(id),
+and the chunk plan that says which spans hold speech. The prepared file
+is a 16 kHz mono wav, so it plays anywhere.
+
+G8  Nothing is discoverable without the menus
+---------------------------------------------
+
+* File: src/lecturetron/gui/main_window.py:176-226
+
+Every action is a menu item. Some have shortcuts, most do not, and
+there is no toolbar and no primary button on the window. A user who
+opens the application has to read the menu bar to find out that the
+application can run a transcription at all.
+
+G9  The transcript does not move while the run moves
+----------------------------------------------------
+
+* File: src/lecturetron/gui/main_window.py:629-648
+
+The transcript is re-rendered by _refresh_after_change, which runs when
+the run finishes. During a three-hour run, the transcript tab holds
+whatever it held before the run started, and the run log tab fills with
+lines.
+
+Whisper transcribes chunk by chunk, and each chunk is written to the
+cache as it completes. The text is available while the run is still
+going, and the window does not show it.
+
+G10 The window has no visual language
+--------------------------------------
+
+* Files: src/lecturetron/gui/main_window.py:143, gui/dialogs.py:380
+
+The whole visual design is one hardcoded stylesheet:
+
+    self.detail.setStyleSheet("padding: 4px; color: palette(mid);")
+
+and a monospace font on the info panel. There are no colours, no
+spacing scale, no type scale, no dark-mode consideration, no icons.
+
+G11 The status bar carries messages instead of state
+-----------------------------------------------------
+
+* File: src/lecturetron/gui/main_window.py:229-234
+
+    def _log(self, message: str) -> None:
+        self.log_view.appendPlainText(message)
+        self._say(message.splitlines()[0][:160] if message else "")
+
+Every message overwrites the status bar, so the bar never holds state.
+It cannot say which project is selected, which model is loaded, which
+device is in use, or how far the run has got, because the next message
+replaces it.
+
+G12 The dialogs are all modals, and the errors are modal boxes
+--------------------------------------------------------------
+
+* Files: src/lecturetron/gui/main_window.py:236-238, 461-1016
+
+Every dialog is opened with exec(), which blocks the window. Every error
+is a modal QMessageBox.warning.
+
+For the information panels, which are read-only, a modeless window or a
+tab would be better than a modal box that hides the thing the user is
+looking at. For the errors, a modal box during a run interrupts the
+run the user is watching.
+
+G13 The empty window says nothing
+----------------------------------
+
+* File: src/lecturetron/gui/main_window.py:141, 350-379
+
+An empty project list, four empty tabs, and "0 project(s)" in the
+status bar. Nothing tells a new user what the application does or what
+to press first.
+
+
+WHAT THE GOOD TOOLS DO
+=======================
+
+The transcription applications that people actually use agree on the
+same four points, and all four are things this window does not do.
+
+  * The audio and the text are the same object. Clicking a line in the
+    transcript plays the audio from that line. The user hears what they
+    are reading, and they check the machine's work by ear. MacWhisper,
+    Buzz and the Whisper Transcription app all do this.
+  * The transcript is searchable. A three-hour lecture is a document
+    that has to be found in, and a document you cannot search is a
+    recording you cannot use.
+  * The progress is a picture. Where the recording is, how much is
+    left, which parts came from the cache.
+  * The low-confidence parts are marked. The word probabilities are
+    there to be used, and the most obvious use is to show the reader
+    which words the model was unsure about, so a human can look there
+    first.
+
+None of the four needs a new model, a new dependency or a new engine.
+They need the window to read the data that is already on disk.
+
+
+WHAT TO BUILD
+=============
+
+Phase 1: the transcript becomes a transcript
+--------------------------------------------
+
+Replace the transcript tab with a list view whose rows are painted, not
+printed:
+
+  * the time on the left, in a fixed column
+  * the segment text, with every word tinted by its probability, so a
+    doubtful word looks doubtful
+  * the segment confidence as a small meter on the right
+  * the speaker, when the engine gave one
+  * the quality flags, when the post-processor attached any
+  * a search box that filters the rows as you type
+  * clicking a row reports the time, so a player can be attached
+
+The search belongs in ops/, not in the window: transcript_window gains
+a query argument, the same way it already has start, end and limit.
+
+Phase 2: the chunk plan becomes a picture
+-----------------------------------------
+
+Add a painted timeline above the table in the plan tab:
+
+  * the x axis is the length of the recording
+  * one band per chunk, coloured by kind
+  * the core span solid, the padding drawn as the extension
+  * the chunk that the plan is for named on the axis
+  * hovering a band shows the numbers that are in the table now
+
+The table stays below it, because the numbers matter when a chunk looks
+wrong.
+
+Phase 3: the run becomes visible
+--------------------------------
+
+While a run is going:
+
+  * a progress bar with the chunk counter, the elapsed time and the
+    estimate of the time left, worked out from the realtime factor
+  * a grid of chunk cells, coloured by state: pending, running, done,
+    cached, failed
+  * the transcript fills in as the chunks arrive, instead of at the end
+  * a cancel button on the window, next to the progress, not buried in
+    a menu
+
+This needs the chunk signal to carry the chunk object rather than
+three strings, so the reporter passes the chunk index, the span and the
+result.
+
+Phase 4: the window learns a visual language
+---------------------------------------------
+
+  * a small theme module with the colours, so the state colours, the
+    confidence tints and the chunk colours come from one place and
+    follow the platform's light and dark settings
+  * the project list shows a coloured state dot and spells the state
+    out in a tooltip
+  * the status bar holds state: the project, the model, the device, the
+    progress. Messages go somewhere else.
+  * a toolbar with the five actions that matter: new, add audio, run,
+    cancel, export
+  * the information panels become tables, one per report, with sortable
+    columns
+  * the run dialog gains a shape: the four common settings at the top,
+    the rest behind an expandable area, and the profile, the model and
+    the quantization as combo boxes filled from the catalog
+
+Phase 5: audio
+---------------
+
+  * play the prepared wav
+  * a waveform with the speech regions shaded
+  * clicking the transcript plays from that segment
+  * the playhead follows the transcript as it plays
+
+This is the largest piece and it is worth doing last, because it depends
+on the transcript view having a time to seek to.
+
+
+THE ORDER
+=========
+
+  1. the transcript view and the search        (phase 1)
+  2. the chunk timeline                        (phase 2)
+  3. the run progress panel                    (phase 3)
+  4. the visual language and the toolbar       (phase 4)
+  5. the audio                                 (phase 5)
+
+The first three change what the window is for. The fourth makes it
+pleasant. The fifth makes it a tool for checking a transcription rather
+than a place to read one.
+
+
+WHAT LANDED
+===========
+
+Phases 1 and 2 shipped on 2026-10-19.
+
+Phase 1, the transcript view:
+
+  * src/lecturetron/gui/views.py holds TranscriptView, a list view whose
+    rows are painted. Each row carries the time, the text with every
+    doubtful word tinted by the probability the model gave it, the
+    confidence of the segment as a meter, and a mark in the margin when
+    the segment deserves a second look.
+  * The columns follow the script. A Persian line reads from the right,
+    so its timestamp sits on the right of the text and a Latin one on
+    the left. The timestamp is always next to the words it names.
+  * The text is laid out by QTextLayout, so Persian is shaped and
+    ordered the way a reader expects rather than as a run of letters.
+  * A search box narrows the rows as the reader types, and the count
+    says how many of the segments are left.
+  * The view reports the time of a segment the reader picks, so a player
+    can be attached to it later.
+  * The words are matched into the text in order, and a word that cannot
+    be found is skipped. A tint on the wrong word is worse than no tint.
+
+Phase 2, the chunk timeline:
+
+  * ChunkGrid draws one band per chunk along the length of the
+    recording, tinted by how much of that chunk holds speech. A band
+    that is dark is silence and a band that is bright is speech, which
+    answers at a glance what 300 rows of numbers cannot.
+  * The padding the model hears but the transcript does not keep is
+    drawn as the strip above the band, so the overlap between the
+    chunks is visible.
+  * The axis carries the minute marks, and the legend says how much of
+    the recording is speech.
+  * The table of numbers stays below the picture, because the numbers
+    matter when a band looks wrong.
+
+The search also reached the terminal. ops.transcript_window took a
+query argument, so the window, the terminal and a script find the same
+segments, and lecturetron show --query reaches it.
+
+The theme module, src/lecturetron/gui/theme.py, holds the colours in
+one place, and they follow the platform's light and dark settings.
+
+Both views are covered by tests/test_gui_views.py. A painted widget
+that throws while painting passes every logic test, so the views were
+also rendered to a PNG and looked at.
+
+
+WHAT NOT TO DO
+==============
+
+  * Do not turn the window into a document editor. The transcript file
+    is the artefact, and the pipeline writes it. An editor in the window
+    would need a second writer for the same file, and the two would
+    disagree.
+  * Do not add a dependency for the charts. The chunk timeline is a
+    painted widget over QPainter, and the confidence tints are text
+    colours. PyQt6 draws both.
+  * Do not make the window the only place a thing can be done. Every
+    action stays in ops/, and the CLI and the terminal UI keep calling
+    it. The window is a third rendering, not a third implementation.
+  * Do not copy the layout of a word processor. The shape of the data
+    is a recording and its text, and the window should look like a
+    recording tool.
+
+RELATED DOCUMENTS
+=================
+
+  * docs/review-2026-10-19.txt holds the code review that found the
+    thread-safety and the command-layer defects.
+  * docs/architecture.txt describes the layers the window sits on.
+  * docs/chunking.txt describes what the chunk plan means.

@@ -362,11 +362,11 @@ LAYOUT
     export/        txt / srt / vtt / md / json / csv / docx
     pipeline/      project layout, SQLite state, the runner
     eval/          the character error rate, and the corpus it reads
+    gui/           PyQt6 window: menus, dialogs, painted views, threads
     tui/           Textual app: keys, palette, forms
-    gui/           PyQt6 window: menus, dialogs, background threads
   docs/
     architecture.txt  chunking.txt  persian.txt  configuration.txt
-    evaluation.txt    roadmap.txt   adr/          research/
+    evaluation.txt    gui-design-review.txt  roadmap.txt  adr/  research/
     audit-2026-10-05.txt  audit-2026-10-06.txt  review-2026-10-19.txt
   eval/            the corpus manifest, and the recordings it points at
   tests/

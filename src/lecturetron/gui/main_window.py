@@ -52,6 +52,7 @@ from lecturetron.gui.dialogs import (
     RunDialog,
     TranscriptRangeDialog,
 )
+from lecturetron.gui.views import ChunkGrid, TranscriptView
 from lecturetron.gui.worker import BackgroundTask, SignalReporter
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops import (
@@ -149,7 +150,7 @@ class LectureTronWindow(QMainWindow):
         sidebar_layout.addWidget(self.projects, 1)
         sidebar_layout.addWidget(self.detail)
 
-        self.transcript = _read_only_view()
+        self.transcript = TranscriptView()
         self.status_view = _read_only_view()
         self.log_view = _read_only_view()
         self.plan_table = QTableWidget(0, 5)
@@ -159,9 +160,22 @@ class LectureTronWindow(QMainWindow):
         if header is not None:
             header.setVisible(False)
 
+        # The plan is a picture first and a table second: the timeline
+        # shows where the speech in the recording is, and the table gives
+        # the numbers behind a band that looks wrong.
+        self.plan_grid = ChunkGrid()
+        self.plan_grid.chunkPicked.connect(self._on_chunk_picked)
+        plan_pane = QWidget()
+        self.plan_pane = plan_pane
+        plan_layout = QVBoxLayout(plan_pane)
+        plan_layout.setContentsMargins(0, 0, 0, 0)
+        plan_layout.setSpacing(4)
+        plan_layout.addWidget(self.plan_grid)
+        plan_layout.addWidget(self.plan_table, 1)
+
         self.tabs = QTabWidget()
         self.tabs.addTab(self.transcript, "Transcript")
-        self.tabs.addTab(self.plan_table, "Chunk plan")
+        self.tabs.addTab(plan_pane, "Chunk plan")
         self.tabs.addTab(self.status_view, "Status")
         self.tabs.addTab(self.log_view, "Run log")
 
@@ -456,6 +470,7 @@ class LectureTronWindow(QMainWindow):
 
     def _plan_failed(self, message: str) -> None:
         self.plan_table.setRowCount(0)
+        self.plan_grid.clear_plan()
         self._say(f"chunk plan unavailable: {message}")
 
     def show_info_and_status(self) -> None:
@@ -474,7 +489,7 @@ class LectureTronWindow(QMainWindow):
     def show_chunk_plan(self) -> None:
         if self._require_project() is None:
             return
-        self.tabs.setCurrentWidget(self.plan_table)
+        self.tabs.setCurrentWidget(self.plan_pane)
 
     def new_project(self) -> None:
         dialog = NewProjectDialog(self)
@@ -667,26 +682,33 @@ class LectureTronWindow(QMainWindow):
     def render_transcript(
         self, *, start: float = 0.0, end: float | None = None, limit: int = 2_000
     ) -> None:
-        self.transcript.clear()
+        """Show the transcript of the selected project.
+
+        The rows are painted rather than printed, so the timings, the
+        confidences and the doubtful words reach the reader.
+        """
         if not self.selected_project:
+            self.transcript.set_segments([])
             return
         try:
             window = transcript_window(self.selected_project, start=start, end=end, limit=limit)
         except LectureTronError as exc:
-            self.transcript.setPlainText(str(exc))
+            self.transcript.set_segments([])
+            self._say(str(exc))
             return
+        self.transcript.set_segments(window.segments)
         origin = "final" if window.from_final else "raw"
-        lines = [
-            f"{window.total_matches} segment(s) from {window.source.name} ({origin})",
-            "",
-        ]
-        lines.extend(
-            f"{format_hms(segment.start):>10}  {segment.text}" for segment in window.segments
-        )
+        extra = ""
         if window.has_more:
-            lines.append("")
-            lines.append(f"... {window.total_matches - len(window.segments)} more segments")
-        self.transcript.setPlainText("\n".join(lines))
+            extra = f", {window.total_matches - len(window.segments)} more"
+        self._say(f"{window.total_matches} segment(s) from {window.source.name} ({origin}){extra}")
+
+    def _on_chunk_picked(self, index: int) -> None:
+        """Show the numbers behind a band of the plan."""
+        if not (0 <= index < self.plan_grid.chunk_count):
+            return
+        self.tabs.setCurrentWidget(self.plan_pane)
+        self._say(f"chunk {index} of the plan")
 
     def show_range(self) -> None:
         if self._require_project() is None:
@@ -752,13 +774,15 @@ class LectureTronWindow(QMainWindow):
     def render_plan(self, info: Any) -> None:
         if info.needs_run_first:
             self.plan_table.setRowCount(0)
+            self.plan_grid.clear_plan()
             self._say("multi-file project: run it once to prepare the audio")
             return
-        self.fill_plan(info.plan, note=info.describe())
+        self.fill_plan(info.plan, note=info.describe(), duration=info.total_seconds)
 
-    def fill_plan(self, plan: Any, note: str = "") -> None:
+    def fill_plan(self, plan: Any, note: str = "", duration: float = 0.0) -> None:
         """Show a ChunkPlan in the plan tab."""
         chunks = plan.chunks
+        self.plan_grid.set_plan(plan, duration)
         self.plan_table.setRowCount(len(chunks))
         for row, chunk in enumerate(chunks):
             cells = (

@@ -156,6 +156,11 @@ INVARIANTS THE TESTS PROTECT
   destroyed while it runs aborts the process.
 * The prepared audio is written to a scratch file and renamed into place, so
   a reader never sees a half-written wav.
+* The window draws what the pipeline computed. The word probabilities, the
+  confidences and the chunk spans are on disk, so the views show them rather
+  than printing the text.
+* A row of the transcript follows the script it is written in. A Persian line
+  has its timestamp on the right and a Latin one on the left.
 
 COMMANDS
 ========

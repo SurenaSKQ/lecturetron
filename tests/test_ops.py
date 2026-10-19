@@ -489,6 +489,24 @@ def test_transcript_window_bounds_by_time(tmp_path: Path, project) -> None:
     assert far.total_matches == 0
 
 
+def test_transcript_window_searches_for_a_text(tmp_path: Path, project) -> None:
+    """The search lives in ops, so every surface finds the same segments."""
+    base = tmp_path / "projects"
+    _echo_run("demo", base)
+    everything = transcript_window("demo", projects_dir=base, limit=1000)
+    assert everything.total_matches >= 1
+
+    text = everything.segments[0].text
+    word = text.split()[0]
+    found = transcript_window("demo", projects_dir=base, limit=1000, query=word)
+    assert found.total_matches >= 1
+    assert all(word in segment.text for segment in found.segments)
+
+    missed = transcript_window("demo", projects_dir=base, limit=1000, query="zzz-no-such-text")
+    assert missed.total_matches == 0
+    assert missed.segments == []
+
+
 def test_export_transcript_writes_the_chosen_formats(tmp_path: Path, project) -> None:
     base = tmp_path / "projects"
     _echo_run("demo", base)

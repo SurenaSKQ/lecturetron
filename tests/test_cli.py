@@ -98,6 +98,35 @@ def test_models_json() -> None:
     assert any(row["id"] == "whisper-large-v3-turbo" for row in payload)
 
 
+def test_the_show_command_searches_the_transcript(tmp_path: Path, wav_factory) -> None:
+    """The window can search a transcript, and so can the terminal."""
+    from lecturetron.ops import create_project, run_project
+    from lecturetron.ops.common import RequestOptions
+    from lecturetron.ops.run import RunOptions
+
+    base = tmp_path / "projects"
+    audio = wav_factory(seconds=4.0)
+    create_project("demo", [audio], projects_dir=base)
+    run_project(
+        "demo",
+        options=RequestOptions(),
+        run=RunOptions(formats=("txt",), dry_run=True, no_denoise=True),
+        projects_dir=base,
+    )
+
+    everything = _run("show", "demo", "--dir", str(base), "--limit", "100", "--json")
+    assert everything.exit_code == 0, everything.output
+    segments = json.loads(everything.stdout)
+    assert segments
+    word = segments[0]["text"].split()[0]
+
+    found = _run("show", "demo", "--dir", str(base), "--query", word, "--json")
+    assert found.exit_code == 0, found.output
+    hits = json.loads(found.stdout)
+    assert hits
+    assert all(word in row["text"] for row in hits)
+
+
 def test_profiles_lists_all() -> None:
     result = _run("profiles")
     assert result.exit_code == 0
