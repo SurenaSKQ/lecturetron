@@ -38,16 +38,32 @@ string.
 | key              | default                  | meaning                                |
 +------------------+--------------------------+----------------------------------------+
 | data_dir         | platformdirs user data   | projects and model snapshots live here |
++------------------+--------------------------+----------------------------------------+
 | cache_dir        | platformdirs user cache  | temporary artefacts                    |
++------------------+--------------------------+----------------------------------------+
 | config_dir       | platformdirs user config | config file location                   |
++------------------+--------------------------+----------------------------------------+
+| projects_dir     | blank                    | an absolute projects directory         |
++------------------+--------------------------+----------------------------------------+
 | projects_dirname | projects                 | subdirectory of data_dir               |
++------------------+--------------------------+----------------------------------------+
 | models_dirname   | models                   | HF download root inside data_dir       |
++------------------+--------------------------+----------------------------------------+
 | tmp_dirname      | tmp                      | scratch space inside cache_dir         |
 +------------------+--------------------------+----------------------------------------+
 
-projects_dir, models_dir and tmp_dir are derived, so you cannot set them
-directly. Point the project root somewhere else by setting data_dir or
-projects_dirname.
+projects_dir points the project root somewhere else, so a reader can keep
+one set of lectures per course. Blank keeps the projects under data_dir.
+
+  [paths]
+  projects_dir = "/data/courses/term-one/projects"
+
+The environment variable LECTURETRON_PATHS__PROJECTS_DIR does the same, and
+both surfaces honour it, because every command resolves the project root
+through the settings. The terminal takes a --dir flag for one command, and
+lecturetron tui and lecturetron gui take it for the whole session.
+
+models_dir and tmp_dir are derived, so you cannot set them directly.
 
 [audio]
 =======

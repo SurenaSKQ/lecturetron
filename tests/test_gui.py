@@ -482,6 +482,13 @@ def test_the_transcript_follows_the_audio(window) -> None:
     assert window.transcript.list.currentIndex().row() == 1
 
 
+def test_the_window_shows_the_projects_root(window) -> None:
+    """A reader who sees no projects needs to know which directory was looked at."""
+    assert window.projects_root.text()
+    assert window.projects_root.toolTip()
+    assert window.projects_root.toolTip() in window.projects_root.toolTip()
+
+
 def test_the_window_shows_the_progress_of_a_run(window) -> None:
     """A three hour run must show its progress, not only a log line."""
     from lecturetron.gui.worker import ChunkProgress, RunStarted

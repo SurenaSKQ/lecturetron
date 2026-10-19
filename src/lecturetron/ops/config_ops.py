@@ -121,7 +121,7 @@ def config_paths() -> list[tuple[str, str]]:
     return [
         ("config", str(config_file_path())),
         ("data", str(settings.paths.data_dir)),
-        ("projects", str(settings.paths.projects_dir)),
+        ("projects", str(settings.paths.projects_root)),
         ("models", str(settings.paths.models_dir)),
         ("cache", str(settings.paths.cache_dir)),
     ]

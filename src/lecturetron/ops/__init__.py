@@ -23,6 +23,7 @@ from lecturetron.ops.common import (
     format_hms,
     open_project,
     projects_root,
+    projects_root_label,
     resolve_project,
     settings_for,
     user_config_path,
@@ -63,6 +64,7 @@ from lecturetron.ops.projects import (
     remove_project,
 )
 from lecturetron.ops.recording import ConvertResult, RecordResult, convert_model, record_audio
+from lecturetron.ops.reports import REPORTS, report_names, report_payload
 from lecturetron.ops.run import (
     RunControl,
     RunOptions,
@@ -80,6 +82,7 @@ from lecturetron.ops.transcripts import (
 )
 
 __all__ = [
+    "REPORTS",
     "STARTER_CONFIG",
     "AddSourcesResult",
     "CleanResult",
@@ -122,8 +125,11 @@ __all__ = [
     "profiles_rows",
     "project_info",
     "projects_root",
+    "projects_root_label",
     "record_audio",
     "remove_project",
+    "report_names",
+    "report_payload",
     "resolve_project",
     "resume_project",
     "run_project",

@@ -60,6 +60,7 @@ from lecturetron.ops import (
     probe_files,
     profiles_rows,
     project_info,
+    projects_root_label,
     record_audio,
     remove_project,
     resume_project,
@@ -167,6 +168,7 @@ class LectureTronTextualApp(App):
         with Horizontal():
             with Vertical(id="sidebar"):
                 yield Static("PROJECTS", id="sidebar-title")
+                yield Static(f"[dim]{projects_root_label()}[/]", id="sidebar-root")
                 yield ListView(id="project-list")
                 yield Static("no project selected", id="detail")
             with TabbedContent(id="tabs"):

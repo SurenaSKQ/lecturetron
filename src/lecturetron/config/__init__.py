@@ -23,6 +23,7 @@ from lecturetron.config.settings import (
     VADConfig,
     config_file_path,
     load_settings,
+    use_projects_dir,
     user_config_dir_path,
 )
 
@@ -45,5 +46,6 @@ __all__ = [
     "config_file_path",
     "load_settings",
     "profile_names",
+    "use_projects_dir",
     "user_config_dir_path",
 ]

@@ -34,6 +34,7 @@ PROJECT_CSS = """
 Screen { background: $surface; }
 #sidebar { width: 38; dock: left; border-right: solid $panel; }
 #sidebar-title { text-style: bold; color: $accent; padding: 1 1 0 1; }
+#sidebar-root { color: $text-muted; padding: 0 1 1 1; }
 #project-list { height: 1fr; }
 #detail { height: auto; max-height: 14; border-top: solid $panel; padding: 0 1; }
 #tabs { height: 1fr; }
@@ -129,7 +130,7 @@ def describe_version() -> str:
 def default_projects_dir() -> Path:
     from lecturetron.config import load_settings
 
-    return load_settings().paths.projects_dir
+    return load_settings().paths.projects_root
 
 
 def parse_path_list(text: str) -> list[Path]:

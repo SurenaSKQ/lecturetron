@@ -79,6 +79,20 @@ class ModelVariantRow:
     base_checkpoint: bool = False
     verified: bool = False
 
+    def as_json(self) -> dict[str, Any]:
+        """The machine readable shape of this row."""
+        return {
+            "model": self.model,
+            "variant": self.variant,
+            "format": self.format,
+            "runtime": self.runtime,
+            "bits": self.bits,
+            "approx_gb": self.approx_gb,
+            "repo": self.repo,
+            "base_checkpoint": self.base_checkpoint,
+            "verified": self.verified,
+        }
+
 
 @dataclass(slots=True)
 class PlanInfo:
@@ -96,6 +110,36 @@ class PlanInfo:
         """Where the plan came from, so a reader knows which settings built it."""
         source = f"profile {self.profile}" if self.profile else "default settings"
         return f"{source}, {self.chunk_seconds:g}s chunks"
+
+    def as_json(self) -> dict[str, Any]:
+        """The machine readable shape of the plan.
+
+        The chunks carry the spans and the overlap, so a script can draw
+        the same timeline the window draws.
+        """
+        return {
+            "project": self.project,
+            "profile": self.profile,
+            "chunk_seconds": self.chunk_seconds,
+            "total_seconds": self.total_seconds,
+            "speech_ratio": self.plan.speech_ratio,
+            "fingerprint": self.plan.fingerprint,
+            "prepared_audio": str(self.prepared_audio),
+            "needs_run_first": self.needs_run_first,
+            "chunks": [
+                {
+                    "index": chunk.index,
+                    "id": chunk.id,
+                    "kind": chunk.kind.value,
+                    "core": {"start": chunk.core.start, "end": chunk.core.end},
+                    "audio": {"start": chunk.audio.start, "end": chunk.audio.end},
+                    "overlap_before": chunk.overlap_before,
+                    "overlap_after": chunk.overlap_after,
+                    "speech_ratio": chunk.speech_ratio,
+                }
+                for chunk in self.plan.chunks
+            ],
+        }
 
 
 @dataclass(slots=True)
@@ -341,7 +385,7 @@ def _served_model_hint(settings: Settings) -> str:
 def _settings_digest(settings: Settings) -> dict[str, Any]:
     return {
         "data_dir": str(settings.paths.data_dir),
-        "projects_dir": str(settings.paths.projects_dir),
+        "projects_dir": str(settings.paths.projects_root),
         "model": settings.model.model_id or settings.model.backend,
         "device": settings.model.device,
         "language": settings.model.language,

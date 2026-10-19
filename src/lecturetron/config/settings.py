@@ -12,6 +12,8 @@ Resolution order (later wins):
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -40,6 +42,9 @@ __all__ = [
 
 ENV_PREFIX = "LECTURETRON_"
 
+#: The environment variable that points the process at another projects directory.
+PROJECTS_DIR_ENV = "LECTURETRON_PATHS__PROJECTS_DIR"
+
 
 class _Base(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
@@ -54,12 +59,22 @@ class Paths(_Base):
     data_dir: Path = Field(default_factory=lambda: Path(user_data_dir("lecturetron")))
     cache_dir: Path = Field(default_factory=lambda: Path(user_cache_dir("lecturetron")))
     config_dir: Path = Field(default_factory=lambda: Path(user_config_dir("lecturetron")))
+    projects_dir: Path | None = None
+    """An absolute path to the projects directory.
+
+    Blank keeps the projects under the data directory, which is where they
+    live by default. Setting it points every surface at another root, so
+    a reader can keep one set of lectures per course.
+    """
     projects_dirname: str = "projects"
     models_dirname: str = "models"
     tmp_dirname: str = "tmp"
 
     @property
-    def projects_dir(self) -> Path:
+    def projects_root(self) -> Path:
+        """The directory that holds every project."""
+        if self.projects_dir is not None:
+            return self.projects_dir
         return self.data_dir / self.projects_dirname
 
     @property
@@ -72,7 +87,7 @@ class Paths(_Base):
         return self.cache_dir / self.tmp_dirname
 
     def ensure(self) -> None:
-        for path in (self.data_dir, self.cache_dir, self.config_dir, self.projects_dir):
+        for path in (self.data_dir, self.cache_dir, self.config_dir, self.projects_root):
             path.mkdir(parents=True, exist_ok=True)
 
 
@@ -81,7 +96,15 @@ def user_config_dir_path() -> Path:
 
 
 def config_file_path() -> Path:
-    return user_config_dir_path() / "config.toml"
+    """The configuration file, which may not exist yet.
+
+    The directory comes from the environment when it is set, and from the
+    platform otherwise, because the file has to be found before the
+    settings that name it exist.
+    """
+    override = os.environ.get("LECTURETRON_PATHS__CONFIG_DIR")
+    base = Path(override).expanduser() if override else user_config_dir_path()
+    return base / "config.toml"
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +452,37 @@ def load_settings(
         msg = f"invalid configuration:\n{exc}"
         raise ConfigError(msg) from exc
     return settings.validate_config()
+
+
+def use_projects_dir(path: str | os.PathLike[str]) -> None:
+    """Point this process at another projects directory.
+
+    The directories live in the settings tree and the settings read the
+    environment, so this is the one override that reaches every command:
+    the ones that take a directory of their own, and the ones that fall
+    back to the configured one.
+    """
+    os.environ[PROJECTS_DIR_ENV] = str(Path(path).expanduser())
+
+
+@contextmanager
+def projects_dir_override(path: str | os.PathLike[str] | None) -> Iterator[None]:
+    """Point this process at another projects directory for a while.
+
+    The variable is put back afterwards, so a command that points the
+    process somewhere and then returns does not change what the next
+    command sees.
+    """
+    previous = os.environ.get(PROJECTS_DIR_ENV)
+    if path is not None:
+        os.environ[PROJECTS_DIR_ENV] = str(Path(path).expanduser())
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(PROJECTS_DIR_ENV, None)
+        else:
+            os.environ[PROJECTS_DIR_ENV] = previous
 
 
 def dump_toml(data: dict[str, Any]) -> str:

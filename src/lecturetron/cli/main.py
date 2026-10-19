@@ -35,7 +35,7 @@ from lecturetron.cli.common import (
     json_out,
     make_table,
 )
-from lecturetron.config.settings import Settings
+from lecturetron.config.settings import Settings, projects_dir_override
 from lecturetron.ops import (
     RequestOptions,
     RunControl,
@@ -255,8 +255,11 @@ def models_cmd(
 
 @app.command("profiles")
 @handle_errors
-def profiles_cmd() -> None:
+def profiles_cmd(as_json: bool = typer.Option(False, "--json")) -> None:
     """Show the built-in settings profiles."""
+    if as_json:
+        _print_report("profiles", None, None)
+        return
     table = make_table("profiles", [("name", "bold cyan"), ("description", "")])
     for name, description in profiles_rows():
         table.add_row(name, description)
@@ -330,7 +333,7 @@ def project_list(
     if not rows:
         from lecturetron.config import load_settings
 
-        base = projects_dir or load_settings().paths.projects_dir
+        base = projects_dir or load_settings().paths.projects_root
         console.print(f"[dim]no projects in {base}[/]")
         return
 
@@ -793,6 +796,7 @@ def plan_cmd(
         float | None, typer.Option("--chunk-seconds", help="Override the target chunk length.")
     ] = None,
     max_chunks: Annotated[int, typer.Option("--max-chunks", help="How many rows to print.")] = 20,
+    as_json: bool = typer.Option(False, "--json", help="Machine readable output."),
 ) -> None:
     """Show the chunk plan without loading a model."""
     options = _options(config, profile, model, device, language, no_color, verbose, quiet)
@@ -803,6 +807,9 @@ def plan_cmd(
         projects_dir=projects_dir,
         log_to_console=console.is_terminal,
     )
+    if as_json:
+        json_out(info.as_json())
+        return
     _print_plan(info, max_chunks=max_chunks)
 
 
@@ -822,8 +829,11 @@ def config_show(as_json: bool = typer.Option(False, "--json")) -> None:
 
 
 @config_app.command("path")
-def config_path_cmd() -> None:
+def config_path_cmd(as_json: bool = typer.Option(False, "--json")) -> None:
     """Print the config file locations."""
+    if as_json:
+        json_out([{"kind": kind, "path": str(path)} for kind, path in config_paths()])
+        return
     table = make_table("paths", [("kind", "dim"), ("path", "")])
     for kind, path in config_paths():
         table.add_row(kind, path)
@@ -946,26 +956,51 @@ def _record_until_enter(
 
 @app.command("tui")
 @handle_errors
-def tui_cmd(project: str = typer.Argument(None, help="Project to open in the TUI.")) -> None:
+def tui_cmd(
+    project: str = typer.Argument(None, help="Project to open in the TUI."),
+    projects_dir: ProjectsDirOpt = None,
+    as_json: bool = typer.Option(False, "--json", help="Print a report and exit."),
+    report: str = typer.Option("auto", "--report", help="Which report to print."),
+) -> None:
     """Open the terminal UI to browse projects and start runs."""
-    try:
-        from lecturetron.tui.app import LectureTronApp
-    except ImportError:
-        fail("the TUI needs `pip install 'lecturetron[tui]'` (textual)")
-        return
-    LectureTronApp(project_name=project).run()
+    with projects_dir_override(projects_dir):
+        if as_json:
+            _print_report(report, project, projects_dir)
+            return
+        try:
+            from lecturetron.tui.app import LectureTronApp
+        except ImportError:
+            fail("the TUI needs `pip install 'lecturetron[tui]'` (textual)")
+            return
+        LectureTronApp(project_name=project).run()
 
 
 @app.command("gui")
 @handle_errors
-def gui_cmd(project: str = typer.Argument(None, help="Project to open in the GUI.")) -> None:
+def gui_cmd(
+    project: str = typer.Argument(None, help="Project to open in the GUI."),
+    projects_dir: ProjectsDirOpt = None,
+    as_json: bool = typer.Option(False, "--json", help="Print a report and exit."),
+    report: str = typer.Option("auto", "--report", help="Which report to print."),
+) -> None:
     """Open the desktop GUI to browse projects and start runs."""
-    from lecturetron.gui import launch
+    with projects_dir_override(projects_dir):
+        if as_json:
+            _print_report(report, project, projects_dir)
+            return
+        from lecturetron.gui import launch
 
-    try:
-        launch(project_name=project)
-    except ImportError as exc:
-        fail(str(exc))
+        try:
+            launch(project_name=project)
+        except ImportError as exc:
+            fail(str(exc))
+
+
+def _print_report(report: str, project: str | None, projects_dir: Path | None) -> None:
+    """Print one of the reports a surface renders, as JSON."""
+    from lecturetron.ops import report_payload
+
+    json_out(report_payload(report, project=project, projects_dir=projects_dir))
 
 
 @app.command("clean")

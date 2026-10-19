@@ -89,6 +89,7 @@ from lecturetron.ops import (
     probe_files,
     profiles_rows,
     project_info,
+    projects_root_label,
     record_audio,
     remove_project,
     resume_project,
@@ -152,6 +153,12 @@ class LectureTronWindow(QMainWindow):
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
         sidebar_layout.addWidget(QLabel("PROJECTS"))
+        # The directory that was looked at, so a reader who sees no
+        # projects knows where to look.
+        self.projects_root = QLabel(projects_root_label())
+        self.projects_root.setStyleSheet("padding: 0 6px 4px 6px; color: palette(mid);")
+        self.projects_root.setToolTip(projects_root_label(full=True))
+        sidebar_layout.addWidget(self.projects_root)
         sidebar_layout.addWidget(self.projects, 1)
         sidebar_layout.addWidget(self.detail)
 

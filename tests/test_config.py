@@ -16,7 +16,7 @@ from lecturetron.config import (
     load_settings,
     profile_names,
 )
-from lecturetron.config.settings import AudioConfig, ModelConfig
+from lecturetron.config.settings import AudioConfig, ModelConfig, projects_dir_override
 from lecturetron.errors import ConfigError
 
 
@@ -177,6 +177,68 @@ def test_asr_fingerprint_ignores_postprocess_and_planning_settings() -> None:
 
 def test_config_file_path_is_absolute() -> None:
     assert config_file_path().is_absolute()
+
+
+def test_the_projects_directory_can_be_pointed_anywhere(tmp_path: Path) -> None:
+    """A reader may keep one set of lectures per course.
+
+    The projects directory was derived from the data directory, so there
+    was no way to keep a second set of projects without moving the whole
+    data directory with it.
+    """
+    settings = Settings()
+    assert settings.paths.projects_root == settings.paths.data_dir / "projects"
+
+    moved = settings.with_overrides(paths={"projects_dir": tmp_path / "courses"})
+    assert moved.paths.projects_root == tmp_path / "courses"
+
+
+def test_the_environment_points_the_process_at_another_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one override that reaches every command."""
+    monkeypatch.setenv("LECTURETRON_PATHS__PROJECTS_DIR", str(tmp_path / "courses"))
+    settings = load_settings()
+    assert settings.paths.projects_root == tmp_path / "courses"
+
+
+def test_the_config_file_names_the_projects_directory(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(f'[paths]\nprojects_dir = "{tmp_path / "courses"}"\n', encoding="utf-8")
+    settings = load_settings(config_path=config)
+    assert settings.paths.projects_root == tmp_path / "courses"
+
+
+def test_the_config_directory_setting_moves_the_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The directory that holds the config file must be the one that holds it.
+
+    The setting moved a directory that nothing read the config from, so
+    the file stayed where the platform put it and the setting was a lie.
+    """
+    monkeypatch.setenv("LECTURETRON_PATHS__CONFIG_DIR", str(tmp_path / "cfg"))
+    assert config_file_path() == tmp_path / "cfg" / "config.toml"
+
+
+def test_the_projects_directory_override_is_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A command that points the process somewhere must put it back.
+
+    The variable is process wide, so a command that left it behind would
+    change what the next command sees.
+    """
+    monkeypatch.delenv("LECTURETRON_PATHS__PROJECTS_DIR", raising=False)
+    with projects_dir_override(tmp_path / "courses"):
+        assert load_settings().paths.projects_root == tmp_path / "courses"
+    assert load_settings().paths.projects_root != tmp_path / "courses"
+
+    # A variable that was already set is put back, not cleared.
+    monkeypatch.setenv("LECTURETRON_PATHS__PROJECTS_DIR", str(tmp_path / "before"))
+    with projects_dir_override(tmp_path / "courses"):
+        assert load_settings().paths.projects_root == tmp_path / "courses"
+    assert load_settings().paths.projects_root == tmp_path / "before"
 
 
 def test_json_exportable(tmp_path: Path) -> None:

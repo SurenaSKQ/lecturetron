@@ -17,6 +17,7 @@ __all__ = [
     "format_hms",
     "open_project",
     "projects_root",
+    "projects_root_label",
     "resolve_project",
     "settings_for",
     "user_config_path",
@@ -94,7 +95,23 @@ def settings_for(
 
 def projects_root(settings: Settings) -> Path:
     """The directory that holds every project."""
-    return settings.paths.projects_dir
+    return settings.paths.projects_root
+
+
+def projects_root_label(settings: Settings | None = None, *, full: bool = False) -> str:
+    """The projects directory, shortened so it fits in a sidebar.
+
+    A reader who opens a surface and sees no projects needs to know which
+    directory was looked at, and the full path is too long for a narrow
+    pane. The full path is what a tooltip shows.
+    """
+    root = projects_root(settings if settings is not None else load_settings())
+    if full:
+        return str(root)
+    parts = root.parts
+    if len(parts) > 2:
+        return f".../{parts[-2]}/{parts[-1]}"
+    return str(root)
 
 
 def resolve_project(name_or_path: str | None, *, projects_dir: Path | None = None) -> Path:
@@ -141,4 +158,4 @@ def user_config_path() -> Path:
 
 
 def _default_projects_dir() -> Path:
-    return load_settings().paths.projects_dir
+    return load_settings().paths.projects_root

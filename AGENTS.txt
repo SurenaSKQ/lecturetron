@@ -170,6 +170,9 @@ INVARIANTS THE TESTS PROTECT
 * The waveform is read in blocks on a worker thread. The envelope of a three
   hour lecture must never sit in memory, and the pass over the file must not
   happen on the thread that draws the window.
+* The project root comes from the settings. Every command resolves it the
+  same way, so the environment, the config file and a flag all reach every
+  surface.
 
 COMMANDS
 ========

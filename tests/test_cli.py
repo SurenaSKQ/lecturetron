@@ -98,6 +98,63 @@ def test_models_json() -> None:
     assert any(row["id"] == "whisper-large-v3-turbo" for row in payload)
 
 
+def test_the_surface_commands_print_a_report_as_json(tmp_path: Path) -> None:
+    """A script must be able to read a report from either surface.
+
+    The window and the terminal interface show a project list, a chunk
+    plan, a transcript and a machine report. A script wants the same
+    things, so both surfaces take the same report options.
+    """
+    for command in ("tui", "gui"):
+        result = _run(command, "--json", "--report", "projects", "--dir", str(tmp_path))
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout) == []
+
+        result = _run(command, "--json", "--report", "profiles")
+        assert result.exit_code == 0, result.output
+        names = {row["name"] for row in json.loads(result.stdout)}
+        assert {"tiny-vram", "persian", "noisy", "accurate"} <= names
+
+
+def test_the_surface_commands_take_a_projects_directory(tmp_path: Path) -> None:
+    """The surfaces used to see only the configured directory."""
+    other = tmp_path / "courses"
+    (other / "term-one").mkdir(parents=True)
+    (other / "term-one" / "project.json").write_text(
+        json.dumps({"schema": 1, "name": "term-one", "title": "Term one", "state": "done"}),
+        encoding="utf-8",
+    )
+    result = _run("gui", "--json", "--report", "projects", "--dir", str(other))
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert [row["name"] for row in payload] == ["term-one"]
+
+
+def test_the_profiles_command_takes_json() -> None:
+    result = _run("profiles", "--json")
+    assert result.exit_code == 0, result.output
+    assert {row["name"] for row in json.loads(result.stdout)}
+
+
+def test_the_config_path_command_takes_json() -> None:
+    result = _run("config", "path", "--json")
+    assert result.exit_code == 0, result.output
+    kinds = {row["kind"] for row in json.loads(result.stdout)}
+    assert "projects" in kinds
+
+
+def test_the_plan_command_takes_json(tmp_path: Path, wav_factory) -> None:
+    from lecturetron.ops import create_project
+
+    base = tmp_path / "projects"
+    create_project("demo", [wav_factory(seconds=4.0)], projects_dir=base)
+    result = _run("plan", "demo", "--dir", str(base), "--json")
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["project"] == "demo"
+    assert "chunks" in payload
+
+
 def test_the_show_command_searches_the_transcript(tmp_path: Path, wav_factory) -> None:
     """The window can search a transcript, and so can the terminal."""
     from lecturetron.ops import create_project, run_project

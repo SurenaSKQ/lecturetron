@@ -122,6 +122,17 @@ All three run the same commands. Only the TUI needs
 `pip install 'lecturetron[tui]'`, only the window needs
 `pip install 'lecturetron[gui]'`, and the other two work without either extra.
 
+Both surfaces take the same two options the terminal does:
+
+  lecturetron gui --dir /data/courses     look at another projects directory
+  lecturetron gui --json --report doctor  print a report and exit
+
+The reports are the project list, a project's details, the chunk plan, the
+transcript, the machine report, the model catalog, the quantized variants and
+the profiles. The directory also comes from the environment, through
+LECTURETRON_PATHS__PROJECTS_DIR, or from the config file, through
+paths.projects_dir. docs/configuration.txt has the details.
+
 In the TUI, press o for the palette and r to run the selected project with the
 full option set. The palette lists every command the CLI takes, from new
 project and export to doctor and config set.

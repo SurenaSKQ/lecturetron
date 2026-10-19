@@ -221,6 +221,18 @@ def test_app_lists_projects_and_shows_detail(lecture) -> None:
     drive(app, body)
 
 
+def test_the_sidebar_shows_which_directory_was_looked_at(lecture) -> None:
+    """A reader who sees no projects needs to know where to look."""
+    app = build_app(project_name="demo")
+
+    async def body(pilot: Any) -> None:
+        root = app.query_one("#sidebar-root").render().plain
+        assert root.strip()
+        assert "projects" in root
+
+    drive(app, body)
+
+
 def test_tab_keys_switch_tabs(lecture) -> None:
     app = build_app(project_name="demo")
 

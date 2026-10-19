@@ -455,8 +455,12 @@ The baseline after the fixes:
 | mypy, cache cleared       | clean, 60 source files                    |
 +---------------------------+-------------------------------------------+
 
-Open from this review: neither surface offers JSON output or a projects-root
-override, the window tests leave the probe, remove, clean, record and convert
-actions unexercised, and the evaluation corpus holds no recordings. The
-metric is ready, and no engine has been scored against a hand-corrected
-reference yet.
+Open from this review: the window tests leave the probe, remove, clean,
+record and convert actions unexercised, and the evaluation corpus holds no
+recordings. The metric is ready, and no engine has been scored against a
+hand-corrected reference yet.
+
+The JSON output and the projects-root override landed on 2026-10-20. Both
+surfaces take --dir and --json now, the reports live in ops so the three
+surfaces cannot drift apart, and the project root comes from the settings,
+so the environment, the config file and the flag all work.
