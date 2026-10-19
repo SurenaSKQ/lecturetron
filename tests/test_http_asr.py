@@ -353,38 +353,49 @@ def test_no_python_file_is_written_into_the_repo(tmp_path: Path) -> None:
     _ = tmp_path
 
 
-def test_doctor_reports_a_reachable_server(stub_server) -> None:
-    """doctor must tell the truth about the endpoint the transport will use."""
+def _doctor_check(env: dict[str, str], name: str) -> dict[str, object]:
+    """One doctor check, read from the JSON output.
+
+    The table rendering wraps its detail column at the console width, so an
+    assertion on the rendered text depends on the terminal. The JSON payload
+    carries the same fact without the wrapping.
+    """
     from typer.testing import CliRunner
 
     from lecturetron.cli.main import app
 
+    result = CliRunner().invoke(app, ["doctor", "--json"], env=env)
+    assert result.exit_code == 0
+    payload = json.loads(result.stdout)
+    for check in payload["checks"]:
+        if check["check"] == name:
+            return check
+    raise AssertionError(f"doctor reported no {name!r} check")
+
+
+def test_doctor_reports_a_reachable_server(stub_server) -> None:
+    """doctor must tell the truth about the endpoint the transport will use."""
     base_url, _ = stub_server
     env = {
         "LECTURETRON_MODEL__RUNTIME": "http",
         "LECTURETRON_MODEL__BASE_URL": base_url,
         "LECTURETRON_MODEL__MODEL_ID": "echo",
     }
-    result = CliRunner().invoke(app, ["doctor"], env=env)
-    assert result.exit_code == 0
-    assert "ASR server" in result.output
-    assert "reachable)" in result.output
-    assert "(not reachable)" not in result.output
+    check = _doctor_check(env, "ASR server")
+    assert check["ok"] is True
+    assert "(reachable)" in check["detail"]
+    assert "(not reachable)" not in check["detail"]
 
 
 def test_doctor_flags_an_unreachable_server() -> None:
-    from typer.testing import CliRunner
-
-    from lecturetron.cli.main import app
-
     env = {
         "LECTURETRON_MODEL__RUNTIME": "http",
         "LECTURETRON_MODEL__BASE_URL": "http://127.0.0.1:9/v1",
         "LECTURETRON_MODEL__MODEL_ID": "echo",
     }
-    result = CliRunner().invoke(app, ["doctor"], env=env)
-    assert result.exit_code == 0
-    assert "(not reachable)" in result.output
+    check = _doctor_check(env, "ASR server")
+    assert check["ok"] is False
+    assert "(not reachable)" in check["detail"]
 
 
 def test_the_non_retryable_error_short_circuits_the_retry_loop(stub_server) -> None:

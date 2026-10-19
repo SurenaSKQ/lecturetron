@@ -55,27 +55,27 @@ from lecturetron.ops import (
     format_hms,
     list_projects,
     models_rows,
-    plan_for_project,
+    plan_for,
     probe_files,
     profiles_rows,
     project_info,
     record_audio,
     remove_project,
     resolve_project,
+    resume_project,
     run_project,
     settings_for,
     settings_for_run,
     transcript_window,
     variant_rows,
 )
-from lecturetron.pipeline.project import Project
 
 app = typer.Typer(
     name="lecturetron",
     help=(
         "Terminal-first transcription for long lectures.\n\n"
         "Typical flow:\n"
-        "  lecturetron new 'CS101 - week 1' recording.m4a\n"
+        "  lecturetron project new 'CS101 - week 1' recording.m4a\n"
         "  lecturetron run cs101-week-1 --profile tiny-vram\n"
         "  lecturetron export cs101-week-1 --formats srt md"
     ),
@@ -151,8 +151,6 @@ def doctor_cmd(
     quiet: QuietOpt = False,
 ) -> None:
     """Check the machine: GPU, ffmpeg, python deps, model fit."""
-    from lecturetron.types.model import CATALOG
-
     options = _options(config, profile, model, device, language, no_color, verbose, quiet)
     report = doctor_report(options)
 
@@ -171,13 +169,14 @@ def doctor_cmd(
     gpus = report.environment.get("gpus") or []
     free = float(gpus[0]["total_mib"]) / 1024 if gpus else 0.0
 
-    ready = [spec for spec in CATALOG if spec.usable]
+    ready = [entry for entry in report.models if entry["usable"]]
     if ready:
         console.print(f"\n[bold]Available models for this machine[/] (~{free:.1f} GiB VRAM)")
-        for spec in ready:
-            fits = not spec.requirements.min_vram_gb or spec.requirements.min_vram_gb <= free
+        for entry in ready:
+            needed = entry["min_vram_gb"]
+            fits = not needed or needed <= free
             mark = "[green]fits[/]" if fits else "[yellow]tight[/]"
-            console.print(f"  {mark} {spec.id:<26} {spec.label}")
+            console.print(f"  {mark} {entry['id']:<26} {entry['label']}")
     else:
         console.print(
             Panel(
@@ -473,7 +472,7 @@ def run_cmd(
 
     from lecturetron.cli.progress import RichReporter
 
-    root, settings = settings_for_run(
+    _root, settings = settings_for_run(
         project,
         options=options,
         run=run,
@@ -482,7 +481,16 @@ def run_cmd(
     )
 
     if run.plan_only:
-        _print_plan(plan_for_project(Project.open(root), settings))
+        _print_plan(
+            plan_for(
+                project,
+                options=options,
+                run=run,
+                projects_dir=projects_dir,
+                settings=settings,
+                log_to_console=console.is_terminal,
+            )
+        )
         return
 
     if run.dry_run:
@@ -521,29 +529,77 @@ def resume_cmd(
     verbose: VerboseOpt = 0,
     quiet: QuietOpt = False,
     projects_dir: ProjectsDirOpt = None,
+    formats: FormatsOpt = None,
+    quantization: Annotated[
+        str | None,
+        typer.Option(
+            "--quantization",
+            "-q",
+            help="Variant id, e.g. gguf-q6_k_xl. `none` keeps the base checkpoint.",
+        ),
+    ] = None,
+    chunk_seconds: Annotated[
+        float | None, typer.Option("--chunk-seconds", help="Target chunk length in seconds.")
+    ] = None,
+    beam_size: Annotated[int | None, typer.Option("--beam-size")] = None,
+    temperature: Annotated[float | None, typer.Option("--temperature")] = None,
+    no_denoise: Annotated[bool, typer.Option("--no-denoise")] = False,
+    no_cache: Annotated[bool, typer.Option("--no-cache")] = False,
+    keep_chunks: Annotated[
+        bool, typer.Option("--keep-chunks", help="Write per-chunk wavs for debugging.")
+    ] = False,
+    parallel: Annotated[
+        int | None, typer.Option("--parallel", help="Parallel chunk workers (CPU only).")
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Validate the plan without loading any model.")
+    ] = False,
+    plan_only: Annotated[bool, typer.Option("--plan", help="Only print the chunk plan.")] = False,
+    no_postprocess: Annotated[bool, typer.Option("--raw", help="Skip post-processing.")] = False,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Continue an interrupted run: same as run, with cached chunks reused."""
     from lecturetron.cli.progress import RichReporter
 
     options = _options(config, profile, model, device, language, no_color, verbose, quiet)
+    run = RunOptions(
+        formats=tuple(f.strip() for f in formats.split(",")) if formats else None,
+        quantization=quantization,
+        chunk_seconds=chunk_seconds,
+        beam_size=beam_size,
+        temperature=temperature,
+        no_denoise=no_denoise,
+        no_cache=no_cache,
+        keep_chunks=keep_chunks,
+        parallel=parallel,
+        dry_run=dry_run,
+        plan_only=plan_only,
+        no_postprocess=no_postprocess,
+    )
     console.print("[cyan]resuming[/] (cached chunks are reused)")
     _root, settings = settings_for_run(
         project,
         options=options,
-        run=RunOptions(),
+        run=run,
         projects_dir=projects_dir,
         log_to_console=console.is_terminal,
     )
     reporter = RichReporter(enabled=settings.runtime.progress and not quiet)
-    outcome = run_project(
+    if as_json:
+        reporter.enabled = False
+    outcome = resume_project(
         project,
         options=options,
-        run=RunOptions(),
+        run=run,
         projects_dir=projects_dir,
         reporter=reporter,
         control=RunControl(),
         settings=settings,
+        log_to_console=console.is_terminal,
     )
+    if as_json and outcome.summary is not None:
+        json_out(outcome.summary.line())
+        return
     if outcome.summary is not None and outcome.summary.state.value != "done":
         fail(f"run finished with state {outcome.summary.state.value}")
 
@@ -734,14 +790,14 @@ def plan_cmd(
 ) -> None:
     """Show the chunk plan without loading a model."""
     options = _options(config, profile, model, device, language, no_color, verbose, quiet)
-    root, settings = settings_for_run(
+    info = plan_for(
         project,
         options=options,
         run=RunOptions(chunk_seconds=chunk_seconds),
         projects_dir=projects_dir,
         log_to_console=console.is_terminal,
     )
-    _print_plan(plan_for_project(Project.open(root), settings), max_chunks=max_chunks)
+    _print_plan(info, max_chunks=max_chunks)
 
 
 # ---------------------------------------------------------------------------

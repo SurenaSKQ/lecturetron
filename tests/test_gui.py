@@ -314,6 +314,38 @@ def test_plan_tab_is_populated(window) -> None:
     assert window.plan_table.item(0, 0).text() == "0"
 
 
+def test_the_plan_view_uses_the_profile_in_effect(window) -> None:
+    """The plan on screen must be the plan the run under that profile builds.
+
+    A plan built from the project configuration alone reports 30 second
+    chunks, and the fast profile runs 20 second chunks.
+    """
+    window._profile = "fast"
+    window.load_project_views()
+    assert pump(lambda: window._plan_task is None)
+    assert window.plan_table.rowCount() >= 1
+    assert "profile fast" in window.status.currentMessage()
+
+
+def test_the_run_dialog_offers_to_keep_the_profile_device(qt_app) -> None:
+    """A blank device keeps the profile's choice.
+
+    The combo box held only auto, cuda and cpu, and it always sent one, so
+    the profile's device was discarded on every run.
+    """
+    dialog = RunDialog("demo")
+    assert dialog.options()["device"] is None
+    dialog.device.setCurrentIndex(1)
+    assert dialog.options()["device"] == "auto"
+    dialog.device.setCurrentIndex(3)
+    assert dialog.options()["device"] == "cpu"
+
+
+def test_the_run_dialog_starts_from_the_profile_in_effect(qt_app) -> None:
+    dialog = RunDialog("demo", None, "tiny-vram")
+    assert dialog.options()["profile"] == "tiny-vram"
+
+
 def test_status_tab_reports_the_project(window) -> None:
     window.render_status()
     text = window.status_view.toPlainText()

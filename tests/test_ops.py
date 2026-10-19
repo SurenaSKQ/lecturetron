@@ -34,6 +34,7 @@ from lecturetron.ops import (
     list_projects,
     models_rows,
     open_project,
+    plan_for,
     plan_for_project,
     probe_files,
     profiles_rows,
@@ -274,6 +275,23 @@ def test_run_keeps_both_runtime_flags_at_once(tmp_path: Path, project) -> None:
     assert settings.runtime.keep_chunks is True
 
 
+def test_a_blank_device_keeps_the_profile_choice() -> None:
+    """A surface that sends no device leaves the profile's device alone.
+
+    The tiny-vram profile asks for CUDA and the cpu-only profile asks for the
+    CPU. A surface that always sent "auto" discarded both, and the user had
+    no way to say "keep the profile's".
+    """
+    profile_only = settings_for(RequestOptions(profile="tiny-vram"))
+    assert profile_only.model.device == "cuda"
+
+    blank = settings_for(RequestOptions(profile="tiny-vram", device=None))
+    assert blank.model.device == "cuda"
+
+    chosen = settings_for(RequestOptions(profile="tiny-vram", device="cpu"))
+    assert chosen.model.device == "cpu"
+
+
 def test_a_second_run_reuses_cached_chunks(tmp_path: Path, project) -> None:
     base = tmp_path / "projects"
     first = _echo_run("demo", base)
@@ -374,6 +392,37 @@ def test_plan_defers_a_multi_file_project(tmp_path: Path, project, audio) -> Non
     assert info.needs_run_first is True
 
 
+def test_plan_follows_the_profile(tmp_path: Path, project) -> None:
+    """The plan a surface shows must be the plan the run under that profile builds.
+
+    A plan built from the project configuration alone reports 30 second
+    chunks, and a run under the fast profile uses 20. The reader would judge
+    the chunk count against the wrong number.
+    """
+    base = tmp_path / "projects"
+    default = plan_for("demo", options=RequestOptions(), run=RunOptions(), projects_dir=base)
+    fast = plan_for(
+        "demo", options=RequestOptions(profile="fast"), run=RunOptions(), projects_dir=base
+    )
+    assert default.chunk_seconds == 30.0
+    assert fast.chunk_seconds == 20.0
+    assert default.profile == ""
+    assert fast.profile == "fast"
+    assert "profile fast" in fast.describe()
+    assert "default settings" in default.describe()
+
+
+def test_plan_keeps_the_chunk_target_a_run_asked_for(tmp_path: Path, project) -> None:
+    base = tmp_path / "projects"
+    info = plan_for(
+        "demo",
+        options=RequestOptions(),
+        run=RunOptions(chunk_seconds=12.0),
+        projects_dir=base,
+    )
+    assert info.chunk_seconds == 12.0
+
+
 # ---------------------------------------------------------------------------
 # transcripts and exports
 # ---------------------------------------------------------------------------
@@ -449,6 +498,23 @@ def test_doctor_report_shape() -> None:
     assert payload["models"]
     assert any(check.name == "python >= 3.10" for check in report.checks)
     assert report.config_dir
+
+
+def test_the_doctor_model_list_names_every_entry() -> None:
+    """The model list carries the label a surface prints next to the id.
+
+    The CLI used to rebuild this list from the catalog by itself, and the
+    window and the terminal read the shared record. Two answers to one
+    question drift apart.
+    """
+    from lecturetron.types.model import CATALOG
+
+    report = doctor_report()
+    by_id = {entry["id"]: entry for entry in report.models}
+    assert set(by_id) == {spec.id for spec in CATALOG}
+    for spec in CATALOG:
+        assert by_id[spec.id]["label"] == spec.label
+        assert by_id[spec.id]["usable"] == spec.usable
 
 
 def test_models_rows_describe_every_engine() -> None:

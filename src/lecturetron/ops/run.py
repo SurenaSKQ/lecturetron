@@ -9,7 +9,7 @@ from typing import Any
 from lecturetron.config.settings import Settings
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops.common import RequestOptions, resolve_project, settings_for
-from lecturetron.ops.info import plan_for_project
+from lecturetron.ops.info import PlanInfo, plan_for_project
 from lecturetron.pipeline.project import Project
 from lecturetron.pipeline.runner import PipelineRunner, ProgressReporter, RunSummary
 from lecturetron.types import ChunkPlan
@@ -20,6 +20,7 @@ __all__ = [
     "RunControl",
     "RunOptions",
     "RunOutcome",
+    "plan_for",
     "resume_project",
     "run_project",
     "settings_for_run",
@@ -202,21 +203,65 @@ def resume_project(
     name: str,
     *,
     options: RequestOptions,
+    run: RunOptions | None = None,
     projects_dir: Path | None = None,
     reporter: ProgressReporter | None = None,
     control: RunControl | None = None,
+    settings: Settings | None = None,
     log_to_console: bool = True,
 ) -> RunOutcome:
-    """Continue an interrupted run with the stored settings."""
+    """Continue an interrupted run, with the cached chunks reused.
+
+    A resume is a run under the same options, so it takes the same run
+    options. A caller that already resolved the settings passes them in, so
+    the resolution runs once and every surface sees the same configuration.
+    """
     return run_project(
         name,
         options=options,
-        run=RunOptions(),
+        run=run or RunOptions(),
         projects_dir=projects_dir,
         reporter=reporter,
         control=control,
+        settings=settings,
         log_to_console=log_to_console,
     )
+
+
+def plan_for(
+    name: str,
+    *,
+    options: RequestOptions,
+    run: RunOptions | None = None,
+    projects_dir: Path | None = None,
+    settings: Settings | None = None,
+    log_to_console: bool = True,
+) -> PlanInfo:
+    """The chunk plan a run would use, under the given options.
+
+    The plan and the run resolve their settings through the same call, so a
+    plan shown on screen describes the run that follows it. A surface that
+    builds its plan from the project configuration alone shows a plan the run
+    will not reproduce.
+
+    A caller that already resolved the settings passes them in, so the
+    resolution runs once.
+    """
+    run = run or RunOptions()
+    if settings is None:
+        root, settings = settings_for_run(
+            name,
+            options=options,
+            run=run,
+            projects_dir=projects_dir,
+            log_to_console=log_to_console,
+        )
+    else:
+        root = resolve_project(name, projects_dir=projects_dir)
+    info = plan_for_project(Project.open(root), settings)
+    info.profile = options.profile or ""
+    info.chunk_seconds = settings.chunking.target_seconds
+    return info
 
 
 class _ControlledReporter(ProgressReporter):

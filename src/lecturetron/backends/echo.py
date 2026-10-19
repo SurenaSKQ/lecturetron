@@ -5,7 +5,7 @@ Used by:
 * lecturetron run --dry-run to validate a plan end to end without weights,
 * the test suite, so the pipeline (chunk -> merge -> postprocess -> export) can
   be exercised on any machine in milliseconds,
-* lecturetron bench --dry-run to measure plan overhead.
+* scripts/bench.py --dry-run to measure plan overhead.
 
 It produces deterministic pseudo-words on a fixed seed derived from the audio,
 so the same input always yields the same transcript and cache tests stay stable.

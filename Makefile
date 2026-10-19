@@ -1,10 +1,10 @@
-.PHONY: help install dev test lint fmt typecheck clean doctor bench run watch docs
+.PHONY: help install dev test lint fmt typecheck clean doctor bench run docs
 
 PY ?= python
 PYTEST_ARGS ?=
 
 help:
-	@$(PY) -c "print('LECTURETRON dev targets: install, dev, test, lint, fmt, typecheck, doctor, bench, run, watch, clean')"
+	@$(PY) -c "print('LECTURETRON dev targets: install, dev, test, lint, fmt, typecheck, doctor, bench, run, clean')"
 
 install:
 	$(PY) -m pip install -e ".[audio]"
@@ -34,9 +34,6 @@ doctor:
 
 run:
 	$(PY) -m lecturetron run $(ARGS)
-
-watch:
-	$(PY) -m lecturetron watch $(ARGS)
 
 bench:
 	$(PY) scripts/bench.py $(ARGS)

@@ -56,7 +56,7 @@ from lecturetron.ops import (
     list_projects,
     models_rows,
     open_project,
-    plan_for_project,
+    plan_for,
     probe_files,
     profiles_rows,
     project_info,
@@ -86,7 +86,12 @@ __all__ = ["LectureTronTextualApp"]
 TRANSCRIPT_LIMIT = 2_000
 PLAN_ROW_LIMIT = 1_000
 EXPORT_FORMATS = ("txt", "srt", "vtt", "md", "json", "csv", "docx")
-DEVICE_CHOICES = (("auto", "auto"), ("cuda", "cuda"), ("cpu", "cpu"))
+DEVICE_CHOICES = (
+    ("blank keeps the profile's", ""),
+    ("auto", "auto"),
+    ("cuda", "cuda"),
+    ("cpu", "cpu"),
+)
 LANGUAGE_DEFAULT = "fa"
 
 STATE_MARKS = {
@@ -150,6 +155,9 @@ class LectureTronTextualApp(App):
         self._run_thread: threading.Thread | None = None
         self._record_stop: threading.Event | None = None
         self._record_thread: threading.Thread | None = None
+        # The profile the plan view and the run form both use, so the plan on
+        # screen describes the run that follows it.
+        self._profile: str = ""
 
     # -- layout -----------------------------------------------------------
     def compose(self) -> ComposeResult:
@@ -384,10 +392,16 @@ class LectureTronTextualApp(App):
         Preparing audio for a long lecture takes seconds. Without the
         generation check, a plan for the project you just left lands in the
         table beside the project you are now reading.
+
+        The plan comes from the same settings resolution a run uses, under
+        the profile in effect, so the plan matches the run.
         """
         try:
-            project = open_project(name)
-            info = plan_for_project(project, project.settings())
+            info = plan_for(
+                name,
+                options=RequestOptions(profile=self._profile or None),
+                log_to_console=False,
+            )
         except LectureTronError as exc:
             self._post(self._show_error, str(exc))
             return
@@ -408,9 +422,9 @@ class LectureTronTextualApp(App):
             self.query_one("#plan-table", DataTable).clear()
             self._set_status("multi-file project: run it once to prepare the audio")
             return
-        self.fill_plan(info.plan)
+        self.fill_plan(info.plan, note=info.describe())
 
-    def fill_plan(self, plan: Any) -> None:
+    def fill_plan(self, plan: Any, note: str = "") -> None:
         """Show a ChunkPlan in the plan tab."""
         table = self.query_one("#plan-table", DataTable)
         table.clear()
@@ -422,7 +436,11 @@ class LectureTronTextualApp(App):
                 f"{chunk.overlap_before:.1f}/{chunk.overlap_after:.1f}",
                 chunk.kind.value,
             )
-        self._set_status(f"plan: {len(plan)} chunk(s), fingerprint {plan.fingerprint[:12]}")
+        parts = [f"plan: {len(plan)} chunk(s)"]
+        if note:
+            parts.append(note)
+        parts.append(f"fingerprint {plan.fingerprint[:12]}")
+        self._set_status(", ".join(parts))
 
     # -- run log ----------------------------------------------------------
     def append_log(self, kind: str, message: str) -> None:
@@ -669,9 +687,15 @@ class LectureTronTextualApp(App):
             self.notify("a run is already in progress", severity="warning")
             return
         fields = [
-            Field("profile", "profile", "text", "", placeholder="tiny-vram, persian, noisy"),
+            Field(
+                "profile",
+                "profile",
+                "text",
+                self._profile,
+                placeholder="tiny-vram, persian, noisy",
+            ),
             Field("model", "model", "text", "", placeholder="catalog id, or id@variant"),
-            Field("device", "device", "select", "auto", options=DEVICE_CHOICES),
+            Field("device", "device", "select", "", options=DEVICE_CHOICES),
             Field(
                 "language", "language", "text", "", placeholder=f"blank keeps {LANGUAGE_DEFAULT}"
             ),
@@ -730,6 +754,9 @@ class LectureTronTextualApp(App):
             dry_run=bool(values["dry_run"]),
             plan_only=bool(values["plan_only"]),
         )
+        # The profile the run uses becomes the profile the plan view shows,
+        # so the plan on screen keeps describing the run.
+        self._profile = values["profile"] or ""
         self._start_run(options, run)
 
     def action_prompt_resume(self) -> None:

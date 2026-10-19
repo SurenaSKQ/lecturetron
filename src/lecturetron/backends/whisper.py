@@ -146,14 +146,10 @@ class WhisperBackend(ASRBackend):
                 "use int8 quantization and shorter chunks to reduce VRAM use"
             )
             raise BackendError(msg)
-        try:
-            from faster_whisper import WhisperModel
-        except ImportError as exc:
-            msg = "the Whisper backend needs `pip install 'lecturetron[faster-whisper]'`"
-            raise BackendError(msg) from exc
-
-        ensure_cuda_runtime_on_path()
-
+        # The catalog check comes before the import. A missing checkpoint id is
+        # a configuration error, and a configuration error outranks a missing
+        # dependency: the user has to install a package before the message can
+        # make sense.
         spec = get_spec(self.model_id)
         repo = self._target_repo()
         if not repo:
@@ -164,6 +160,14 @@ class WhisperBackend(ASRBackend):
                 "`lecturetron convert <repo> <dir>`."
             )
             raise BackendError(msg)
+
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError as exc:
+            msg = "the Whisper backend needs `pip install 'lecturetron[faster-whisper]'`"
+            raise BackendError(msg) from exc
+
+        ensure_cuda_runtime_on_path()
 
         # faster-whisper loads a local directory as-is when it holds model.bin.
         if Path(repo).is_dir():

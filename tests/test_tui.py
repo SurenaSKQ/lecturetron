@@ -381,6 +381,67 @@ def test_a_stale_plan_is_dropped(lecture) -> None:
     drive(app, body)
 
 
+def test_the_plan_view_uses_the_profile_in_effect(lecture) -> None:
+    """The plan on screen must be the plan the run under that profile builds.
+
+    A plan built from the project configuration alone reports 30 second
+    chunks, and the fast profile runs 20 second chunks. The reader would
+    judge the chunk count against the wrong number.
+    """
+    app = build_app(project_name="demo")
+
+    async def body(pilot: Any) -> None:
+        app._profile = "fast"
+        app.load_project_views()
+        assert await settle(pilot, lambda: app.query_one("#plan-table").row_count >= 1)
+        status = str(app.query_one("#status", Static).content)
+        assert "profile fast" in status
+        assert "20s chunks" in status
+
+    drive(app, body)
+
+
+def test_the_run_form_offers_to_keep_the_profile_device(lecture) -> None:
+    """A blank device keeps the profile's choice.
+
+    The dropdown used to hold only auto, cuda and cpu, and it always sent
+    one, so the profile's device was discarded on every run.
+    """
+    app = build_app(project_name="demo")
+
+    async def body(pilot: Any) -> None:
+        app.action_prompt_run()
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, FormScreen)
+        choice = screen.query_one("#field-device")
+        assert choice.value in (None, "")
+        values = screen._collect()
+        assert values is not None
+        assert values["device"] in (None, "")
+
+    drive(app, body)
+
+
+def test_the_run_form_remembers_the_profile(lecture) -> None:
+    """The profile the run uses becomes the profile the plan view shows."""
+    app = build_app(project_name="demo")
+
+    async def body(pilot: Any) -> None:
+        app.action_prompt_run()
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, FormScreen)
+        screen.query_one("#field-profile", Input).value = "fast"
+        values = screen._collect()
+        assert values is not None
+        app._run_submitted(values)
+        assert await settle(pilot, lambda: not app._busy())
+        assert app._profile == "fast"
+
+    drive(app, body)
+
+
 def test_plan_only_fills_the_plan_tab(lecture) -> None:
     app = build_app(project_name="demo")
 

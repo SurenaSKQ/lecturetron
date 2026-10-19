@@ -76,14 +76,17 @@ class _Base(QDialog):
 class RunDialog(_Base):
     """Every option lecturetron run accepts."""
 
-    def __init__(self, project: str, parent: QWidget | None = None) -> None:
+    def __init__(self, project: str, parent: QWidget | None = None, profile: str = "") -> None:
         super().__init__(f"Run {project}", parent)
         self.resize(520, 620)
 
-        self.profile = QLineEdit()
+        self.profile = QLineEdit(profile)
         self.model = QLineEdit()
         self.device = QComboBox()
-        self.device.addItems(["auto", "cuda", "cpu"])
+        self.device.addItem("keep the profile's", "")
+        self.device.addItem("auto", "auto")
+        self.device.addItem("cuda", "cuda")
+        self.device.addItem("cpu", "cpu")
         self.language = QLineEdit()
         self.language.setPlaceholderText("blank keeps the configured language")
         self.config = QLineEdit()
@@ -141,7 +144,7 @@ class RunDialog(_Base):
             "config": Path(self.config.text()) if self.config.text().strip() else None,
             "profile": self.profile.text().strip() or None,
             "model": self.model.text().strip() or None,
-            "device": self.device.currentText(),
+            "device": self.device.currentData() or None,
             "language": self.language.text().strip() or None,
             "quantization": self.quantization.text().strip() or None,
             "chunk_seconds": self.chunk_seconds.value() or None,

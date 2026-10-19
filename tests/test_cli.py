@@ -41,6 +41,31 @@ def test_version_flag() -> None:
     assert "LECTURETRON" in result.output
 
 
+def test_resume_takes_the_same_options_as_run() -> None:
+    """A resume is a run under the same options, so it takes the same flags.
+
+    The resume command promised "same as run" in its help text and accepted
+    nine options where run accepted twenty-two, so a user who ran with
+    --no-denoise could not resume with the same settings.
+    """
+    import typer.main
+
+    from lecturetron.cli.main import app
+
+    def flags(command: typer.core.Command) -> set[str]:
+        found: set[str] = set()
+        for param in command.params:
+            for opt in getattr(param, "opts", []):
+                if opt.startswith("--"):
+                    found.add(opt)
+        return found
+
+    root = typer.main.get_command(app)
+    run_flags = flags(root.commands["run"])
+    resume_flags = flags(root.commands["resume"])
+    assert run_flags == resume_flags, run_flags ^ resume_flags
+
+
 def test_no_args_shows_help() -> None:
     result = _run()
     assert result.exit_code in {0, 1, 2}
@@ -160,6 +185,66 @@ def test_probe_reports_duration(tmp_path: Path) -> None:
     payload = json.loads(result.stdout)
     assert payload[0]["sample_rate"] == 16_000
     assert payload[0]["duration"] == pytest.approx(2.0, abs=0.05)
+
+
+def _message_strings() -> list[tuple[str, int, str]]:
+    """Every string constant that reaches a user, with its location.
+
+    A docstring is not a message, so the docstrings are left out. A message
+    names a command the user may copy.
+    """
+    import ast
+
+    found: list[tuple[str, int, str]] = []
+    for path in sorted(Path("src").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        docstrings: set[int] = set()
+        for node in ast.walk(tree):
+            if not isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            ):
+                continue
+            body = getattr(node, "body", [])
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                docstrings.add(id(body[0].value))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and id(node) not in docstrings
+            ):
+                found.append((str(path), node.lineno, node.value))
+    return found
+
+
+def test_every_command_name_in_a_message_exists(cli_commands: set[str]) -> None:
+    """A message that names a command the CLI lacks sends the user nowhere.
+
+    The 2026-10-05 audit found one of these under N5, and two more sat in
+    the tree afterwards: the help text, a runner error and a Makefile target.
+    """
+    import re
+
+    known = {path.split()[0] for path in cli_commands} | {"project", "config"}
+    pattern = re.compile(r"lecturetron ([a-z][a-z-]*)")
+    for path, line, text in _message_strings():
+        for name in pattern.findall(text):
+            assert name in known, f"{path}:{line} names a command that does not exist: {name}"
+
+
+def test_the_help_text_names_commands_that_exist(cli_commands: set[str]) -> None:
+    import re
+
+    result = _run("--help")
+    assert result.exit_code == 0
+    known = {path.split()[0] for path in cli_commands} | {"project", "config"}
+    for name in set(re.findall(r"lecturetron ([a-z][a-z-]*)", result.output)):
+        assert name in known, f"the help names a command that does not exist: {name}"
 
 
 @pytest.mark.slow

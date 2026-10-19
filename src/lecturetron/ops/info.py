@@ -89,6 +89,13 @@ class PlanInfo:
     prepared_audio: Path
     total_seconds: float
     needs_run_first: bool = False
+    profile: str = ""
+    chunk_seconds: float = 0.0
+
+    def describe(self) -> str:
+        """Where the plan came from, so a reader knows which settings built it."""
+        source = f"profile {self.profile}" if self.profile else "default settings"
+        return f"{source}, {self.chunk_seconds:g}s chunks"
 
 
 @dataclass(slots=True)
@@ -160,6 +167,7 @@ def doctor_report(
     report.models = [
         {
             "id": spec.id,
+            "label": spec.label,
             "usable": spec.usable,
             "min_vram_gb": spec.requirements.min_vram_gb,
             "repo": spec.repo,

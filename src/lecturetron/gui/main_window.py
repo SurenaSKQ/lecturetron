@@ -78,7 +78,7 @@ from lecturetron.ops import (
     list_projects,
     models_rows,
     open_project,
-    plan_for_project,
+    plan_for,
     probe_files,
     profiles_rows,
     project_info,
@@ -122,6 +122,9 @@ class LectureTronWindow(QMainWindow):
         self._loaded_project: str | None = None
         self._run_control: RunControl | None = None
         self._record_stop: threading.Event | None = None
+        # The profile the plan view and the run dialog both use, so the plan
+        # on screen describes the run that follows it.
+        self._profile: str = ""
 
         self._build_ui()
         self._build_menu()
@@ -371,18 +374,25 @@ class LectureTronWindow(QMainWindow):
         )
         self.render_transcript()
         self.render_status()
-        self._load_plan(project, name)
+        self._load_plan(name)
 
-    def _load_plan(self, project: Any, name: str) -> None:
+    def _load_plan(self, name: str) -> None:
         """Build a plan off the GUI thread and keep it only if it is current.
 
         Preparing audio for a long lecture takes seconds, and the plan must
         not block a run or a second selection.
+
+        The plan comes from the same settings resolution a run uses, under
+        the profile in effect, so the plan matches the run.
         """
         self._plan_generation += 1
         generation = self._plan_generation
         self._start_plan(
-            lambda: plan_for_project(project, project.settings()),
+            lambda: plan_for(
+                name,
+                options=RequestOptions(profile=self._profile or None),
+                log_to_console=False,
+            ),
             on_success=lambda info: self._plan_if_current(generation, name, info),
         )
 
@@ -509,10 +519,13 @@ class LectureTronWindow(QMainWindow):
         name = self._require_project()
         if name is None:
             return
-        dialog = RunDialog(name, self)
+        dialog = RunDialog(name, self, self._profile)
         if not dialog.exec():
             return
         values = dialog.options()
+        # The profile the run uses becomes the profile the plan view shows,
+        # so the plan on screen keeps describing the run.
+        self._profile = values.get("profile") or ""
         self._launch_run(values, resume=False)
 
     def resume_project(self) -> None:
@@ -702,9 +715,9 @@ class LectureTronWindow(QMainWindow):
             self.plan_table.setRowCount(0)
             self._say("multi-file project: run it once to prepare the audio")
             return
-        self.fill_plan(info.plan)
+        self.fill_plan(info.plan, note=info.describe())
 
-    def fill_plan(self, plan: Any) -> None:
+    def fill_plan(self, plan: Any, note: str = "") -> None:
         """Show a ChunkPlan in the plan tab."""
         chunks = plan.chunks
         self.plan_table.setRowCount(len(chunks))
@@ -719,7 +732,11 @@ class LectureTronWindow(QMainWindow):
             for column, text in enumerate(cells):
                 self.plan_table.setItem(row, column, QTableWidgetItem(text))
         self.plan_table.resizeColumnsToContents()
-        self._say(f"plan: {len(chunks)} chunk(s), fingerprint {plan.fingerprint[:12]}")
+        parts = [f"plan: {len(chunks)} chunk(s)"]
+        if note:
+            parts.append(note)
+        parts.append(f"fingerprint {plan.fingerprint[:12]}")
+        self._say(", ".join(parts))
 
     def export_transcript(self) -> None:
         name = self._require_project()
