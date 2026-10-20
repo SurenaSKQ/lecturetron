@@ -221,3 +221,62 @@ def test_non_finite_timestamps_are_clamped() -> None:
     assert format_timestamp(float("inf")) == "00:00:00,000"
     assert format_timestamp(float("-inf")) == "00:00:00,000"
     assert format_timestamp(float("nan")) == "00:00:00,000"
+
+
+def _words(*tokens: str) -> list[Word]:
+    built = []
+    cursor = 0.0
+    for token in tokens:
+        built.append(Word(start=cursor, end=cursor + 1.0, word=token))
+        cursor += 1.0
+    return built
+
+
+def test_the_caption_layout_of_the_configuration_reaches_the_writers(tmp_path: Path) -> None:
+    """The subtitle writers used a hard-coded layout.
+
+    The caption settings of the configuration, write_both_ends among them,
+    never reached the cue that the file holds.
+    """
+    cfg = ExportConfig(write_both_ends=True, max_chars_per_line=20, max_lines_per_caption=1)
+    ctx = _ctx()
+    ctx.captions = cfg
+
+    words = _words(*[f"word{index:02d}" for index in range(12)])
+    segment = Segment(
+        id="s1", start=0.0, end=12.0, text=" ".join(w.word for w in words), words=words
+    )
+
+    path = write_all([segment], tmp_path, ctx, ("srt",))[0]
+    body = path.read_text(encoding="utf-8")
+    assert "…" in body, body
+
+
+def test_the_elision_keeps_the_width_and_loses_no_word() -> None:
+    """A long line keeps its beginning and its end, and nothing else.
+
+    The head and the tail share the width, and a line that does not fit
+    either way comes back whole, because a caption that drops a word is
+    worse than a caption that runs long.
+    """
+    from lecturetron.export import _wrap_words
+
+    words = _words(*[f"w{index:02d}" for index in range(20)])
+    lines = _wrap_words(words, max_chars=42, max_lines=2, both_ends=True)
+    for line in lines:
+        assert len(line) <= 42, line
+
+    # A word longer than the width alone, on a line that cannot break. It
+    # cannot be elided, so the line comes back whole.
+    long_word = _words("x", "a" * 30)
+    lines = _wrap_words(long_word, max_chars=10, max_lines=1, both_ends=True)
+    assert "a" * 30 in lines[0], lines
+
+
+def test_the_elision_keeps_the_persian_comma_attached() -> None:
+    """The caption and the prose spell a line the same way."""
+    from lecturetron.export import _wrap_words
+
+    words = _words("خوبم", "،", "بله", "بود", "تا", "صبح")
+    lines = _wrap_words(words, max_chars=12, max_lines=2, both_ends=True)
+    assert "خوبم،" in lines[0], lines

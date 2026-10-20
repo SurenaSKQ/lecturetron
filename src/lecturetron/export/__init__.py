@@ -22,6 +22,7 @@ from typing import Any
 from lecturetron.config.settings import ExportConfig
 from lecturetron.errors import ExportError
 from lecturetron.logging_setup import get_logger
+from lecturetron.transcribe.timing import join_words
 from lecturetron.types import Segment, Word
 
 __all__ = [
@@ -48,6 +49,13 @@ class ExportContext:
     created_at: str = ""
     duration: float = 0.0
     extra: dict[str, Any] = field(default_factory=dict)
+    #: The caption layout of the export. The subtitle writers read it, and a
+    #: context without one uses the default layout.
+    captions: ExportConfig | None = None
+
+    def caption_config(self) -> ExportConfig:
+        """The caption layout the subtitle writers use."""
+        return self.captions or ExportConfig()
 
     def front_matter(self) -> dict[str, Any]:
         data = {
@@ -94,7 +102,7 @@ def build_cues(
         nonlocal pending, pending_end, pending_estimated
         if not pending:
             return
-        lines = _wrap_words(pending, max_chars, max_lines)
+        lines = _wrap_words(pending, max_chars, max_lines, cfg.write_both_ends)
         start = pending[0].start
         end = max(pending_end, pending[-1].end)
         cues.append(Cue(start=start, end=end, lines=lines, estimated=pending_estimated))
@@ -143,12 +151,19 @@ def _max_gap(pending: Sequence[Word]) -> float:
 
 
 def _too_dense(pending: Sequence[Word], max_chars: int, max_lines: int) -> bool:
-    text = " ".join(w.word for w in pending)
+    text = join_words(word.word for word in pending)
     return len(text) > max_chars * max_lines
 
 
-def _wrap_words(words: Sequence[Word], max_chars: int, max_lines: int) -> list[str]:
-    """Greedy line wrap; if it still overflows, keep as-is (never lose words)."""
+def _wrap_words(
+    words: Sequence[Word], max_chars: int, max_lines: int, both_ends: bool = False
+) -> list[str]:
+    """Greedy line wrap; if it still overflows, keep as-is (never lose words).
+
+    With both_ends, a line that does not fit keeps its beginning and its end
+    and an ellipsis stands in for the middle. The words in the middle leave
+    the caption, and the setting says so.
+    """
     lines: list[str] = []
     current: list[str] = []
     length = 0
@@ -158,14 +173,53 @@ def _wrap_words(words: Sequence[Word], max_chars: int, max_lines: int) -> list[s
             continue
         addition = len(token) + (1 if current else 0)
         if current and length + addition > max_chars and len(lines) < max_lines - 1:
-            lines.append(" ".join(current))
+            lines.append(join_words(current))
             current, length = [token], len(token)
         else:
             current.append(token)
             length += addition
     if current:
-        lines.append(" ".join(current))
+        lines.append(_elide(current, max_chars) if both_ends else join_words(current))
     return lines or [""]
+
+
+def _elide(words: Sequence[str], max_chars: int) -> str:
+    """The beginning and the end of a line, with the middle elided.
+
+    The cut runs on the words, so a word never loses half of itself. The head
+    and the tail share the width, and a line that does not fit either way
+    comes back whole, because a caption that drops a word is worse than a
+    caption that runs long.
+    """
+    if not words:
+        return ""
+    # The ellipsis and the two spaces around it take three characters.
+    budget = max(4, (max_chars - 3) // 2)
+    head: list[str] = []
+    used = 0
+    first = 0
+    for index, word in enumerate(words):
+        addition = len(word) + (1 if head else 0)
+        if used + addition > budget:
+            break
+        head.append(word)
+        used += addition
+        first = index + 1
+    tail: list[str] = []
+    used = 0
+    last = len(words)
+    for index in range(len(words) - 1, first - 1, -1):
+        addition = len(words[index]) + (1 if tail else 0)
+        if used + addition > budget:
+            break
+        tail.insert(0, words[index])
+        used += addition
+        last = index
+    if not head or not tail or first >= last:
+        # The line fits, or the head and the tail meet. Nothing to elide, and
+        # no word goes with it.
+        return join_words(words)
+    return f"{join_words(head)} … {join_words(tail)}"
 
 
 def _words_or_segment(segment: Segment) -> list[Word]:
@@ -233,7 +287,7 @@ def write_txt(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Pa
 
 
 def write_srt(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
-    cues = build_cues(segments, _subtitle_cfg())
+    cues = build_cues(segments, ctx.caption_config())
     blocks = []
     for index, cue in enumerate(cues, start=1):
         blocks.append(
@@ -245,7 +299,7 @@ def write_srt(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Pa
 
 
 def write_vtt(segments: Sequence[Segment], path: Path, ctx: ExportContext) -> Path:
-    cues = build_cues(segments, _subtitle_cfg())
+    cues = build_cues(segments, ctx.caption_config())
     header = ["WEBVTT", ""]
     if ctx.language:
         header[1] = f"Language: {ctx.language}"
@@ -380,11 +434,6 @@ SUFFIXES = {
     "csv": ".csv",
     "docx": ".docx",
 }
-
-
-def _subtitle_cfg() -> ExportConfig:
-    """Subtitle writers always use the caption layout, not the user's text config."""
-    return ExportConfig()
 
 
 def _plain_header(ctx: ExportContext) -> list[str]:
