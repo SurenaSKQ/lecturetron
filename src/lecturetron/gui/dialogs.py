@@ -100,6 +100,7 @@ class RunDialog(_Base):
         profiles: list[tuple[str, str]] | None = None,
         models: list[str] | None = None,
         variants: list[str] | None = None,
+        default_formats: tuple[str, ...] = ("txt", "srt", "vtt", "md", "json"),
     ) -> None:
         super().__init__(f"Run {project}", parent)
         self.resize(560, 640)
@@ -140,7 +141,7 @@ class RunDialog(_Base):
         self.body.addRow("language", self.language)
 
         self.formats = _FormatBox()
-        self.formats.set_defaults(("txt", "srt", "vtt", "md", "json"))
+        self.formats.set_defaults(default_formats)
 
         self.chunk_seconds = QDoubleSpinBox()
         self.chunk_seconds.setRange(0.0, 1800.0)
@@ -150,7 +151,9 @@ class RunDialog(_Base):
         self.beam_size.setRange(0, 20)
         self.beam_size.setSpecialValueText("default")
         self.temperature = QDoubleSpinBox()
-        self.temperature.setRange(0.0, 2.0)
+        # The range starts below zero, so a temperature of zero is a value
+        # the reader can pick and not the "default" the label names.
+        self.temperature.setRange(-1.0, 2.0)
         self.temperature.setSingleStep(0.1)
         self.temperature.setSpecialValueText("default")
         self.parallel = QSpinBox()
@@ -231,7 +234,9 @@ class RunDialog(_Base):
             "quantization": self._value(self.quantization),
             "chunk_seconds": self.chunk_seconds.value() or None,
             "beam_size": self.beam_size.value() or None,
-            "temperature": self.temperature.value() if self.temperature.value() else None,
+            # Zero is a temperature, and greedy decoding is a setting the
+            # reader can pick. The value below zero is the default.
+            "temperature": (self.temperature.value() if self.temperature.value() >= 0.0 else None),
             "parallel": self.parallel.value() or None,
             "formats": self.formats.selected() or None,
             "no_denoise": self.no_denoise.isChecked(),
@@ -315,10 +320,16 @@ class AddSourcesDialog(_Base):
 class ExportDialog(_Base):
     """Write the transcript in the chosen formats."""
 
-    def __init__(self, project: str, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        project: str,
+        parent: QWidget | None = None,
+        *,
+        default_formats: tuple[str, ...] = ("txt", "srt", "vtt", "md", "json"),
+    ) -> None:
         super().__init__(f"Export {project}", parent)
         self.formats = _FormatBox()
-        self.formats.set_defaults(("txt", "srt", "vtt", "md", "json"))
+        self.formats.set_defaults(default_formats)
         self.out = QLineEdit()
         self.out.setPlaceholderText("blank writes into the project")
         self.input_path = QLineEdit()

@@ -703,11 +703,15 @@ class ChunkGrid(QWidget):
             if chunk.overlap_before > 0.0:
                 pad_left = left - (chunk.overlap_before / self._duration) * track.width()
                 painter.setBrush(theme.rule)
+                # The strip covers the padding, and the padding is the gap
+                # between the edge of the padding and the chunk. The width of
+                # the chunk covered the whole chunk.
+                start = max(track.left(), pad_left)
                 painter.drawRect(
                     QRectF(
-                        max(track.left(), pad_left),
+                        start,
                         track.top() - PAD_HEIGHT,
-                        width,
+                        max(0.0, left - start),
                         PAD_HEIGHT,
                     )
                 )

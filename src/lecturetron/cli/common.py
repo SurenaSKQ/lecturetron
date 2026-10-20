@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from lecturetron.config.settings import Settings
 from lecturetron.errors import LectureTronError
 
 __all__ = [
@@ -28,6 +30,7 @@ __all__ = [
     "ProjectsDirOpt",
     "QuietOpt",
     "VerboseOpt",
+    "apply_console_settings",
     "console",
     "error_console",
     "fail",
@@ -37,13 +40,22 @@ __all__ = [
 ]
 
 
-def ensure_utf8_console() -> None:
+console = Console()
+error_console = Console(stderr=True)
+
+
+def ensure_utf8_console(enabled: bool = True) -> None:
     """Force UTF-8 on stdout/stderr.
 
     Persian output is a core feature, and the default Windows console code page
     (cp1252 / cp437) cannot represent it. Reconfiguring the Python streams is
     enough for rich and for tracebacks.
+
+    The runtime.unicode setting turns the forcing off, for a console that
+    already speaks UTF-8 and would rather keep its own code page.
     """
+    if not enabled:
+        return
     for name in ("stdout", "stderr"):
         stream = getattr(sys, name, None)
         reconfigure = getattr(stream, "reconfigure", None)
@@ -56,10 +68,33 @@ def ensure_utf8_console() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
-ensure_utf8_console()
+def apply_console_settings(settings: Settings) -> None:
+    """Apply the console settings of the configuration.
 
-console = Console()
-error_console = Console(stderr=True)
+    The no_color flag covers the terminal only, and a user who asked for no
+    colour in the config file got colour anyway. The unicode setting says the
+    console already speaks UTF-8 and would rather keep its own code page.
+    """
+    if settings.runtime.no_color:
+        console.no_color = True
+        error_console.no_color = True
+    ensure_utf8_console(settings.runtime.unicode)
+
+
+def _utf8_forced_at_import() -> bool:
+    """Whether the import time call forces UTF-8 on the console.
+
+    The setting lives in the config file, and the file is not read at import
+    time. The environment override carries the same value and is read here.
+    """
+    value = os.environ.get("LECTURETRON_RUNTIME__UNICODE", "").strip().lower()
+    return value not in {"0", "false", "no", "off"}
+
+
+# The safety net. A Persian transcript on a console that cannot represent it
+# raises, and the settings are not known yet.
+ensure_utf8_console(_utf8_forced_at_import())
+
 
 T = TypeVar("T")
 
@@ -130,6 +165,9 @@ def _print_error(message: str) -> None:
     parse as a markup tag and silently drop. Printing a Text object keeps the
     message verbatim while still colouring the error: prefix.
     """
+    # The console may still be on the code page of the platform, and the
+    # message can carry Persian. The forcing is the last line of defence.
+    ensure_utf8_console()
     error_console.print(Text("error: ", style=STYLE_ERR) + Text(message))
 
 

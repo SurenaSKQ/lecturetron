@@ -28,6 +28,7 @@ from lecturetron.cli.common import (
     ProjectsDirOpt,
     QuietOpt,
     VerboseOpt,
+    apply_console_settings,
     console,
     error_console,
     fail,
@@ -36,6 +37,7 @@ from lecturetron.cli.common import (
     make_table,
 )
 from lecturetron.config.settings import Settings, projects_dir_override
+from lecturetron.errors import LectureTronError
 from lecturetron.ops import (
     RequestOptions,
     RunControl,
@@ -53,7 +55,9 @@ from lecturetron.ops import (
     doctor_report,
     export_transcript,
     format_hms,
+    hub_check,
     list_projects,
+    model_fits,
     models_rows,
     plan_for,
     probe_files,
@@ -68,6 +72,7 @@ from lecturetron.ops import (
     settings_for_run,
     transcript_window,
     variant_rows,
+    vram_picture,
 )
 
 app = typer.Typer(
@@ -121,7 +126,9 @@ def _options(
 
 def _settings(options: RequestOptions) -> Settings:
     """Settings for a command that takes no project, honouring a piped stdout."""
-    return settings_for(options, log_to_console=console.is_terminal)
+    settings = settings_for(options, log_to_console=console.is_terminal)
+    apply_console_settings(settings)
+    return settings
 
 
 @app.callback(invoke_without_command=True)
@@ -166,15 +173,18 @@ def doctor_cmd(
         table.add_row(check.name, mark, check.detail)
     console.print(table)
 
-    gpus = report.environment.get("gpus") or []
-    free = float(gpus[0]["total_mib"]) / 1024 if gpus else 0.0
+    vram = vram_picture()
+    free = vram["free_gb"]
 
     ready = [entry for entry in report.models if entry["usable"]]
     if ready:
-        console.print(f"\n[bold]Available models for this machine[/] (~{free:.1f} GiB VRAM)")
+        console.print(
+            f"\n[bold]Available models for this machine[/] "
+            f"(~{vram['total_gb']:.1f} GiB VRAM, {free:.1f} GiB free)"
+        )
         for entry in ready:
             needed = entry["min_vram_gb"]
-            fits = not needed or needed <= free
+            fits = model_fits(needed, free)
             mark = "[green]fits[/]" if fits else "[yellow]tight[/]"
             console.print(f"  {mark} {entry['id']:<26} {entry['label']}")
     else:
@@ -188,6 +198,20 @@ def doctor_cmd(
             )
         )
     console.print(f"\n[dim]config: {report.config_dir}[/]")
+
+
+def _print_hub_check() -> None:
+    """Ask the Hub what changed and print the answer."""
+    try:
+        changes = hub_check()
+    except ImportError:
+        console.print(
+            "\n[dim]Hub refresh requires the `llm-local` extra; see docs/research/llm.txt[/]"
+        )
+        return
+    console.print("\n[bold]Hub check[/]")
+    for line in changes:
+        console.print(f"  {line}")
 
 
 @app.command("models")
@@ -206,6 +230,10 @@ def models_cmd(
     rows = models_rows()
     if as_json:
         json_out(rows)
+        if refresh:
+            # The check goes beside the payload, not into it. A script reads
+            # the payload and the check is for the reader.
+            _print_hub_check()
         return
 
     table = make_table(
@@ -248,9 +276,7 @@ def models_cmd(
     console.print("[dim]min vram assumes the quantised settings from lecturetron profiles[/]")
 
     if refresh:
-        console.print(
-            "\n[dim]Hub refresh requires the `llm-local` extra; see docs/research/llm.txt[/]"
-        )
+        _print_hub_check()
 
 
 @app.command("profiles")
@@ -482,18 +508,21 @@ def run_cmd(
         projects_dir=projects_dir,
         log_to_console=console.is_terminal,
     )
+    apply_console_settings(settings)
 
     if run.plan_only:
-        _print_plan(
-            plan_for(
-                project,
-                options=options,
-                run=run,
-                projects_dir=projects_dir,
-                settings=settings,
-                log_to_console=console.is_terminal,
-            )
+        plan_info = plan_for(
+            project,
+            options=options,
+            run=run,
+            projects_dir=projects_dir,
+            settings=settings,
+            log_to_console=console.is_terminal,
         )
+        if as_json:
+            json_out(plan_info.as_json())
+            return
+        _print_plan(plan_info)
         return
 
     if run.dry_run:
@@ -579,7 +608,10 @@ def resume_cmd(
         plan_only=plan_only,
         no_postprocess=no_postprocess,
     )
-    console.print("[cyan]resuming[/] (cached chunks are reused)")
+    if not as_json:
+        # The message would sit in front of the json output, and a script
+        # that reads the output could not parse it.
+        console.print("[cyan]resuming[/] (cached chunks are reused)")
     _root, settings = settings_for_run(
         project,
         options=options,
@@ -587,6 +619,21 @@ def resume_cmd(
         projects_dir=projects_dir,
         log_to_console=console.is_terminal,
     )
+    apply_console_settings(settings)
+    if run.plan_only:
+        plan_info = plan_for(
+            project,
+            options=options,
+            run=run,
+            projects_dir=projects_dir,
+            settings=settings,
+            log_to_console=console.is_terminal,
+        )
+        if as_json:
+            json_out(plan_info.as_json())
+            return
+        _print_plan(plan_info)
+        return
     reporter = RichReporter(enabled=settings.runtime.progress and not quiet)
     if as_json:
         reporter.enabled = False
@@ -748,8 +795,10 @@ def probe_cmd(
             ("size", "dim"),
         ],
     )
+    failures = 0
     for row in rows:
         if row.error:
+            failures += 1
             error_console.print(f"[red]{row.path}: {row.error}[/]")
             continue
         info = row.info
@@ -775,8 +824,15 @@ def probe_cmd(
         )
     if as_json:
         json_out(payload)
+        if failures:
+            # The file that failed is missing from the payload, and a script
+            # that read it could not tell the difference between a short file
+            # and a missing one.
+            raise typer.Exit(code=1)
         return
     console.print(table)
+    if failures:
+        raise typer.Exit(code=1)
 
 
 @app.command("plan")
@@ -829,6 +885,7 @@ def config_show(as_json: bool = typer.Option(False, "--json")) -> None:
 
 
 @config_app.command("path")
+@handle_errors
 def config_path_cmd(as_json: bool = typer.Option(False, "--json")) -> None:
     """Print the config file locations."""
     if as_json:
@@ -869,6 +926,7 @@ def config_set_cmd(
 
 
 @config_app.command("env")
+@handle_errors
 def config_env_cmd(as_json: bool = typer.Option(False, "--json")) -> None:
     """List LECTURETRON_* environment overrides currently in effect."""
     from lecturetron.config.settings import ENV_PREFIX
@@ -951,6 +1009,11 @@ def _record_until_enter(
         thread.join(timeout=15)
     sys.stdout.write("\n")
     sys.stdout.flush()
+    if "result" not in holder:
+        # The worker did not finish in time. The command used to raise a
+        # KeyError, and the daemon thread kept writing the wav.
+        msg = "the recording did not finish in time; the file may be incomplete"
+        raise LectureTronError(msg)
     return holder["result"]
 
 

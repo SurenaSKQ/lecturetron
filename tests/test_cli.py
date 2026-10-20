@@ -41,6 +41,71 @@ def test_version_flag() -> None:
     assert "LECTURETRON" in result.output
 
 
+def test_run_plan_json_prints_json(tmp_path: Path) -> None:
+    """M9: the plan branch returned before the json branch, so a script that
+    asked for json got a table."""
+    from lecturetron.ops import create_project
+
+    audio = tmp_path / "sample.wav"
+    pytest.importorskip("soundfile")
+    soundfile = pytest.importorskip("soundfile")
+    numpy = pytest.importorskip("numpy")
+    data = numpy.zeros(16_000 * 3, dtype="float32")
+    soundfile.write(str(audio), data, 16_000)
+
+    create_project("demo", [audio], projects_dir=tmp_path / "projects")
+
+    result = _run("run", "demo", "--plan", "--json", "--dir", str(tmp_path / "projects"))
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert "chunks" in payload
+
+
+def test_resume_plan_prints_the_plan(tmp_path: Path) -> None:
+    """M10: the resume command took the flag and did nothing, and it exited
+    zero."""
+    from lecturetron.ops import create_project
+
+    pytest.importorskip("soundfile")
+    soundfile = pytest.importorskip("soundfile")
+    numpy = pytest.importorskip("numpy")
+    audio = tmp_path / "sample.wav"
+    soundfile.write(str(audio), numpy.zeros(16_000 * 3, dtype="float32"), 16_000)
+
+    create_project("demo", [audio], projects_dir=tmp_path / "projects")
+
+    result = _run("resume", "demo", "--plan", "--json", "--dir", str(tmp_path / "projects"))
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert "chunks" in payload
+
+
+def test_config_path_reports_a_broken_config(tmp_path: Path, monkeypatch) -> None:
+    """M11: the command had no error handler, so a malformed config file
+    produced a traceback."""
+    broken = tmp_path / "config.toml"
+    broken.write_text("this is not toml = = =\n", encoding="utf-8")
+    monkeypatch.setattr("lecturetron.config.settings.config_file_path", lambda: broken)
+    monkeypatch.setattr("lecturetron.config.config_file_path", lambda: broken)
+
+    result = _run("config", "path")
+    assert result.exit_code == 1
+    # The command rendered the error. Without the handler the exception
+    # escaped, and the user saw a traceback.
+    from lecturetron.errors import ConfigError
+
+    assert not isinstance(result.exception, ConfigError)
+
+
+def test_probe_fails_when_a_file_fails(tmp_path: Path) -> None:
+    """L15: the command reported the failure and exited zero."""
+    broken = tmp_path / "broken.wav"
+    broken.write_bytes(b"not a wav file at all")
+
+    result = _run("probe", str(broken))
+    assert result.exit_code == 1
+
+
 def test_resume_takes_the_same_options_as_run() -> None:
     """A resume is a run under the same options, so it takes the same flags.
 
@@ -368,3 +433,34 @@ def test_run_dry_run(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert "demo" in result.stdout
+
+
+def test_the_verdict_on_a_model_uses_the_free_memory() -> None:
+    """L4: the surfaces used the total memory where the free belongs.
+
+    A model that fits in the total does not fit while the card holds
+    something else.
+    """
+    from lecturetron.ops import model_fits
+
+    assert model_fits(3.0, free_gb=4.0)
+    assert not model_fits(3.0, free_gb=2.0)
+    assert model_fits(None, free_gb=0.0)
+
+
+def test_the_console_is_forced_to_utf8_at_import_time(monkeypatch) -> None:
+    """The import time call is the safety net for a Windows console.
+
+    The settings are not read at import time, and the environment
+    override carries the value that the setting holds.
+    """
+    from lecturetron.cli.common import _utf8_forced_at_import
+
+    monkeypatch.delenv("LECTURETRON_RUNTIME__UNICODE", raising=False)
+    assert _utf8_forced_at_import()
+
+    monkeypatch.setenv("LECTURETRON_RUNTIME__UNICODE", "false")
+    assert not _utf8_forced_at_import()
+
+    monkeypatch.setenv("LECTURETRON_RUNTIME__UNICODE", "1")
+    assert _utf8_forced_at_import()

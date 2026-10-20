@@ -39,6 +39,7 @@ from PyQt6.QtWidgets import (
 
 from lecturetron import __app_name__, __version__
 from lecturetron.audio.io import waveform_peaks
+from lecturetron.config import load_settings
 from lecturetron.errors import LectureTronError
 from lecturetron.gui.audio import AudioPanel
 from lecturetron.gui.dialogs import (
@@ -83,6 +84,7 @@ from lecturetron.ops import (
     export_transcript,
     format_hms,
     list_projects,
+    model_fits,
     models_rows,
     open_project,
     plan_for,
@@ -98,6 +100,7 @@ from lecturetron.ops import (
     transcript_window,
     user_config_path,
     variant_rows,
+    vram_picture,
 )
 
 log = get_logger(__name__)
@@ -118,6 +121,8 @@ class LectureTronWindow(QMainWindow):
         self.selected_project: str | None = project_name
         self._task: BackgroundTask | None = None
         self._plan_task: BackgroundTask | None = None
+        #: Every plan thread, so the window waits for the stale ones too.
+        self._plan_tasks: list[BackgroundTask] = []
         self._plan_generation = 0
         self._loaded_project: str | None = None
         self._project: Any = None
@@ -398,10 +403,15 @@ class LectureTronWindow(QMainWindow):
         self._close_when_idle()
 
     def _running_tasks(self) -> list[BackgroundTask]:
-        """The worker threads that are still running."""
+        """The worker threads that are still running.
+
+        Every plan thread counts, not only the newest one. A plan that was
+        already running keeps going, and the window must not be destroyed
+        while it does.
+        """
         running = []
-        for task in (self._task, self._plan_task):
-            if task is not None and task.isRunning():
+        for task in [self._task, *self._plan_tasks, self._plan_task]:
+            if task is not None and task.isRunning() and task not in running:
                 running.append(task)
         return running
 
@@ -607,6 +617,7 @@ class LectureTronWindow(QMainWindow):
         task.succeeded.connect(on_success)
         task.failed.connect(self._plan_failed)
         self._plan_task = task
+        self._plan_tasks.append(task)
         task.finished.connect(lambda: self._plan_task_finished(task))
         task.start()
 
@@ -615,6 +626,8 @@ class LectureTronWindow(QMainWindow):
         # An older plan that finishes late must not hide the newer one.
         if self._plan_task is task:
             self._plan_task = None
+        if task in self._plan_tasks:
+            self._plan_tasks.remove(task)
         self._close_when_idle()
 
     def _plan_failed(self, message: str) -> None:
@@ -722,7 +735,13 @@ class LectureTronWindow(QMainWindow):
         name = self._require_project()
         if name is None:
             return
-        dialog = RunDialog(name, self, self._profile, **self._catalog())
+        dialog = RunDialog(
+            name,
+            self,
+            self._profile,
+            default_formats=self._default_formats(),
+            **self._catalog(),
+        )
         if not dialog.exec():
             return
         values = dialog.options()
@@ -730,6 +749,17 @@ class LectureTronWindow(QMainWindow):
         # so the plan on screen keeps describing the run.
         self._profile = values.get("profile") or ""
         self._launch_run(values, resume=False)
+
+    def _default_formats(self) -> tuple[str, ...]:
+        """The export formats of the configuration.
+
+        The dialogs used a hard-coded list, and a user who set
+        export.default_formats saw the window ignore it.
+        """
+        try:
+            return tuple(load_settings().export.default_formats)
+        except Exception:
+            return ("txt", "srt", "vtt", "md", "json")
 
     def _catalog(self) -> dict[str, Any]:
         """The catalog, for the combo boxes of the run dialog.
@@ -755,7 +785,10 @@ class LectureTronWindow(QMainWindow):
     def resume_project(self) -> None:
         if self._require_project() is None:
             return
-        self._launch_run({}, resume=True)
+        # The profile the run uses becomes the profile the resume uses.
+        # Without it the settings fingerprint moves, every chunk misses the
+        # cache, and the whole lecture is transcribed again.
+        self._launch_run({"profile": self._profile or None}, resume=True)
 
     def _launch_run(self, values: dict[str, Any], *, resume: bool) -> None:
         if self._busy():
@@ -1025,7 +1058,7 @@ class LectureTronWindow(QMainWindow):
         name = self._require_project()
         if name is None:
             return
-        dialog = ExportDialog(name, self)
+        dialog = ExportDialog(name, self, default_formats=self._default_formats())
         if not dialog.exec():
             return
         values = dialog.values()
@@ -1084,7 +1117,15 @@ class LectureTronWindow(QMainWindow):
         if not paths:
             self._error("give at least one file")
             return
-        rows = probe_files(paths)
+        # The probe reads the files, and a long recording takes a while. The
+        # window kept drawing on the GUI thread, so it froze for the time the
+        # probe took.
+        self._start(
+            lambda: probe_files(paths),
+            on_success=self._show_probe_rows,
+        )
+
+    def _show_probe_rows(self, rows: Any) -> None:
         table = []
         for row in rows:
             if row.error:
@@ -1169,12 +1210,12 @@ class LectureTronWindow(QMainWindow):
         checks = [
             [check.name, "ok" if check.ok else "missing", check.detail] for check in report.checks
         ]
-        gpus = report.environment.get("gpus") or []
-        free = float(gpus[0]["total_mib"]) / 1024 if gpus else 0.0
+        vram = vram_picture()
+        free = vram["free_gb"]
         models = []
         for model in report.models:
             needed = model.get("min_vram_gb")
-            fits = not needed or needed <= free
+            fits = model_fits(needed, free)
             models.append(
                 [
                     model.get("id", "-"),
@@ -1217,7 +1258,7 @@ class LectureTronWindow(QMainWindow):
                 [
                     row["id"],
                     row["family"],
-                    "yes" if row["persian"] else "",
+                    str(row["persian"] or ""),
                     vram,
                     state,
                 ]

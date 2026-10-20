@@ -54,6 +54,7 @@ from lecturetron.ops import (
     export_transcript,
     format_hms,
     list_projects,
+    model_fits,
     models_rows,
     open_project,
     plan_for,
@@ -69,6 +70,7 @@ from lecturetron.ops import (
     transcript_window,
     user_config_path,
     variant_rows,
+    vram_picture,
 )
 from lecturetron.pipeline.runner import ProgressReporter
 from lecturetron.tui.app import DIALOG_CSS, PROJECT_CSS, RunLog, parse_path_list
@@ -796,7 +798,10 @@ class LectureTronTextualApp(App):
         if self._busy():
             self.notify("a run is already in progress", severity="warning")
             return
-        self._start_run(RequestOptions(), None, resume=True)
+        # The profile the run uses becomes the profile the resume uses.
+        # Without it the settings fingerprint moves, every chunk misses the
+        # cache, and the whole lecture is transcribed again.
+        self._start_run(RequestOptions(profile=self._profile or None), None, resume=True)
 
     def _start_run(
         self,
@@ -1154,15 +1159,18 @@ class LectureTronTextualApp(App):
             f"{'ok  ' if check.ok else 'MISS'}  {check.name}: {check.detail}"
             for check in report.checks
         ]
-        gpus = report.environment.get("gpus") or []
-        free = float(gpus[0]["total_mib"]) / 1024 if gpus else 0.0
+        vram = vram_picture()
+        free = vram["free_gb"]
         ready = [model for model in report.models if model["usable"]]
         if ready:
             lines.append("")
-            lines.append(f"Available models for this machine (~{free:.1f} GiB VRAM)")
+            lines.append(
+                f"Available models for this machine "
+                f"(~{vram['total_gb']:.1f} GiB VRAM, {free:.1f} GiB free)"
+            )
             for model in ready:
                 needed = model["min_vram_gb"]
-                fits = not needed or needed <= free
+                fits = model_fits(needed, free)
                 lines.append(
                     f"  {'fits' if fits else 'tight':<6} {model['id']:<26} {needed or '-'}"
                 )
@@ -1337,6 +1345,15 @@ class _TuiReporter(ProgressReporter):
 
     def on_phase(self, phase: str, message: str = "") -> None:
         self._app._post(self._app.append_log, "phase", f"[{phase}] {message}".rstrip())
+
+    def on_chunk_failed(self, chunk: Any, exc: BaseException | None = None) -> None:
+        """A chunk that failed. The run carries on, and the reader sees it."""
+        detail = f" {exc}" if exc else ""
+        self._app._post(
+            self._app.append_log,
+            "error",
+            f"{chunk.core.start / 60:8.1f}m failed{detail}",
+        )
 
     def on_finish(self, summary: Any) -> None:
         self._app._post(self._app.append_log, "finish", summary.line())

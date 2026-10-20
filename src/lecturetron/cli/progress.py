@@ -125,6 +125,24 @@ class RichReporter(ProgressReporter):
         if self._live is not None:
             self._live.update(self._render(), refresh=True)
 
+    def on_chunk_failed(self, chunk: PlannedChunk, exc: BaseException | None = None) -> None:
+        """A chunk that failed. The run carries on, and the reader sees it."""
+        if not self.enabled:
+            return
+        self._audio_done += chunk.audio.duration
+        self._rows.append(
+            (
+                Text(f"{chunk.core.start / 60:.1f}m", style="dim"),
+                Text("failed", style="red"),
+                Text(str(exc)[:58] if exc else "", style="dim"),
+            )
+        )
+        self._rows = self._rows[-self.recent :]
+        if self._progress is not None and self._task is not None:
+            self._progress.advance(self._task)
+        if self._live is not None:
+            self._live.update(self._render(), refresh=True)
+
     def on_finish(self, summary: RunSummary) -> None:
         self.close()
         console.print(f"[bold green]done[/] {summary.line()}")
