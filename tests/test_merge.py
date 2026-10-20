@@ -13,6 +13,8 @@ from lecturetron.transcribe.merge import (
 )
 from lecturetron.types import PlannedChunk, Segment, TimeSpan, Word
 
+ZWNJ = "\u200c"
+
 
 def _chunk(index: int, core: tuple[float, float], audio: tuple[float, float]) -> PlannedChunk:
     from lecturetron.types import ChunkKind
@@ -45,6 +47,40 @@ def test_compare_key_ignores_formatting() -> None:
     assert compare_key("کتاب‌ها") == compare_key("کتاب ها")
 
 
+def test_the_comparison_key_folds_the_zwnj_and_the_space() -> None:
+    """The ZWNJ, the space and nothing are the same word.
+
+    The two chunks of a seam transcribe the same audio on their own, and one
+    of them put a ZWNJ where the other put a space or nothing. The key made
+    the two spellings unequal.
+    """
+    assert compare_key(f"می{ZWNJ}رود") == compare_key("میرود")
+    assert compare_key(f"می{ZWNJ}رود") == compare_key("می رود")
+    assert compare_key(f"کتاب{ZWNJ}ها") == compare_key("کتاب ها")
+    assert compare_key(f"کتاب{ZWNJ}ها") == compare_key("کتابها")
+
+
+def test_a_seam_with_a_zwnj_on_one_side_only_drops_the_overlap() -> None:
+    """The same acoustic event, spelled two ways, sat in the transcript twice.
+
+    The key made the spellings unequal, so the overlap was not found.
+    """
+    plan = [
+        _chunk(0, (0.0, 30.0), (0.0, 32.0)),
+        _chunk(1, (30.0, 60.0), (28.0, 60.0)),
+    ]
+    results = {
+        "c0": [_seg(0.0, 29.0, "متن"), _timed_span(29.8, 30.0, f"می{ZWNJ}رود", "کتاب")],
+        "c1": [_timed_span(29.8, 30.0, "میرود", "کتاب"), _seg(32.0, 60.0, "خوب")],
+    }
+    segments, report = merge_chunk_results(results, plan, overlap_budget=8)
+    texts = [w.word for s in segments for w in s.words]
+    assert sum(1 for text in texts if "رود" in text) == 1, texts
+    assert texts.count("کتاب") == 1, texts
+    assert "خوب" in texts
+    assert report.dropped_duplicates == 2
+
+
 def test_padding_is_clipped_to_core() -> None:
     chunk = _chunk(0, (30.0, 60.0), (28.0, 62.0))
     result = merge_chunk_results(
@@ -73,6 +109,55 @@ def test_duplicate_overlap_words_are_dropped() -> None:
     assert texts.count("جمله") == 1
     assert "ادامه" in texts
     assert texts[0] == "سلام"
+
+
+def _timed_span(start: float, end: float, *words: str) -> Segment:
+    """A segment whose words sit at the times the test names."""
+    built = []
+    cursor = start
+    for i, word in enumerate(words):
+        step = (end - start) / len(words)
+        word_end = cursor + step if i < len(words) - 1 else end
+        built.append(Word(start=cursor, end=word_end, word=word))
+        cursor = word_end
+    return Segment(start=start, end=end, text=" ".join(words), words=built)
+
+
+def test_a_seam_with_punctuation_between_the_words_drops_the_overlap() -> None:
+    """C8: the comparison key kept the Persian comma, so the suffix and the
+    prefix never matched and the shared words survived the seam."""
+    plan = [
+        _chunk(0, (0.0, 30.0), (0.0, 32.0)),
+        _chunk(1, (30.0, 60.0), (28.0, 60.0)),
+    ]
+    # The shared words are the same acoustic event heard by both chunks, so
+    # both sides time them alike.
+    results = {
+        "c0": [_seg(0.0, 29.0, "متن"), _timed_span(29.8, 30.0, "سلام", "دنیا")],
+        "c1": [_timed_span(29.8, 30.0, "سلام", "،", "دنیا"), _seg(32.0, 60.0, "خوب")],
+    }
+    segments, _ = merge_chunk_results(results, plan, overlap_budget=8)
+    texts = [w.word for s in segments for w in s.words]
+    assert texts.count("سلام") == 1
+    assert texts.count("دنیا") == 1
+    assert "خوب" in texts
+
+
+def test_a_seam_drops_the_whole_matched_run() -> None:
+    """C8: the overlap was measured on the words that carry a comparison key
+    and the drop counted every word, so the word that had matched stayed."""
+    plan = [
+        _chunk(0, (0.0, 30.0), (0.0, 32.0)),
+        _chunk(1, (30.0, 60.0), (28.0, 60.0)),
+    ]
+    results = {
+        "c0": [_seg(0.0, 29.0, "متن"), _timed_span(29.8, 30.0, "سلام", "دنیا")],
+        "c1": [_timed_span(29.8, 30.0, "سلام", ",", "دنیا"), _seg(32.0, 60.0, "خوب")],
+    }
+    segments, _ = merge_chunk_results(results, plan, overlap_budget=8)
+    texts = [w.word for s in segments for w in s.words]
+    assert texts.count("دنیا") == 1
+    assert "خوب" in texts
 
 
 def test_merge_is_ordered_and_monotonic() -> None:

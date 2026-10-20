@@ -39,7 +39,7 @@ log = get_logger(__name__)
 _ZWNJ = "\u200c"
 _TATWEEL = "\u0640"
 _COMBINING = re.compile(r"[\u064b-\u0652\u0670\u0653-\u0655\u0640]")
-_PUNCT = re.compile(r"[^\w\u0600-\u06FF\u200c]+", re.UNICODE)
+_PUNCT = re.compile(r"[^\w\u200c]+", re.UNICODE)
 _WS = re.compile(r"\s+")
 _LETTER_EQUIV = str.maketrans(
     {
@@ -78,12 +78,19 @@ _LETTER_EQUIV = str.maketrans(
 
 
 def compare_key(text: str) -> str:
-    """Normalise text for seam matching (Persian/Arabic aware)."""
+    """Normalise text for seam matching (Persian/Arabic aware).
+
+    The ZWNJ, the space and nothing at all are the same to the key. The two
+    chunks of a seam transcribe the same audio on their own, and one of them
+    put a ZWNJ where the other put a space or nothing. The words are the
+    same, and the key has to say so, or the overlap is not found and the word
+    sits in the transcript twice.
+    """
     out = unicodedata.normalize("NFKC", text).translate(_LETTER_EQUIV)
-    out = out.replace(_ZWNJ, " ").replace(_TATWEEL, "")
+    out = out.replace(_ZWNJ, "").replace(_TATWEEL, "")
     out = _COMBINING.sub("", out)
     out = _PUNCT.sub(" ", out.lower())
-    return _WS.sub(" ", out).strip()
+    return _WS.sub("", out)
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +202,23 @@ def _keyed(words: Sequence[Word]) -> tuple[list[str], list[Word]]:
     return [key for key, _ in kept], [word for _, word in kept]
 
 
+def _keyed_positions(words: Sequence[Word]) -> tuple[list[str], list[int]]:
+    """The comparison keys of the words that carry one, and where they sit.
+
+    A word without a key, a punctuation mark of its own, takes no part in a
+    match. The position is what tells the drop loop where the matched run
+    ends, so the words between the matched ones go with them.
+    """
+    keys: list[str] = []
+    positions: list[int] = []
+    for index, word in enumerate(words):
+        key = compare_key(word.word)
+        if key:
+            keys.append(key)
+            positions.append(index)
+    return keys, positions
+
+
 def _dedupe_seam(
     left: list[Segment],
     right: list[Segment],
@@ -220,7 +244,8 @@ def _dedupe_seam(
         return right, 0
 
     lk, left_keyed = _keyed(tail_words)
-    hk, right_keyed = _keyed(head_words)
+    hk, right_positions = _keyed_positions(head_words)
+    right_keyed = [head_words[index] for index in right_positions]
     if not lk or not hk:
         return right, 0
 
@@ -228,14 +253,21 @@ def _dedupe_seam(
     if overlap <= 0:
         return right, 0
 
+    # The overlap counts the words that carry a comparison key. A token
+    # without one, a punctuation mark of its own, sits between the matched
+    # words and goes with them, so the drop counts the raw words and stops
+    # at the last word of the matched run. Counting the raw words against
+    # the overlap instead dropped the wrong ones and left the word that had
+    # matched in the transcript twice.
+    target = right_positions[overlap - 1] + 1
     consumed = 0
     out = list(right)
-    while out and consumed < overlap:
+    while out and consumed < target:
         words = _words_of(out[0])
         if not words:
             out.pop(0)
             continue
-        drop = min(len(words), overlap - consumed)
+        drop = min(len(words), target - consumed)
         consumed += drop
         if drop >= len(words):
             out.pop(0)
