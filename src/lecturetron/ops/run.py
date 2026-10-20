@@ -290,6 +290,11 @@ class _ControlledReporter(ProgressReporter):
         if self._inner is not None:
             self._inner.on_phase(phase, message)
 
+    def on_chunk_failed(self, chunk: Any, exc: BaseException | None = None) -> None:
+        self._check()
+        if self._inner is not None:
+            self._inner.on_chunk_failed(chunk, exc)
+
     def on_finish(self, summary: RunSummary) -> None:
         if self._inner is not None:
             self._inner.on_finish(summary)

@@ -35,6 +35,7 @@ __all__ = [
     "RuntimeConfig",
     "Settings",
     "config_file_path",
+    "deep_merge",
     "dump_toml",
     "load_settings",
     "user_config_dir_path",
@@ -313,7 +314,7 @@ class PostprocessConfig(_Base):
     strip_tatweel: bool = True
     normalize_arabic_letters: bool = True
     remove_fillers: bool = True
-    filler_words: tuple[str, ...] = ("یه", "اِ", "امم", "，嗯", "اکه", "اگه")
+    filler_words: tuple[str, ...] = ("یه", "اِ", "امم", "،嗯", "اکه", "اگه")
     collapse_repeats: bool = True
     max_word_repeat: int = Field(default=3, ge=2)
     drop_bracket_noise: bool = True
@@ -346,7 +347,9 @@ class ExportConfig(_Base):
 
 
 class RuntimeConfig(_Base):
-    jobs: int = Field(default=1, ge=1, le=8, description="how many projects run at once")
+    #: The cap on the chunk jobs that run at once. The chunking setting asks
+    #: for that many, and this one caps it.
+    jobs: int = Field(default=4, ge=1, le=16, description="how many chunk jobs run at once")
     log_level: str = "INFO"
     log_file: Path | None = None
     keep_chunks: bool = False
@@ -383,12 +386,19 @@ class Settings(_Base):
 
     # -- convenience -------------------------------------------------------
     def with_overrides(self, **sections: Any) -> Settings:
-        """Return a copy with top-level sections replaced."""
+        """Return a copy with the named sections merged over the current ones.
+
+        Replacing a section dropped every field the caller did not name. A
+        second model flag then discarded the first, and the run fell back to
+        the default model on the default device. The merge reaches the nested
+        tables, so a chunking override keeps the vad settings of the user.
+        """
         data = self.model_dump()
         for key, value in sections.items():
             if value is None:
                 continue
-            data[key] = value if isinstance(value, dict) else value.model_dump()
+            patch = value if isinstance(value, dict) else value.model_dump()
+            data[key] = deep_merge(data.get(key) or {}, patch)
         return Settings.model_validate(data).validate_config()
 
     def fingerprint(self) -> dict[str, Any]:
@@ -430,21 +440,21 @@ def load_settings(
     if config_path is not None:
         explicit = Path(config_path).expanduser()
         if explicit.is_file():
-            data = _deep_merge(data, _read_toml(explicit))
+            data = deep_merge(data, _read_toml(explicit))
     else:
         default_file = config_file_path()
         if default_file.is_file():
-            data = _deep_merge(data, _read_toml(default_file))
+            data = deep_merge(data, _read_toml(default_file))
 
     if project_dir is not None:
         project_file = Path(project_dir).expanduser() / "lecturetron.toml"
         if project_file.is_file():
-            data = _deep_merge(data, _read_toml(project_file))
+            data = deep_merge(data, _read_toml(project_file))
 
     if use_env:
-        data = _deep_merge(data, _env_overrides())
+        data = deep_merge(data, _env_overrides())
     if overrides:
-        data = _deep_merge(data, _drop_none(overrides))
+        data = deep_merge(data, _drop_none(overrides))
 
     try:
         settings = Settings.model_validate(data)
@@ -594,11 +604,18 @@ def _coerce_env(value: str) -> Any:
     return value
 
 
-def _deep_merge(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+def deep_merge(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
+    """Merge one settings table into another, table by table.
+
+    The layers of the configuration stack on top of each other: the defaults,
+    then the user file, then the project file, then the environment, then the
+    flags. A layer that names one field of a table must not clear the rest of
+    it.
+    """
     out = dict(base)
     for key, value in other.items():
         if isinstance(value, dict) and isinstance(out.get(key), dict):
-            out[key] = _deep_merge(out[key], value)
+            out[key] = deep_merge(out[key], value)
         else:
             out[key] = value
     return out

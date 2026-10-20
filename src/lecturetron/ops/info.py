@@ -7,13 +7,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from lecturetron.audio.io import AudioStore, probe, to_mono_16k
+from lecturetron.audio.io import AudioStore, probe
 from lecturetron.audio.plan import ChunkPlanner
 from lecturetron.audio.vad import detect_speech
 from lecturetron.config.settings import Settings
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops.common import RequestOptions, settings_for
-from lecturetron.pipeline.project import Project, prepare_lock
+from lecturetron.pipeline.project import Project
+from lecturetron.pipeline.runner import prepare_audio
 from lecturetron.types import ChunkPlan, MediaInfo
 
 log = get_logger(__name__)
@@ -229,6 +230,75 @@ def models_rows() -> list[dict[str, Any]]:
     return describe_registry()
 
 
+def vram_picture() -> dict[str, Any]:
+    """The VRAM of the machine: the total and the free.
+
+    The verdict on a model belongs to the free memory. A model that fits in
+    the total does not fit while the card holds something else, and the
+    three surfaces used the total where the free belonged.
+    """
+    from lecturetron.device import query_nvidia_smi
+
+    gpus = query_nvidia_smi()
+    if not gpus:
+        return {"total_gb": 0.0, "free_gb": 0.0, "gpus": []}
+    return {
+        "total_gb": round(float(str(gpus[0]["total_mib"])) / 1024, 1),
+        "free_gb": round(float(str(gpus[0]["free_mib"])) / 1024, 1),
+        "gpus": gpus,
+    }
+
+
+def model_fits(needed: float | None, free_gb: float) -> bool:
+    """Whether a model fits in the free memory of the card."""
+    return not needed or needed <= free_gb
+
+
+def hub_check() -> list[str]:
+    """Ask the Hub for the size of every checkpoint and report what moved.
+
+    The catalog holds the sizes the Hub reported when the entries were
+    written, and a checkpoint grows. The check needs the llm-local extra to
+    talk to the Hub.
+    """
+    from huggingface_hub import HfApi
+
+    from lecturetron.types.model import CATALOG
+
+    api = HfApi()
+    lines: list[str] = []
+    for spec in CATALOG:
+        entries: list[tuple[str, str, float]] = [(spec.id, spec.repo or "", 0.0)]
+        entries += [
+            (f"{spec.id}@{variant.id}", variant.repo, variant.approx_weights_gb)
+            for variant in spec.quantizations
+        ]
+        for label, repo, declared in entries:
+            if not repo:
+                continue
+            try:
+                info = api.model_info(repo, files_metadata=True)
+            except Exception as exc:
+                lines.append(f"{label}: the Hub did not answer ({exc})")
+                continue
+            siblings = info.siblings or []
+            total = sum(
+                int(sibling.size or 0)
+                for sibling in siblings
+                if sibling.rfilename.endswith((".safetensors", ".bin", ".gguf", ".onnx"))
+            )
+            if not total:
+                continue
+            size = total / (1024**3)
+            if declared and abs(size - declared) > 0.05:
+                lines.append(
+                    f"{label}: the catalog says {declared:.1f} GB, the Hub says {size:.1f} GB"
+                )
+            else:
+                lines.append(f"{label}: {size:.1f} GB, unchanged")
+    return lines
+
+
 def variant_rows() -> list[ModelVariantRow]:
     """Declared quantized variants, smallest first per model."""
     from lecturetron.types.model import CATALOG
@@ -290,8 +360,9 @@ def plan_for_project(project: Project, settings: Settings) -> PlanInfo:
     """Build the chunk plan without loading any model.
 
     A single-source project gets its audio prepared on the spot, the same
-    decode a run performs. A multi-source project needs a run first, and
-    the returned PlanInfo says so instead of planning against silence.
+    preparation a run performs, so the plan describes the audio the run will
+    read. A multi-source project needs a run first, and the returned PlanInfo
+    says so instead of planning against silence.
     """
     target = project.prepared_audio
     if not target.is_file():
@@ -304,19 +375,10 @@ def plan_for_project(project: Project, settings: Settings) -> PlanInfo:
                 needs_run_first=True,
             )
         # A run prepares the same audio, and the plan view can run at the
-        # same time as a run. The lock keeps one of them waiting, and the
-        # second check catches the file the other one wrote.
-        with prepare_lock(project.root):
-            if not target.is_file():
-                target = to_mono_16k(
-                    project.sources[0].resolved,
-                    target=target,
-                    ffmpeg_binary=settings.audio.ffmpeg_binary,
-                )
-                # Record what the file was built under, otherwise the next run
-                # treats it as stale and decodes the source a second time.
-                project.prepare_fingerprint = settings.prepare_fingerprint()
-                project.save()
+        # same time as a run. The preparation takes the lock and checks the
+        # file again, so one of the two waits and the other reads the file
+        # the first one wrote.
+        target = prepare_audio(project, settings).path
 
     store = AudioStore(target, sample_rate=settings.audio.target_sample_rate)
     vad = detect_speech(
@@ -358,15 +420,26 @@ def _backend_window_seconds(settings: Settings) -> float | None:
 
 
 def _probe_http(base_url: str) -> bool:
-    """Report whether the configured ASR server answers on /models."""
+    """Report whether the configured ASR server answers.
+
+    The models route is the one an OpenAI-compatible server serves. A
+    whisper.cpp server serves no such route and answers the health route
+    instead, so the probe tries both before it calls the server absent.
+    """
     try:
         import httpx
-
-        with httpx.Client(timeout=2.0) as client:
-            client.get(f"{base_url.rstrip('/')}/models")
-        return True
-    except Exception:
+    except ImportError:  # pragma: no cover - optional extra
         return False
+
+    root = base_url.rstrip("/")
+    for route in ("/models", "/health"):
+        try:
+            with httpx.Client(timeout=2.0) as client:
+                client.get(f"{root}{route}")
+            return True
+        except Exception:
+            continue
+    return False
 
 
 def _served_model_hint(settings: Settings) -> str:

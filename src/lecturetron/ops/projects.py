@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from lecturetron.audio.io import probe
+from lecturetron.config.settings import Settings, load_settings
 from lecturetron.errors import LectureTronError
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops.common import (
@@ -353,9 +354,18 @@ def add_sources(
     *,
     projects_dir: Path | None = None,
     move: bool = False,
+    settings: Settings | None = None,
 ) -> AddSourcesResult:
-    """Attach more audio to an existing project, the multi-part lecture case."""
+    """Attach more audio to an existing project, the multi-part lecture case.
+
+    The audio.keep_wav setting says whether the project keeps a copy of the
+    file or points at the file where it lies. A copy travels with the project
+    and the project is the thing that survives.
+    """
     project = open_project(name, projects_dir=projects_dir)
+    if settings is None:
+        settings = load_settings()
+    keep_wav = settings.audio.keep_wav
     attached: list[tuple[str, MediaInfo]] = []
     total = 0.0
     for src in sources:
@@ -368,22 +378,32 @@ def add_sources(
         except Exception as exc:
             msg = f"could not probe {path.name}: {exc}"
             raise LectureTronError(msg) from exc
-        destination = project.audio_dir / path.name
-        try:
-            if move:
-                shutil.move(str(path), str(destination))
-            else:
-                shutil.copy2(path, destination)
-        except OSError as exc:
-            msg = f"could not attach {path.name}: {exc}"
-            raise LectureTronError(msg) from exc
+
+        if not keep_wav and not move:
+            # The project points at the file where it lies. The path is
+            # resolved, because the manifest is read from another directory
+            # the next time.
+            destination = path.resolve()
+            copied = False
+        else:
+            destination = _free_name(project.audio_dir / path.name)
+            try:
+                if move:
+                    shutil.move(str(path), str(destination))
+                else:
+                    shutil.copy2(path, destination)
+            except OSError as exc:
+                msg = f"could not attach {path.name}: {exc}"
+                raise LectureTronError(msg) from exc
+            copied = True
+
         project.add_source(
             SourceEntry(
                 path=str(destination),
                 original_name=path.name,
                 duration=info.duration,
                 size_bytes=info.size_bytes,
-                copied=True,
+                copied=copied,
             )
         )
         attached.append((path.name, info))
@@ -392,10 +412,31 @@ def add_sources(
     return AddSourcesResult(project=project.name, files=attached, total_seconds=total)
 
 
+def _free_name(destination: Path) -> Path:
+    """A destination that no other source of the project holds.
+
+    Two parts of a lecture can carry the same name, and the copy used to
+    overwrite the first one.
+    """
+    if not destination.exists():
+        return destination
+    stem = destination.stem
+    suffix = destination.suffix
+    for index in range(1, 1000):
+        candidate = destination.with_name(f"{stem}-{index}{suffix}")
+        if not candidate.exists():
+            return candidate
+    return destination
+
+
 def remove_project(name: str, *, projects_dir: Path | None = None) -> Path:
     """Delete a project directory. The surface asks for confirmation first."""
     root = resolve_project(name, projects_dir=projects_dir)
-    shutil.rmtree(root)
+    try:
+        shutil.rmtree(root)
+    except OSError as exc:
+        msg = f"could not remove {root}: {exc}"
+        raise LectureTronError(msg) from exc
     log.info("removed project at %s", root)
     return root
 

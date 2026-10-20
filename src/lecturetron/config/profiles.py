@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from lecturetron.config.settings import Settings
+from lecturetron.config.settings import Settings, deep_merge
 from lecturetron.errors import ConfigError
 
 __all__ = ["PROFILES", "Profile", "apply_profile", "profile_names"]
@@ -174,7 +174,12 @@ def profile_names() -> tuple[str, ...]:
 
 
 def apply_profile(settings: Settings, name: str) -> Settings:
-    """Overlay a profile onto settings."""
+    """Overlay a profile onto settings.
+
+    The overlay reaches the nested tables. The noisy profile carries a
+    chunking.vad table, and replacing the whole table dropped the settings of
+    the user along with it.
+    """
     key = name.strip().lower()
     if key not in PROFILES:
         msg = f"unknown profile {name!r}; available: {', '.join(profile_names())}"
@@ -183,7 +188,5 @@ def apply_profile(settings: Settings, name: str) -> Settings:
     profile = PROFILES[key]
     data: dict[str, Any] = settings.model_dump()
     for section, values in profile.items():
-        merged = dict(data.get(section, {}))
-        merged.update(values)
-        data[section] = merged
+        data[section] = deep_merge(data.get(section) or {}, values)
     return Settings.model_validate(data).validate_config()

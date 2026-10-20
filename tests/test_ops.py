@@ -9,11 +9,12 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
 from lecturetron.audio.io import probe
+from lecturetron.config import Settings
 from lecturetron.errors import ConfigError, LectureTronError
 from lecturetron.ops import (
     RequestOptions,
@@ -294,6 +295,76 @@ def test_a_blank_device_keeps_the_profile_choice() -> None:
     assert chosen.model.device == "cpu"
 
 
+def test_two_model_flags_keep_the_first_and_the_profile(tmp_path: Path, project) -> None:
+    """C3: a second model flag replaced the whole model section.
+
+    The replacement dropped the model id of the first flag and every field of
+    the profile, so the run used the default model on the default device and
+    reported success.
+    """
+    settings = settings_for(
+        RequestOptions(profile="tiny-vram", model="whisper-small"),
+    )
+    assert settings.model.model_id == "whisper-small"
+    assert settings.model.device == "cuda"
+    assert settings.model.beam_size == 1
+
+    _root, run_settings = settings_for_run(
+        "demo",
+        options=RequestOptions(profile="tiny-vram", model="whisper-small"),
+        run=RunOptions(quantization="int8"),
+        projects_dir=tmp_path / "projects",
+    )
+    assert run_settings.model.model_id == "whisper-small"
+    assert run_settings.model.device == "cuda"
+    assert run_settings.model.quantization == "int8"
+
+
+def test_a_chunking_override_keeps_the_rest_of_the_section(tmp_path: Path, project) -> None:
+    """C4: the chunking override replaced the whole section.
+
+    The parallel worker count reset the context padding and the whole vad
+    table of the user, so the run planned its chunks differently from the
+    plan the user read.
+    """
+    config = tmp_path / "lecturetron.toml"
+    config.write_text(
+        "[chunking]\ncontext_before = 9.0\n\n[chunking.vad]\nbackend = 'silero'\n",
+        encoding="utf-8",
+    )
+
+    _root, settings = settings_for_run(
+        "demo",
+        options=RequestOptions(config=str(config)),
+        run=RunOptions(parallel=4),
+        projects_dir=tmp_path / "projects",
+    )
+
+    assert settings.chunking.parallel_chunks == 4
+    assert settings.chunking.context_before == 9.0
+    assert settings.chunking.vad.backend == "silero"
+
+
+def test_a_profile_overlay_keeps_the_nested_table() -> None:
+    """M8: the overlay replaced a nested table instead of merging it.
+
+    The noisy profile carries a chunking.vad table, and the replacement
+    dropped the thresholds of the user with it.
+    """
+    from lecturetron.config import Settings
+    from lecturetron.config.profiles import apply_profile
+
+    settings = Settings()
+    settings.chunking.vad.min_silence_ms = 777
+    settings.chunking.vad.speech_pad_ms = 555
+
+    noisy = apply_profile(settings, "noisy")
+
+    assert noisy.chunking.vad.backend == "silero"
+    assert noisy.chunking.vad.min_silence_ms == 777
+    assert noisy.chunking.vad.speech_pad_ms == 555
+
+
 def test_a_second_run_reuses_cached_chunks(tmp_path: Path, project) -> None:
     base = tmp_path / "projects"
     first = _echo_run("demo", base)
@@ -432,6 +503,44 @@ def test_plan_defers_a_multi_file_project(tmp_path: Path, project, audio) -> Non
     loaded = open_project("demo", projects_dir=tmp_path / "projects")
     info = plan_for_project(loaded, loaded.settings())
     assert info.needs_run_first is True
+
+
+def test_a_plan_leaves_the_denoise_of_the_next_run_enabled(tmp_path: Path, project) -> None:
+    """C5: the plan view prepared a plain decode and then recorded the
+    denoise fingerprint.
+
+    The next run reused that file, skipped the denoise stage and read audio
+    that carried none. The plan also described an audio the run never read.
+    """
+    from lecturetron.audio.io import to_mono_16k
+    from lecturetron.config import Settings
+    from lecturetron.pipeline.runner import PipelineRunner
+
+    loaded = open_project("demo", projects_dir=tmp_path / "projects")
+    cfg = loaded.settings()
+    cfg.denoise.enabled = True
+    cfg.denoise.method = "spectral_gate"
+
+    # The plan view prepares the audio on the spot.
+    plan_for_project(loaded, cfg)
+    planned = loaded.prepared_audio.read_bytes()
+
+    # A plain decode of the same source, for the comparison below.
+    plain = to_mono_16k(loaded.sources[0].resolved, target=tmp_path / "plain.wav")
+    assert planned != plain.read_bytes(), "the plan view did not denoise"
+
+    # A run prepares the same file from the same settings.
+    loaded.prepared_audio.unlink()
+    loaded.prepare_fingerprint = ""
+    loaded.save()
+    fresh = Settings()
+    fresh.denoise.enabled = True
+    fresh.denoise.method = "spectral_gate"
+    PipelineRunner(loaded, fresh).prepare()
+    prepared = loaded.prepared_audio.read_bytes()
+
+    assert planned == prepared
+    assert loaded.prepare_fingerprint == fresh.prepare_fingerprint()
 
 
 def test_plan_follows_the_profile(tmp_path: Path, project) -> None:
@@ -654,6 +763,28 @@ def test_config_get_and_set_roundtrip() -> None:
     assert "target_seconds = 18" in path.read_text(encoding="utf-8")
 
 
+def test_config_set_refuses_an_unknown_key() -> None:
+    """M7: a misspelled key used to reach the file.
+
+    Every later command then failed to load the settings, and the tool was
+    unusable until the user found the line by hand.
+    """
+    with pytest.raises(ConfigError, match="unknown config key"):
+        config_set("bogus.key", "1")
+
+
+def test_config_set_refuses_a_value_that_does_not_fit() -> None:
+    """M7: an out of range value used to reach the file."""
+    with pytest.raises(ConfigError, match="beam_size"):
+        config_set("model.beam_size", "999")
+
+
+def test_config_set_refuses_a_null() -> None:
+    """M7: TOML has no null, and the writer raised a raw TypeError."""
+    with pytest.raises(ConfigError, match="null"):
+        config_set("llm.model", "null")
+
+
 def test_config_get_reports_an_unknown_key() -> None:
     with pytest.raises(ConfigError, match="unknown config key"):
         config_get("nope.nothing")
@@ -790,3 +921,99 @@ def test_transcript_json_is_valid_utf8_after_a_run(tmp_path: Path, project) -> N
     loaded = open_project("demo", projects_dir=tmp_path / "projects")
     payload = json.loads(loaded.final_transcript().read_text(encoding="utf-8"))
     assert payload["segments"]
+
+
+def test_the_config_check_names_the_key_that_does_not_fit(isolated_config: Path) -> None:
+    """M7: the message named the key that was being set.
+
+    A file that already held a key the tool does not know blocked every
+    later write, and the message pointed at the wrong key, so the reader
+    went looking in the wrong place.
+    """
+    from lecturetron.ops import config_set
+
+    config = isolated_config / "config.toml"
+    config.write_text("[bogus]\nkey = 1\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError) as caught:
+        config_set("runtime.log_level", "DEBUG")
+    assert "bogus" in str(caught.value), str(caught.value)
+
+
+def test_the_verbosity_flags_do_not_lower_the_configured_level(tmp_path: Path) -> None:
+    """L16: the flags replaced the level of the configuration.
+
+    The docstring says the level of the configuration is the floor, and a
+    debug log asked for in the config file vanished under -v.
+    """
+    import logging
+
+    from lecturetron.ops.common import configure_logging
+
+    settings = Settings()
+    settings.runtime.log_level = "DEBUG"
+
+    configure_logging(RequestOptions(verbose=1), settings=settings)
+    assert logging.getLogger("lecturetron").level == logging.DEBUG
+
+    configure_logging(RequestOptions(quiet=True), settings=settings)
+    assert logging.getLogger("lecturetron").level == logging.WARNING
+
+
+def test_a_source_that_stays_where_it_lies_is_recorded_with_a_full_path(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """L16: the manifest held the path the reader typed.
+
+    The manifest is read from another directory the next time, and a
+    relative path does not resolve there.
+    """
+    import lecturetron.ops.projects as projects
+
+    settings = Settings()
+    settings.audio.keep_wav = False
+
+    audio = tmp_path / "part2.wav"
+    import numpy as np
+    import soundfile as sf
+
+    sf.write(str(audio), np.zeros(16000, dtype="float32"), 16000)
+
+    monkeypatch.chdir(tmp_path)
+    projects.create_project("demo", [audio], projects_dir=tmp_path / "projects")
+    # The path the reader typed, and the manifest has to hold it whole.
+    projects.add_sources(
+        "demo", [Path("part2.wav")], projects_dir=tmp_path / "projects", settings=settings
+    )
+
+    project = projects.open_project("demo", projects_dir=tmp_path / "projects")
+    for source in project.sources:
+        assert Path(source.path).is_absolute(), source.path
+
+
+def test_the_hub_check_counts_the_gguf_files(monkeypatch) -> None:
+    """L14: the check skipped the gguf and the onnx files.
+
+    Most of the catalog is gguf, and the check reported nothing about it.
+    """
+    pytest.importorskip("huggingface_hub")
+    import huggingface_hub
+
+    class _Sibling:
+        def __init__(self, name: str, size: int) -> None:
+            self.rfilename = name
+            self.size = size
+
+    class _Info:
+        siblings: ClassVar[list[_Sibling]] = [_Sibling("model.gguf", 2 * 1024**3)]
+
+    class _Api:
+        def model_info(self, repo: str, files_metadata: bool = False) -> _Info:
+            return _Info()
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", _Api)
+
+    from lecturetron.ops import hub_check
+
+    lines = hub_check()
+    assert any("2.0 GB" in line for line in lines), lines

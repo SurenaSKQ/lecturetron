@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from lecturetron.config import Settings, load_settings
 from lecturetron.config.settings import (
     ENV_PREFIX,
@@ -154,8 +156,18 @@ def config_get(key: str) -> Any:
 
 
 def config_set(key: str, value: str) -> tuple[Path, Any]:
-    """Persist one dotted configuration value to the user config file."""
+    """Persist one dotted configuration value to the user config file.
+
+    The key has to name a field of the settings tree and the value has to fit
+    it. A misspelled key or an out of range value used to reach the file, and
+    every later command then failed to load the settings.
+    """
     from lecturetron.config import config_file_path
+
+    parsed = _parse_value(value)
+    if parsed is None:
+        msg = f"cannot set {key}: TOML has no null"
+        raise ConfigError(msg)
 
     path = config_file_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,10 +182,12 @@ def config_set(key: str, value: str) -> tuple[Path, Any]:
         if not isinstance(node, dict):
             msg = f"cannot set {key}: {part} is not a table"
             raise ConfigError(msg)
-    node[parts[-1]] = _parse_value(value)
+    node[parts[-1]] = parsed
+
+    _validate_settings(data, key)
 
     path.write_text(dump_toml(data), encoding="utf-8")
-    return path, node[parts[-1]]
+    return path, parsed
 
 
 def config_env_vars() -> dict[str, str]:
@@ -190,6 +204,34 @@ def _read_toml(path: Path) -> dict[str, Any]:
         return tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
         msg = f"could not parse config file {path}: {exc}"
+        raise ConfigError(msg) from exc
+
+
+def _validate_settings(data: dict[str, Any], key: str) -> None:
+    """Check the tree against the settings before it reaches the file.
+
+    A key that names no field, or a value that does not fit the field, makes
+    every later command fail to load the settings. The check happens here so
+    the file never holds a tree the tool cannot read.
+    """
+    from lecturetron.config.settings import Settings
+
+    try:
+        Settings.model_validate(data)
+    except ValidationError as exc:
+        errors = exc.errors()
+        if not errors:
+            msg = f"cannot set {key}: the value does not fit"
+            raise ConfigError(msg) from exc
+        first = errors[0]
+        # The error names the key that does not fit, and the key that was
+        # being set may not be it. A file that already held a bad key
+        # blocked every later write, and the message named the wrong key.
+        where = ".".join(str(part) for part in first.get("loc", ())) or key
+        if first["type"] == "extra_forbidden":
+            msg = f"unknown config key: {where}"
+        else:
+            msg = f"cannot set {where}: {first['msg']}"
         raise ConfigError(msg) from exc
 
 

@@ -88,8 +88,15 @@ def record_audio(
                         break
                     time.sleep(0.05)
             else:
-                while stop_event is None or not stop_event.wait(timeout=0.1):
-                    pass
+                if stop_event is None:
+                    # Without a stop event the recording runs until the
+                    # interrupt arrives. The sleep is the pause, and the
+                    # loop used to spin at full speed.
+                    while True:
+                        time.sleep(0.1)
+                else:
+                    while not stop_event.wait(timeout=0.1):
+                        pass
     except KeyboardInterrupt:
         pass
 

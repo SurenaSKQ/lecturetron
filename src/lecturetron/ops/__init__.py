@@ -44,11 +44,14 @@ from lecturetron.ops.info import (
     PlanInfo,
     ProbeRow,
     doctor_report,
+    hub_check,
+    model_fits,
     models_rows,
     plan_for_project,
     probe_files,
     profiles_rows,
     variant_rows,
+    vram_picture,
 )
 from lecturetron.ops.projects import (
     AddSourcesResult,
@@ -116,7 +119,9 @@ __all__ = [
     "doctor_report",
     "export_transcript",
     "format_hms",
+    "hub_check",
     "list_projects",
+    "model_fits",
     "models_rows",
     "open_project",
     "plan_for",
@@ -138,4 +143,5 @@ __all__ = [
     "transcript_window",
     "user_config_path",
     "variant_rows",
+    "vram_picture",
 ]

@@ -38,23 +38,51 @@ class RequestOptions:
     quiet: bool = False
 
 
-def configure_logging(options: RequestOptions, *, log_to_console: bool = True) -> None:
+def configure_logging(
+    options: RequestOptions,
+    *,
+    log_to_console: bool = True,
+    settings: Settings | None = None,
+) -> None:
     """Map the verbosity flags onto the logging setup.
 
     A surface with its own log view passes log_to_console=False, because a
     rich handler writing to stdout behind a full-screen interface corrupts
     the display. A CLI whose stdout is a pipe does the same, since the log
     lines would end up in whatever captured them.
+
+    The level and the log file of the configuration are the floor. The
+    verbosity flags raise the level, and the file is where the log goes
+    when the configuration names one.
     """
-    if options.verbose > 1:
+    configured_level = settings.runtime.log_level if settings is not None else "INFO"
+    configured_file = settings.runtime.log_file if settings is not None else None
+
+    level = configured_level
+    if options.quiet:
+        level = "WARNING"
+    elif options.verbose > 1:
         level = "DEBUG"
     elif options.verbose:
-        level = "INFO"
-    elif options.quiet:
-        level = "WARNING"
-    else:
-        level = "INFO"
-    setup_logging(level, quiet=options.quiet or not log_to_console)
+        # The configuration may ask for more than the flag does, and the flag
+        # does not lower it.
+        level = _more_verbose(configured_level, "INFO")
+    setup_logging(
+        level,
+        log_file=configured_file,
+        quiet=options.quiet or not log_to_console,
+    )
+
+
+#: The logging levels, from the most verbose to the least.
+_LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}
+
+
+def _more_verbose(left: str, right: str) -> str:
+    """The more verbose of two levels."""
+    if _LEVELS.get(left, 20) <= _LEVELS.get(right, 20):
+        return left
+    return right
 
 
 def settings_for(
@@ -65,7 +93,6 @@ def settings_for(
     log_to_console: bool = True,
 ) -> Settings:
     """Build Settings from user config, project config, env and the request."""
-    configure_logging(options, log_to_console=log_to_console)
     settings = load_settings(
         config_path=options.config,
         project_dir=project_dir,
@@ -75,6 +102,10 @@ def settings_for(
         from lecturetron.config import apply_profile
 
         settings = apply_profile(settings, options.profile)
+
+    # The logging is set up once the settings and the profile are known, so
+    # the level and the log file of the configuration take effect.
+    configure_logging(options, log_to_console=log_to_console, settings=settings)
 
     model_overrides: dict[str, Any] = {}
     if options.model:
