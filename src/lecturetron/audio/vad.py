@@ -118,10 +118,13 @@ def energy_profile(
     if sample_rate <= 0 or window_ms <= 0:
         raise AudioError("VAD sample_rate and window_ms must be positive")
     frame = max(1, round(sample_rate * window_ms / 1000.0))
-    count = samples.size // frame
+    # A block of more than one channel is flattened first. The slice counted
+    # the rows, so the reshape could not fit.
+    flat = samples.reshape(-1) if samples.ndim > 1 else samples
+    count = flat.size // frame
     if count == 0:
         return np.empty(0, dtype="float32"), frame
-    trimmed = samples[: count * frame].reshape(count, frame)
+    trimmed = flat[: count * frame].reshape(count, frame)
     rms = np.sqrt(np.mean(np.square(trimmed), axis=1) + 1e-12)
     return 20.0 * np.log10(rms + 1e-12), frame
 

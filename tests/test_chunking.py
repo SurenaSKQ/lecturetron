@@ -153,6 +153,27 @@ def test_no_speech_falls_back_to_uniform_grid() -> None:
     assert plan.chunks[-1].core.end == pytest.approx(45.0)
 
 
+def test_the_silence_chunks_do_not_overlap_the_speech() -> None:
+    """L10: the silence chunk started at zero.
+
+    The flush that closed the speech core cleared the end, so the silence
+    began where the recording began, and the cores overlapped.
+    """
+    from lecturetron.audio.plan import ChunkPlanner
+    from lecturetron.audio.vad import SpeechRegion, VADResult
+
+    cfg = ChunkingConfig(target_seconds=30.0, max_seconds=30.0, keep_silence_chunks=True)
+    regions = [SpeechRegion(0.0, 10.0), SpeechRegion(40.0, 55.0), SpeechRegion(80.0, 95.0)]
+    plan = ChunkPlanner(cfg=cfg).plan(
+        VADResult(regions=regions, total_duration=95.0, backend="energy"), 95.0
+    )
+
+    cores = [(chunk.core.start, chunk.core.end) for chunk in plan]
+    for index in range(1, len(cores)):
+        assert cores[index][0] >= cores[index - 1][1], cores
+    assert (10.0, 40.0) in cores, cores
+
+
 def test_vad_bridges_short_syllable_bursts() -> None:
     """A syllable-rate signal is speech, even though no single burst is long."""
     import numpy as np

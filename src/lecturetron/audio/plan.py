@@ -17,6 +17,7 @@ an interrupted run resumes exactly where it stopped.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -170,8 +171,8 @@ class ChunkPlanner:
             end = max(start, min(region.end, total_duration))
             if end - start > 1e-3:
                 clipped.append(SpeechRegion(start, end, region.confidence))
-        if not self.cfg.keep_silence_chunks:
-            clipped = [r for r in clipped if r.duration > 0.05]
+        # A region of fifty milliseconds or less is a click, not a word.
+        clipped = [r for r in clipped if r.duration > 0.05]
         return clipped
 
     def _uniform_grid(self, total_duration: float, window: float) -> list[SpeechRegion]:
@@ -208,7 +209,18 @@ class ChunkPlanner:
                 fits = grown <= window
                 close_gap = self.cfg.align_to_silence and gap <= gap_budget
                 if not (fits and close_gap):
-                    flush()
+                    if self.cfg.keep_silence_chunks and gap > gap_budget:
+                        # The silence gets a chunk of its own, so the model
+                        # hears it and the transcript covers the whole
+                        # recording. The flag used to keep the short regions
+                        # instead, and the documentation promised this.
+                        # The end of the speech comes first, because flush
+                        # clears it.
+                        end = cur_end
+                        flush()
+                        cores.append(TimeSpan(end, region.start))
+                    else:
+                        flush()
             if cur_start is None:
                 cur_start, cur_end = region.start, region.end
             else:
@@ -291,7 +303,9 @@ class ChunkPlanner:
             if core.duration <= max_len + 1e-6:
                 out.append(core)
                 continue
-            pieces = max(1, int(core.duration // max_len) + (1 if core.duration % max_len else 0))
+            # The ceiling of the division, and not a floor. A duration a
+            # hair over a multiple produced three pieces instead of two.
+            pieces = max(1, math.ceil(core.duration / max_len - 1e-9))
             step = core.duration / pieces
             for i in range(pieces):
                 out.append(TimeSpan(core.start + i * step, core.start + (i + 1) * step))

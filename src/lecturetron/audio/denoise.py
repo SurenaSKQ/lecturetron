@@ -88,6 +88,19 @@ def estimate_noise_profile(
     return np.percentile(spectra, percentile, axis=0).astype("float32")
 
 
+def _fit_bins(noise: np.ndarray, bins: int) -> np.ndarray:
+    """Fit a noise profile onto the bin count of the window."""
+    import numpy as np
+
+    if noise.size == bins:
+        return noise
+    if noise.size == 0:
+        return np.zeros(bins, dtype="float32")
+    source = np.linspace(0.0, 1.0, num=noise.size)
+    target = np.linspace(0.0, 1.0, num=bins)
+    return np.interp(target, source, noise).astype("float32")
+
+
 def spectral_gate(
     x: np.ndarray,
     *,
@@ -104,12 +117,18 @@ def spectral_gate(
     if x.size == 0 or floor <= 0:
         return x
 
-    n_fft = min(n_fft, x.size)
     if window is None:
         window = np.hanning(n_fft + 1)[:n_fft].astype("float32")
+    bins = n_fft // 2 + 1
     if noise is None:
-        noise = estimate_noise_profile(x)
+        noise = estimate_noise_profile(x, frame_len=n_fft)
+    else:
+        noise = _fit_bins(noise, bins)
 
+    # The window keeps the same size for every block, so the noise profile and
+    # the spectra always carry the same number of bins. Shrinking the window
+    # for a short block broke that, and the two could not be broadcast
+    # together.
     pad = n_fft
     padded = np.pad(x, (pad, pad), mode="reflect")
     count = 1 + (padded.size - n_fft) // hop
@@ -125,7 +144,6 @@ def spectral_gate(
     mask = np.clip((np.abs(spectra) - threshold) / (threshold + 1e-8), 0.0, 1.0) ** strength
     cleaned = np.fft.irfft(spectra * mask, n=n_fft, axis=1) * window
 
-    out = np.zeros(x.size, dtype="float32")
     idx = (
         np.arange(count, dtype="int64")[:, None] * hop + np.arange(n_fft, dtype="int64")[None, :]
     ).ravel()
@@ -133,11 +151,18 @@ def spectral_gate(
     acc = np.bincount(idx, weights=cleaned.ravel(), minlength=length)
     counts = np.bincount(idx, minlength=length).astype("float64")
 
-    nonzero = counts > 0
-    mixed = np.zeros(x.size, dtype="float64")
-    take = min(x.size, length)
-    mixed[:take] = (acc[:take] / counts[:take])[nonzero[:take]]
-    out[:] = mixed.astype("float32")
+    overlap = np.zeros(length, dtype="float64")
+    np.divide(acc, counts, out=overlap, where=counts > 0)
+
+    # The overlap-add reconstructs the signal in the padded domain, and the
+    # padding sits in front of the first real sample. Reading the result from
+    # index zero delayed the output by n_fft samples, which is 64 ms at
+    # 16 kHz, and every timestamp of the transcript was that much late.
+    start = min(pad, max(0, length - x.size))
+    out = overlap[start : start + x.size]
+    if out.size < x.size:
+        out = np.pad(out, (0, x.size - out.size))
+    out = out.astype("float32")
 
     # normalise the gain to unity so loudness does not drift
     in_rms = float(np.sqrt(np.mean(np.square(x))) + 1e-9)

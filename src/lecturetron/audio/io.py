@@ -329,12 +329,22 @@ def load_audio(
         msg = f"audio file not found: {p}"
         raise AudioError(msg)
 
+    # The read counts the frames of the file, so the slice has to be computed
+    # in the rate of the file and not in the rate of the target. A 48 kHz
+    # source read at 16 kHz started at a third of the offset it was asked for
+    # and returned a third of the duration.
+    try:
+        native_rate = int(sf.info(str(p)).samplerate)
+    except Exception as exc:
+        msg = f"could not read audio from {p.name}: {exc}"
+        raise AudioError(msg) from exc
+
     frames = -1
     start_frame = 0
     if duration is not None:
-        frames = max(1, round(duration * sample_rate))
+        frames = max(1, round(duration * native_rate))
     if offset:
-        start_frame = max(0, round(offset * sample_rate))
+        start_frame = max(0, round(offset * native_rate))
 
     try:
         data, rate = sf.read(

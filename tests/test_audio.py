@@ -52,6 +52,25 @@ def test_load_audio_slice(wav_factory) -> None:
     assert audio.size == pytest.approx(16_000, rel=0.05)
 
 
+def test_load_audio_slice_of_a_file_at_another_rate(wav_factory) -> None:
+    """C7: the slice was computed in the rate of the target and read in the
+    rate of the file.
+
+    A 48 kHz source read at 16 kHz started at a third of the offset it was
+    asked for and returned a third of the duration.
+    """
+    numpy = pytest.importorskip("numpy")
+    path = wav_factory(seconds=10.0, sample_rate=48_000)
+
+    audio = load_audio(path, sample_rate=16_000, mono=True, offset=5.0, duration=1.0)
+
+    assert audio.size == pytest.approx(16_000, rel=0.02)
+
+    whole = load_audio(path, sample_rate=16_000, mono=True)
+    expected = whole[5 * 16_000 : 6 * 16_000]
+    assert numpy.allclose(audio[200:-200], expected[200:-200], atol=1e-4)
+
+
 def test_write_and_read_roundtrip(tmp_path: Path) -> None:
     numpy = pytest.importorskip("numpy")
     pytest.importorskip("soundfile")
@@ -172,6 +191,38 @@ def test_estimate_noise_profile_shape() -> None:
     numpy = pytest.importorskip("numpy")
     profile = estimate_noise_profile(numpy.zeros(4096, dtype="float32"))
     assert profile.shape[0] == 2049 // 4 + 1
+
+
+def test_spectral_gate_keeps_the_input_and_the_output_aligned() -> None:
+    """C6: the overlap-add was read from index zero of the padded signal.
+
+    The result sat n_fft samples late, which is 64 ms at 16 kHz, and every
+    timestamp of the transcript was that much late.
+    """
+    numpy = pytest.importorskip("numpy")
+    rng = numpy.random.default_rng(0)
+    signal = rng.standard_normal(8000).astype("float32")
+
+    cleaned = spectral_gate(signal, floor=0.06, strength=1.0)
+
+    window = 4000
+    head = signal[:window].astype("float64")
+    tail = cleaned[:window].astype("float64")
+    head -= head.mean()
+    tail -= tail.mean()
+    lag = int(numpy.argmax(numpy.correlate(tail, head, mode="full"))) - (window - 1)
+    assert lag == 0, f"the output is {lag} samples late"
+
+
+def test_spectral_gate_handles_a_block_shorter_than_the_window() -> None:
+    """C6: the window shrank for a short block, and the noise profile and the
+    spectra then carried a different number of bins."""
+    numpy = pytest.importorskip("numpy")
+    rng = numpy.random.default_rng(1)
+    for size in (512, 1023):
+        block = rng.standard_normal(size).astype("float32")
+        cleaned = spectral_gate(block, floor=0.06, strength=1.0)
+        assert cleaned.shape == block.shape
 
 
 def test_loudness_normalisation_hits_target() -> None:
