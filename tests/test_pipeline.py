@@ -7,11 +7,17 @@ from pathlib import Path
 
 import pytest
 
+from lecturetron.backends.base import (
+    ASRBackend,
+    BackendCapabilities,
+    TranscribeResult,
+    normalize_segments,
+)
 from lecturetron.errors import LectureTronError
 from lecturetron.pipeline.project import Project, SourceEntry, slugify
 from lecturetron.pipeline.runner import PipelineRunner, ProgressReporter
 from lecturetron.pipeline.store import ChunkStore, open_store
-from lecturetron.types import JobState, Segment
+from lecturetron.types import JobState, Segment, Word
 
 
 # ---------------------------------------------------------------------------
@@ -269,6 +275,91 @@ def _result():
     )
 
 
+def test_an_unexpected_failure_marks_the_run_failed(
+    tmp_path: Path, wav_factory, settings, monkeypatch
+) -> None:
+    """M3: a failure that was not one of ours left the project pending.
+
+    Pending is not a terminal state, so the status command reported a run
+    that never finished.
+    """
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=6.0)
+    project = Project.create(tmp_path / "demo", name="demo")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(
+            path=str(project.audio_dir / audio.name),
+            original_name=audio.name,
+            duration=6.0,
+            size_bytes=audio.stat().st_size,
+            copied=True,
+        )
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.denoise.method = "none"
+    settings.model.model_id = "echo"
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise ValueError("something else went wrong")
+
+    monkeypatch.setattr("lecturetron.postprocess.PostProcessor.run", boom)
+
+    runner = PipelineRunner(project, settings)
+    with pytest.raises(ValueError):
+        runner.run()
+
+    assert project.state is JobState.FAILED
+    assert project.runs[-1].state is JobState.FAILED
+
+
+def test_an_interrupted_transaction_is_rolled_back(tmp_path: Path) -> None:
+    """M4: the rollback caught Exception, and an interrupt left the
+    transaction open.
+
+    The runner committed it afterwards.
+    """
+    store = open_store(tmp_path / "state.sqlite3")
+    try:
+        with pytest.raises(KeyboardInterrupt), store.transaction() as conn:
+            conn.execute(
+                "INSERT INTO chunks (chunk_key, chunk_id, start_s, end_s, payload, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                ("k", "c", 0.0, 1.0, b"{}", 0.0),
+            )
+            raise KeyboardInterrupt
+        assert store._conn.in_transaction is False
+    finally:
+        store.close()
+
+
+def test_a_run_record_is_found_by_its_own_id(tmp_path: Path) -> None:
+    """M5: finish_run wrote to the last entry of the list.
+
+    Two runs that overlapped overwrote each other's entry, and the older run
+    that finished late reset the state of the project.
+    """
+    project = Project.create(tmp_path / "demo", name="demo")
+    first = project.start_run(
+        model_id="m", device="cpu", plan_fingerprint="p1", settings_fingerprint="s1"
+    )
+    second = project.start_run(
+        model_id="m", device="cpu", plan_fingerprint="p2", settings_fingerprint="s2"
+    )
+
+    project.finish_run(first, state=JobState.DONE, chunks_done=1)
+    project.finish_run(second, state=JobState.FAILED)
+
+    runs = project.runs
+    assert len(runs) == 2
+    assert runs[0].state is JobState.DONE
+    assert runs[1].state is JobState.FAILED
+
+
 @pytest.mark.slow
 def test_parallel_chunks_run_completes(tmp_path: Path, wav_factory, settings, monkeypatch) -> None:
     """C1: a parallel run used to fail every chunk and cache nothing.
@@ -394,6 +485,26 @@ class RecordingReporter(ProgressReporter):
         self.phases.append(phase)
 
 
+def test_every_surface_reporter_hears_about_a_failed_chunk() -> None:
+    """M12: the terminal and the TUI had no hook for a failed chunk.
+
+    A surface that draws the progress of a run cannot mark a chunk it was
+    never told about, and the failure was invisible in both.
+    """
+    from lecturetron.cli.progress import RichReporter
+
+    reporters = [RichReporter]
+    try:
+        from lecturetron.tui.main import _TuiReporter
+    except ImportError:  # pragma: no cover - the tui extra is optional
+        pass
+    else:
+        reporters.append(_TuiReporter)
+
+    for reporter in reporters:
+        assert "on_chunk_failed" in reporter.__dict__, reporter
+
+
 @pytest.mark.slow
 def test_pipeline_dry_run(tmp_path: Path, wav_factory, settings) -> None:
     pytest.importorskip("soundfile")
@@ -441,6 +552,85 @@ def test_pipeline_dry_run(tmp_path: Path, wav_factory, settings) -> None:
     final = json.loads(project.final_transcript().read_text(encoding="utf-8"))
     assert final["segments"]
     assert final["meta"]["model"] == "echo"
+
+
+class _ArabicFormBackend(ASRBackend):
+    """A backend that answers with Arabic letter forms and ASCII digits."""
+
+    family = "fake"
+    model_id = "fake"
+
+    capabilities = BackendCapabilities(
+        word_timestamps=True,
+        long_form=True,
+        languages=("fa",),
+        persian="strong",
+    )
+
+    def _load(self) -> object:
+        return {}
+
+    def _transcribe(self, request: object) -> TranscribeResult:
+        words = [
+            Word(start=0.0, end=1.0, word="كتاب"),
+            Word(start=1.0, end=2.0, word="مي‌رود"),
+            Word(start=2.0, end=3.0, word="سال"),
+            Word(start=3.0, end=4.0, word="2024"),
+        ]
+        segment = Segment(
+            id="s1",
+            start=0.0,
+            end=4.0,
+            text=" ".join(word.word for word in words),
+            words=words,
+        )
+        return TranscribeResult(
+            segments=normalize_segments([segment], model_id=self.model_id),
+            language="fa",
+        )
+
+
+def test_a_run_exports_the_post_processed_text(tmp_path: Path, wav_factory, settings) -> None:
+    """C1: the export used the raw merged segments, so the normaliser and the
+    corrector reached no exported file."""
+    pytest.importorskip("soundfile")
+    pytest.importorskip("numpy")
+
+    audio = wav_factory(seconds=12.0)
+    project = Project.create(tmp_path / "demo", name="demo", language="fa")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(
+            path=str(project.audio_dir / audio.name),
+            original_name=audio.name,
+            duration=12.0,
+            size_bytes=audio.stat().st_size,
+            copied=True,
+        )
+    )
+    project.save()
+
+    settings.denoise.enabled = False
+    settings.denoise.method = "none"
+    settings.model.model_id = "fake"
+    settings.chunking.target_seconds = 30.0
+    settings.chunking.max_seconds = 40.0
+    settings.chunking.min_seconds = 2.0
+    settings.chunking.parallel_chunks = 1
+
+    runner = PipelineRunner(project, settings, backend=_ArabicFormBackend(settings))
+    summary = runner.run(formats=["srt", "txt"])
+
+    assert summary.state is JobState.DONE
+    written = {path.suffix: path for path in summary.exports}
+    srt = written[".srt"].read_text(encoding="utf-8")
+    assert "کتاب" in srt
+    assert "۲۰۲۴" in srt
+    assert "كتاب" not in srt
+    assert "2024" not in srt
+
+    final = json.loads(project.final_transcript().read_text(encoding="utf-8"))
+    assert final["segments"][0]["text"] == "کتاب می‌رود سال ۲۰۲۴"
 
 
 @pytest.mark.slow

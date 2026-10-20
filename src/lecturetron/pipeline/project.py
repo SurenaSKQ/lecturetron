@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from lecturetron.config.settings import Settings, load_settings
 from lecturetron.errors import ConfigError, ProjectNotFoundError
@@ -109,6 +110,7 @@ class SourceEntry:
 
 @dataclass(slots=True)
 class RunRecord:
+    id: str
     started_at: str
     finished_at: str | None = None
     model_id: str | None = None
@@ -124,6 +126,7 @@ class RunRecord:
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            "id": self.id,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "model_id": self.model_id,
@@ -141,6 +144,7 @@ class RunRecord:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RunRecord:
         return cls(
+            id=data.get("id", ""),
             started_at=data.get("started_at", ""),
             finished_at=data.get("finished_at"),
             model_id=data.get("model_id"),
@@ -414,6 +418,7 @@ class Project:
         settings_fingerprint: str,
     ) -> RunRecord:
         record = RunRecord(
+            id=uuid4().hex[:12],
             started_at=utcnow(),
             model_id=model_id,
             device=device,
@@ -434,8 +439,15 @@ class Project:
             if hasattr(record, key):
                 setattr(record, key, value)
         runs = self._manifest.setdefault("runs", [])
-        if runs:
-            runs[-1] = record.as_dict()
+        for index, entry in enumerate(runs):
+            if entry.get("id") == record.id:
+                runs[index] = record.as_dict()
+                break
+        else:
+            # A record from an older manifest carries no id, so the last
+            # entry is the one it means.
+            if runs:
+                runs[-1] = record.as_dict()
         self.state = state
         self.save()
 

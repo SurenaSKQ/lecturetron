@@ -160,6 +160,7 @@ class PipelineRunner:
         self.settings = settings
         self.reporter = reporter or ProgressReporter.null()
         self._backend = backend
+        self._owns_backend = False
         self.store = open_store(project.db_path)
         self._summary = RunSummary(project=project.name)
         self._plan: ChunkPlan | None = None
@@ -168,6 +169,7 @@ class PipelineRunner:
         self._run_id: int | None = None
         self._run_record: Any = None
         self._chunks_since_commit = 0
+        self._started_at: float | None = None
 
     # -- public API --------------------------------------------------------
     def run(
@@ -178,6 +180,7 @@ class PipelineRunner:
         transcribe: bool = True,
     ) -> RunSummary:
         started = time.perf_counter()
+        self._started_at = started
         try:
             prepared = self.prepare()
             plan = self.plan_chunks(prepared)
@@ -185,12 +188,11 @@ class PipelineRunner:
                 segments, merge = self.transcribe(plan, prepared)
             else:
                 segments, merge = [], MergeReport()
-            self.write_transcripts(segments)
-            if export and segments:
-                self._summary.exports = self.export(segments, formats)
+            processed = self.write_transcripts(segments)
+            if export and processed:
+                self._summary.exports = self.export(processed, formats)
             self._summary.merge = merge
             self._summary.elapsed_s = time.perf_counter() - started
-            self._summary.segments = len(segments)
 
             # Per-chunk failures are tolerated (losing 1% of a three-hour lecture
             # beats losing all of it), so done is not wrong here. A run where
@@ -219,6 +221,14 @@ class PipelineRunner:
             self._mark(JobState.FAILED, str(exc))
             self.reporter.on_error(exc)
             raise
+        except Exception as exc:
+            # A failure that is not one of ours still ends the run. The
+            # project stayed pending before, and pending is not a terminal
+            # state, so the status command reported a run that never
+            # finished.
+            self._mark(JobState.FAILED, f"{type(exc).__name__}: {exc}")
+            self.reporter.on_error(exc)
+            raise
         finally:
             # A checkpoint group holds its writes until it closes, so the
             # results are made durable before the run journal is written.
@@ -226,6 +236,7 @@ class PipelineRunner:
             if self._run_id is not None:
                 self._finalize_run()
             self.store.close()
+            self._unload_backend()
 
     # -- stages ------------------------------------------------------------
     def prepare(self) -> AudioStore:
@@ -236,53 +247,15 @@ class PipelineRunner:
             msg = "project has no audio sources; add one with `lecturetron project add`"
             raise LectureTronError(msg)
 
-        target = self.project.prepared_audio
-        duration = sum(s.duration for s in sources)
-        fingerprint = self.settings.prepare_fingerprint()
-
-        # The plan view prepares the audio on the spot, so a run and a plan
-        # can reach the same file at the same time. The lock keeps one of
-        # them waiting.
-        with prepare_lock(self.project.root):
-            reusable = (
-                target.is_file()
-                and self.project.prepare_fingerprint == fingerprint
-                and self._prepared_is_current(sources, target)
-            )
-            if reusable:
-                log.info("reusing prepared audio %s", target.name)
-                self.reporter.on_phase("prepare", "reusing prepared audio")
-                self._store = AudioStore(target, sample_rate=self.settings.audio.target_sample_rate)
-            else:
-                if target.is_file():
-                    log.info(
-                        "re-preparing %s: prepare settings changed or sources are newer",
-                        target.name,
-                    )
-                if len(sources) == 1 and not self.settings.denoise.active:
-                    decoded = decode_to_wav(
-                        sources[0].resolved,
-                        target,
-                        sample_rate=self.settings.audio.target_sample_rate,
-                        channels=self.settings.audio.channels,
-                        ffmpeg_binary=self.settings.audio.ffmpeg_binary,
-                    )
-                    self._store = AudioStore(
-                        decoded, sample_rate=self.settings.audio.target_sample_rate
-                    )
-                else:
-                    self._store = self._prepare_with_denoise(sources, target, duration)
-                self.project.prepare_fingerprint = fingerprint
-                self.project.save()
-
-        assert self._store is not None
-        self._summary.audio_seconds = self._store.duration
+        store = prepare_audio(self.project, self.settings)
+        self._store = store
+        self._summary.audio_seconds = store.duration
         log.info(
             "prepared %.1f min of %s Hz mono audio",
-            self._store.duration / 60.0,
-            self._store.sample_rate,
+            store.duration / 60.0,
+            store.sample_rate,
         )
-        return self._store
+        return store
 
     def _prepare_with_denoise(
         self, sources: Sequence[SourceEntry], target: Path, total_duration: float
@@ -405,7 +378,10 @@ class PipelineRunner:
         pending = [c for c in plan if c.id not in results]
 
         if pending:
-            workers = max(1, min(self.settings.chunking.parallel_chunks, len(pending)))
+            # The jobs setting caps the workers. The chunking setting asks
+            # for that many, and the cap wins.
+            wanted = min(self.settings.chunking.parallel_chunks, self.settings.runtime.jobs)
+            workers = max(1, min(wanted, len(pending)))
             if workers > 1 and backend.device.is_cuda:
                 log.warning("parallel_chunks=%s with a CUDA device; using 1 worker", workers)
                 workers = 1
@@ -457,6 +433,11 @@ class PipelineRunner:
                 continue
             self._cache_chunk(chunk, result)
             results[chunk.id] = result
+            # The counter follows the work, so a run that is interrupted
+            # reports the chunks it did. The run journal is what the status
+            # command reads, and a journal that says nothing was done hides
+            # the resumability the run has.
+            self._summary.chunks_done = len(results)
             self.reporter.on_chunk(chunk, result)
 
     def _transcribe_parallel(
@@ -491,6 +472,7 @@ class PipelineRunner:
                     continue
                 self._cache_chunk(chunk, result)
                 results[chunk.id] = result
+                self._summary.chunks_done = len(results)
                 self.reporter.on_chunk(chunk, result)
 
     def _cache_chunk(self, chunk: PlannedChunk, result: ChunkResult) -> None:
@@ -546,7 +528,10 @@ class PipelineRunner:
         if self.settings.runtime.keep_chunks:
             from lecturetron.audio.io import write_wav
 
-            write_wav(self.project.chunk_wav(chunk.id), audio, store.sample_rate)
+            # The chunk sits at the rate of the backend, so the header has to
+            # name that rate. A VibeVoice chunk written under a 16 kHz header
+            # played at one and a half times the right speed.
+            write_wav(self.project.chunk_wav(chunk.id), audio, wanted_rate)
 
         request = build_request(
             self.settings,
@@ -583,7 +568,13 @@ class PipelineRunner:
         return out
 
     # -- outputs -----------------------------------------------------------
-    def write_transcripts(self, segments: Sequence[Segment]) -> None:
+    def write_transcripts(self, segments: Sequence[Segment]) -> list[Segment]:
+        """Write the raw and the final transcript, and return the final one.
+
+        The returned segments carry the Persian normalisation and the LLM
+        correction. The exports are written from them, so a file a run
+        produces holds the same text as the transcript the run finalises.
+        """
         from lecturetron.postprocess import PostProcessor
 
         self.reporter.on_phase("postprocess", "normalising text")
@@ -612,6 +603,7 @@ class PipelineRunner:
         self._summary.notes.append(result.summary())
         self._summary.outputs = {"raw": raw, "final": final}
         self.reporter.on_phase("postprocess", result.summary())
+        return result.segments
 
     def _audio_blocks(self, segments: Sequence[Segment]) -> list[tuple[float, bytes]]:
         """Base64-ready WAV blobs for multimodal correction."""
@@ -641,6 +633,7 @@ class PipelineRunner:
             model=self._summary.model_id,
             created_at=utcnow(),
             duration=self._summary.audio_seconds,
+            captions=self.settings.export,
         )
         chosen = list(formats or self.settings.export.default_formats)
         paths = write_all(segments, self.project.exports_dir, ctx, chosen)
@@ -657,33 +650,28 @@ class PipelineRunner:
         backend = create_backend(self.settings)
         log.info("resolved backend %s on %s", backend.model_id, backend.device.kind)
         self._backend = backend.load()
+        self._owns_backend = True
         return self._backend
 
-    def _prepared_is_current(self, sources: Sequence[SourceEntry], target: Path) -> bool:
-        """Whether the prepared audio still stands for the sources.
+    def _unload_backend(self) -> None:
+        """Release the weights and the scratch files of the backend.
 
-        A prepared file truncated by a killed write keeps a valid wav header,
-        so the mtime alone accepts it and the run reports a twenty second
-        source as four. The duration tells the two apart.
+        The VibeVoice backend writes a wav per chunk and collects them for
+        removal, and the removal ran when the backend was unloaded. Nothing
+        called it, so the files stayed in the temp directory for the life of
+        the process.
         """
-        newest = 0.0
-        for source in sources:
-            if source.resolved.is_file():
-                newest = max(newest, source.resolved.stat().st_mtime)
-        if target.stat().st_mtime < newest:
-            return False
-
-        expected = sum(s.duration for s in sources)
-        if expected <= 0.0:
-            return True
+        backend = self._backend
+        if backend is None or not self._owns_backend:
+            return
         try:
-            actual = probe(target).duration
-        except LectureTronError:
-            return False
-        # A second of slack covers the rounding a resample leaves behind, and
-        # a tenth of a percent covers a container whose duration metadata is
-        # imprecise.
-        return abs(actual - expected) <= max(1.0, expected * 0.001)
+            backend.unload()
+        except Exception as exc:  # pragma: no cover - best effort
+            log.warning("could not release the backend: %s", exc)
+
+    def _prepared_is_current(self, sources: Sequence[SourceEntry], target: Path) -> bool:
+        """Whether the prepared audio still stands for the sources."""
+        return _prepared_is_current(sources, target)
 
     def _mark(self, state: JobState, note: str = "") -> None:
         self._summary.state = state
@@ -706,7 +694,12 @@ class PipelineRunner:
     def _finalize_run(self) -> None:
         if self._run_id is None:
             return
-        elapsed = self._summary.elapsed_s or time.perf_counter()
+        # The elapsed time of a failed run comes from the clock the run
+        # started on. The process counter measured uptime, and the run
+        # journal held a number that meant nothing.
+        elapsed = self._summary.elapsed_s
+        if not elapsed and self._started_at is not None:
+            elapsed = time.perf_counter() - self._started_at
         self.store.finish_run(
             self._run_id,
             state=self._summary.state,
@@ -727,6 +720,137 @@ class PipelineRunner:
                 chunks_done=self._summary.chunks_done,
                 realtime_factor=self._summary.realtime_factor,
             )
+
+
+# ---------------------------------------------------------------------------
+# preparation
+# ---------------------------------------------------------------------------
+def prepare_audio(project: Project, settings: Settings) -> AudioStore:
+    """Decode and denoise the sources into the prepared file, and open it.
+
+    A run and the plan view both need the prepared file, and the plan view
+    used a plain decode and then recorded the denoise fingerprint. The next
+    run reused that file, skipped the denoise stage and read audio that
+    carried none. The preparation belongs to one place, so both callers get
+    the same file and the fingerprint tells the truth.
+    """
+    sources = list(project.sources)
+    if not sources:
+        msg = "project has no audio sources; add one with `lecturetron project add`"
+        raise LectureTronError(msg)
+
+    target = project.prepared_audio
+    duration = sum(s.duration for s in sources)
+    fingerprint = settings.prepare_fingerprint()
+
+    # The plan view prepares the audio on the spot, so a run and a plan
+    # can reach the same file at the same time. The lock keeps one of
+    # them waiting.
+    with prepare_lock(project.root):
+        reusable = (
+            target.is_file()
+            and project.prepare_fingerprint == fingerprint
+            and _prepared_is_current(sources, target)
+        )
+        if reusable:
+            log.info("reusing prepared audio %s", target.name)
+            return AudioStore(target, sample_rate=settings.audio.target_sample_rate)
+
+        if target.is_file():
+            log.info(
+                "re-preparing %s: prepare settings changed or sources are newer",
+                target.name,
+            )
+        if len(sources) == 1 and not settings.denoise.active:
+            decoded = decode_to_wav(
+                sources[0].resolved,
+                target,
+                sample_rate=settings.audio.target_sample_rate,
+                channels=settings.audio.channels,
+                ffmpeg_binary=settings.audio.ffmpeg_binary,
+            )
+            store = AudioStore(decoded, sample_rate=settings.audio.target_sample_rate)
+        else:
+            store = _prepare_with_denoise(sources, target, duration, settings)
+        project.prepare_fingerprint = fingerprint
+        project.save()
+        return store
+
+
+def _prepare_with_denoise(
+    sources: Sequence[SourceEntry], target: Path, total_duration: float, settings: Settings
+) -> AudioStore:
+    """Decode every source, denoise it, and join the result."""
+    rate = settings.audio.target_sample_rate
+    processor = AudioProcessor(rate, settings.denoise)
+    writer = _StreamingWavWriter(target, rate, subtype=settings.audio.wav_subtype)
+    pending: list = []
+
+    for index, source in enumerate(sources):
+        if not source.resolved.is_file():
+            log.warning("source missing, skipping: %s", source.resolved)
+            continue
+        scratch = target.with_name(f"{target.stem}.{index:03d}{source.resolved.stem}.tmp.wav")
+        try:
+            decoded = decode_to_wav(
+                source.resolved,
+                scratch,
+                sample_rate=rate,
+                channels=settings.audio.channels,
+                ffmpeg_binary=settings.audio.ffmpeg_binary,
+            )
+            store = AudioStore(decoded, sample_rate=rate, memory_threshold_s=1800.0)
+            if not processor.is_primed:
+                processor.prime(store.slice(TimeSpan(0.0, min(2.0, store.duration))))
+            for _, block in store.iter_blocks(60.0):
+                pending.append(processor.process(block))
+            writer.write_many(pending)
+        finally:
+            # Without this unlink, a decode or denoise failure leaves multi-hundred-MB
+            # scratch files behind and no code collects them.
+            scratch.unlink(missing_ok=True)
+        pending = []
+    writer.close()
+
+    if writer.frames == 0:
+        msg = "prepared audio is empty; check the source files"
+        raise LectureTronError(msg)
+
+    store = AudioStore(target, sample_rate=rate)
+    if abs(store.duration - total_duration) > 1.0:
+        log.info(
+            "denoise/join changed duration: %.1fs source -> %.1fs prepared",
+            total_duration,
+            store.duration,
+        )
+    return store
+
+
+def _prepared_is_current(sources: Sequence[SourceEntry], target: Path) -> bool:
+    """Whether the prepared audio still stands for the sources.
+
+    A prepared file truncated by a killed write keeps a valid wav header,
+    so the mtime alone accepts it and the run reports a twenty second
+    source as four. The duration tells the two apart.
+    """
+    newest = 0.0
+    for source in sources:
+        if source.resolved.is_file():
+            newest = max(newest, source.resolved.stat().st_mtime)
+    if target.stat().st_mtime < newest:
+        return False
+
+    expected = sum(s.duration for s in sources)
+    if expected <= 0.0:
+        return True
+    try:
+        actual = probe(target).duration
+    except LectureTronError:
+        return False
+    # A second of slack covers the rounding a resample leaves behind, and
+    # a tenth of a percent covers a container whose duration metadata is
+    # imprecise.
+    return abs(actual - expected) <= max(1.0, expected * 0.001)
 
 
 # ---------------------------------------------------------------------------

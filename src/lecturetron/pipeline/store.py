@@ -197,7 +197,10 @@ class ChunkStore:
         self._conn.execute("BEGIN")
         try:
             yield self._conn
-        except Exception:
+        except BaseException:
+            # The rollback covers the interrupt as well. An exception that
+            # only Exception catches left the transaction open, and the
+            # runner committed it afterwards.
             self._conn.execute("ROLLBACK")
             raise
         else:
