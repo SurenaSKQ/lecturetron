@@ -304,7 +304,7 @@ class VibeVoiceBackend(ASRBackend):
         audio = self._audio_input(request, processor)
 
         generate_kwargs: dict[str, Any] = {}
-        chunk_size = self._tokenizer_chunk_size()
+        chunk_size = self._tokenizer_chunk_size(request.tokenizer_chunk_size)
         if chunk_size:
             generate_kwargs["tokenizer_chunk_size"] = chunk_size
         if request.max_new_tokens:
@@ -355,9 +355,13 @@ class VibeVoiceBackend(ASRBackend):
         terms = [t.strip() for t in request.hotwords if t and t.strip()]
         return ", ".join(terms) if terms else None
 
-    def _tokenizer_chunk_size(self) -> int | None:
-        """Acoustic-tokenizer window. Must be a multiple of the hop length."""
-        configured = self.model_config.tokenizer_chunk_size
+    def _tokenizer_chunk_size(self, requested: int | None = None) -> int | None:
+        """Acoustic-tokenizer window. Must be a multiple of the hop length.
+
+        The request carries the window, because the out of memory retry
+        lowers it. The settings carry it too, and the request wins.
+        """
+        configured = requested if requested is not None else self.model_config.tokenizer_chunk_size
         if not configured:
             return None
         if configured % HOP_LENGTH:
