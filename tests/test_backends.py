@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import ClassVar
 
 import pytest
 
@@ -20,7 +21,7 @@ from lecturetron.backends.registry import (
     ensure_loaded,
     resolve_model_id,
 )
-from lecturetron.errors import BackendError, ModelLoadError, UnsupportedModelError
+from lecturetron.errors import BackendError, ModelLoadError, OutOfMemoryError, UnsupportedModelError
 from lecturetron.types import CATALOG, Segment, Word
 
 
@@ -172,6 +173,180 @@ def test_scaled_request_reduces_beam_size() -> None:
     assert scaled.beam_size == 2
     assert scaled.previous_text is None
     assert request.previous_text == "قبلی"
+
+
+def test_scaled_request_reduces_the_window() -> None:
+    """H2: the retry shrank nothing but the beam, and the log said the window
+    got smaller."""
+    request = TranscribeRequest(
+        audio=_zeros(), sample_rate=16_000, beam_size=5, tokenizer_chunk_size=1_440_000
+    )
+    scaled = request.scaled(0.5)
+    assert scaled.tokenizer_chunk_size == 720_000
+    assert request.tokenizer_chunk_size == 1_440_000
+
+
+def test_scaled_request_keeps_the_audio() -> None:
+    """H2: the window shrinks, and the audio does not, or the retry would
+    transcribe less than the chunk holds."""
+    request = TranscribeRequest(audio=_zeros(), sample_rate=16_000, tokenizer_chunk_size=1_000_000)
+    assert request.scaled(0.5).audio is request.audio
+
+
+def test_the_first_retry_lowers_the_beam_size() -> None:
+    """H1: the first retry read the gain at index zero, which is 1.0, so it
+    repeated the original request."""
+    from lecturetron.config import Settings
+
+    class _Oom(ASRBackend):
+        family = "oom"
+        model_id = "oom"
+
+        def _load(self) -> object:
+            return {}
+
+        def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:
+            if request.beam_size >= 3:
+                raise OutOfMemoryError("out of memory")
+            return TranscribeResult(segments=[])
+
+    backend = _Oom(Settings())
+    backend.load()
+    result = backend.transcribe(TranscribeRequest(audio=_zeros(), sample_rate=16_000, beam_size=5))
+    assert result.segments == []
+
+
+def test_the_oom_recovery_releases_the_weights_first() -> None:
+    """H3: the base free did nothing, so the old weights were still held when
+    the replacement allocated."""
+    from lecturetron.config import Settings
+
+    class _Order(ASRBackend):
+        family = "order"
+        model_id = "order"
+        seen: ClassVar[list[object]] = []
+
+        def _load(self) -> object:
+            type(self).seen.append(self._handle)
+            return {}
+
+        def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:
+            return TranscribeResult(segments=[])
+
+    backend = _Order(Settings())
+    backend.load()
+    _Order.seen.clear()
+
+    backend._recover_from_oom()
+
+    # The old handle was gone before the replacement loaded.
+    assert _Order.seen == [None]
+    assert backend.is_loaded is True
+
+
+def test_the_configured_dtype_reaches_the_device() -> None:
+    """H4: the dtype of the configuration was never read."""
+    from lecturetron.config import Settings
+
+    class _Plain(ASRBackend):
+        family = "plain"
+        model_id = "plain"
+
+        def _load(self) -> object:
+            return {}
+
+        def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:
+            return TranscribeResult(segments=[])
+
+    cfg = Settings()
+    cfg.model.device = "cpu"
+    cfg.model.dtype = "bfloat16"
+    backend = _Plain(cfg)
+    assert backend.device.dtype == "bfloat16"
+
+
+def test_the_retry_shrinks_the_window_and_never_raises_it() -> None:
+    """H2: the retry lowered the window, and the floor raised it again.
+
+    A window of 32000 became 64000 on the retry, and the engine took a
+    bigger window than the run asked for.
+    """
+    from lecturetron.backends.base import MIN_TOKENIZER_CHUNK, TranscribeRequest
+
+    request = TranscribeRequest(
+        audio=__import__("numpy").zeros(16000, dtype="float32"),
+        sample_rate=16000,
+        beam_size=4,
+        tokenizer_chunk_size=MIN_TOKENIZER_CHUNK * 2,
+    )
+    smaller = request.scaled(0.5)
+    assert smaller.tokenizer_chunk_size == MIN_TOKENIZER_CHUNK
+
+    import dataclasses
+
+    low = dataclasses.replace(request, tokenizer_chunk_size=32000)
+    assert low.scaled(0.5).tokenizer_chunk_size == 32000
+
+
+def test_the_qwen3_dtype_follows_the_variant_bits() -> None:
+    """M17: the variant carried the number of bits and the rule read it.
+
+    The rule ran before the assignment, so a quantised variant loaded in
+    bfloat16 on a card that could not afford it.
+    """
+    from lecturetron.backends.qwen3 import QwenASRBackend
+    from lecturetron.types.core import DeviceSpec
+
+    backend = QwenASRBackend.__new__(QwenASRBackend)
+    backend._variant_bits = 4.5
+    backend._variant_max_new_tokens = None
+    backend.device = DeviceSpec(kind="cuda", name="test", index=0, dtype="auto")
+    assert backend._dtype_name() == "float16"
+    backend._variant_bits = None
+    assert backend._dtype_name() == "bfloat16"
+
+
+def test_the_qwen3_aligner_asks_for_the_timestamps_of_a_supported_language() -> None:
+    """M16: the aligner covers a set of language codes.
+
+    The card takes a language name, and the name reached the check that
+    holds the codes, so no language matched and the timestamps were lost.
+    """
+    import numpy as np
+
+    from lecturetron.backends.base import TranscribeRequest
+    from lecturetron.backends.qwen3 import QwenASRBackend
+
+    backend = QwenASRBackend.__new__(QwenASRBackend)
+    backend._aligner_loaded = True
+
+    english = TranscribeRequest(
+        audio=np.zeros(16000, dtype="float32"),
+        sample_rate=16000,
+        language="en",
+        word_timestamps=True,
+    )
+    assert backend._wants_timestamps(english)
+
+    persian = TranscribeRequest(
+        audio=np.zeros(16000, dtype="float32"),
+        sample_rate=16000,
+        language="fa",
+        word_timestamps=True,
+    )
+    assert not backend._wants_timestamps(persian)
+
+
+def test_the_default_model_is_not_a_stub_or_a_transport(monkeypatch) -> None:
+    """L6: the echo stub and the http transport sort ahead of the models.
+
+    A registration that failed made a run produce pseudo-words or reach
+    for a server that is not there.
+    """
+    import lecturetron.backends.registry as registry
+
+    monkeypatch.delitem(registry.REGISTRY, "whisper-large-v3-turbo", raising=False)
+    assert registry.default_model_id() not in {"echo", "http-asr"}
 
 
 def test_transcribe_result_from_words() -> None:

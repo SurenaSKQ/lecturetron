@@ -107,6 +107,14 @@ class QwenASRBackend(ASRBackend):
 
         spec = self.spec
         repo = self._target_repo()
+
+        # The variant carries the number of bits of the weights. The dtype
+        # rule below reads it, so the assignment comes first.
+        variant = self.variant
+        if variant is not None:
+            self._variant_bits = variant.bits
+            self._variant_max_new_tokens = variant.max_new_tokens
+
         dtype = self._torch_dtype()
         cache = str(self.settings.paths.models_dir)
 
@@ -155,6 +163,12 @@ class QwenASRBackend(ASRBackend):
             return False
         if not spec.word_timestamps:
             return False
+        if not language:
+            # The language is not known yet, and the request may name one the
+            # aligner covers. The decision used to be made here from the
+            # configured language alone, so a run that detected the language
+            # lost the timestamps.
+            return True
         return aligner_supports(language)
 
     def _warn_no_aligner(self, spec: Any, language: str | None) -> None:
@@ -179,15 +193,28 @@ class QwenASRBackend(ASRBackend):
 
     _variant_max_new_tokens: int | None = None
 
+    def _dtype_name(self) -> str:
+        """The name of the dtype the model loads in.
+
+        The rule about the bits of the variant lives here, so it reads
+        without torch.
+        """
+        if not self.device.is_cuda:
+            # The CPU runs float32. A half precision model on the CPU costs
+            # more time than it saves, and the device carries the configured
+            # dtype whatever the engine can do with it.
+            return "float32"
+        name = self.device.dtype
+        if name in {"float16", "bfloat16"}:
+            return name
+        if self._variant_bits and self._variant_bits <= 8:
+            return "float16"
+        return "bfloat16"
+
     def _torch_dtype(self) -> Any:
         import torch
 
-        name = self.device.dtype
-        if name in {"float16", "bfloat16"}:
-            return getattr(torch, name)
-        if self.device.is_cuda and self._variant_bits and self._variant_bits <= 8:
-            return torch.float16
-        return torch.bfloat16 if self.device.is_cuda else torch.float32
+        return getattr(torch, self._dtype_name())
 
     _variant_bits: float | None = None
 
@@ -198,7 +225,7 @@ class QwenASRBackend(ASRBackend):
             raise BackendError(msg)
 
         language = self._map_language(request.language or self._language())
-        want_stamps = request.word_timestamps and self._aligner_loaded
+        want_stamps = self._wants_timestamps(request)
 
         try:
             results = model.transcribe(
@@ -282,6 +309,17 @@ class QwenASRBackend(ASRBackend):
             else:
                 out.append(((start, end), [Word(start=start, end=end, word=str(token))]))
         return out
+
+    def _wants_timestamps(self, request: TranscribeRequest) -> bool:
+        """Whether the model is asked for word timestamps.
+
+        The aligner covers a set of language codes, and the request holds the
+        code the user wrote. The name the card takes is not a code, and the
+        aligner covered none of the languages it was asked for.
+        """
+        return (
+            request.word_timestamps and self._aligner_loaded and aligner_supports(request.language)
+        )
 
     @staticmethod
     def _map_language(code: str | None) -> str | None:

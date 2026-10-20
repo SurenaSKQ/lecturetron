@@ -41,6 +41,10 @@ class NezamisafaPersianBackend(WhisperBackend):
         temperature_ladder=True,
         task_translate=False,
         prompt=True,
+        # The engine takes the glossary, the same way the Whisper backend
+        # does. The capability said otherwise, and the hotwords never
+        # reached the decoder.
+        hotwords=True,
         max_audio_seconds=30.0,
         languages=("fa",),
         persian="native",
@@ -62,11 +66,18 @@ class NezamisafaPersianBackend(WhisperBackend):
             language="fa",
             task="transcribe",
             prompt=request.prompt or PERSIAN_PROMPT,
+            # The glossary is the largest accuracy lever a Persian lecture
+            # has, and the request dropped it. The capabilities of this
+            # backend also said the engine takes no hotwords, so the
+            # glossary never reached the decoder.
+            hotwords=request.hotwords,
             previous_text=None,
             word_timestamps=request.word_timestamps,
             beam_size=request.beam_size,
             temperature=request.temperature,
             fallback_temperatures=request.fallback_temperatures,
+            max_new_tokens=request.max_new_tokens,
+            tokenizer_chunk_size=request.tokenizer_chunk_size,
             extra=request.extra,
         )
         result = super()._transcribe(pinned)

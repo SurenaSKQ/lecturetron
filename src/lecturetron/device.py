@@ -232,14 +232,14 @@ def resolve_device(
         raise ConfigError(msg)
 
     if pref == "cpu":
-        return _cpu_device()
+        return _with_dtype(_cpu_device(), dtype)
 
     if not has_cuda():
         if pref == "cuda":
             msg = "CUDA requested but no CUDA-enabled PyTorch build was found"
             raise ConfigError(msg)
         log.warning("no CUDA device detected, falling back to CPU")
-        return _cpu_device()
+        return _with_dtype(_cpu_device(), dtype)
 
     gpu_index = index if index is not None else _default_cuda_index()
     try:
@@ -248,10 +248,9 @@ def resolve_device(
         if not allow_cpu_fallback:
             raise
         log.warning("could not query CUDA device %s (%s), falling back to CPU", gpu_index, exc)
-        return _cpu_device()
+        return _with_dtype(_cpu_device(), dtype)
 
-    if dtype and dtype != "auto":
-        spec = dataclasses.replace(spec, dtype=_DTYPES[dtype])
+    spec = _with_dtype(spec, dtype)
 
     if pref == "auto" and _too_small(spec, reqs):
         if not allow_cpu_fallback:
@@ -266,6 +265,20 @@ def resolve_device(
         )
 
     return spec
+
+
+def _with_dtype(spec: DeviceSpec, dtype: str | None) -> DeviceSpec:
+    """The device with the requested dtype.
+
+    The dtype of the configuration reached the device here. The option sat
+    in the profiles and in the config file and no code read it.
+    """
+    if not dtype or dtype == "auto":
+        return spec
+    if dtype not in _DTYPES:
+        msg = f"unknown dtype {dtype!r}; use auto, float32, float16 or bfloat16"
+        raise ConfigError(msg)
+    return dataclasses.replace(spec, dtype=_DTYPES[dtype])
 
 
 def _too_small(spec: DeviceSpec, reqs: ModelRequirements) -> bool:

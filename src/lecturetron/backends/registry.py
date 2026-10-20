@@ -147,7 +147,12 @@ def default_model_id() -> str:
     preferred = "whisper-large-v3-turbo"
     if preferred in REGISTRY:
         return preferred
-    return sorted(REGISTRY)[0] if REGISTRY else "echo"
+    # The echo backend is a stub for the tests and the dry runs, and the http
+    # transport is not a model. Both sort ahead of the real models, so a
+    # registration that failed made a run produce pseudo-words or reach for
+    # a server that is not there.
+    real = [name for name in sorted(REGISTRY) if name not in {"echo", "http-asr"}]
+    return real[0] if real else "echo"
 
 
 def create_backend(

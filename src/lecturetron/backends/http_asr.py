@@ -126,12 +126,26 @@ class HttpAsrBackend(ASRBackend):
         )
 
         timeout = self.settings.llm.request_timeout_s
-        try:
-            probe = httpx.Client(timeout=min(10.0, timeout))
-            probe.get(f"{base_url}/models")
-            probe.close()
-        except Exception as exc:
-            log.warning("could not reach %s (%s); it may not be running yet", base_url, exc)
+        # The models route is the one an OpenAI-compatible server serves. A
+        # whisper.cpp server serves no such route and answers the health
+        # route instead, so the probe tries both.
+        last_error: Exception | None = None
+        for route in ("/models", "/health"):
+            try:
+                with httpx.Client(timeout=min(10.0, timeout)) as probe:
+                    probe.get(f"{base_url}{route}")
+                break
+            except Exception as exc:
+                last_error = exc
+                log.debug("no answer on %s%s (%s)", base_url, route, exc)
+        else:
+            # The reason belongs in the warning. The reader sees the message
+            # and not the debug line.
+            log.warning(
+                "could not reach %s; it may not be running yet (%s)",
+                base_url,
+                last_error,
+            )
         return {"base_url": base_url, "model": served}
 
     # -- inference ---------------------------------------------------------
@@ -153,7 +167,10 @@ class HttpAsrBackend(ASRBackend):
             data["language"] = request.language
         if request.task and request.task != "transcribe":
             data["task"] = request.task
-        if request.temperature:
+        # The temperature is sent whenever the request names one. A zero is
+        # the deterministic setting and it is what a server should use, but
+        # the value used to be dropped because zero is falsy.
+        if request.temperature is not None:
             data["temperature"] = str(request.temperature)
         if self.ask_verbose_json:
             data["response_format"] = "verbose_json"
@@ -163,7 +180,13 @@ class HttpAsrBackend(ASRBackend):
             # vLLM docs and whisper.cpp servers accept a plain string. Sending it
             # is harmless to servers that ignore unknown fields.
             data["hotwords"] = ", ".join(hotwords)
-            data["prompt"] = request.prompt or ", ".join(hotwords)
+        # The prompt goes out on its own. It sat inside the hotwords branch,
+        # so a run without a glossary sent no prompt at all, and the prompt
+        # is the largest accuracy lever a quantised model has.
+        if request.prompt:
+            data["prompt"] = request.prompt
+        elif hotwords:
+            data["prompt"] = ", ".join(hotwords)
 
         headers = {"Authorization": f"Bearer {self._api_key()}"} if self._api_key() else {}
         url = f"{bundle['base_url']}/audio/transcriptions"
@@ -261,11 +284,17 @@ class HttpAsrBackend(ASRBackend):
             if not text:
                 continue
             words = _words(row.get("words"))
-            if start is not None and end is not None:
-                timed = True
-            else:
+            # The flag is decided before the values are replaced. The old
+            # check ran after, and by then both held a float, so a server
+            # that answered without timings produced segments that looked
+            # measured.
+            if start is None or end is None:
+                measured = False
                 start = start or 0.0
                 end = end or 0.0
+            else:
+                measured = True
+                timed = True
             segments.append(
                 Segment(
                     start=max(0.0, start),
@@ -273,7 +302,7 @@ class HttpAsrBackend(ASRBackend):
                     text=text,
                     words=words,
                     model=self.model_id,
-                    flags=[] if (start is not None and end is not None) else ["no-timestamps"],
+                    flags=[] if measured else ["no-timestamps"],
                 )
             )
 
@@ -318,7 +347,8 @@ def server_hint(base_url: str, model: str) -> str:
     return (
         f"no ASR server at {base_url} serving {model}. "
         "For a GGUF checkpoint start one, e.g. `llama-server -m <file>.gguf --port 8080`, "
-        "or run faster-whisper with its OpenAI-compatible server."
+        "or run faster-whisper with its OpenAI-compatible server. A whisper.cpp "
+        "server wants --request-path /v1 --inference-path /audio/transcriptions."
     )
 
 

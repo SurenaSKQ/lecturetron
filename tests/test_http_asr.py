@@ -38,6 +38,8 @@ class _Stub(BaseHTTPRequestHandler):
     received: ClassVar[dict] = {}
     calls: ClassVar[int] = 0
     status: ClassVar[int] = 200
+    #: The paths the stub answers. None answers every path.
+    routes: ClassVar[set[str] | None] = None
 
     def log_message(self, *args: object) -> None:
         return
@@ -62,6 +64,11 @@ class _Stub(BaseHTTPRequestHandler):
         return fields, audio
 
     def do_GET(self) -> None:
+        routes = type(self).routes
+        if routes is not None and self.path not in routes:
+            self.send_response(404)
+            self.end_headers()
+            return
         self.send_response(type(self).status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -93,6 +100,7 @@ def stub_server():
     _Stub.received = {}
     _Stub.calls = 0
     _Stub.status = 200
+    _Stub.routes = None
     try:
         yield f"http://{host}:{port}/v1", _Stub
     finally:
@@ -285,6 +293,47 @@ def test_request_carries_language_task_and_hotwords(stub_server) -> None:
     assert fields["response_format"] == "verbose_json"
 
 
+def test_the_prompt_goes_out_without_hotwords(stub_server) -> None:
+    """H6: the prompt sat inside the hotwords branch.
+
+    A run without a glossary sent no prompt at all, and the prompt is the
+    largest accuracy lever a quantised model has.
+    """
+    base_url, stub = stub_server
+    stub.payload = {"text": "ok"}
+    backend = _backend(base_url)
+    request = _request()
+    request.prompt = "این یک سخنرانی دانشگاهی به زبان فارسی است."
+    backend.transcribe(request)
+    assert stub.received["fields"]["prompt"] == "این یک سخنرانی دانشگاهی به زبان فارسی است."
+
+
+def test_a_temperature_of_zero_goes_out(stub_server) -> None:
+    """H6: zero is falsy, so the deterministic setting never reached the
+    server."""
+    base_url, stub = stub_server
+    stub.payload = {"text": "ok"}
+    backend = _backend(base_url)
+    request = _request()
+    request.temperature = 0.0
+    backend.transcribe(request)
+    assert stub.received["fields"]["temperature"] == "0.0"
+
+
+def test_an_untimed_segment_is_flagged(stub_server) -> None:
+    """H5: the flag was decided after the values were replaced.
+
+    Both held a float by then, so a server that answered without timings
+    produced segments that looked measured.
+    """
+    base_url, stub = stub_server
+    stub.payload = {"segments": [{"text": "بدون زمان"}]}
+    backend = _backend(base_url)
+    result = backend.transcribe(_request())
+    assert "no-timestamps" in result.segments[0].flags
+    assert result.meta["timings"] == "none"
+
+
 def test_audio_is_uploaded_as_a_wav(stub_server) -> None:
     base_url, stub = stub_server
     stub.payload = {"text": "ok"}
@@ -396,6 +445,21 @@ def test_doctor_flags_an_unreachable_server() -> None:
     check = _doctor_check(env, "ASR server")
     assert check["ok"] is False
     assert "(not reachable)" in check["detail"]
+
+
+def test_doctor_finds_a_server_that_serves_only_the_health_route(stub_server) -> None:
+    """A whisper.cpp server serves no models route and answers the health
+    route instead, and the AMD path runs on that server."""
+    base_url, stub = stub_server
+    stub.routes = {"/v1/health"}
+    env = {
+        "LECTURETRON_MODEL__RUNTIME": "http",
+        "LECTURETRON_MODEL__BASE_URL": base_url,
+        "LECTURETRON_MODEL__MODEL_ID": "echo",
+    }
+    check = _doctor_check(env, "ASR server")
+    assert check["ok"] is True
+    assert "(reachable)" in check["detail"]
 
 
 def test_the_non_retryable_error_short_circuits_the_retry_loop(stub_server) -> None:

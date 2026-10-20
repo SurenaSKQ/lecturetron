@@ -42,6 +42,9 @@ __all__ = [
 
 log = get_logger(__name__)
 
+#: The smallest acoustic-tokenizer window a retry may use, in samples.
+MIN_TOKENIZER_CHUNK = 64_000
+
 
 @dataclass(frozen=True, slots=True)
 class BackendCapabilities:
@@ -97,7 +100,21 @@ class TranscribeRequest:
         return float(self.audio.size) / max(1, self.sample_rate)
 
     def scaled(self, gain: float) -> TranscribeRequest:
-        """Return a copy for a retry: smaller window, cheaper decoding."""
+        """Return a copy for a retry: a smaller window and a cheaper decode.
+
+        The window is the acoustic-tokenizer window of the engines that cut
+        the audio themselves. Cutting it lowers the peak memory without
+        dropping any of the audio, which truncating the request would do.
+        The beam size comes down with it.
+        """
+        chunk = self.tokenizer_chunk_size
+        if chunk is not None and gain < 1.0:
+            smaller = int(chunk * gain)
+            # The floor is the smallest window the engine takes. A window
+            # that shrinks below it cannot shrink, and the floor must not
+            # raise a window that already sits under it.
+            if smaller >= MIN_TOKENIZER_CHUNK:
+                chunk = smaller
         return TranscribeRequest(
             audio=self.audio,
             sample_rate=self.sample_rate,
@@ -111,7 +128,7 @@ class TranscribeRequest:
             temperature=self.temperature,
             fallback_temperatures=self.fallback_temperatures if gain >= 1.0 else (),
             max_new_tokens=self.max_new_tokens,
-            tokenizer_chunk_size=self.tokenizer_chunk_size,
+            tokenizer_chunk_size=chunk,
             extra=dict(self.extra),
         )
 
@@ -165,7 +182,7 @@ class ASRBackend(abc.ABC):
 
     def __init__(self, settings: Settings, device: DeviceSpec | None = None) -> None:
         self.settings = settings
-        self.device = device or resolve_device(settings.model.device)
+        self.device = device or resolve_device(settings.model.device, dtype=settings.model.dtype)
         self.model_config: ModelConfig = settings.model
         self._loaded = False
         self._handle: Any = None
@@ -276,9 +293,7 @@ class ASRBackend(abc.ABC):
         last_error: BaseException | None = None
 
         for attempt in range(attempts):
-            req = (
-                request if attempt == 0 else request.scaled(gains[min(attempt - 1, len(gains) - 1)])
-            )
+            req = request if attempt == 0 else request.scaled(gains[min(attempt, len(gains) - 1)])
             try:
                 return self._run(req)
             except NonRetryableError:
@@ -291,11 +306,13 @@ class ASRBackend(abc.ABC):
                     self._recover_from_oom()
                     last_error = OutOfMemoryError(f"{self.model_id}: {exc}")
                     if attempt + 1 < attempts:
+                        gain = gains[min(attempt + 1, len(gains) - 1)]
                         log.warning(
-                            "%s ran out of memory on %s; retrying with a smaller window "
-                            "(attempt %s/%s)",
+                            "%s ran out of memory on %s; retrying with a beam of %s "
+                            "and a smaller window (attempt %s/%s)",
                             self.model_id,
                             self.device.kind,
+                            max(1, round(req.beam_size * gain)),
                             attempt + 2,
                             attempts,
                         )
@@ -327,14 +344,23 @@ class ASRBackend(abc.ABC):
         return result
 
     def _recover_from_oom(self) -> None:
-        """Free caches and drop to a cheaper decode mode."""
+        """Free the weights, empty the cache, and load them again.
+
+        The old weights go before the new ones arrive. The base free did
+        nothing, so the qwen3, the vibevoice and the http backends held
+        their weights while the replacement allocated, and the peak reached
+        twice the model size at the moment the card had the least room.
+
+        The dtype stays as it is. Switching from float16 to float32 doubles
+        the weights, and a card that ran out of memory has no room for that.
+        The memory comes back from the narrower beam and the smaller window
+        of the retry.
+        """
         _free_vram()
-        if self.device.is_cuda and self.device.dtype == "float16":
-            log.warning("switching to fp32 after OOM")
-            self.device = type(self.device)(**{**self._device_fields(), "dtype": "float32"})
         try:
             self._free()
             self._handle = self._load()
+            self._loaded = True
         except Exception as exc:  # pragma: no cover - depends on driver
             log.error("could not re-load %s after OOM: %s", self.model_id, exc)
             self._loaded = False
@@ -358,8 +384,14 @@ class ASRBackend(abc.ABC):
     def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:
         """Run inference on request.audio."""
 
-    def _free(self) -> None:  # noqa: B027 - optional hook, no-op by default
-        """Release weights. Default implementation is generic."""
+    def _free(self) -> None:
+        """Release the weights.
+
+        The handle goes, so the next load starts from nothing. A subclass
+        that holds the memory somewhere else releases it here too.
+        """
+        self._handle = None
+        self._loaded = False
 
     def info(self) -> dict[str, Any]:
         variant = self._variant

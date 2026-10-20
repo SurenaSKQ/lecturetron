@@ -38,7 +38,7 @@ __all__ = [
     "Runtime",
     "get_spec",
     "list_specs",
-    "resolve_variant",
+    "parse_model_ref",
     "specs_for_stack",
 ]
 
@@ -73,6 +73,9 @@ class QuantSpec:
     verified: bool = False
     filenames: tuple[str, ...] = ()
     notes: str = ""
+    #: A decode budget for the variant. None leaves the budget to the
+    #: settings, which scale it with the length of the audio.
+    max_new_tokens: int | None = None
 
     @property
     def key(self) -> str:
@@ -114,7 +117,9 @@ class ModelSpec:
     native_sample_rate: int = 16_000
     needs_audio: bool = True
     notes: str = ""
-    load_kwargs: dict[str, object] = field(default_factory=dict)
+    #: The kwargs of the loader. The field takes no part in the hash, because
+    #: a dict cannot be hashed, and the frozen dataclass would raise.
+    load_kwargs: dict[str, object] = field(default_factory=dict, hash=False)
     quantizations: tuple[QuantSpec, ...] = ()
     requirements: ModelRequirements = field(default_factory=ModelRequirements)
     docs: str | None = None
@@ -576,14 +581,12 @@ def specs_for_stack(stack: Stack) -> tuple[ModelSpec, ...]:
     return tuple(s for s in CATALOG if s.stack == stack)
 
 
-def resolve_variant(model_ref: str) -> tuple[ModelSpec, QuantSpec | None]:
-    """Resolve id or id@quant to a model and an optional variant.
+def parse_model_ref(model_ref: str) -> tuple[str, str]:
+    """Split id@quant into the model id and the variant id.
 
-    quant="auto" picks the smallest-footprint variant whose runtime has a
-    backend, which is what a 4 GB card wants. quant=None keeps the base repo.
+    The resolution of the pair lives in lecturetron.backends.registry, which
+    is where the catalog and the registry meet. A second function of the
+    same name here disagreed with it about what "auto" means.
     """
     model_id, _, quant = model_ref.partition("@")
-    spec = get_spec(model_id)
-    if not quant or quant == "auto":
-        return spec, None
-    return spec, spec.variant(quant)
+    return model_id, quant
