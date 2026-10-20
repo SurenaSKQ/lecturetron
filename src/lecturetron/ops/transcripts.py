@@ -165,6 +165,7 @@ def export_transcript(
         model=(payload.get("meta") or {}).get("model"),
         created_at=utcnow(),
         duration=max(s.end for s in segments),
+        captions=settings.export,
     )
     paths = write_all(segments, out or project.exports_dir, ctx, chosen)
     return ExportResult(
