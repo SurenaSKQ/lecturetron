@@ -29,6 +29,7 @@ from typing import Any, Protocol
 from lecturetron.config.settings import LLMConfig, PostprocessConfig
 from lecturetron.logging_setup import get_logger
 from lecturetron.transcribe.merge import compare_key
+from lecturetron.transcribe.timing import words_to_text
 from lecturetron.types import Segment, Word
 
 __all__ = [
@@ -42,6 +43,11 @@ __all__ = [
 ]
 
 log = get_logger(__name__)
+
+#: How many characters of a word the tolerant match compares. A shorter stem
+#: matched a different word that shared it, and the wrong word then lent its
+#: timing to the corrected one.
+_STEM_LENGTH = 4
 
 
 # ---------------------------------------------------------------------------
@@ -227,10 +233,21 @@ def realign_segments(
                 found = i
                 break
         if found < 0:
-            # tolerant: match on the first 3 chars for Persian clitics
-            stem = key[:3]
+            # Tolerant: a Persian clitic changes the end of a word, so the
+            # corrected word and the original one share a beginning. The
+            # shared part has to be long enough to name one word, or a short
+            # word matches a different word that shares it and the wrong word
+            # then lends its timing.
             for i in range(cursor, limit):
-                if orig_keys[i] and orig_keys[i][:3] == stem:
+                other = orig_keys[i]
+                if not other:
+                    continue
+                shared = 0
+                for left, right in zip(key, other, strict=False):
+                    if left != right:
+                        break
+                    shared += 1
+                if shared >= _STEM_LENGTH:
                     found = i
                     break
         if found >= 0:
@@ -318,7 +335,7 @@ class TextCorrector:
         applied_any = False
         alignments: list[float] = []
 
-        for block in blocks:
+        for block, repeated in blocks:
             draft = " ".join(s.text for s in block).strip()
             if not draft:
                 continue
@@ -344,6 +361,8 @@ class TextCorrector:
                 corrected.extend(block)
                 continue
             applied_any = True
+            if repeated:
+                realigned = _drop_repeated(realigned, block[:repeated])
             corrected.extend(realigned)
 
         mean_alignment = sum(alignments) / len(alignments) if alignments else 0.0
@@ -386,7 +405,7 @@ class MultimodalCorrector:
         alignments: list[float] = []
         out: list[Segment] = []
 
-        for block, (offset, wav_bytes) in zip(
+        for (block, repeated), (offset, wav_bytes) in zip(
             _pack(segments, self.cfg.max_context_chars, self.cfg.chunk_overlap_sentences),
             audio_blocks,
             strict=False,
@@ -439,6 +458,8 @@ class MultimodalCorrector:
                 out.extend(block)
                 continue
             applied = True
+            if repeated:
+                realigned = _drop_repeated(realigned, block[:repeated])
             out.extend(realigned)
 
         mean_alignment = sum(alignments) / len(alignments) if alignments else 0.0
@@ -469,25 +490,75 @@ def _strip_wrappers(text: str) -> str:
     return out.replace("```", "").strip()
 
 
-def _pack(segments: Sequence[Segment], max_chars: int, overlap: int) -> list[list[Segment]]:
-    """Group segments into blocks under max_chars, with sentence overlap."""
-    blocks: list[list[Segment]] = []
+def _pack(
+    segments: Sequence[Segment], max_chars: int, overlap: int
+) -> list[tuple[list[Segment], int]]:
+    """Group segments into blocks under max_chars, with sentence overlap.
+
+    The second number of a pair is the count of leading segments the previous
+    block already emitted. They travel with the block so the corrector has the
+    context, and they come back out so the transcript does not say the same
+    sentence twice.
+    """
+    blocks: list[tuple[list[Segment], int]] = []
     current: list[Segment] = []
     length = 0
+    repeated = 0
 
     for segment in segments:
         addition = len(segment.text) + 1
         if current and length + addition > max_chars:
-            blocks.append(current)
+            blocks.append((current, repeated))
             tail = current[-overlap:] if overlap else []
             current = list(tail)
+            repeated = len(tail)
             length = sum(len(s.text) + 1 for s in current)
         current.append(segment)
         length += addition
 
     if current:
-        blocks.append(current)
+        blocks.append((current, repeated))
     return blocks
+
+
+def _drop_repeated(corrected: list[Segment], tail: Sequence[Segment]) -> list[Segment]:
+    """Remove the words a previous block already emitted.
+
+    The overlap went with the block so the corrector had the context, and the
+    corrected text of the overlap came back with it. The transcript keeps the
+    first copy.
+
+    The split runs over the words, because the corrector merges the overlap
+    and the new text into one segment when no pause separates them. Every
+    word carries the timing of the word it came from, so the words of the
+    overlap are the ones that start before the new text does.
+    """
+    if not tail or not corrected:
+        return corrected
+    boundary = max(segment.end for segment in tail)
+    out: list[Segment] = []
+    for segment in corrected:
+        words = segment.words
+        if not words:
+            out.append(segment)
+            continue
+        kept = [word for word in words if word.start >= boundary - 0.05]
+        if not kept:
+            continue
+        if len(kept) == len(words):
+            out.append(segment)
+            continue
+        out.append(
+            segment.model_copy(
+                update={
+                    "words": kept,
+                    "text": words_to_text(kept),
+                    "start": kept[0].start,
+                    "end": kept[-1].end,
+                }
+            )
+        )
+    return out
 
 
 #: Roles are resolved by the runner; kept here so the mapping is in one place.

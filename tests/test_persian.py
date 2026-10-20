@@ -6,6 +6,7 @@ from lecturetron.config import PostprocessConfig
 from lecturetron.postprocess import PersianNormalizer
 from lecturetron.postprocess.persian import (
     fix_half_space,
+    fix_half_space_text,
     is_persian,
     normalize_digits,
     normalize_letters,
@@ -14,6 +15,7 @@ from lecturetron.postprocess.persian import (
     split_sentences,
     strip_tatweel,
 )
+from lecturetron.transcribe.timing import join_words
 from lecturetron.types import Segment, Word
 
 ZWNJ = "\u200c"
@@ -298,3 +300,228 @@ def test_reflow_split_without_words_loses_nothing() -> None:
     assert len(pieces) > 1
     assert [w.word for piece in pieces for w in piece.words] == ["یک", "دو"]
     assert "".join(piece.text for piece in pieces).replace(" ", "") == "یکدوسهچهار"
+
+
+def _segment_with_words(words: list[str]) -> Segment:
+    return Segment(
+        start=0.0,
+        end=float(len(words)),
+        text=" ".join(words),
+        words=[Word(start=float(i), end=float(i + 1), word=w) for i, w in enumerate(words)],
+    )
+
+
+def test_the_words_carry_the_normalised_text() -> None:
+    """C2: the normaliser rewrote the text and left the words alone, so the
+    subtitles spelled the line the way the model spelled it."""
+    normalizer = PersianNormalizer(PostprocessConfig())
+    segment = _segment_with_words(["كتاب", "مي‌رود", "سال", "2024"])
+
+    cleaned = normalizer.process_segment(segment)
+
+    assert cleaned is not None
+    assert [w.word for w in cleaned.words] == ["کتاب", "می‌رود", "سال", "۲۰۲۴"]
+    assert cleaned.text == "کتاب می‌رود سال ۲۰۲۴"
+
+
+def test_the_text_and_the_words_agree_after_normalisation() -> None:
+    """C2: the exporters caption from the words, so the two must spell the same
+    line."""
+    normalizer = PersianNormalizer(PostprocessConfig())
+    cases = [
+        ["كـتاب", "ي", "خوب", "است"],
+        ["خوب", "خوب", "خوب", "خوب"],
+        ["سلام", "،", "دنیا"],
+        ["در", "میرود", "خانه"],
+        ["یه", "این", "کتاب", "را", "خواندم"],
+        ["این", "است", "،", "خوب"],
+    ]
+    for words in cases:
+        cleaned = normalizer.process_segment(_segment_with_words(words))
+        assert cleaned is not None, words
+        assert cleaned.text == join_words(w.word for w in cleaned.words), words
+        assert cleaned.text == normalizer.normalize(cleaned.text), words
+
+
+def test_a_punctuation_token_takes_no_space_before_it() -> None:
+    """C2: a Persian comma carries no space before it, and the caption and the
+    text have to agree on that."""
+    assert join_words(["سلام", "،", "دنیا"]) == "سلام، دنیا"
+    assert join_words(["این", "است", "،", "خوب"]) == "این است، خوب"
+    assert join_words(["در", "میرود", "خانه"]) == "در میرود خانه"
+
+
+def test_the_persian_alef_with_madda_stays_itself() -> None:
+    """H7: the letter map folded آ into the plain alef.
+
+    The fold turned آب into اب and آموزش into اموزش, and the words are
+    everywhere in a Persian lecture.
+    """
+    assert _norm("آب") == "آب"
+    assert _norm("آمد") == "آمد"
+    assert _norm("آقا") == "آقا"
+    assert _norm("آسان") == "آسان"
+    assert _norm("آغاز") == "آغاز"
+    assert _norm("آموزش") == "آموزش"
+    assert normalize_letters("آب") == "آب"
+
+
+def test_the_fullwidth_comma_becomes_a_persian_comma() -> None:
+    """H8: the fullwidth comma became an ASCII comma.
+
+    The ASCII comma had already turned into the Persian one, so a fullwidth
+    comma ended up as a Latin comma among Persian ones.
+    """
+    assert _norm("，مساء") == "،مساء"
+    assert _norm("سلام،دنیا") == "سلام،دنیا"
+
+
+def test_the_fillers_reach_the_text() -> None:
+    """H8: two of the six default fillers could never match.
+
+    The diacritic pass took the kasra out of اِ before the filler pass ran,
+    and the fullwidth comma of ،嗯 had already become an ASCII comma.
+    """
+    assert "اِ" not in _norm("اِ یک متن").split()
+    assert "،嗯" not in _norm("،嗯 یک متن").split()
+
+
+def test_the_affix_table_leaves_the_common_words_alone() -> None:
+    """H9: the table split words that carry no affix.
+
+    The prefixes and the suffixes are a heuristic, and the table has to know
+    the words that begin or end with one and take no ZWNJ.
+    """
+    for word in (
+        "نماز",
+        "نمونه",
+        "بیمار",
+        "بیان",
+        "بینا",
+        "بیرون",
+        "بیشتر",
+        "بینش",
+        "میان",
+        "میوه",
+        "مینا",
+        "میدان",
+        "احترام",
+        "کلمات",
+    ):
+        assert _norm(word) == word, word
+
+
+def test_the_affix_table_still_repairs_the_words_it_should() -> None:
+    """H9: the table is a repair, and the repair has to keep working."""
+    assert _norm("میرود") == f"می{ZWNJ}رود"
+    assert _norm("نمیکنیم") == f"نمی{ZWNJ}کنیم"
+    assert _norm("میهای") == f"می{ZWNJ}های"
+    assert _norm("کتابها") == f"کتاب{ZWNJ}ها"
+    assert _norm("کتابهای") == f"کتاب{ZWNJ}های"
+    assert _norm("بزرگتر") == f"بزرگ{ZWNJ}تر"
+    assert _norm("زیباتر") == f"زیبا{ZWNJ}تر"
+
+
+def test_a_token_carries_at_most_one_zwnj() -> None:
+    """H9: the prefix and the suffix both fired on one token.
+
+    بیشتر came out as بی‌ش‌تر, with two ZWNJ in a word that carries none.
+    """
+    for word in ("بیشتر", "میهای", "کتابهای"):
+        assert _norm(word).count(ZWNJ) <= 1, word
+
+
+def test_the_filler_takes_its_zwnj_with_it() -> None:
+    """M14 of the 2026-10-06 audit: the filler survived with its ZWNJ.
+
+    The lookahead of the filler asked for a word after the mark, so a ZWNJ
+    before a space or at the end of the text kept the filler, and the mark
+    with it.
+    """
+    assert _norm(f"یه{ZWNJ} کتاب") == "کتاب"
+    assert _norm(f"یه{ZWNJ}") == ""
+    assert _norm(f"ما یه{ZWNJ} کتاب") == "ما کتاب"
+    assert _norm(f"اِ{ZWNJ} کتاب") == "کتاب"
+    # The glued form still works.
+    assert _norm(f"یه{ZWNJ}کتاب") == "کتاب"
+
+
+def test_a_doubled_zwnj_becomes_one() -> None:
+    """M14 of the 2026-10-06 audit: two marks in a row survived.
+
+    Persian has one ZWNJ between two letters, and the second one is an
+    artefact of the decoder.
+    """
+    assert _norm(f"می{ZWNJ}{ZWNJ}رود") == f"می{ZWNJ}رود"
+    assert _norm(f"کتاب{ZWNJ}{ZWNJ}ها") == f"کتاب{ZWNJ}ها"
+    assert _norm(f"می{ZWNJ}{ZWNJ}{ZWNJ}رود") == f"می{ZWNJ}رود"
+
+
+def test_an_orphan_zwnj_goes() -> None:
+    """M14 of the 2026-10-06 audit: a ZWNJ that joins nothing survived.
+
+    A ZWNJ at the edge of a word or next to a mark joins nothing, and the
+    export shows it.
+    """
+    assert _norm(f"{ZWNJ}کتاب") == "کتاب"
+    assert _norm(f"کتاب{ZWNJ}") == "کتاب"
+    assert _norm(f"کتاب{ZWNJ}،") == "کتاب،"
+    assert _norm(f"،{ZWNJ} کتاب") == "، کتاب"
+    assert _norm(ZWNJ) == ""
+
+
+def test_the_affix_table_leaves_a_latin_run_alone() -> None:
+    """A ZWNJ in the middle of a Latin word means nothing.
+
+    The Latin run is stashed while the affix table works, and the mark that
+    stands in for it looked like a word. The table put the ZWNJ in front of
+    it, and "میABC" came out as "می‌ABC".
+    """
+    assert fix_half_space_text("میABC") == "میABC"
+    assert fix_half_space_text("میIEEE") == "میIEEE"
+    assert fix_half_space_text("می2024") == "می2024"
+
+
+def test_a_zwnj_next_to_a_number_becomes_a_space() -> None:
+    """A number stands on its own, and Persian writing does not join a number
+    to a word with a ZWNJ.
+
+    کووید‌۱۹ came out with the mark, and the export showed it.
+    """
+    assert _norm(f"کووید{ZWNJ}۱۹") == "کووید ۱۹"
+    assert _norm(f"کتاب{ZWNJ}۲") == "کتاب ۲"
+    # The digits become Persian ones on the way.
+    assert _norm(f"کتاب{ZWNJ}2") == "کتاب ۲"
+    assert _norm(f"۲۰۲۴{ZWNJ}سال") == "۲۰۲۴ سال"
+    assert _norm(f"۲۰۲۴{ZWNJ}۲۰۲۵") == "۲۰۲۴ ۲۰۲۵"
+
+
+def test_the_compounds_persian_writes_as_one_word_are_joined() -> None:
+    """A compound and a conjunction have the same shape.
+
+    Only the table tells them apart: "من و تو" is two words, and "گفت‌و‌گو"
+    is one.
+    """
+    assert _norm("گفت و گو") == f"گفت{ZWNJ}و{ZWNJ}گو"
+    assert _norm(f"گفت{ZWNJ}و{ZWNJ}گو") == f"گفت{ZWNJ}و{ZWNJ}گو"
+    assert _norm("گفت و گو کرد") == f"گفت{ZWNJ}و{ZWNJ}گو کرد"
+    assert _norm("رفت و آمد") == f"رفت{ZWNJ}و{ZWNJ}آمد"
+    assert _norm("باز و خرید") == "باز و خرید"
+    assert _norm("من و تو") == "من و تو"
+    assert _norm("او و من") == "او و من"
+
+
+def test_the_zwnj_shapes_are_idempotent() -> None:
+    """Every shape the cleanup touches has to settle in one pass."""
+    shapes = (
+        f"یه{ZWNJ} کتاب",
+        f"یه{ZWNJ}",
+        f"می{ZWNJ}{ZWNJ}رود",
+        f"{ZWNJ}کتاب",
+        f"کتاب{ZWNJ}",
+        f"کتاب{ZWNJ}،",
+        f"کووید{ZWNJ}۱۹",
+    )
+    for text in shapes:
+        once = _norm(text)
+        assert _norm(once) == once, (text, once)
