@@ -464,3 +464,61 @@ The JSON output and the projects-root override landed on 2026-10-20. Both
 surfaces take --dir and --json now, the reports live in ops so the three
 surfaces cannot drift apart, and the project root comes from the settings,
 so the environment, the config file and the flag all work.
+
+
+10. THE STATE ON 2026-10-20
+===========================
+
+docs/audit-2026-10-20.txt audits the tree as it stands today. It supersedes
+the open half of section 3 above, and it finds that most of those findings
+are still open, and that the surface layer this review covered hides three
+defects that reach the user directly.
+
+The findings this review opened that are still open:
+
+  +-----+------------------------------------------+------------------------+
+  | id  | finding                                  | there                  |
+  +-----+------------------------------------------+------------------------+
+  | M4  | the OOM retry shrinks nothing            | H1, H2                 |
+  +-----+------------------------------------------+------------------------+
+  | M6  | the runner never unloads the backend     | M14                    |
+  +-----+------------------------------------------+------------------------+
+  | M10 | the VAD decodes the whole file           | fixed, see the log    |
+  +-----+------------------------------------------+------------------------+
+  | M11 | the fullwidth comma does not round-trip  | H8                     |
+  +-----+------------------------------------------+------------------------+
+  | M12 | the default filler is dead configuration | H8                     |
+  +-----+------------------------------------------+------------------------+
+  | M13 | the reflow split splits text and words   | C2                     |
+  +-----+------------------------------------------+------------------------+
+  | M14 | the filler lookahead drops ZWNJ          | H9, L13                |
+  +-----+------------------------------------------+------------------------+
+
+M1, M8, M9 and M15 were fixed by the work that landed on 2026-10-19 and
+2026-10-20, and the fix log above records them.
+
+The M13 finding grew into a Critical one. The normaliser rewrites the text
+of a segment and leaves its words alone, and the exporters build the
+subtitles from the words. The Persian normaliser therefore never reaches the
+subtitle track, which is one of the two outputs the README names.
+
+Three findings in the 2026-10-20 audit sit in code this review covered:
+
+* The resume action of the TUI and of the window passes no profile, so a
+  resumed run resolves different settings, the chunk cache key changes, and
+  every chunk is computed again.
+
+* The window tracks one plan thread and keeps the old one running, so the
+  close handler can destroy the window while that thread runs.
+
+* The three surfaces re-implement the doctor verdict, the catalog verdict
+  and the state labels, which the rule in AGENTS.txt that names one command
+  in ops/ and in one place forbids.
+
+All three are fixed. docs/audit-2026-10-20.txt holds the findings and the
+fix log.
+
+The AMD path is in docs/research/amd-vulkan.txt. The target card has no
+ROCm, so the Vulkan build of whisper.cpp behind the existing http transport
+is the only acceleration route, and three changes in this tree stand
+between that route and a working run.

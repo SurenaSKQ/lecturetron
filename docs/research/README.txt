@@ -22,6 +22,12 @@ confirmed, so a wrong id can never be downloaded by accident.
   +----------------------------------+----------------+--------------------------------------+
   | LLM corrector                    | llm.txt        | working (HTTP)                       |
   +----------------------------------+----------------+--------------------------------------+
+  | AMD card without ROCm            | amd-vulkan.txt | route settled, tree needs three      |
+  |                                  |                | changes                              |
+  +----------------------------------+----------------+--------------------------------------+
+
+The AMD document is not an engine. It records the one acceleration route the
+target card takes, the Vulkan build of whisper.cpp behind the HTTP transport.
 
 Raw upstream material lives in models_and_usage_guides/<engine>/README.txt.
 Findings pulled out of it sit in the per-engine docs and in

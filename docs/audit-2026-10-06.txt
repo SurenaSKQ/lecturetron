@@ -14,6 +14,39 @@ Everything below is new.
 Status: all Critical and High findings fixed. Section 8 records what is fixed
 and what is not.
 
+Update on 2026-10-20: docs/audit-2026-10-20.txt re-checked this audit against
+the tree as it stands. The Critical and High findings of this document are
+still fixed. The following Medium findings are still open, and each one
+carries a new number there:
+
+  +------+----------------------------------+---------------------------+
+  | here | finding                          | there                     |
+  +------+----------------------------------+---------------------------+
+  | M3   | a failure leaves the run pending | M3                        |
+  +------+----------------------------------+---------------------------+
+  | M4   | the OOM retry shrinks nothing    | H1, H2                    |
+  +------+----------------------------------+---------------------------+
+  | M5   | OOM recovery holds both models   | H3                        |
+  +------+----------------------------------+---------------------------+
+  | M6   | the temp WAVs are never removed  | M14                       |
+  +------+----------------------------------+---------------------------+
+  | M7   | the frame indices use the wrong  | C7                        |
+  |      | rate                             |                           |
+  +------+----------------------------------+---------------------------+
+  | M11  | the fullwidth comma              | H8                        |
+  +------+----------------------------------+---------------------------+
+  | M12  | the filler is unreachable        | H8                        |
+  +------+----------------------------------+---------------------------+
+  | M13  | the words and the text disagree  | C2                        |
+  +------+----------------------------------+---------------------------+
+  | M14  | the orphan ZWNJ survives        | H9, L13, H13, H14, H16    |
+  +------+----------------------------------+---------------------------+
+
+The M13 finding became a Critical one on 2026-10-20. The normaliser rewrites
+the text of a segment and leaves its words alone, and the exporters build the
+subtitles from the words, so the Persian normaliser never reaches the
+subtitle track.
+
 0. VERIFICATION PERFORMED
 =========================
 
@@ -592,6 +625,11 @@ answer.
 | LOCATION: persian.py:460-475, :399-415                                 |
 | NOTE    : C2 fixed the merge path; the split path was left             |
 +------------------------------------------------------------------------+
+| ID      : M2                                                           |
+| STATUS  : fixed on 2026-10-20. The counter follows the work, so a run |
+| that stops in the middle reports the chunks it did. The journal is    |
+| what the status command reads.                                         |
+| test_an_interrupted_run_reports_the_chunks_it_did                     |
 | ID      : M14                                                          |
 | FINDING : remove_fillers' lookahead omits U+200C from                  |
 | [\w\u0600-\u06FF], so a filler followed by ZWNJ plus a                 |
@@ -842,4 +880,15 @@ Updated as fixes land.
 | for an invalid sample_rate or sub-frame audio.                         |
 | test_energy_vad_handles_subframe_audio,                                |
 | test_energy_vad_reports_invalid_sample_rate_cleanly                    |
++------------------------------------------------------------------------+
+| ID      : M14                                                          |
+| STATUS  : fixed on 2026-10-20 as H13, H14 and H16 of the later         |
+| audit. The filler takes its ZWNJ with it, a doubled ZWNJ folds into    |
+| one, a ZWNJ that joins nothing goes, and the comparison key folds the  |
+| ZWNJ, the space and nothing into one thing.                            |
+| test_the_filler_takes_its_zwnj_with_it,                                |
+| test_a_doubled_zwnj_becomes_one,                                       |
+| test_an_orphan_zwnj_goes,                                              |
+| test_the_comparison_key_folds_the_zwnj_and_the_space,                  |
+| test_a_seam_with_a_zwnj_on_one_side_only_drops_the_overlap             |
 +------------------------------------------------------------------------+

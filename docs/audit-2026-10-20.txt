@@ -1,0 +1,1233 @@
++==================================================================+
+| AUDIT 2026-10-20                                                 |
+| the surface layer, the settings chain, and the Persian outputs  |
++==================================================================+
+
+Follow-up to docs/review-2026-10-19.txt. That review covered the build and the
+surface layer as they arrived. This audit covers the tree on 2026-10-20 and
+concentrates on the three areas the earlier documents left open: the settings
+resolution chain, the audio and merge stages, and the Persian outputs.
+
+Status: every finding in sections 1 to 4 is fixed. A second pass over the
+ZWNJ found six more, H13 to H18, and they are fixed too. Section 9 names
+the regression test that each fix ships with, and the log at the end of
+that section records the ones that have landed. The suite grew from 422
+tests to 496, and every new test fails without its fix. A review of the
+whole change set found ten more defects, and they are fixed too.
+
+0. VERIFICATION PERFORMED
+=========================
+
+The auditor reproduced every finding by running the code. No finding comes
+from reading the source alone. A finding that needed a measurement quotes the
+measurement in the output it produced.
+
+  +---------------------------+----------------------------------------+
+  | check                     | result                                 |
+  +---------------------------+----------------------------------------+
+  | pytest, fast subset       | 422 passed, 7 skipped, 7 deselected    |
+  +---------------------------+----------------------------------------+
+  | ruff check                | clean, 87 files                        |
+  +---------------------------+----------------------------------------+
+  | ruff format --check       | clean, 87 files                        |
+  +---------------------------+----------------------------------------+
+  | mypy                      | clean, 65 source files                 |
+  +---------------------------+----------------------------------------+
+
+Python 3.14.7 on Linux, with the audio, dsp and llm extras installed. The
+mypy figure needs the cache cleared before it means anything. The
+2026-10-05 audit recorded that trap under N4.
+
+The suite stayed green throughout. Each defect sits outside what the current
+assertions check, and section 8 lists those gaps.
+
+
+1. CRITICAL
+===========
+
+C1: a run exports the raw transcript, so the normaliser and the corrector
+reach no exported file
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/pipeline/runner.py:188-190, :586-614
+
+  self.write_transcripts(segments)
+  if export and segments:
+      self._summary.exports = self.export(segments, formats)
+
+write_transcripts computes the post-processed result, writes it to final.json
+and returns None. The caller then exports the raw merged segments. The
+Persian normaliser and the LLM corrector therefore have no effect on the txt,
+srt, vtt, md, json or csv files a run produces.
+
+The auditor ran the pipeline against a backend that returns Arabic-form
+Persian and ASCII digits:
+
+  final.json text : کتاب می‌رود سال ۲۰۲۴
+  SRT written by the run : كتاب مي‌رود سال 2024
+
+Running lecturetron export afterwards reads final.json and produces a
+different file from the one the run wrote. The two commands disagree.
+
+C2: the normaliser rewrites the text and leaves the words alone, so the
+subtitles carry un-normalised text
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/postprocess/persian.py:348-352,
+  src/lecturetron/export/__init__.py:179-180
+
+  def process_segment(self, segment: Segment) -> Segment | None:
+      text = self.normalize(segment.text)
+      if not text:
+          return None
+      return segment.model_copy(update={"text": text})
+
+The word list keeps the raw ASR tokens. The SRT and the VTT build their
+captions from segment.words, so the subtitle track shows the Arabic letter
+forms and the ASCII digits while the txt shows the normalised Persian.
+
+The auditor read final.json and exported it:
+
+  final.json text : کتاب می‌رود سال ۲۰۲۴
+  final.json words: ['كتاب', 'مي‌رود', 'سال', '2024']
+  demo.srt        : كتاب مي‌رود سال 2024
+  demo.txt        : [00:00:00] کتاب می‌رود سال ۲۰۲۴
+
+This breaks the invariant in AGENTS.txt that names Segment.text and
+Segment.words never disagree. It also removes the normaliser from the
+subtitle path, which the README names as the reason the tool exists.
+
+Fix for C1 and C2 together: have write_transcripts return the processed
+segments and export those, and have process_segment rebuild the word list
+from the normalised text so the two agree.
+
+C3: a second model flag discards the first, and the run uses the default model
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/config/settings.py:386, src/lecturetron/ops/common.py:87,
+  src/lecturetron/ops/run.py:126-127
+
+  def with_overrides(self, **sections: Any) -> Settings:
+      """Return a copy with top-level sections replaced."""
+
+with_overrides replaces a whole section. settings_for applies the model
+overrides by replacing the model section, and settings_for_run replaces the
+same section a second time with the quantization, the beam size and the
+temperature. The second replacement drops the first, and every field the
+second one does not name falls back to its default.
+
+The auditor measured the model section after each step:
+
+  +---------------------------------+-------------+--------+----------+
+  | command                         | model_id    | device | beam     |
+  +---------------------------------+-------------+--------+----------+
+  | --profile tiny-vram             | None        | cuda   | 1        |
+  +---------------------------------+-------------+--------+----------+
+  | --profile tiny-vram             | whisper-    | auto   | 5        |
+  |   --model whisper-small         | small       |        |          |
+  +---------------------------------+-------------+--------+----------+
+  | --model whisper-small           | None        | auto   | 5        |
+  |   --quantization int8           |             |        |          |
+  +---------------------------------+-------------+--------+----------+
+
+create_backend falls back to default_model_id when the model id is None, so
+the third row runs whisper-large-v3-turbo and reports success. The same
+happens for --temperature and for --beam-size on their own.
+
+The profile loses its device, its dtype and its beam size in rows two and
+three. The invariant in AGENTS.txt that names a blank device as keeping the
+profile's device holds only when no other model flag appears.
+
+C4: the same replacement discards the chunking section
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/ops/run.py:124-125
+
+  if chunk_overrides:
+      settings = settings.with_overrides(chunking=chunk_overrides)
+
+chunk_overrides holds parallel_chunks, and the chunk length when
+--chunk-seconds is given. The replacement resets every other field in the
+section.
+
+  +----------------------+-------+---------+
+  | field                | before | after  |
+  +----------------------+-------+---------+
+  | context_before       | 9.0    | 2.0    |
+  +----------------------+-------+---------+
+  | vad.backend          | silero | energy |
+  +----------------------+-------+---------+
+  | vad.min_silence_ms   | 777    | 300    |
+  +----------------------+-------+---------+
+
+lecturetron run demo --parallel 4 ignores the chunking configuration in the
+config file.
+
+C5: the plan view disables the denoise stage of the next run
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/ops/info.py:311-319, src/lecturetron/pipeline/runner.py:246-255
+
+  target = to_mono_16k(
+      project.sources[0].resolved,
+      target=target,
+      ffmpeg_binary=settings.audio.ffmpeg_binary,
+  )
+  project.prepare_fingerprint = settings.prepare_fingerprint()
+  project.save()
+
+to_mono_16k is a plain decode. It applies no denoise, and it always writes
+16 kHz mono, so audio.target_sample_rate and audio.channels are ignored.
+
+The runner reuses the prepared file when the fingerprint matches, and the
+fingerprint covers the denoise settings. Recording the fingerprint of a file
+that carries no denoise therefore makes the next run skip the denoise
+stage, and leave a file at the wrong rate.
+
+Every plan view reaches this path: the CLI plan command, the TUI plan tab and
+the window plan tab all call ops.plan_for.
+
+C6: the spectral gate delays the audio by 64 ms
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/audio/denoise.py:113-140
+
+The overlap-add reconstructs the signal in the padded domain. The result is
+copied out from padded index 0 instead of padded index n_fft, so the output
+sits n_fft samples late.
+
+The auditor measured the lag by cross-correlating the input and the output of
+the real function:
+
+  best lag (samples): 1024 => ms: 64.0
+
+Every timestamp in a denoised transcript is 64 ms late, and the first 64 ms
+of the prepared file is a mirrored duplicate of the head.
+
+The same function crashes on a block shorter than 1024 samples. n_fft shrinks
+to the block size while the noise profile keeps its 513 bins:
+
+  n=  512 -> ValueError: operands could not be broadcast together with shapes (5,257) (1,513)
+  n= 1023 -> ValueError: operands could not be broadcast together with shapes (8,512) (1,513)
+  n= 1024 -> ok
+
+C7: load_audio slices a file that is not at the target rate with the wrong
+frame indices
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/audio/io.py:332-352
+
+  frames = max(1, round(duration * sample_rate))
+  start_frame = max(0, round(offset * sample_rate))
+  ...
+  data, rate = sf.read(str(p), dtype="float32", always_2d=True,
+                       start=int(start_frame), frames=frames)
+
+soundfile reads in the frames of the file. The indices are computed from the
+target rate, and the resample happens after the read.
+
+The auditor asked a 48 kHz stereo file for offset 5.0 s and duration 1.0 s:
+
+  requested: offset 5.0 s, duration 1.0 s  ->  expect 16000 samples
+  got samples: 5334 => covers 0.333375 s
+  actual source start: 1.6666666666666667 s
+
+The read starts at 1.67 s and returns a third of the requested audio. The
+same path serves read_slice and AudioStore.iter_blocks.
+
+C8: the seam de-duplication misses a chunk boundary where punctuation sits
+between the words
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/transcribe/merge.py:191-243, :80-86
+
+compare_key keeps the Persian comma, because the punctuation pattern in
+merge.py:42 excludes the whole Arabic block and the comma sits inside it. A
+faster-whisper chunk head of سلام ، دنیا therefore never matches a left tail
+of سلام دنیا, and the shared words survive into the transcript.
+
+The auditor merged two chunks over a seam:
+
+  left  text: سلام دنیا
+  right text: سلام ، دنیا خوب
+  merged text: سلام دنیا سلام ، دنیا خوب
+  report: 2 chunks -> 2 segments, 6 -> 6 words (padding -0, seam -0, empty -0)
+
+A second defect sits in the same function. The overlap is measured in keyed
+space while the drop loop counts raw words, so a word whose key is empty
+counts once and is dropped once, and the word that was part of the match
+survives:
+
+  right raw words : ['سلام', ',', 'دنیا', 'خوب']
+  right keys      : ['سلام', 'دنیا', 'خوب']
+  overlap_len     : 2 <- computed on KEYS
+  dropped raw     : 2 <- counted on RAW words
+  result text     : ['دنیا خوب']
+
+دنیا belongs to the matched overlap and appears twice in the transcript.
+
+
+2. HIGH
+=======
+
+H1: the first retry after an out of memory error changes nothing
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/base.py:278-281
+
+  req = (
+      request if attempt == 0 else request.scaled(gains[min(attempt - 1, len(gains) - 1)])
+  )
+
+Attempt one reads gains[0], which holds 1.0. The first retry carries the same
+beam size, the same previous_text and the same fallback temperatures as the
+original. The index should read attempt. With the default of two retries the
+effective gains are 1.0, 1.0 and 0.75, and the 0.5 tier never runs.
+
+H2: the retry never shrinks the window, and the log says it does
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/backends/base.py:99-116, :294-301
+
+scaled copies the audio array unchanged. It reduces the beam size, drops the
+previous text and drops the fallback temperatures. The log line reads
+"retrying with a smaller window", and no window gets smaller.
+
+On a 4 GB card, which is the target this project names, the retry cannot
+recover from an out of memory error.
+
+H3: the out of memory recovery loads the replacement weights before it
+releases the old ones
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/base.py:329-341
+
+_recover_from_oom calls self._free(). The base implementation of _free is an
+empty hook, and only the Whisper backend overrides it. The qwen3, the
+vibevoice and the http backends hold their weights while the replacement
+allocates, so the peak reaches twice the model size at the moment the card
+has the least room. The switch from float16 to float32 doubles the footprint
+on top of that.
+
+H4: the dtype option is never read
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/base.py:168
+
+resolve_device accepts a dtype argument and the backend never passes it.
+settings.model.dtype appears in the profile definitions and in the config
+file, and no code in src/ reads it. A user who sets bfloat16 gets it
+ignored, and the device keeps the dtype that device.py chooses.
+
+H5: the http backend never sets the no-timestamps flag
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/http_asr.py:264-277
+
+  if start is not None and end is not None:
+      timed = True
+  else:
+      start = start or 0.0
+      end = end or 0.0
+  ...
+  flags=[] if (start is not None and end is not None) else ["no-timestamps"],
+
+By the time the flag is decided, start and end hold floats in both branches.
+The condition holds every time and the flag never appears. A server that
+answers without timings produces segments that start and end at zero and
+that the downstream code treats as measured. The boolean computed above,
+timed, holds the answer.
+
+H6: the http backend never sends a temperature of zero
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/http_asr.py:156-157
+
+  if request.temperature:
+      data["temperature"] = str(request.temperature)
+
+Zero is falsy, and the configured default is zero. The deterministic setting
+never reaches the server.
+
+The same file drops the prompt when the glossary is empty. The Persian style
+prompt in transcribe/request.py:43 is built for every request and reaches
+the server only when hotwords exist, because data["prompt"] sits inside the
+hotwords branch. The prompt is the largest accuracy lever for a small
+quantised model, and the AMD path in docs/research/amd-vulkan.txt depends
+on it.
+
+H7: the letter map folds the Persian alef with madda into the plain alef
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:62
+
+  "\u0622": "\u0627",  # ALEF WITH MADDA -> ALEF
+
+آ is a distinct Persian letter. The map rewrites ordinary words:
+
+  آب -> اب
+  آمد -> امد
+  آقا -> اقا
+  آسان -> اسان
+  آغاز -> اغاز
+  آموزش -> اموزش
+  آزمایش -> ازمایش
+
+docs/persian.txt documents the fold for أ and for إ. It says nothing about
+آ. The same fold sits in merge.py:52, where it only shapes a comparison key
+and costs nothing.
+
+H8: the fullwidth comma never becomes a Persian comma, so two of the six
+default fillers can never match
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:217-238, :311-320
+
+The replacement table runs in insertion order. The ASCII comma maps to the
+Persian comma first and the fullwidth comma maps to the ASCII comma last, so
+a fullwidth comma ends up as a Latin comma among Persian ones.
+
+The punctuation pass also rewrites the Persian comma to an ASCII comma
+before the filler pass runs, so the configured filler ،嗯 never matches. The
+filler اِ never matches either, because the diacritic pass strips the
+kasra before the filler pass runs.
+
+H9: the ZWNJ affix table rewrites correct Persian
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:184-195
+
+  for affix in ("نمی", "می", "همی", "بی", "نم"):
+
+نم is not a Persian prefix, and بی and می only take a ZWNJ in some words.
+The suffix list carries ام and ات, while the Persian possessive forms are
+م, ت and ش. The result:
+
+  نماز -> نم‌از
+  بیمار -> بی‌مار
+  بیان -> بی‌ان
+  بینا -> بی‌نا
+  احترام -> احتر‌ام
+  مقام -> مق‌ام
+
+The docstring at persian.py:171 promises at most one ZWNJ per token. A
+prefix and a suffix that are not adjacent both apply, so a word can carry
+two.
+
+H10: the corrector duplicates the overlap sentence at every block boundary
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/llm.py:472-490
+
+_pack carries the tail of the previous block into the next block and sends
+the whole block for correction. The corrected text of the tail was already
+emitted by the previous block, and realign_segments returns a segment for
+every word of the reply. With the default of one overlap sentence, one
+sentence appears twice with the same timestamps.
+
+H11: the denoise path holds the whole lecture in memory
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/runner.py:312-314
+
+  for _, block in store.iter_blocks(60.0):
+      pending.append(processor.process(block))
+  writer.write_many(pending)
+
+pending accumulates every block before anything is written. A three-hour
+lecture at 16 kHz float32 needs about 690 MB, against the class docstring
+that promises the opposite. writer.close() also sits outside a finally, so a
+failure leaves the file handle open and the scratch file behind.
+
+H12: a resume from the TUI or the window loses the profile and recomputes
+every chunk
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/tui/main.py:799, src/lecturetron/gui/main_window.py:758
+
+The TUI calls _start_run(RequestOptions(), None, resume=True) and the window
+calls _launch_run({}, resume=True). Neither carries the profile in effect,
+so the resumed run resolves a different model, a different device and a
+different quantization.
+
+The chunk key holds the settings fingerprint, and the fingerprint holds the
+quantization and the beam size. The tiny-vram profile sets the quantization
+to int8_float16 while the default holds auto, so the key moves, every chunk
+misses the cache, and the whole lecture is transcribed again.
+
+The CLI resume command takes the whole run option set.
+
+
+H13: the filler keeps its ZWNJ when the mark joins nothing
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:304
+
+  rf"(?:(?<=\s)|^){token}(?:{ZWNJ}(?=[\w\u0600-\u06FF])|(?=\s|$))"
+
+The lookahead asked for a word after the mark. A ZWNJ before a space or at
+the end of the text matched neither branch, so the filler stayed and the
+mark stayed with it:
+
+  یه‌ کتاب  ->  یه‌ کتاب
+  یه‌       ->  یه‌
+
+This is the M14 finding of the 2026-10-06 audit. It was still open.
+
+H14: a doubled ZWNJ and an orphan ZWNJ survive
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:198-231
+
+The repair only looked at the words that carry no ZWNJ, so every word that
+carries one was left exactly as it came. The decoder emits two marks in a
+row, a mark at the edge of a word and a mark next to a punctuation mark, and
+none of them joins two letters:
+
+  می‌‌رود  ->  می‌‌رود
+  ‌کتاب    ->  ‌کتاب
+  کتاب‌   ->  کتاب‌
+  کتاب‌،  ->  کتاب‌،
+
+The export shows every one of them.
+
+H15: the affix table puts a ZWNJ in front of a Latin run
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:169-177
+
+The Latin runs are stashed while the affix table works, and the mark that
+stands in for a run looked like a word. The table saw a word that starts
+with the می prefix and put the ZWNJ in front of the run:
+
+  میABC  ->  می‌ABC
+  می2024 ->  می‌2024
+
+H16: the comparison key makes the ZWNJ and nothing two different words
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/transcribe/merge.py:80-86
+
+  out = out.replace(_ZWNJ, " ").replace(_TATWEEL, "")
+
+The key folds the ZWNJ into a space, so a word spelled with the ZWNJ and a
+word spelled with a space match. A word spelled with nothing at all does
+not. The two chunks of a seam transcribe the same audio on their own, and
+one of them put a ZWNJ where the other put nothing, so the overlap was not
+found and the word sat in the transcript twice:
+
+  c0: ... می‌رود کتاب
+  c1:     میرود کتاب ...
+
+  -> می‌رود کتاب میرود کتاب
+
+
+H17: a ZWNJ next to a number survives
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py:201-215
+
+The cleanup kept a ZWNJ that joins a word to a number. Persian writing does
+not join a number to a word with a ZWNJ, and the export showed the mark:
+
+  کووید‌۱۹  ->  کووید‌۱۹
+  ۲۰۲۴‌سال  ->  ۲۰۲۴‌سال
+
+The mark becomes a space. The number stands on its own.
+
+H18: the compounds that Persian writes as one word stay two words
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/persian.py
+
+گفت‌و‌گو is one word, and the ZWNJ around the و is what makes it one. The
+tool left the three words apart:
+
+  گفت و گو  ->  گفت و گو
+
+The conjunction and the compound have the same shape, so only a lexicon
+tells them apart: من و تو is two words and گفت‌و‌گو is one. The table holds
+the compounds that Persian writes as one word, and the join gives them the
+ZWNJ.
+
+
+3. MEDIUM
+=========
+
+M1: keep_chunks writes 24 kHz audio under a 16 kHz header
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/runner.py:540-549
+
+The slice is taken at the backend's native rate and written with the store's
+rate. The debug chunk of a VibeVoice run plays at one and a half times the
+right speed.
+
+M2: a failed run records the process counter as elapsed seconds
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/runner.py:706-708
+
+The elapsed time is only set on the success path. On a failure the summary
+holds zero and the code takes time.perf_counter(), which measures uptime
+rather than a duration, and writes it into the run journal. The value also
+feeds the realtime factor.
+
+M3: an error that is not a LectureTronError leaves the project pending
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/runner.py:215-221
+
+Only LectureTronError and KeyboardInterrupt are handled. A sqlite3.Error, an
+OSError or a ValueError leaves the summary state at its default of pending,
+and pending is not a terminal state, so lecturetron status reports the
+project as never finished.
+
+M4: an interrupted transaction is committed rather than rolled back
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/store.py:192-205
+
+The rollback catches Exception, which does not cover KeyboardInterrupt. A
+Ctrl+C inside the body leaves the transaction open, and the runner's finally
+calls commit_group, which commits it.
+
+M5: finish_run writes to the last entry of the run list
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/pipeline/project.py:430-439
+
+start_run appends a record without an identifier, and finish_run writes to
+runs[-1]. Two overlapping runs overwrite each other's entry, and the older
+run that finishes late resets the project state.
+
+M6: the window can be destroyed while an orphan plan thread runs
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/gui/main_window.py:609, :400-406
+
+_start_plan assigns the new thread to self._plan_task. The previous plan
+thread keeps running by design, and the tracking keeps only the newest. The
+close handler waits for the tracked threads and then closes the window, and
+a QThread destroyed while it runs aborts the process.
+
+M7: config set never validates, and a typo bricks the config file
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/ops/config_ops.py:173
+
+The key and the value reach the file without a check. Settings forbids extra
+keys, so a misspelled key makes every later command fail:
+
+  config set bogus.key 1   ->   1 validation error for Settings
+                                 bogus.key
+                                   Extra inputs are not permitted [type=extra_forbidden]
+
+An out of range value fails the same way. A null value raises a raw
+TypeError from the toml writer instead of a LectureTronError.
+
+M8: a profile overlay replaces a nested table instead of merging it
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/config/profiles.py:185-188
+
+merged.update(values) merges one level. The noisy profile carries a
+chunking.vad table, so the whole table of the user is replaced.
+
+M9: run --plan --json prints a table
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/cli/main.py:486-497
+
+The json branch sits below the early return. The plan command renders the
+same report as json correctly.
+
+M10: resume --plan prints nothing and exits zero
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/cli/main.py:560
+
+The flag reaches the options and no branch reads it. The outcome holds no
+summary, so both guards fall through.
+
+M11: config path and config env have no error handler
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/cli/main.py:831, :871
+
+Both call load_settings, which raises ConfigError on a malformed file.
+Without the handler the user sees a traceback.
+
+M12: the terminal and the TUI reporters drop the chunk failure
+------------------------------------------------------------------------------
+
+* Files: src/lecturetron/cli/progress.py:40, src/lecturetron/tui/main.py:1315
+
+Only the window implements on_chunk_failed. The runner calls it on every
+failed chunk, and the two other surfaces draw the progress of the run, so a
+chunk that failed is invisible in them.
+
+M13: the Persian Whisper finetune drops the glossary
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/nezamisafa.py:58-71
+
+The pinned request carries no hotwords, and the capabilities of that backend
+set hotwords to False, so the glossary never reaches the decoder.
+
+M14: the VibeVoice temp files are never removed
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/vibevoice.py:386-401
+
+The files are collected for removal by _free, and _free runs from unload.
+Nothing in the runner, the TUI or the window calls unload, so one PCM_16 wav
+per chunk stays on disk for the life of the process.
+
+M15: the http backend leaks the probe client
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/http_asr.py:128-135
+
+The client is closed after the get, so a failure skips the close.
+
+M16: the qwen3 aligner decision is frozen at load time
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/qwen3.py:140, :172-173, :200-201
+
+The aligner loads according to the configured language, and the request
+language is only consulted later. A run that detects the language falls
+back to a request that asks for one the aligner cannot serve.
+
+M17: the qwen3 variant attributes are never assigned
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/backends/qwen3.py:176-192
+
+Neither _variant_max_new_tokens nor _variant_bits is ever set, so the rule
+that picks float16 for a quantised variant never fires. ALIGNER_MAX_SECONDS
+at qwen3.py:67 is never read either.
+
+M18: the corrector alignment falls back to a three character prefix
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/postprocess/llm.py:230-235
+
+A key of در or و can match a different word that shares its first three
+characters, and the matched word then lends its timing.
+
+M19: record_audio spins at full speed when no stop event exists
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/ops/recording.py:91
+
+  while stop_event is None or not stop_event.wait(timeout=0.1):
+
+With no stop event the wait never runs and the loop spins until the
+interrupt arrives.
+
+M20: the record command raises KeyError and leaves the worker writing
+------------------------------------------------------------------------------
+
+* File: src/lecturetron/cli/main.py:951-954
+
+A worker that has not finished within fifteen seconds leaves the holder
+empty, and the command dies with a KeyError. The daemon thread keeps writing
+the wav after the command has exited.
+
+
+4. LOW
+======
+
+L1: the window cannot ask for a temperature of zero
+   src/lecturetron/gui/dialogs.py:234. A spin box value of 0.0 is falsy and
+   becomes None, so greedy decoding cannot be reached from the window.
+
+L2: the window reports every Persian level as yes
+   src/lecturetron/gui/main_window.py:1220. The field holds a level, so weak
+   and unknown print as yes. The terminal prints the level.
+
+L3: the window hardcodes the export formats
+   src/lecturetron/gui/dialogs.py:143, :321. export.default_formats is read
+   by the TUI and ignored by the window.
+
+L4: the three surfaces report the total VRAM as the free VRAM
+   src/lecturetron/cli/main.py:170, src/lecturetron/tui/main.py:1158,
+   src/lecturetron/gui/main_window.py:1173. device.py:124 already queries
+   the free memory and no reader uses it.
+
+L5: the chunk padding strip is drawn with the width of the chunk
+   src/lecturetron/gui/views.py:703-713. The overlap after the chunk
+   computes its width correctly.
+
+L6: the default model can become the echo backend
+   src/lecturetron/backends/registry.py:150. sorted(REGISTRY)[0] puts echo
+   ahead of every real model, so a registration that fails makes a real run
+   produce pseudo-words.
+
+L7: a model spec cannot be hashed
+   src/lecturetron/types/model.py:117. The dataclass is frozen and holds a
+   dict, so hash raises TypeError.
+
+L8: two functions share the name resolve_variant and disagree
+   src/lecturetron/types/model.py:579 returns None for auto and
+   src/lecturetron/backends/registry.py:117 returns the smallest declared
+   variant. The one in types is exported.
+
+L9: the planner splits a core with a float floor division
+   src/lecturetron/audio/plan.py:294-297. A duration a hair over a multiple
+   produces three pieces instead of two.
+
+L10: the keep_silence_chunks flag emits no silence
+    src/lecturetron/audio/plan.py:173-174. The flag only disables a filter
+    that drops regions of fifty milliseconds or less.
+
+L11: the energy profile breaks on two dimensional input
+    src/lecturetron/audio/vad.py:121-124. The reshape counts rows.
+
+L12: max_word_repeat has no effect
+    src/lecturetron/postprocess/persian.py:76-77, :268-283. The repeated
+    word pattern collapses an unbounded run, so the counter below it never
+    runs.
+
+L13: the normaliser keeps newlines and is not idempotent
+    src/lecturetron/postprocess/persian.py:79, :131-135. The space pattern
+    covers spaces and tabs only, and the punctuation pass runs before the
+    space pass, so a pair of separated Persian commas collapse on the second
+    pass and not on the first.
+
+L14: models --refresh refreshes nothing
+    src/lecturetron/cli/main.py:250-253.
+
+L15: probe reports a failure and exits zero
+    src/lecturetron/cli/main.py:751-754. The failed file is also missing
+    from the json payload.
+
+L16: eight settings are written and never read
+    runtime.log_level, runtime.log_file, runtime.no_color, runtime.unicode,
+    runtime.jobs, audio.keep_wav, export.write_both_ends and
+    chunking.vad.max_silence_ratio have no reader in src/.
+
+L17: the three surfaces re-implement the same verdicts
+    src/lecturetron/cli/main.py:177, :222-230, :1141-1160,
+    src/lecturetron/tui/main.py:98-104, :1165, :1187-1194,
+    src/lecturetron/gui/theme.py:72-100, :1177, :1207-1214. The rule in
+    AGENTS.txt that names one command in ops/ and in one place names this.
+
+L18: adding a source overwrites a file of the same name
+    src/lecturetron/ops/projects.py:371-391. The manifest is saved after the
+    loop, so a failure leaves copied files the manifest does not mention.
+
+L19: removing a project lets an OSError escape
+    src/lecturetron/ops/projects.py:398.
+
+L20: the window probes audio on the GUI thread
+    src/lecturetron/gui/main_window.py:1087.
+
+
+5. THE SETTINGS CHAIN
+=====================
+
+Three findings share one cause, so they are worth reading together.
+
+with_overrides replaces a section. Three callers use it to change one field
+inside a section:
+
+  src/lecturetron/ops/common.py:87    model
+  src/lecturetron/ops/run.py:125      chunking
+  src/lecturetron/ops/run.py:127      model
+
+Every field the caller does not name returns to its default. The measured
+result for the tiny-vram profile with --model whisper-small was a device of
+auto, a dtype of auto and a beam size of 5, against the cuda, float16 and 1
+the profile sets.
+
+The replacement needs a merge that reaches the nested tables, the same merge
+the profile overlay needs for M8. One helper that merges a section into a
+section and a table into a table fixes C3, C4 and M8 together.
+
+The config set command needs the other half of the same work: it writes a
+key into a nested table without checking that the key exists or that the
+value fits the field. A validate call against the settings tree covers both.
+
+
+6. THE PERSIAN OUTPUTS
+======================
+
+Three findings touch the same promise: the transcript reads as Persian.
+
+C2 leaves the word list un-normalised, and the exporters build the subtitles
+from the word list. C1 leaves the exports without the whole post-processing
+stage. H8 and H13 leave the Persian alphabet slightly wrong.
+
+A fourth sits in the LLM corrector. H10 duplicates the overlap sentence, and
+M18 matches the wrong word when the alignment falls back.
+
+The invariant in AGENTS.txt that names the Persian normaliser as idempotent
+also fails on a pair of separated Persian commas, which L13 records.
+
+
+7. FIX ORDER
+============
+
+  +---+-----------------------------------------------------------------+
+  | 1 | C1 and C2. The exported transcript is the product.               |
+  +---+-----------------------------------------------------------------+
+  | 2 | C3, C4 and M8. The run uses the wrong model on the wrong device. |
+  +---+-----------------------------------------------------------------+
+  | 3 | C6, C7 and C8. The timestamps and the seams carry the data.      |
+  +---+-----------------------------------------------------------------+
+  | 4 | C5. The plan view disables the denoise of the next run.           |
+  +---+-----------------------------------------------------------------+
+  | 5 | M7. A typo in config set makes the tool unusable.                  |
+  +---+-----------------------------------------------------------------+
+  | 6 | M6. The window can take the process down.                         |
+  +---+-----------------------------------------------------------------+
+  | 7 | H1, H2, H3 and H4. The out of memory path cannot work on a       |
+  |   | 4 GB card.                                                      |
+  +---+-----------------------------------------------------------------+
+  | 8 | H7, H8, H9 and H10. The Persian text.                            |
+  +---+-----------------------------------------------------------------+
+  | 9 | H5, H6, M12 and M15. The http transport.                          |
+  +---+-----------------------------------------------------------------+
+  | 10 | the rest of section 3 and section 4.                             |
+  +---+-----------------------------------------------------------------+
+
+Items 1 and 2 reach the user directly. Item 3 protects the timestamps of a
+three-hour lecture. Item 4 stops a plan from damaging a run. Item 5
+protects the config file. Item 6 keeps a worker thread from taking the
+process down. Item 7 covers the card this project targets.
+
+
+8. WHY THE SUITE STAYED GREEN
+==============================
+
+Each defect sits outside the assertions that exist.
+
+* The export tests read the exporter directly, through
+  ops.transcripts.export_transcript, which reads final.json. No test runs a
+  pipeline and reads the files the run wrote, so C1 has no coverage.
+
+* The Persian tests assert on segment.text. No test asserts that the words
+  and the text agree, so C2 and H7 have no coverage.
+
+* The settings tests assert one field at a time.
+  tests/test_ops.py:280-294 checks model.device after a profile, and no test
+  carries two model flags at once, so C3 has no coverage.
+
+* The audio tests use files that are already at 16 kHz, so the frame index
+  bug in C7 has no coverage. The denoise test checks the shape and the RMS
+  of the output and never the alignment, so C6 has no coverage.
+
+* The merge tests use segments whose words carry no punctuation, so the
+  seam logic of C8 never meets the shape faster-whisper produces.
+
+* The device tests stub nvidia-smi, so the paths that assume NVIDIA never
+  meet a machine without one.
+
+The suite needs the assertions named in section 9 alongside each fix.
+
+
+9. FIX LOG
+==========
+
+The regression test that each fix ships with is named below. The log at the
+end of this section records the ones that have landed.
+
+  +------+---------------------------------------------------------------+
+  | id   | regression test                                               |
+  +------+---------------------------------------------------------------+
+  | C1   | a run writes the post-processed text into the exported srt   |
+  +------+---------------------------------------------------------------+
+  | C2   | the words of a segment carry the normalised text             |
+  +------+---------------------------------------------------------------+
+  | C3   | two model flags together keep the first and the profile      |
+  +------+---------------------------------------------------------------+
+  | C4   | a chunking override keeps the rest of the chunking section   |
+  +------+---------------------------------------------------------------+
+  | C5   | a plan leaves the denoise stage of the next run enabled       |
+  +------+---------------------------------------------------------------+
+  | C6   | the spectral gate keeps the input and the output aligned      |
+  +------+---------------------------------------------------------------+
+  | C7   | a slice of a file at another rate starts where it was asked  |
+  +------+---------------------------------------------------------------+
+  | C8   | a seam with punctuation between the words drops the overlap  |
+  +------+---------------------------------------------------------------+
+  | H1   | the first retry lowers the beam size                          |
+  +------+---------------------------------------------------------------+
+  | H2   | the retry shrinks the window it claims to shrink              |
+  +------+---------------------------------------------------------------+
+  | H3   | the out of memory recovery releases the old weights first     |
+  +------+---------------------------------------------------------------+
+  | H4   | the configured dtype reaches the device                       |
+  +------+---------------------------------------------------------------+
+  | H5   | an untimed server response is flagged                         |
+  +------+---------------------------------------------------------------+
+  | H6   | the prompt and the temperature reach the server               |
+  +------+---------------------------------------------------------------+
+  | H7   | the Persian alef with madda stays itself                      |
+  +------+---------------------------------------------------------------+
+  | H8   | the fullwidth comma becomes a Persian comma                  |
+  +------+---------------------------------------------------------------+
+  | H9   | the affix table leaves the common words alone                 |
+  +------+---------------------------------------------------------------+
+  | H10  | a corrected block does not repeat the overlap sentence        |
+  +------+---------------------------------------------------------------+
+  | H11  | the denoise path holds one block at a time                    |
+  +------+---------------------------------------------------------------+
+  | H12  | a resume keeps the profile and hits the chunk cache           |
+  +------+---------------------------------------------------------------+
+
+Landed:
+
+  +------+--------------------------------------------------------------+
+  | id   | fix                                                         |
+  +------+--------------------------------------------------------------+
+  | C1   | write_transcripts returns the processed segments, and the run |
+  |      | exports those.                                              |
+  |      | test_a_run_exports_the_post_processed_text                   |
+  +------+--------------------------------------------------------------+
+  | C2   | the normaliser normalises every word beside its predecessor, |
+  |      | and the text is rebuilt from the words.                      |
+  |      | test_the_words_carry_the_normalised_text,                   |
+  |      | test_the_text_and_the_words_agree_after_normalisation,       |
+  |      | test_a_punctuation_token_takes_no_space_before_it            |
+  +------+--------------------------------------------------------------+
+  | C3   | with_overrides merges a section instead of replacing it, so |
+  |      | a second model flag keeps the first and the profile.         |
+  |      | test_two_model_flags_keep_the_first_and_the_profile         |
+  +------+--------------------------------------------------------------+
+  | C4   | the same merge keeps the rest of the chunking section.      |
+  |      | test_a_chunking_override_keeps_the_rest_of_the_section       |
+  +------+--------------------------------------------------------------+
+  | M8   | a profile overlay reaches the nested tables.                 |
+  |      | test_a_profile_overlay_keeps_the_nested_table                |
+  +------+--------------------------------------------------------------+
+  | C6   | the overlap-add is read from the padding, so the output sits  |
+  |      | at the sample it belongs to, and the window keeps its size   |
+  |      | for every block.                                            |
+  |      | test_spectral_gate_keeps_the_input_and_the_output_aligned,  |
+  |      | test_spectral_gate_handles_a_block_shorter_than_the_window  |
+  +------+--------------------------------------------------------------+
+  | C7   | the slice is computed in the rate of the file.               |
+  |      | test_load_audio_slice_of_a_file_at_another_rate              |
+  +------+--------------------------------------------------------------+
+  | C8   | the comparison key drops the punctuation, and the drop        |
+  |      | stops at the last word of the matched run.                   |
+  |      | test_a_seam_with_punctuation_between_the_words_drops_the_    |
+  |      | overlap, test_a_seam_drops_the_whole_matched_run             |
+  +------+--------------------------------------------------------------+
+  | C5   | the preparation lives in one place, and the plan view calls  |
+  |      | it, so the plan describes the audio the run reads.           |
+  |      | test_a_plan_leaves_the_denoise_of_the_next_run_enabled       |
+  +------+--------------------------------------------------------------+
+  | M7   | config set checks the key and the value against the settings |
+  |      | tree before it writes.                                       |
+  |      | test_config_set_refuses_an_unknown_key,                      |
+  |      | test_config_set_refuses_a_value_that_does_not_fit,           |
+  |      | test_config_set_refuses_a_null                              |
+  +------+--------------------------------------------------------------+
+  | H5   | the flag is decided before the timings are replaced, so an   |
+  |      | untimed answer is flagged.                                   |
+  |      | test_an_untimed_segment_is_flagged                          |
+  +------+--------------------------------------------------------------+
+  | H6   | the prompt and the temperature go out whenever the request   |
+  |      | names them.                                                 |
+  |      | test_the_prompt_goes_out_without_hotwords,                   |
+  |      | test_a_temperature_of_zero_goes_out                          |
+  +------+--------------------------------------------------------------+
+  | M15  | the probe client closes on the failure path too.             |
+  +------+--------------------------------------------------------------+
+  | H1   | the first retry reads the gain at its own index, so the      |
+  |      | beam comes down on the first attempt.                         |
+  |      | test_the_first_retry_lowers_the_beam_size                    |
+  +------+--------------------------------------------------------------+
+  | H2   | the retry shrinks the acoustic-tokenizer window as well as    |
+  |      | the beam, and it keeps the audio. The floor does not raise   |
+  |      | the window, and the engine reads the one the request carries. |
+  |      | test_scaled_request_reduces_the_window,                       |
+  |      | test_scaled_request_keeps_the_audio,                          |
+  |      | test_the_retry_shrinks_the_window_and_never_raises_it        |
+  +------+--------------------------------------------------------------+
+  | H3   | the recovery drops the old weights before it loads the new    |
+  |      | ones, and it keeps the dtype.                                 |
+  |      | test_the_oom_recovery_releases_the_weights_first             |
+  +------+--------------------------------------------------------------+
+  | H4   | the configured dtype reaches the device.                      |
+  |      | test_the_configured_dtype_reaches_the_device                  |
+  +------+--------------------------------------------------------------+
+  | H7   | the Persian alef with madda stays itself, and the letter map  |
+  |      | doc says so.                                                 |
+  |      | test_the_persian_alef_with_madda_stays_itself                 |
+  +------+--------------------------------------------------------------+
+  | H8   | the fullwidth comma becomes a Persian comma, and the fillers  |
+  |      | reach the text.                                              |
+  |      | test_the_fullwidth_comma_becomes_a_persian_comma,             |
+  |      | test_the_fillers_reach_the_text                              |
+  +------+--------------------------------------------------------------+
+  | H9   | the affix table lost the entries that are not Persian, and it |
+  |      | gained the exception lists.                                  |
+  |      | test_the_affix_table_leaves_the_common_words_alone,          |
+  |      | test_the_affix_table_still_repairs_the_words_it_should,      |
+  |      | test_a_token_carries_at_most_one_zwnj                        |
+  +------+--------------------------------------------------------------+
+  | H12  | a resume from the TUI or the window keeps the profile, so   |
+  |      | the chunk cache still hits.                                  |
+  +------+--------------------------------------------------------------+
+  | H13  | the filler takes its ZWNJ with it, whatever follows it.      |
+  |      | test_the_filler_takes_its_zwnj_with_it                     |
+  +------+--------------------------------------------------------------+
+  | H14  | a doubled ZWNJ folds into one, and a ZWNJ that joins        |
+  |      | nothing goes.                                                |
+  |      | test_a_doubled_zwnj_becomes_one,                            |
+  |      | test_an_orphan_zwnj_goes                                    |
+  +------+--------------------------------------------------------------+
+  | H15  | the affix table leaves a Latin run alone.                    |
+  |      | test_the_affix_table_leaves_a_latin_run_alone               |
+  +------+--------------------------------------------------------------+
+  | H16  | the comparison key folds the ZWNJ, the space and nothing     |
+  |      | into one thing, so a seam spelled two ways is found.         |
+  |      | test_the_comparison_key_folds_the_zwnj_and_the_space,        |
+  |      | test_a_seam_with_a_zwnj_on_one_side_only_drops_the_overlap  |
+  +------+--------------------------------------------------------------+
+  | H17  | a ZWNJ next to a number becomes a space.                    |
+  |      | test_a_zwnj_next_to_a_number_becomes_a_space                |
+  +------+--------------------------------------------------------------+
+  | H18  | the compounds that Persian writes as one word are joined,   |
+  |      | and the conjunctions are left alone.                         |
+  |      | test_the_compounds_persian_writes_as_one_word_are_joined    |
+  +------+--------------------------------------------------------------+
+  | H10  | the corrector drops the words a previous block already       |
+  |      | emitted.                                                     |
+  |      | test_the_corrector_does_not_repeat_the_overlap_sentence      |
+  +------+--------------------------------------------------------------+
+  | M1   | the chunk file carries the rate of the backend.              |
+  +------+--------------------------------------------------------------+
+  | M2   | the elapsed time of a failed run comes from the clock the    |
+  |      | run started on.                                             |
+  +------+--------------------------------------------------------------+
+  | M3   | an error that is not one of ours marks the run failed.       |
+  |      | test_an_unexpected_failure_marks_the_run_failed              |
+  +------+--------------------------------------------------------------+
+  | M4   | the rollback covers the interrupt.                           |
+  |      | test_an_interrupted_transaction_is_rolled_back               |
+  +------+--------------------------------------------------------------+
+  | M5   | a run record carries an id, and the record finds itself.      |
+  |      | test_a_run_record_is_found_by_its_own_id                    |
+  +------+--------------------------------------------------------------+
+  | M6   | the window waits for every plan thread, not only the newest. |
+  +------+--------------------------------------------------------------+
+  | M9   | run --plan --json prints json.                               |
+  |      | test_run_plan_json_prints_json                              |
+  +------+--------------------------------------------------------------+
+  | M10  | resume --plan prints the plan.                              |
+  |      | test_resume_plan_prints_the_plan                           |
+  +------+--------------------------------------------------------------+
+  | M11  | config path and config env render the error.                 |
+  |      | test_config_path_reports_a_broken_config                    |
+  +------+--------------------------------------------------------------+
+  | M12  | the terminal and the TUI hear about a failed chunk.          |
+  |      | test_every_surface_reporter_hears_about_a_failed_chunk       |
+  +------+--------------------------------------------------------------+
+  | M13  | the Persian finetune keeps the glossary.                     |
+  +------+--------------------------------------------------------------+
+  | M14  | the runner releases the backend, and the temp files go.      |
+  +------+--------------------------------------------------------------+
+  | M16  | the aligner loads when the language is unknown, and the     |
+  |      | request decides the stamps. The check holds language codes,  |
+  |      | and the name the card takes reached it.                      |
+  |      | test_the_qwen3_aligner_asks_for_the_timestamps_of_a_         |
+  |      | supported_language                                           |
+  +------+--------------------------------------------------------------+
+  | M17  | the variant carries the bits and the decode budget, and the |
+  |      | dtype rule reads them before it decides.                    |
+  |      | test_the_qwen3_dtype_follows_the_variant_bits               |
+  +------+--------------------------------------------------------------+
+  | M18  | the tolerant match needs a shared part long enough to name   |
+  |      | one word.                                                   |
+  |      | test_realign_does_not_match_a_short_key_on_a_prefix          |
+  +------+--------------------------------------------------------------+
+  | M19  | the recording waits instead of spinning at full speed.       |
+  +------+--------------------------------------------------------------+
+  | M20  | the record command reports a worker that did not finish.     |
+  +------+--------------------------------------------------------------+
+  | L1   | the window can ask for a temperature of zero.                |
+  +------+--------------------------------------------------------------+
+  | L2   | the window prints the Persian level.                         |
+  +------+--------------------------------------------------------------+
+  | L3   | the window reads the export formats from the settings.      |
+  +------+--------------------------------------------------------------+
+  | L4   | the verdict on a model uses the free memory, and the three   |
+  |      | surfaces ask one place for it.                              |
+  +------+--------------------------------------------------------------+
+  | L5   | the padding strip covers the padding.                       |
+  +------+--------------------------------------------------------------+
+  | L6   | the default model is never the echo stub.                    |
+  +------+--------------------------------------------------------------+
+  | L7   | a model spec can be hashed.                                 |
+  +------+--------------------------------------------------------------+
+  | L8   | the two functions that shared a name no longer do. The one  |
+  |      | in types is now parse_model_ref, and it only splits.         |
+  +------+--------------------------------------------------------------+
+  | L9   | the splitter uses the ceiling of the division.              |
+  +------+--------------------------------------------------------------+
+  | L10  | the silence chunks the documentation promises, and they do  |
+  |      | not overlap the speech around them.                          |
+  |      | test_the_silence_chunks_do_not_overlap_the_speech           |
+  +------+--------------------------------------------------------------+
+  | L11  | the energy profile flattens a block of channels.             |
+  +------+--------------------------------------------------------------+
+  | L12  | the repeat threshold has a reader.                          |
+  +------+--------------------------------------------------------------+
+  | L13  | the whitespace collapse covers the newlines, and the         |
+  |      | punctuation runs collapse with it, so the pass is idempotent.|
+  +------+--------------------------------------------------------------+
+  | L14  | models --refresh asks the Hub what moved.                    |
+  +------+--------------------------------------------------------------+
+  | L15  | a failed probe is a failure.                                 |
+  |      | test_probe_fails_when_a_file_fails                           |
+  +------+--------------------------------------------------------------+
+  | L16  | the settings that had a meaning now have a reader:           |
+  |      | runtime.log_level, runtime.log_file, runtime.no_color,       |
+  |      | runtime.unicode, runtime.jobs, audio.keep_wav and             |
+  |      | export.write_both_ends.                                     |
+  |      | chunking.vad.max_silence_ratio stays unwired, because the   |
+  |      | planner answers a recording with no speech with a uniform   |
+  |      | grid, and the limit would have to change that.              |
+  |      | test_the_verbosity_flags_do_not_lower_the_configured_level, |
+  |      | test_a_source_that_stays_where_it_lies_is_recorded_with_a_  |
+  |      | full_path, test_the_hub_check_counts_the_gguf_files        |
+  +------+--------------------------------------------------------------+
+  | L17  | the VRAM verdict lives in ops, and the three surfaces ask it.|
+  +------+--------------------------------------------------------------+
+  | L18  | adding a source keeps a file of the same name aside.        |
+  +------+--------------------------------------------------------------+
+  | L19  | removing a project reports the error.                       |
+  +------+--------------------------------------------------------------+
+  | L20  | the probe runs on a worker thread.                           |
+  +------+--------------------------------------------------------------+
+
+
+10. THE AMD PATH
+================
+
+docs/research/amd-vulkan.txt holds the findings on the AMD hardware. The
+constraint is that ROCm is unavailable on the target card, so the Vulkan
+build of whisper.cpp is the only acceleration path.
+
+The audit found three things that shape the work:
+
+* The http backend already parses the verbose_json shape that whisper.cpp
+  returns. The auditor fed a payload in that shape to the backend and it
+  produced segments with word level timings.
+
+* The transport needs one route. The backend posts to
+  {base_url}/audio/transcriptions and whisper.cpp serves
+  {request_path}{inference_path}. Starting the server with
+  --request-path /v1 --inference-path /audio/transcriptions makes the two
+  meet at the default base_url.
+
+* The doctor probes {base_url}/models, and whisper.cpp serves no such route.
+  A 404 is still an answer, so the probe reached the right verdict by
+  accident. It now asks the health route the server does serve as well.

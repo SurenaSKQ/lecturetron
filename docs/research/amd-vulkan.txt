@@ -1,0 +1,352 @@
++==================================================================+
+| AMD ACCELERATION THROUGH VULKAN                                   |
+| the whisper.cpp server as the transport for a card without ROCm  |
++==================================================================+
+
+Why this document exists
+========================
+
+The target AMD card has no ROCm. The CTranslate2 ROCm wheels, the ROCm build
+of PyTorch and every other HIP based route need a ROCm installation on the
+host, and the hardware in question does not take one.
+
+Vulkan is the only acceleration path that the hardware supports. This
+document records how to reach it, what the repository already does, what the
+repository must change, and what nobody has measured yet.
+
+The findings below come from the upstream sources named in each section, read
+on 2026-10-20, and from running the repository code against a stub that
+answers in the shape whisper.cpp answers in.
+
+
+1. THE CONSTRAINT
+=================
+
+  +--------------------+-----------------------------------------------+
+  | route              | why it does not serve the target card         |
+  +--------------------+-----------------------------------------------+
+  | CTranslate2 ROCm   | the wheel links against libamdhip64, which    |
+  | wheel              | comes from a ROCm installation                |
+  +--------------------+-----------------------------------------------+
+  | PyTorch ROCm       | the same wheels, and the same host packages    |
+  +--------------------+-----------------------------------------------+
+  | whisper.cpp HIP    | a ROCm build of ggml                          |
+  +--------------------+-----------------------------------------------+
+  | ONNX Runtime ROCm  | the execution provider is unmerged upstream   |
+  +--------------------+-----------------------------------------------+
+  | PyTorch Vulkan     | a source build, unstable, no wheel            |
+  +--------------------+-----------------------------------------------+
+  | whisper.cpp Vulkan | a Mesa driver and a Vulkan loader, no ROCm    |
+  +--------------------+-----------------------------------------------+
+
+The Vulkan route needs a Vulkan loader and a driver for the card. On Linux
+the Mesa RADV driver provides that, and on Windows the AMD software and
+hardware drivers provide it. Neither asks for a ROCm installation.
+
+The target card is therefore reached through whisper.cpp with its Vulkan
+backend, served over HTTP, and LECTURETRON reaches it through the transport
+it already ships.
+
+
+2. THE BUILD
+============
+
+whisper.cpp builds with the ggml Vulkan backend behind one CMake flag. The
+project ships a Dockerfile for it at .devops/main-vulkan.Dockerfile, and the
+release workflow publishes the image under two tags:
+
+  ghcr.io/ggml-org/whisper.cpp:main-vulkan
+  ghcr.io/ggml-org/whisper.cpp:main-vulkan-arm64
+
+The Dockerfile builds with these arguments:
+
+  -DGGML_VULKAN=1 -DGGML_NATIVE=OFF
+
+and the runtime stage installs these packages:
+
+  ca-certificates curl ffmpeg libegl1 libvulkan1 mesa-vulkan-drivers
+
+A source build on a bare machine looks like this:
+
+  git clone https://github.com/ggml-org/whisper.cpp
+  cd whisper.cpp
+  cmake -B build -DGGML_VULKAN=1 -DCMAKE_BUILD_TYPE=Release
+  cmake --build build -j$(nproc) --target whisper-server
+
+The container needs the render node and the card node:
+
+  docker run --rm -it \
+    --device /dev/dri/renderD128 --device /dev/dri/card0 \
+    -p 8080:8080 \
+    ghcr.io/ggml-org/whisper.cpp:main-vulkan \
+    whisper-server --model /models/ggml-large-v3-turbo-q8_0.bin \
+      --host 0.0.0.0 --port 8080 --request-path /v1 --inference-path /audio/transcriptions
+
+The ggml Vulkan backend names the device it found when it starts. A line
+like this one means the card is in use:
+
+  ggml_vulkan: 0 = AMD Radeon RX 6800 (RADV NAVI21) (radv) | uma: 0 | fp16: dot2 | bf16: 0 | fp4: 0 | warp size: 32 | shared memory: 65536 | int dot: 1 | matrix cores: none
+
+The fp16 field matters. A card that reports fp16: 0 has no native half
+precision path, and a quantised model is the right choice there.
+
+The model file is a ggml build of a Whisper checkpoint. The ggml-org
+whisper.cpp repository on the Hugging Face hub holds them, and the Q8_0
+build of large-v3-turbo is the one that fits a 4 GB card.
+
+
+3. THE ROUTE
+============
+
+The whisper.cpp server registers its inference handler on one path. The
+handler sits on {request_path}{inference_path}, and the default for the
+inference path is /inference.
+
+  --request-path PATH     a prefix for every request
+  --inference-path PATH   the path of the inference handler
+
+The LECTURETRON http backend posts to {base_url}/audio/transcriptions, and
+the default base_url carries the /v1 prefix:
+
+  +---------------------+---------------------------------------------+
+  | server              | whisper-server --request-path /v1            |
+  |                     |   --inference-path /audio/transcriptions    |
+  +---------------------+---------------------------------------------+
+  | client              | base_url = "http://127.0.0.1:8080/v1"        |
+  |                     | POST {base_url}/audio/transcriptions         |
+  +---------------------+---------------------------------------------+
+
+The server also serves a health route at {request_path}/health and an index
+page at {request_path}/. It serves no route named models.
+
+The server reads these form fields and ignores the rest:
+
+  file, language, prompt, carry_initial_prompt, temperature,
+  temperature_inc, response_format, no_timestamps, token_timestamps,
+  max_len, split_on_word
+
+The client sends model, language, response_format and file, and sends
+prompt and hotwords when the glossary holds a term. The model field reaches
+a server that ignores it, and the server serves whatever checkpoint it
+loaded, so the model field on the wire carries no weight.
+
+The server accepts the whole temperature ladder through temperature_inc, and
+the LECTURETRON backend never sends either field.
+
+
+4. THE RESPONSE
+===============
+
+The verbose_json response format of whisper.cpp copies the shape of the
+OpenAI Whisper Python format. It carries the segments, and each segment
+carries the words with their own boundaries:
+
+  {
+    "task": "transcribe",
+    "language": "fa",
+    "duration": 4.0,
+    "text": "كتاب مي‌رود سال 2024",
+    "segments": [
+      {
+        "id": 0,
+        "text": "كتاب مي‌رود سال 2024",
+        "start": 0.0,
+        "end": 4.0,
+        "tokens": [1, 2, 3, 4],
+        "words": [
+          {"word": "كتاب",   "start": 0.0, "end": 1.0, "probability": 0.9},
+          {"word": "مي‌رود", "start": 1.0, "end": 2.0, "probability": 0.8},
+          {"word": "سال",    "start": 2.0, "end": 3.0, "probability": 0.7},
+          {"word": "2024",   "start": 3.0, "end": 4.0, "probability": 0.6}
+        ],
+        "temperature": 0.0,
+        "avg_logprob": -0.3,
+        "no_speech_prob": 0.01
+      }
+    ]
+  }
+
+The auditor fed a payload in that shape to the LECTURETRON http backend
+over a loopback server:
+
+  PATH: /v1/audio/transcriptions
+  segments: 1
+    text : 'كتاب مي‌رود سال 2024'
+    words: [('كتاب', 0.0, 1.0), ('مي‌رود', 1.0, 2.0), ('سال', 2.0, 3.0), ('2024', 3.0, 4.0)]
+    flags: []
+  meta: {'base_url': 'http://127.0.0.1:8099/v1', 'served_model': 'http-asr', 'hotwords': 0, 'timings': 'segments'}
+
+The parsing side of the AMD path therefore needs no work. The word
+boundaries arrive, and the subtitle path gets real timings rather than
+estimated ones.
+
+The transport sends response_format=verbose_json on every request, because
+the backend sets ask_verbose_json to True at src/lecturetron/backends/http_asr.py:106.
+
+
+5. WHAT THE REPOSITORY NEEDS
+=============================
+
+5.1 The doctor should ask a route the server serves
+---------------------------------------------------
+
+* Files: src/lecturetron/ops/info.py:360-369, src/lecturetron/backends/http_asr.py:128-135
+
+Both places probe {base_url}/models. A whisper.cpp server serves no route with
+that name, and a 404 is still an answer, so the doctor called the server
+reachable and the backend logged no warning. The probe reached the right
+verdict by accident.
+
+The server answers {base_url}/health, so the probe can ask a route the server
+actually serves. It tries the models route and falls back to the health route.
+That change is landed.
+
+5.2 The prompt and the temperature must reach the server
+--------------------------------------------------------
+
+* File: src/lecturetron/backends/http_asr.py:156-166
+
+  hotwords = [t.strip() for t in request.hotwords if t.strip()]
+  if hotwords:
+      data["hotwords"] = ", ".join(hotwords)
+      data["prompt"] = request.prompt or ", ".join(hotwords)
+
+The prompt sat inside the hotwords branch, so a run without a glossary sent
+no prompt at all. The Persian style prompt built by
+src/lecturetron/transcribe/request.py:43 never reached the server.
+
+whisper.cpp reads the prompt field, and the prompt is the largest accuracy
+lever available to a quantised model. The AMD path depends on it, because the
+card runs a Q8_0 model.
+
+The temperature had the same shape. The code sent it only when it was
+truthy, and the configured value of zero never reached the server.
+
+Both are fixed. The request carries the prompt whenever the request names
+one, and it carries the temperature whenever the request names one, zero
+included. The glossary terms still travel in the hotwords field, which
+whisper.cpp ignores and the other servers read.
+
+5.3 The device report must name the AMD card
+---------------------------------------------
+
+* Files: src/lecturetron/device.py:119-149, :164-201, :410-441
+
+The device layer knows NVIDIA and nothing else. query_nvidia_smi returns an
+empty list on a machine without an NVIDIA card, and the cuda fallback in
+_cuda_device returns a spec with no memory figures. describe_environment
+therefore reports no GPU, and lecturetron doctor shows nothing about the
+card that runs the transcription.
+
+The Vulkan device sits in another process, so the Python process cannot ask
+the framework for it. The local probe reads the loader instead:
+
+  vulkaninfo --summary
+
+The summary carries the device name, the device type, the driver version
+and the heap sizes, and the heap size of a discrete card is its VRAM.
+
+The report needs a section for the Vulkan devices, and the doctor needs to
+state that the ASR server holds the GPU and that the process itself does
+not. A reader who sees "no CUDA device" next to a running transcription
+needs the sentence that explains it.
+
+5.4 The catalog needs the ggml variants
+----------------------------------------
+
+* File: src/lecturetron/types/model.py
+
+The catalog lists the Whisper entries with their Hugging Face repositories
+and their CTranslate2 quantisations. The AMD path loads a ggml file through
+the server, and the model id on the wire carries no weight, so the catalog
+does not need a new model id. It does need a note that the whisper entries
+have a ggml route, so a reader of lecturetron models finds the way to an
+AMD card.
+
+5.5 The chunk plan and the windowing stay as they are
+-------------------------------------------------------
+
+whisper.cpp processes a window of thirty seconds, the same window
+faster-whisper uses, so the silence aligned chunk plan and the context
+padding apply unchanged. The long form engines take a whole lecture at
+once, and the whisper.cpp server is not one of them.
+
+The backend capabilities already carry max_audio_seconds of 3600 for the
+http backend, and the comment above it names the whisper.cpp proxy as the
+case that takes exactly thirty seconds. The chunk plan reads the window
+from the backend, so the planner will use the right one once the capability
+carries it.
+
+
+6. WHAT WAS RULED OUT
+=====================
+
+CTranslate2 with the ROCm wheel
+  The wheels shipped with CTranslate2 4.7.1 and 4.8.0 carry the kernels
+  for gfx803 through gfx1201, and they keep the device name "cuda" because
+  HIP mirrors the CUDA API. That would have fitted the repository, because
+  the device layer already calls ctranslate2.get_cuda_device_count and
+  already passes device="cuda" to faster-whisper.
+
+  The wheels link against libamdhip64 and librocblas, which come from a
+  ROCm installation. The target card does not take one, so this route is
+  closed.
+
+The PyTorch Vulkan backend
+  The documentation describes a source build with USE_VULKAN=1 and
+  USE_VULKAN_SHADERC_RUNTIME=1, and the result is marked unstable. There is
+  no wheel, and the two engines that need it, qwen3 and vibevoice, would
+  both need it. The path costs a source build of torch and carries no
+  guarantee of the word timings that the Persian subtitle path needs.
+
+ONNX Runtime with the ROCm provider
+  The provider is unmerged upstream. The VAD uses onnxruntime, and the
+  energy VAD covers the same ground on the CPU.
+
+Vulkan inside CTranslate2
+  CTranslate2 has no Vulkan backend. Its compute types are the ones the
+  CUDA and the CPU paths offer.
+
+
+7. OPEN QUESTIONS
+=================
+
+Nobody has measured any of this on the target card. These stay open until
+somebody runs them.
+
+* The driver on the target card reports which Vulkan version and which
+  extensions. The ggml Vulkan backend needs a Vulkan 1.2 device, and the
+  fp16 field in the startup log says whether the half precision path is
+  native or emulated.
+
+* The upstream issue ggml-org/whisper.cpp#3455 reports that the Vulkan
+  backend failed to detect an AMD integrated GPU at version 1.8.0, on a
+  machine with the ROCm driver installed. The version that works on the
+  target card is unknown.
+
+* The realtime factor of a Q8_0 large-v3-turbo on the target card, against
+  the CUDA numbers in the README, is unmeasured.
+
+* The character error rate of the same model through whisper.cpp against a
+  hand corrected Persian reference is unmeasured. The metric and the script
+  exist in lecturetron.eval and scripts/eval_cer.py, and the corpus is
+  empty.
+
+* A finetune in CTranslate2 format cannot reach an AMD card through this
+  route, because the route loads ggml files. A finetune needs a conversion
+  to ggml, and the tools for that are outside this repository.
+
+
+8. THE SHORT VERSION
+====================
+
+Start the server with the Vulkan build of whisper.cpp, route it at
+/v1/audio/transcriptions, point model.runtime at http, and the existing
+transport carries the chunks and reads the timings.
+
+Two things in the repository still need to change before that path is
+pleasant: the device report has to name an AMD card that nvidia-smi cannot
+see, and the catalog has to point a reader at the ggml route.
+
+The doctor probe and the request are done. The probe asks the health route
+the server serves, and the request carries the prompt and the temperature.
