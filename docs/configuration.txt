@@ -75,7 +75,7 @@ models_dir and tmp_dir are derived, so you cannot set them directly.
 | channels           | 1                | mono everywhere                 |
 | ffmpeg_binary /    | ffmpeg / ffprobe | override for custom installs    |
 | ffprobe_binary     |                  |                                 |
-| keep_wav           | true             | keep prepared.wav               |
+| keep_wav           | true             | copy the source into the project|
 | wav_subtype        | PCM_16           | PCM_16, PCM_24, FLOAT           |
 | peak_guard         | 0.98             | clip ceiling after gain staging |
 +--------------------+------------------+---------------------------------+
@@ -209,6 +209,17 @@ text. Timestamps are optional: if the server returns text only, the transport
 says so and the exporter estimates timings. doctor pings <base_url>/models and
 reports reachability when runtime = "http".
 
+A server that does not serve the models route still works. The whisper.cpp
+server serves the health route instead, so it is started with a prefix and a
+path that match the transport:
+
+  whisper-server --model /models/ggml-large-v3-turbo-q8_0.bin \
+    --host 0.0.0.0 --port 8080 --request-path /v1 \
+    --inference-path /audio/transcriptions
+
+That is the route the AMD and Vulkan path uses. docs/research/amd-vulkan.txt
+holds the details.
+
 Whether a retry can help decides how the transport handles a failure. A 4xx,
 an error object in a 200 body, or a missing base_url raises
 NonRetryableError and costs exactly one request. 5xx, timeouts and dead
@@ -242,7 +253,7 @@ sockets stay retryable.
 | enabled                  | true    | master switch (--raw disables)    |
 | persian_normalize        | true    | punctuation localisation          |
 | persian_digits           | true    | Arabic-Indic → Persian            |
-| fix_half_space           | true    | ZWNJ repair                       |
+| fix_half_space           | true    | ZWNJ repair and the compounds     |
 | strip_tatweel            | true    | kashida removal                   |
 | normalize_arabic_letters | true    | ي ك ى ة أ إ → Persian             |
 | remove_fillers           | true    | plus filler_words                 |
@@ -269,6 +280,8 @@ sockets stay retryable.
 | max_lines_per_caption  | 2                   |                           |
 | min_caption_duration_s | 0.8                 | avoids unreadable flashes |
 | gap_s                  | 0.0                 | gap between cues          |
+| write_both_ends        | false               | keep the ends of a long   |
+|                        |                     | caption                   |
 +------------------------+---------------------+---------------------------+
 
 [runtime]
@@ -277,7 +290,7 @@ sockets stay retryable.
 +------------------+---------+--------------------------------------+
 | key              | default | meaning                              |
 +------------------+---------+--------------------------------------+
-| jobs             | 1       | projects processed at once           |
+| jobs             | 4       | chunk jobs processed at once         |
 | log_level        | INFO    |                                      |
 | resume           | true    | reuse cached chunks                  |
 | use_cache        | true    | --no-cache forces recomputation      |

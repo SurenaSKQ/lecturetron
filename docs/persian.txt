@@ -25,7 +25,7 @@ postprocess/persian.py applies these steps in order:
 | invisible character removal | zero-width, bidi controls, ﻿               |
 | diacritic stripping         | مُحَمَّد → محمد                               |
 | stutter collapse            | موووود → مود, خوب خوب خوب خوب → خوب       |
-| filler removal              | یه, اممم, اِ                               |
+| filler removal              | یه, امم, اِ, ،嗯, اکه, اگه                 |
 | punctuation localisation    | , → ،, ? → ؟, ; → ؛, ... → …              |
 | ZWNJ repair                 | میرود → می‌رود, کتابها → کتاب‌ها            |
 | whitespace collapse         | multiple spaces, space before punctuation |
@@ -41,16 +41,80 @@ THE ZWNJ PROBLEM
 (می رود, کتاب ها) or invent it. Since the ZWNJ carries meaning in Persian
 orthography, fix_half_space_text rebuilds it per token.
 
-  prefixes joined with ZWNJ: می, نمی, همی, بی, نم
-  suffixes joined with ZWNJ: های, ها, تر, تری, ای, ام, ات, اش, مان, تان, شان
+  prefixes joined with ZWNJ: نمی, می, همی, بی
+  suffixes joined with ZWNJ: های, ها, تر, تری, ای, مان, تان, شان
+
+The Arabic possessive forms ام, ات and اش are not in the suffix list. The
+Persian possessive forms are م, ت and ش, and they take a space rather than a
+ZWNJ. The list used to carry the Arabic forms, and they split ordinary words:
+احترام became احتر‌ام and کلمات became کلم‌ات.
+
+A word carries at most one ZWNJ. The prefix takes it, and the suffix gives the
+word up, so بیشتر comes out as one word and not as بی‌ش‌تر.
 
 Tokens whose predecessor is a particle that keeps a space (و, یا, که, را, با,
 از, تا, بر, در) stay as they are, and sentinels protect Latin/number runs from
-the affix logic.
+the affix logic. A token that holds a sentinel is not a word, and the affix
+table leaves it alone: the table used to treat the sentinel as part of the
+word, and it put a ZWNJ in front of a Latin run, so میABC came out as می‌ABC.
 
-The table is curated rather than a full morphological analyser. It covers the
-high-frequency cases. A term that needs adding goes into _SUFFIX_PRONOUNS in
-postprocess/persian.py with a test.
+The table is curated rather than a full morphological analyser, and it needs
+two lists of exceptions. A prefix and a suffix are a shape, and a word can
+carry that shape without taking the affix. The prefix exceptions hold میان,
+میوه, مینا, میدان, میراث, میکروب, بیمار, بیان, بینا, بیرون, بیشتر, بینش and
+بیایید. The suffix exceptions hold بیشتر, کمتر and بهتر.
+
+A term that needs adding goes into _PREFIXES, _SUFFIX_PRONOUNS,
+_PREFIX_EXCEPTIONS or _SUFFIX_EXCEPTIONS in postprocess/persian.py with a test.
+
+THE MARKS THAT JOIN NOTHING
+===========================
+
+A ZWNJ joins two letters inside one word. Everything else is an artefact of
+the decoder, and the export shows it. The cleanup runs before the affix
+table, because a word that keeps a ZWNJ is left alone by the table.
+
+  می‌‌رود  ->  می‌رود     two ZWNJ in a row fold into one
+  ‌کتاب    ->  کتاب       a ZWNJ at the start of a word joins nothing
+  کتاب‌   ->  کتاب       a ZWNJ at the end of a word joins nothing
+  کتاب‌،  ->  کتاب،      a ZWNJ next to a punctuation mark joins nothing
+
+A filler that came with a ZWNJ takes the mark with it. The filler یه glued
+to the next word with a ZWNJ is a word the model produced, and the mark
+belongs to the glue:
+
+  یه‌کتاب  ->  کتاب
+  یه‌ کتاب  ->  کتاب
+  یه‌       ->
+
+A ZWNJ next to a number becomes a space. A number is not a letter, and
+Persian writing does not join a number to a word with a ZWNJ:
+
+  کووید‌۱۹  ->  کووید ۱۹
+  ۲۰۲۴‌سال  ->  ۲۰۲۴ سال
+  کتاب‌۲    ->  کتاب ۲
+
+THE COMPOUNDS THAT ARE ONE WORD
+===============================
+
+A compound and a conjunction have the same shape, so only the lexicon tells
+them apart. من و تو is two words, and گفت‌و‌گو is one. The table holds the
+compounds that Persian writes as one word, and the join gives them the ZWNJ
+around the و:
+
+  گفت و گو  ->  گفت‌و‌گو
+  رفت و آمد  ->  رفت‌و‌آمد
+  باز و خرید  ->  باز و خرید
+
+The parts may come with a ZWNJ or with a space, and the word they become
+carries a ZWNJ between them. A compound that needs adding goes into
+_COMPOUND_PARTS in postprocess/persian.py with a test.
+
+The seam of two chunks is a place where the same word can be spelled two
+ways, because the two chunks transcribe the same audio on their own. The
+comparison key that finds the overlap folds the ZWNJ, the space and nothing
+into one thing, so می‌رود and میرود are the same word to it. Without that,
+the overlap was not found and the word sat in the transcript twice.
 
 HALLUCINATION FILTERING
 =======================

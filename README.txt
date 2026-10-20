@@ -261,6 +261,9 @@ model_id maps to the model field on the wire, so one config drives a Qwen3 GGUF,
 a VibeVoice GGUF or a Parakeet GGUF on whichever server you run. lecturetron
 doctor pings the endpoint before you commit to a three-hour lecture.
 
+The AMD and Vulkan route uses the same transport. See the AMD and Vulkan
+section above.
+
 Timestamps are optional. When the server returns text alone, LECTURETRON says so
 and the exporter estimates word timings. Read docs/research/gguf-ecosystem.txt
 and the GGUF server section of docs/configuration.txt.
@@ -281,6 +284,8 @@ initial_prompt, VibeVoice's prompt= and the LLM corrector from one file.
 docs/implementation-plan.txt holds the current state. docs/research/ holds the
 per-engine findings. docs/review-2026-10-19.txt records the state of the
 command layer and the TUI and the window, with the work it left open.
+docs/audit-2026-10-20.txt holds the findings on the settings chain, the audio
+stages and the Persian outputs, with the measurements that back them.
 
 GPU NOTES ON WINDOWS
 ====================
@@ -293,6 +298,41 @@ runtime DLLs. Install them once:
 LECTURETRON puts them on the DLL search path. Device detection does not need
 torch: CTranslate2 and ggml reach the GPU on a machine where torch is absent or
 built against another CUDA version.
+
+
+AMD AND VULKAN
+==============
+
+An AMD card with no ROCm reaches the GPU through the Vulkan build of
+whisper.cpp, served over HTTP. LECTURETRON talks to it with the transport it
+already ships, and the whisper.cpp response carries the word timings the
+subtitle path needs.
+
+Build the server with the Vulkan backend, or take the published image:
+
+  cmake -B build -DGGML_VULKAN=1 -DCMAKE_BUILD_TYPE=Release
+  cmake --build build -j$(nproc) --target whisper-server
+
+  docker run --rm -it --device /dev/dri/renderD128 --device /dev/dri/card0 \
+    -p 8080:8080 ghcr.io/ggml-org/whisper.cpp:main-vulkan \
+    whisper-server --model /models/ggml-large-v3-turbo-q8_0.bin \
+      --host 0.0.0.0 --port 8080 --request-path /v1 \
+      --inference-path /audio/transcriptions
+
+The two path flags put the server where LECTURETRON looks for it. Point the
+config at it:
+
+  # lecturetron.toml
+  [model]
+  model_id = "whisper-large-v3-turbo"
+  runtime = "http"
+  base_url = "http://127.0.0.1:8080/v1"
+
+The server needs a Vulkan loader and a driver for the card. On Linux the Mesa
+RADV driver provides that, and the container image installs it.
+
+docs/research/amd-vulkan.txt holds the details, the three changes this tree
+still needs, and the questions nobody has measured yet.
 
 WHISPER FINETUNES
 =================
@@ -386,6 +426,7 @@ LAYOUT
     architecture.txt  chunking.txt  persian.txt  configuration.txt
     evaluation.txt    gui-design-review.txt  roadmap.txt  adr/  research/
     audit-2026-10-05.txt  audit-2026-10-06.txt  review-2026-10-19.txt
+    audit-2026-10-20.txt
   eval/            the corpus manifest, and the recordings it points at
   tests/
 

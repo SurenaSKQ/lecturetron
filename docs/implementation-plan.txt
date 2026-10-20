@@ -213,6 +213,31 @@ Slice 4: safety nets for generative long-form ASR
     fact; we need a detector that flags a chunk so the runner can retry it with
     a smaller tokenizer_chunk_size or a temperature bump.
 
+Slice 5: the AMD card
+---------------------
+
+14. The target AMD card has no ROCm, so the Vulkan build of whisper.cpp behind
+    the existing http transport is the only acceleration route. The transport
+    already parses the verbose_json shape whisper.cpp returns, and the auditor
+    confirmed that with a stub. Two changes stand between that route and a
+    working run, and one of them is done.
+
+    a. DONE. The doctor probed <base_url>/models, and whisper.cpp serves no
+       route with that name. A 404 is still an answer, so the probe reached
+       the right verdict by accident. The probe now asks the health route the
+       server does serve, and the request carries the prompt and the
+       temperature whenever the request names them. The prompt sat inside the
+       hotwords branch, so a run without a glossary sent none, and the
+       prompt is the largest accuracy lever a quantised model has.
+
+    b. The device layer knows NVIDIA and nothing else, so the doctor reports
+       no GPU on an AMD machine. A vulkaninfo probe names the device, the
+       driver and the heap size. The report has to say that the ASR server
+       holds the GPU and the process does not.
+
+    docs/research/amd-vulkan.txt holds the build, the route, the response
+    shape and the questions nobody has measured yet.
+
 5. STILL BLOCKED ON DOCUMENTATION
 =================================
 
@@ -223,7 +248,28 @@ Slice 4: safety nets for generative long-form ASR
 | finetune        |                                         |
 +-----------------+-----------------------------------------+
 
-6. NON-GOALS
+6. THE WORK THE 2026-10-20 AUDIT FOUND
+======================================
+
+docs/audit-2026-10-20.txt lists the findings and the fix order. Four of them
+change what the tool produces, and they come first.
+
+* The exported transcript is the product, and a run exports the raw one. The
+  normaliser and the corrector reach no exported file.
+
+* The normaliser rewrites the text of a segment and leaves its words alone,
+  and the exporters build the subtitles from the words. The Persian
+  normaliser never reaches the subtitle track.
+
+* The settings chain replaces whole sections, so a second model flag
+  discards the first and the run uses the default model on the default
+  device. The chunking section goes the same way.
+
+* The spectral gate delays the audio by 64 ms, the audio reader slices a
+  file at the wrong rate, and the seam de-duplication misses a boundary
+  where punctuation sits between the words.
+
+7. NON-GOALS
 ============
 
 * Training or fine-tuning. We consume checkpoints.

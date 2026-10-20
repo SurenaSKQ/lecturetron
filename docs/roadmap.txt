@@ -68,6 +68,10 @@ PHASE 5: OPERATIONS
 * Cost/energy reporting for a full run (GPU seconds, peak memory).
 * Cache pruning and project archiving.
 * Export to PDF (docx already exists).
+* The AMD card without ROCm reaches the GPU through the Vulkan build of
+  whisper.cpp behind the HTTP transport. Three changes in the tree stand
+  between that route and a working run: the doctor probe, the prompt, and the
+  device report. docs/research/amd-vulkan.txt holds the details.
 
 EXPLICITLY OUT OF SCOPE
 =======================
@@ -76,6 +80,8 @@ EXPLICITLY OUT OF SCOPE
 * A web front end. The desktop window (lecturetron gui, PyQt6) covers that
   ground and shares one command layer with the CLI and the TUI.
 * Speaker-voice separation (source separation). Out of scope for text output.
+* ROCm. The target AMD card does not take a ROCm installation, so every HIP
+  based route is closed on that machine.
 
 KNOWN ROUGH EDGES
 =================
@@ -84,6 +90,7 @@ KNOWN ROUGH EDGES
 | issue                                                        | where                        |
 +--------------------------------------------------------------+------------------------------+
 | --parallel is ignored on CUDA                                | pipeline/runner.py           |
++--------------------------------------------------------------+------------------------------+
 | Multimodal correction only sends the first 64 segments       | PipelineRunner._audio_blocks |
 | Energy VAD is weaker than Silero on noisy halls              | audio/vad.py                 |
 | llm-corrector catalog entry has no backend class (it is a    | types/model.py               |
@@ -92,13 +99,4 @@ KNOWN ROUGH EDGES
 | single segments                                              |                              |
 | _audio_blocks re-encodes per segment, which is slow for long | pipeline/runner.py           |
 | transcripts                                                  |                              |
-+--------------------------------------------------------------+------------------------------+
-| The window can close while a worker thread runs, and Qt      | gui/main_window.py           |
-| aborts the process. The plan workers are untracked, so a     |                              |
-| stale one can write the prepared audio during a live run     |                              |
-+--------------------------------------------------------------+------------------------------+
-| Neither the TUI nor the window offers JSON output or a       | tui/main.py, gui/            |
-| projects-root override                                       | main_window.py               |
-+--------------------------------------------------------------+------------------------------+
-| record_audio and resume_project have no test                 | tests/test_ops.py            |
 +--------------------------------------------------------------+------------------------------+
