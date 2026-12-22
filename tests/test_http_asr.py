@@ -193,6 +193,7 @@ def test_runtime_auto_keeps_the_native_backend(stub_server) -> None:
     cfg.model.model_id = "qwen3-asr-0.6b"
     backend = create_backend(cfg)
     assert backend.model_id == "qwen3-asr-0.6b"
+    assert backend.variant is None
     assert not isinstance(backend, HttpAsrBackend)
 
 
@@ -219,6 +220,7 @@ def test_text_only_response(stub_server) -> None:
     result = backend.transcribe(_request())
     assert len(result.segments) == 1
     assert result.segments[0].text == "سلام دنیا"
+    assert result.segments[0].end == pytest.approx(1.0)
     assert "no-timestamps" in result.segments[0].flags
     assert result.meta["timings"] == "none"
 

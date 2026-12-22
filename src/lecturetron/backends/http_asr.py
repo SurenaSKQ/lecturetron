@@ -84,7 +84,7 @@ class HttpAsrBackend(ASRBackend):
     family = "http"
     model_id = "http-asr"
     capabilities = BackendCapabilities(
-        word_timestamps=False,
+        word_timestamps=True,
         diarization=False,
         hotwords=True,
         streaming=False,
@@ -104,6 +104,22 @@ class HttpAsrBackend(ASRBackend):
 
     #: Ask for segments even though the spec does not promise them.
     ask_verbose_json = True
+
+    def __init__(self, settings, device=None):
+        # The Vulkan/CUDA device lives in the server process, not here. Do not
+        # run the local CUDA probe, which would only print "no CUDA device".
+        from lecturetron.types import DeviceSpec
+
+        super().__init__(settings, device=device or DeviceSpec(kind="http", name=settings.model.base_url))
+
+    @property
+    def window_seconds(self) -> float | None:
+        return self.settings.model.max_audio_seconds
+
+    @property
+    def accepts_whole_lecture(self) -> bool:
+        limit = self.window_seconds
+        return bool(self.capabilities.long_form and limit and limit > 0)
 
     def _load(self) -> Any:
         try:
@@ -130,11 +146,13 @@ class HttpAsrBackend(ASRBackend):
         # whisper.cpp server serves no such route and answers the health
         # route instead, so the probe tries both.
         last_error: Exception | None = None
-        for route in ("/models", "/health"):
+        for route in ("/health", "/models"):
             try:
                 with httpx.Client(timeout=min(10.0, timeout)) as probe:
-                    probe.get(f"{base_url}{route}")
-                break
+                    response = probe.get(f"{base_url}{route}")
+                if response.status_code < 400:
+                    break
+                last_error = Exception(f"HTTP {response.status_code} on {route}")
             except Exception as exc:
                 last_error = exc
                 log.debug("no answer on %s%s (%s)", base_url, route, exc)
@@ -172,8 +190,15 @@ class HttpAsrBackend(ASRBackend):
         # the value used to be dropped because zero is falsy.
         if request.temperature is not None:
             data["temperature"] = str(request.temperature)
+        # whisper.cpp does its own entropy-based fallback using temperature_inc,
+        # so a single request carries both. Lecturetron's per-chunk ladder is
+        # not re-run on top of it.
+        data["temperature_inc"] = "0.2"
+        if request.beam_size is not None and request.beam_size > 1:
+            data["beam_size"] = str(request.beam_size)
         if self.ask_verbose_json:
             data["response_format"] = "verbose_json"
+            data["token_timestamps"] = "true"
         hotwords = [t.strip() for t in request.hotwords if t.strip()]
         if hotwords:
             # No OpenAI-standard field carries hotwords, but both the VibeVoice
@@ -190,7 +215,9 @@ class HttpAsrBackend(ASRBackend):
 
         headers = {"Authorization": f"Bearer {self._api_key()}"} if self._api_key() else {}
         url = f"{bundle['base_url']}/audio/transcriptions"
-        timeout = self.settings.llm.request_timeout_s
+        # A single chunk can run for minutes on a large model; the LLM default
+        # of 120 s is not enough. Floor at 10 minutes.
+        timeout = max(self.settings.llm.request_timeout_s, 600.0)
 
         try:
             with httpx.Client(timeout=timeout) as client:
@@ -212,7 +239,7 @@ class HttpAsrBackend(ASRBackend):
                 raise NonRetryableError(msg) from exc
             raise BackendError(msg) from exc
 
-        segments, has_timing = self._parse(payload)
+        segments, has_timing = self._parse(payload, language=request.language)
         if segments and not has_timing:
             log.debug("server returned text without timestamps; subtitles will be estimated")
 
@@ -250,7 +277,7 @@ class HttpAsrBackend(ASRBackend):
         value = payload.get("language")
         return str(value) if value else None
 
-    def _parse(self, payload: Any) -> tuple[list[Segment], bool]:
+    def _parse(self, payload: Any, language: str | None = None) -> tuple[list[Segment], bool]:
         """Return (segments, whether real timings came back).
 
         Handles the two documented response shapes: {"text": ...} and
@@ -283,7 +310,7 @@ class HttpAsrBackend(ASRBackend):
             text = str(row.get("text") or row.get("Content") or "").strip()
             if not text:
                 continue
-            words = _words(row.get("words"))
+            words = _words(row.get("words"), language=language)
             # The flag is decided before the values are replaced. The old
             # check ran after, and by then both held a float, so a server
             # that answered without timings produced segments that looked
@@ -328,7 +355,75 @@ def _number(value: Any) -> float | None:
         return None
 
 
-def _words(raw: Any) -> list[Word]:
+# Languages whose script has no inter-word spaces. Merging tokens there would
+# collapse a whole segment into one word, so those stay token-level.
+_NO_SPACE_LANGS = frozenset({"zh", "ja", "th", "lo", "my", "km", "zh-cn", "zh-tw", "ja-jp"})
+
+
+def _merge_token_words(raw: Any, language: str | None) -> list[Word]:
+    """Merge whisper.cpp BPE token timings into word timings.
+
+    whisper.cpp emits one entry per token, with a leading space marking the
+    start of a new word (" б", "ра", "ی"). Joining those into words keeps the
+    subtitle track and the transcript spelling the same line.
+    """
+    merge = (language or "").lower() not in _NO_SPACE_LANGS
+    out: list[Word] = []
+    current: dict[str, Any] | None = None
+
+    def flush(item: dict[str, Any]) -> Word | None:
+        text = "".join(item["parts"]).strip()
+        if not text:
+            return None
+        probs = item["probs"]
+        probability = sum(probs) / len(probs) if probs else None
+        return Word(
+            start=max(0.0, item["start"]),
+            end=max(0.0, item["end"]),
+            word=text,
+            probability=probability,
+        )
+
+    for entry in raw or []:
+        if not isinstance(entry, dict):
+            continue
+        text = str(entry.get("word") or entry.get("text") or "")
+        start = _number(entry.get("start"))
+        end = _number(entry.get("end"))
+        if start is None or end is None:
+            continue
+        prob = _number(entry.get("probability"))
+        begins = (not merge) or (not text) or text[0].isspace()
+        if current is None or begins:
+            if current is not None:
+                word = flush(current)
+                if word is not None:
+                    out.append(word)
+            current = {
+                "parts": [text],
+                "start": start,
+                "end": end,
+                "probs": [prob] if prob is not None else [],
+            }
+        else:
+            current["parts"].append(text)
+            current["end"] = end
+            if prob is not None:
+                current["probs"].append(prob)
+    if current is not None:
+        word = flush(current)
+        if word is not None:
+            out.append(word)
+
+    # Guard: a single giant word means merging went wrong; fall back to tokens.
+    if merge and len(out) == 1 and len(out[0].word) > 80:
+        return _token_words(raw)
+    if not out:
+        return _token_words(raw)
+    return out
+
+
+def _token_words(raw: Any) -> list[Word]:
     out: list[Word] = []
     for item in raw or []:
         if not isinstance(item, dict):
@@ -338,8 +433,28 @@ def _words(raw: Any) -> list[Word]:
         end = _number(item.get("end"))
         if not text or start is None or end is None:
             continue
-        out.append(Word(start=max(0.0, start), end=max(0.0, end), word=text))
+        out.append(
+            Word(
+                start=max(0.0, start),
+                end=max(0.0, end),
+                word=text,
+                probability=_number(item.get("probability")),
+            )
+        )
     return out
+
+
+def _words(raw: Any, language: str | None = None) -> list[Word]:
+    # whisper.cpp emits token pieces with a leading space; OpenAI-style servers
+    # emit real words without one. Only merge in the token case.
+    token_level = any(
+        isinstance(item, dict)
+        and str(item.get("word") or item.get("text") or "").startswith((" ", "\t", "\n", "\r"))
+        for item in (raw or [])
+    )
+    if token_level:
+        return _merge_token_words(raw, language)
+    return _token_words(raw)
 
 
 def server_hint(base_url: str, model: str) -> str:

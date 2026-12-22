@@ -201,6 +201,21 @@ def doctor_report(
             detail += f" serving {served}"
         detail += " (reachable)" if reachable else " (not reachable)"
         report.checks.append(DoctorCheck("ASR server", reachable, detail))
+    # Vulkan cards are not CUDA devices, but they are the cards that run the
+    # transcription when model.runtime is http. Name them so the report does
+    # not say "no GPU" on an AMD machine.
+    from lecturetron.device import query_nvidia_smi, query_vulkan
+
+    if not query_nvidia_smi():
+        for gpu in query_vulkan():
+            report.checks.append(
+                DoctorCheck(
+                    f"Vulkan GPU {gpu['index']} {gpu['name']}",
+                    True,
+                    f"{gpu['total_mib'] / 1024:.1f} GiB VRAM, "
+                    f"{gpu['used_mib'] / 1024:.1f} GiB used (held by the ASR server)",
+                )
+            )
     for gpu in gpus:
         report.checks.append(
             DoctorCheck(
@@ -240,6 +255,22 @@ def vram_picture() -> dict[str, Any]:
     from lecturetron.device import query_nvidia_smi
 
     gpus = query_nvidia_smi()
+    if not gpus:
+        from lecturetron.device import query_vulkan
+
+        vgpus = query_vulkan()
+        if vgpus:
+            gpus = [
+                {
+                    "index": g["index"],
+                    "name": g["name"],
+                    "total_mib": g["total_mib"],
+                    "free_mib": g["total_mib"] - g["used_mib"],
+                    "driver": "vulkan",
+                    "compute_capability": "vulkan",
+                }
+                for g in vgpus
+            ]
     if not gpus:
         return {"total_gb": 0.0, "free_gb": 0.0, "gpus": []}
     return {
@@ -432,11 +463,12 @@ def _probe_http(base_url: str) -> bool:
         return False
 
     root = base_url.rstrip("/")
-    for route in ("/models", "/health"):
+    for route in ("/health", "/models"):
         try:
             with httpx.Client(timeout=2.0) as client:
-                client.get(f"{root}{route}")
-            return True
+                response = client.get(f"{root}{route}")
+            if response.status_code < 400:
+                return True
         except Exception:
             continue
     return False
@@ -448,7 +480,9 @@ def _served_model_hint(settings: Settings) -> str:
 
     try:
         spec, variant = resolve_variant(
-            settings.model.model_id, quantization=settings.model.quantization
+            settings.model.model_id,
+            quantization=settings.model.quantization,
+            runtime="http",
         )
     except Exception:
         return ""

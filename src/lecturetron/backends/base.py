@@ -37,6 +37,7 @@ __all__ = [
     "BackendCapabilities",
     "TranscribeRequest",
     "TranscribeResult",
+    "envelope_untimed_segments",
     "torch_oom_is_recoverable",
 ]
 
@@ -337,6 +338,7 @@ class ASRBackend(abc.ABC):
     def _run(self, request: TranscribeRequest) -> TranscribeResult:
         started = _now()
         result = self._transcribe(request)
+        result.segments = envelope_untimed_segments(result.segments, request.duration)
         elapsed = max(1e-6, _now() - started)
         result.realtime_factor = round(request.duration / elapsed, 3)
         result.model_id = result.model_id or self.model_id
@@ -491,3 +493,29 @@ def normalize_segments(
             )
         )
     return sorted(out, key=lambda s: (s.start, s.end))
+
+
+def envelope_untimed_segments(
+    segments: Sequence[Segment], duration: float
+) -> list[Segment]:
+    """Give untimed text the full request span before chunk merging.
+
+    Several engines return a text-only segment as 0..0. Once the runner
+    offsets that segment to a later chunk, the merger quite correctly sees no
+    overlap with the chunk's audio and drops it. The backend contract has the
+    request duration available, so it is the right boundary for assigning a
+    conservative envelope while retaining the no-timestamps marker.
+    """
+    span = max(0.0, float(duration))
+    out: list[Segment] = []
+    for segment in segments:
+        untimed = "no-timestamps" in segment.flags or (
+            not segment.words and segment.end <= segment.start
+        )
+        if not untimed:
+            out.append(segment)
+            continue
+        if segment.end <= segment.start:
+            segment = segment.model_copy(update={"start": 0.0, "end": span})
+        out.append(segment.flagged("no-timestamps"))
+    return out

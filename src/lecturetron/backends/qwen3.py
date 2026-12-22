@@ -270,7 +270,15 @@ class QwenASRBackend(ASRBackend):
 
         stamps = self._normalize_stamps(result) if with_stamps else []
         if not stamps:
-            return [Segment(start=0.0, end=0.0, text=text, model=self.model_id)]
+            return [
+                Segment(
+                    start=0.0,
+                    end=0.0,
+                    text=text,
+                    model=self.model_id,
+                    flags=["no-timestamps"],
+                )
+            ]
 
         segments: list[Segment] = []
         for span, words in stamps:

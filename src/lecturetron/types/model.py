@@ -153,6 +153,39 @@ class ModelSpec:
 _WHISPER_UPSTREAM_LICENSE = "apache-2.0"
 _WHISPER_CT2_LICENSE = "mit"
 
+
+def _omniasr_spec(model_id: str, label: str, params: str) -> ModelSpec:
+    """Build one official OmniASR v2 family entry."""
+    return ModelSpec(
+        id=model_id,
+        label=label,
+        family="omniasr",
+        kind="asr",
+        stack="transformers",
+        repo=f"hf-audio/{model_id}",
+        repo_verified=True,
+        params=params,
+        license="apache-2.0",
+        languages=("multilingual", "fa"),
+        persian="strong",
+        persian_notes=(
+            "The family advertises multilingual recognition; Persian uses the same "
+            "16 kHz path."
+        ),
+        word_timestamps=False,
+        long_form=False,
+        native_sample_rate=16_000,
+        notes=(
+            "Official OmniASR v2 checkpoint. The Transformers integration currently "
+            "returns text without word timestamps."
+        ),
+        requirements=ModelRequirements(
+            max_audio_seconds=1200.0,
+            notes=("Use the Transformers extra; measure VRAM for the selected parameter size.",),
+        ),
+        docs="docs/research/omniasr.txt",
+    )
+
 CATALOG: tuple[ModelSpec, ...] = (
     # -- Whisper family ------------------------------------------------------
     ModelSpec(
@@ -487,6 +520,15 @@ CATALOG: tuple[ModelSpec, ...] = (
         ),
         docs="docs/research/qwen3-asr.txt",
     ),
+    # -- OmniASR v2 ---------------------------------------------------------
+    _omniasr_spec("omniasr-ctc-300m-v2", "OmniASR CTC 300M v2", "300M"),
+    _omniasr_spec("omniasr-ctc-1b-v2", "OmniASR CTC 1B v2", "1B"),
+    _omniasr_spec("omniasr-ctc-3b-v2", "OmniASR CTC 3B v2", "3B"),
+    _omniasr_spec("omniasr-ctc-7b-v2", "OmniASR CTC 7B v2", "7B"),
+    _omniasr_spec("omniasr-llm-300m-v2", "OmniASR LLM 300M v2", "300M"),
+    _omniasr_spec("omniasr-llm-1b-v2", "OmniASR LLM 1B v2", "1B"),
+    _omniasr_spec("omniasr-llm-3b-v2", "OmniASR LLM 3B v2", "3B"),
+    _omniasr_spec("omniasr-llm-7b-v2", "OmniASR LLM 7B v2", "7B"),
     ModelSpec(
         id="echo",
         label="Deterministic fake ASR (dry runs and tests)",

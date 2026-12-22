@@ -150,6 +150,13 @@ def test_tiny_vram_profile_is_gpu_friendly() -> None:
     assert cfg.chunking.parallel_chunks == 1
 
 
+def test_gguf_profile_selects_the_http_runtime() -> None:
+    cfg = apply_profile(Settings(), "gguf")
+
+    assert cfg.model.quantization == "gguf-q6_k_xl"
+    assert cfg.model.runtime == "http"
+
+
 def test_with_overrides_returns_a_copy() -> None:
     base = Settings()
     updated = base.with_overrides(model={"beam_size": 9})
@@ -204,7 +211,11 @@ def test_the_environment_points_the_process_at_another_root(
 
 def test_the_config_file_names_the_projects_directory(tmp_path: Path) -> None:
     config = tmp_path / "config.toml"
-    config.write_text(f'[paths]\nprojects_dir = "{tmp_path / "courses"}"\n', encoding="utf-8")
+    from lecturetron.config.settings import dump_toml
+
+    config.write_text(
+        dump_toml({"paths": {"projects_dir": tmp_path / "courses"}}), encoding="utf-8"
+    )
     settings = load_settings(config_path=config)
     assert settings.paths.projects_root == tmp_path / "courses"
 

@@ -29,6 +29,7 @@ __all__ = [
     "ensure_cuda_runtime_on_path",
     "has_cuda",
     "query_nvidia_smi",
+    "query_vulkan",
     "resolve_device",
     "system_ram_gb",
     "vram_gb",
@@ -144,6 +145,67 @@ def query_nvidia_smi() -> list[dict[str, object]]:
                 "free_mib": int(float(free)) if free.replace(".", "").isdigit() else 0,
                 "driver": parts[3] if len(parts) > 3 else "unknown",
                 "compute_capability": parts[4] if len(parts) > 4 else "unknown",
+            }
+        )
+    return gpus
+
+
+@lru_cache(maxsize=1)
+def query_vulkan() -> list[dict[str, object]]:
+    """Vulkan/AMD GPUs visible through sysfs and lspci. Empty list when none.
+
+    The Python process never holds the GPU on this route: whisper.cpp does, in
+    another process. This read only describes the card so doctor and the run
+    summary can name it.
+    """
+    import glob as _glob
+
+    gpus: list[dict[str, object]] = []
+    for card_path in sorted(_glob.glob("/sys/class/drm/card[0-9]*")):
+        uevent_path = os.path.join(card_path, "device", "uevent")
+        try:
+            uevent = open(uevent_path).read()
+        except OSError:
+            continue
+        slot = ""
+        for line in uevent.splitlines():
+            if line.startswith("PCI_SLOT_NAME="):
+                slot = line.split("=", 1)[1].strip()
+        if not slot:
+            continue
+        # Only VGA/3D controllers.
+        try:
+            import subprocess as _sp
+
+            proc = _sp.run(
+                ["lspci", "-s", slot],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+            name = proc.stdout.strip()
+            if "VGA" not in name and "3D" not in name and "Display" not in name:
+                continue
+            # Strip the leading "0b:00.0 " prefix.
+            if " " in name:
+                name = name.split(" ", 1)[1]
+            # Drop the trailing revision tag for a cleaner label.
+            name = name.split(" (rev ")[0].strip()
+        except (OSError, subprocess.SubprocessError):
+            name = slot
+        total_path = os.path.join(card_path, "device", "mem_info_vram_total")
+        used_path = os.path.join(card_path, "device", "mem_info_vram_used")
+        try:
+            total = int(open(total_path).read().strip())
+            used = int(open(used_path).read().strip())
+        except (OSError, ValueError):
+            total = 0
+            used = 0
+        gpus.append(
+            {
+                "index": len(gpus),
+                "slot": slot,
+                "name": name,
+                "total_mib": total // (1024 * 1024),
+                "used_mib": used // (1024 * 1024),
             }
         )
     return gpus
@@ -430,6 +492,7 @@ def describe_environment() -> dict[str, object]:
         "python": sys.version.split()[0],
         "cuda_available": has_cuda(),
         "gpus": query_nvidia_smi(),
+        "vulkan_gpus": query_vulkan(),
         "ffmpeg": shutil.which("ffmpeg"),
         "ffprobe": shutil.which("ffprobe"),
         "torch": None,

@@ -2,6 +2,9 @@
 requires = ["hatchling>=1.24"]
 build-backend = "hatchling.build"
 
+[tool.hatch.metadata]
+allow-direct-references = true
+
 [project]
 name = "lecturetron"
 version = "0.1.0"
@@ -60,6 +63,14 @@ transformers = [
   "transformers>=4.44",
   "accelerate>=0.33",
 ]
+# OmniASR is currently documented against the Transformers main branch. Keep
+# this separate from the stable HF extra so existing backends do not change
+# their dependency floor.
+omniasr = [
+  "lecturetron[audio,torch]",
+  "transformers @ https://github.com/huggingface/transformers/archive/refs/heads/main.zip",
+  "accelerate>=0.33",
+]
 faster-whisper = [
   "faster-whisper>=1.0.3",
   "onnxruntime-gpu>=1.18; platform_system == 'Windows'",
@@ -114,7 +125,7 @@ dev = [
   "types-toml",
 ]
 all = [
-  "lecturetron[audio,dsp,faster-whisper,torch,transformers,ctranslate2,convert,llm,llm-local,export,tui,gui,live]",
+  "lecturetron[audio,dsp,faster-whisper,torch,omniasr,ctranslate2,convert,llm,llm-local,export,tui,gui,live]",
 ]
 
 [project.scripts]

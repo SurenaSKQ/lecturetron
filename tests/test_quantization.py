@@ -102,10 +102,23 @@ def test_resolve_model_id_rejects_unknown_variant() -> None:
         resolve_model_id("qwen3-asr-1.7b@does-not-exist")
 
 
-def test_resolve_variant_auto_picks_the_smallest() -> None:
+def test_resolve_variant_auto_picks_the_smallest_native_variant() -> None:
+    spec, variant = resolve_variant("vibevoice-asr", quantization="auto")
+    assert variant is spec.variant("nf4")
+
+
+def test_resolve_variant_auto_keeps_qwen_base_for_external_runtimes() -> None:
     spec, variant = resolve_variant("qwen3-asr-1.7b", quantization="auto")
-    smallest = min(spec.quantizations, key=lambda q: q.approx_weights_gb)
-    assert variant is smallest
+    assert variant is None
+    assert spec.repo == "Qwen/Qwen3-ASR-1.7B"
+
+
+def test_resolve_variant_http_auto_picks_the_smallest_served_variant() -> None:
+    spec, variant = resolve_variant(
+        "qwen3-asr-1.7b", quantization="auto", runtime="http"
+    )
+
+    assert variant is spec.variant("gguf-q5_k_m")
 
 
 def test_resolve_variant_none_keeps_the_base_checkpoint() -> None:
@@ -122,10 +135,18 @@ def test_unknown_quantization_is_rejected() -> None:
 def test_backend_carries_the_resolved_variant(settings) -> None:
     settings.model.model_id = "qwen3-asr-1.7b"
     settings.model.quantization = "gguf-q6_k_xl"
+    settings.model.runtime = "http"
     backend = create_backend(settings)
     assert backend.variant is not None
     assert backend.variant.id == "gguf-q6_k_xl"
     assert backend.info()["variant"] == "gguf-q6_k_xl"
+
+
+def test_native_backend_rejects_an_explicit_external_runtime_variant(settings) -> None:
+    settings.model.model_id = "qwen3-asr-1.7b"
+    settings.model.quantization = "gguf-q6_k_xl"
+    with pytest.raises(UnsupportedModelError, match="model.runtime='http'"):
+        create_backend(settings)
 
 
 # ---------------------------------------------------------------------------

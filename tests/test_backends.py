@@ -12,6 +12,7 @@ from lecturetron.backends.base import (
     BackendCapabilities,
     TranscribeRequest,
     TranscribeResult,
+    envelope_untimed_segments,
     normalize_segments,
 )
 from lecturetron.backends.registry import (
@@ -110,6 +111,39 @@ def test_echo_backend_transcribes_deterministically(settings, fake_segments) -> 
     assert first.model_id == "echo"
     assert all(isinstance(s, Segment) for s in first.segments)
     backend.unload()
+
+
+def test_untimed_segments_receive_the_request_envelope() -> None:
+    segment = Segment(start=0.0, end=0.0, text="text")
+
+    [enveloped] = envelope_untimed_segments([segment], 4.25)
+
+    assert (enveloped.start, enveloped.end) == (0.0, 4.25)
+    assert enveloped.flags == ["no-timestamps"]
+
+
+def test_backend_boundary_envelopes_untimed_output(settings) -> None:
+    numpy = pytest.importorskip("numpy")
+
+    class UntimedBackend(ASRBackend):
+        model_id = "echo"
+
+        def _load(self) -> object:
+            return object()
+
+        def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:
+            return TranscribeResult(
+                segments=[Segment(start=0.0, end=0.0, text="text")],
+                duration=request.duration,
+            )
+
+    backend = UntimedBackend(settings)
+    result = backend.transcribe(
+        TranscribeRequest(audio=numpy.zeros(4_000, dtype="float32"), sample_rate=1_000)
+    )
+
+    assert [(segment.start, segment.end) for segment in result.segments] == [(0.0, 4.0)]
+    assert result.segments[0].flags == ["no-timestamps"]
 
 
 def test_backend_capabilities_declared() -> None:

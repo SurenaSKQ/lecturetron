@@ -130,6 +130,7 @@ PROFILES: dict[str, Profile] = {
             "model": {
                 "model_id": "qwen3-asr-1.7b",
                 "quantization": "gguf-q6_k_xl",
+                "runtime": "http",
                 "device": "cuda",
                 "dtype": "float16",
                 "beam_size": 1,

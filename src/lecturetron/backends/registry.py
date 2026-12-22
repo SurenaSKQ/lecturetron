@@ -34,10 +34,21 @@ _MODULES = (
     "nezamisafa",
     "vibevoice",
     "qwen3",
+    "omniasr",
     "http_asr",
     "echo",
 )
 _loaded = False
+
+# A quantization can only be loaded in-process when its declared runtime is
+# the stack implemented by the model backend.  GGUF variants remain available
+# through the explicit HTTP transport, but they must never be handed to a
+# native loader that cannot read that format.
+_NATIVE_RUNTIME_ALIASES: dict[str, frozenset[str]] = {
+    "faster-whisper": frozenset({"faster-whisper", "ctranslate2"}),
+    "transformers": frozenset({"transformers"}),
+    "qwen-asr": frozenset({"qwen-asr"}),
+}
 
 
 def register(cls: type[ASRBackend]) -> type[ASRBackend]:
@@ -119,11 +130,13 @@ def resolve_variant(
     *,
     backend: str | None = None,
     quantization: str | None = "auto",
+    runtime: str | None = None,
 ) -> tuple[Any, Any]:
     """Resolve (spec, variant) for a requested model and quantization.
 
-    quantization may be a variant id, auto (the smallest declared variant, which
-    is what a 4 GB card wants), or None or none to keep the base checkpoint.
+    quantization may be a variant id, auto (the smallest variant loadable by the
+    selected runtime), or None or none to keep the base checkpoint. Auto uses
+    the native backend unless runtime is explicitly http.
     """
     from lecturetron.types.model import get_spec
 
@@ -133,12 +146,27 @@ def resolve_variant(
     if quantization in {None, "none", "default"}:
         return spec, None
     if quantization == "auto":
-        best = min(spec.quantizations, key=lambda q: q.approx_weights_gb or 99.0, default=None)
+        candidates = [q for q in spec.quantizations if _variant_for_runtime(spec, q, runtime)]
+        best = min(candidates, key=lambda q: q.approx_weights_gb or 99.0, default=None)
         return spec, best
     try:
         return spec, spec.variant(quantization)
     except KeyError as exc:
         raise UnsupportedModelError(str(exc)) from None
+
+
+def _native_variant(spec: ModelSpec, variant: Any) -> bool:
+    """Return whether ``variant`` can be passed to the registered native backend."""
+    runtimes = _NATIVE_RUNTIME_ALIASES.get(spec.stack, frozenset({spec.stack}))
+    return variant.runtime in runtimes
+
+
+def _variant_for_runtime(spec: ModelSpec, variant: Any, runtime: str | None) -> bool:
+    if runtime == "http":
+        from lecturetron.backends.http_asr import RUNTIME_ROUTES_HERE
+
+        return variant.runtime in RUNTIME_ROUTES_HERE
+    return _native_variant(spec, variant)
 
 
 def default_model_id() -> str:
@@ -174,7 +202,10 @@ def create_backend(
         quantization = inline or quantization
 
     spec, variant = resolve_variant(
-        requested, backend=backend or settings.model.backend, quantization=quantization
+        requested,
+        backend=backend or settings.model.backend,
+        quantization=quantization,
+        runtime=settings.model.runtime,
     )
 
     if settings.model.runtime == "http":
@@ -193,6 +224,14 @@ def create_backend(
             variant.repo if variant is not None else spec.repo,
         )
         return instance
+
+    if variant is not None and not _native_variant(spec, variant):
+        msg = (
+            f"{spec.id}@{variant.id} uses runtime {variant.runtime!r}, but the native "
+            "backend cannot load it; set model.runtime='http' and configure "
+            "model.base_url for an OpenAI-compatible server"
+        )
+        raise UnsupportedModelError(msg)
 
     cls = REGISTRY.get(spec.id)
     if cls is None:

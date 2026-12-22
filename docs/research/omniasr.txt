@@ -1,0 +1,52 @@
++==================================================================+
+| OMNIASR                                                         |
++==================================================================+
+
+SOURCE
+======
+
+  Hugging Face model card: hf-audio/omniasr-llm-7b-v2
+  Transformers OmniASR model documentation
+
+FAMILY
+======
+
+  The v2 family publishes eight checkpoints under hf-audio:
+
+    omniasr-ctc-300m-v2
+    omniasr-ctc-1b-v2
+    omniasr-ctc-3b-v2
+    omniasr-ctc-7b-v2
+    omniasr-llm-300m-v2
+    omniasr-llm-1b-v2
+    omniasr-llm-3b-v2
+    omniasr-llm-7b-v2
+
+INTEGRATION
+===========
+
+  OmniASR uses the Transformers runtime and expects 16 kHz audio. CTC models
+  take a processor batch and decode the argmax CTC logits. LLM models use
+  AutoProcessor.apply_transcription_request followed by model.generate.
+
+  The backend keeps imports lazy. It maps decoded text to one no-timestamps
+  segment per returned item. The runner assigns the request duration to that
+  segment before chunk merging, so text survives later chunks without invented
+  word timings.
+
+INSTALL
+=======
+
+  pip install -e ".[omniasr]"
+
+  The extra follows a Transformers main-branch archive, which avoids requiring
+  Git on Windows. Run this from PowerShell with the same Python launcher that
+  runs lecturetron.
+
+LIMITS
+======
+
+  No OmniASR checkpoint in the v2 family is catalogued with a quantized native
+  variant yet. Measure memory for the selected parameter size before choosing a
+  production profile. Timestamp support needs a separate, verified API path and
+  remains disabled in this integration.

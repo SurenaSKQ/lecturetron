@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from lecturetron.audio.plan import ChunkPlanner
 from lecturetron.audio.vad import SpeechRegion, VADResult
+from lecturetron.backends.base import envelope_untimed_segments
 from lecturetron.config import ChunkingConfig, ExportConfig
 from lecturetron.transcribe.merge import (
     compare_key,
@@ -492,6 +493,25 @@ def test_untimed_overlap_drops_only_the_shared_token() -> None:
         assert report.dropped_duplicates == 1
         assert all(not segment.words for segment in segments)
         assert any(cue.estimated for cue in build_cues(segments, ExportConfig()))
+
+
+def test_untimed_chunks_keep_text_after_the_first_chunk() -> None:
+    """Untimed backend output must still occupy its chunk before merging."""
+    plan = [
+        _chunk(0, (0.0, 10.0), (0.0, 10.0)),
+        _chunk(1, (10.0, 20.0), (10.0, 20.0)),
+    ]
+    results: dict[str, list[Segment]] = {}
+    for index, text in enumerate(("first chunk", "second chunk")):
+        [segment] = envelope_untimed_segments(
+            [Segment(start=0.0, end=0.0, text=text)], 10.0
+        )
+        results[f"c{index}"] = [segment.offset(index * 10.0)]
+
+    segments, _ = merge_chunk_results(results, plan)
+
+    assert [segment.text for segment in segments] == ["first chunk", "second chunk"]
+    assert all("no-timestamps" in segment.flags for segment in segments)
 
 
 def test_mixed_timing_at_seam_keeps_words_and_text() -> None:

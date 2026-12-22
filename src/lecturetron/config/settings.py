@@ -224,6 +224,10 @@ class ModelConfig(_Base):
     #: way, so a dozen checkpoints share one transport.
     runtime: Literal["auto", "http"] = "auto"
     base_url: str = "http://127.0.0.1:8080/v1"
+    #: Longest audio one request may carry. The HTTP backend windows the plan on
+    #: this, so a whisper.cpp server that holds an 8 GB card can take a whole
+    #: lecture while a 4 GB card can cap the window lower.
+    max_audio_seconds: float = Field(default=3600.0, gt=0.0)
     api_key_env: str = "LECTURETRON_ASR_API_KEY"
     device: Literal["auto", "cuda", "cpu"] = "auto"
     dtype: Literal["auto", "float32", "float16", "bfloat16"] = "auto"
@@ -504,12 +508,24 @@ def dump_toml(data: dict[str, Any]) -> str:
     section such as chunking.vad survives a rewrite instead of collapsing into
     a quoted string that no longer loads.
     """
+    data = _toml_safe(data)
     try:
         import tomli_w
 
         return tomli_w.dumps(data)
     except ImportError:
         return _simple_toml(data)
+
+
+def _toml_safe(value: Any) -> Any:
+    """Convert Path values before handing data to tomli-w on Windows."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _toml_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_toml_safe(item) for item in value)
+    return value
 
 
 def _simple_toml(data: dict[str, Any], prefix: str = "") -> str:
