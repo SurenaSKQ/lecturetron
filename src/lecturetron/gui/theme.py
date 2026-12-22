@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from PyQt6.QtGui import QColor, QPalette
 
 __all__ = [
+    "DESIGN_TOKENS",
     "STATE_COLOURS",
     "STATE_LABELS",
     "Theme",
@@ -20,6 +21,19 @@ __all__ = [
     "state_label",
     "theme_for",
 ]
+
+# Shared geometry and semantic labels keep new workspace pages visually aligned.
+DESIGN_TOKENS = {
+    "space_1": 4,
+    "space_2": 8,
+    "space_3": 12,
+    "space_4": 16,
+    "radius": 6,
+    "border_width": 1,
+    "confidence_good": "good",
+    "confidence_warn": "warn",
+    "confidence_bad": "bad",
+}
 
 
 @dataclass(frozen=True, slots=True)

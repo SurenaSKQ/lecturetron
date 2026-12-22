@@ -61,6 +61,7 @@ from lecturetron.gui.dialogs import (
 from lecturetron.gui.theme import state_label
 from lecturetron.gui.views import ChunkGrid, ProjectDelegate, RunProgressPanel, TranscriptView
 from lecturetron.gui.worker import BackgroundTask, ChunkProgress, RunStarted, SignalReporter
+from lecturetron.gui.workspace import NAVIGATION, InspectorPanel
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops import (
     ConvertResult,
@@ -145,6 +146,16 @@ class LectureTronWindow(QMainWindow):
 
     # -- construction ------------------------------------------------------
     def _build_ui(self) -> None:
+        self.workspace_nav = QListWidget()
+        self.workspace_nav.setAccessibleName("Workspace navigation")
+        self.workspace_nav.setMaximumHeight(190)
+        for nav_label in NAVIGATION:
+            item = QListWidgetItem(nav_label)
+            item.setData(Qt.ItemDataRole.UserRole, nav_label)
+            self.workspace_nav.addItem(item)
+        self.workspace_nav.currentRowChanged.connect(self._navigate_workspace)
+        self.workspace_nav.setCurrentRow(1)
+
         self.projects = QListWidget()
         self.projects.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.projects.currentRowChanged.connect(self._on_project_selected)
@@ -157,6 +168,7 @@ class LectureTronWindow(QMainWindow):
         sidebar = QWidget()
         sidebar_layout = QVBoxLayout(sidebar)
         sidebar_layout.setContentsMargins(0, 0, 0, 0)
+        sidebar_layout.addWidget(self.workspace_nav)
         sidebar_layout.addWidget(QLabel("PROJECTS"))
         # The directory that was looked at, so a reader who sees no
         # projects knows where to look.
@@ -215,6 +227,9 @@ class LectureTronWindow(QMainWindow):
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(sidebar)
         splitter.addWidget(self.tabs)
+        self.inspector = InspectorPanel(self)
+        self.inspector.set_record("Selection", "Select a segment, chunk, run, or export to inspect it.")
+        splitter.addWidget(self.inspector)
         splitter.setStretchFactor(1, 3)
 
         # The progress of a run belongs above everything, where it is
@@ -249,6 +264,18 @@ class LectureTronWindow(QMainWindow):
         self._clock.timeout.connect(self._tick_clock)
         self._run_started_at = 0.0
         self._run_total = 0
+
+    def _navigate_workspace(self, row: int) -> None:
+        """Map persistent workspace navigation onto the existing views."""
+        if row < 0:
+            return
+        item = self.workspace_nav.item(row)
+        if item is None:
+            return
+        page = item.data(Qt.ItemDataRole.UserRole)
+        targets = {"Overview": 2, "Transcript": 0, "Audio": 0, "Runs": 1, "Exports": 0, "Settings": 2}
+        if page in targets and hasattr(self, "tabs"):
+            self.tabs.setCurrentIndex(targets[page])
 
     def _build_toolbar(self) -> None:
         """The actions a reader reaches for, on the window and not in a menu.
@@ -794,6 +821,9 @@ class LectureTronWindow(QMainWindow):
         if self._busy():
             self._say("a run is already in progress")
             return
+        # Windows keeps the prepared wav locked while QMediaPlayer has it as
+        # its source. Release that handle before preparation replaces the file.
+        self.audio.player.clear()
         name = self.selected_project or ""
         control = RunControl()
         self._run_control = control
@@ -951,6 +981,15 @@ class LectureTronWindow(QMainWindow):
         if not (0 <= index < self.plan_grid.chunk_count):
             return
         self.tabs.setCurrentWidget(self.plan_pane)
+        chunk = self.plan_grid._chunks[index]
+        self.inspector.set_record(
+            f"Chunk {index}",
+            {
+                "core": f"{format_hms(chunk.core.start)} - {format_hms(chunk.core.end)}",
+                "audio": f"{format_hms(chunk.audio.start)} - {format_hms(chunk.audio.end)}",
+                "speech": f"{chunk.speech_ratio:.0%}",
+            },
+        )
         self._say(f"chunk {index} of the plan")
 
     def show_range(self) -> None:
