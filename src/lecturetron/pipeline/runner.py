@@ -42,6 +42,7 @@ from lecturetron.types import (
     Segment,
     TimeSpan,
     digest_of,
+    stable_segment_id,
 )
 
 __all__ = ["PipelineRunner", "ProgressReporter", "RunSummary"]
@@ -900,12 +901,16 @@ class _StreamingWavWriter:
 
 
 def _dump(path: Path, segments: Sequence[Segment], meta: dict[str, Any] | None = None) -> Path:
+    materialized = [
+        segment.model_copy(update={"id": stable_segment_id(segment, index)})
+        for index, segment in enumerate(segments)
+    ]
     payload = {
         "meta": meta or {},
         "generated_at": utcnow(),
-        "segments": [s.model_dump(mode="json", exclude_none=True) for s in segments],
+        "segments": [s.model_dump(mode="json", exclude_none=True) for s in materialized],
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    log.info("wrote %s (%s segments)", path.name, len(segments))
+    log.info("wrote %s (%s segments)", path.name, len(materialized))
     return path

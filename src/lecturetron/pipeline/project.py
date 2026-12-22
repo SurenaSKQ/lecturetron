@@ -181,11 +181,11 @@ class Project:
     ) -> Project:
         project = cls(root)
         project.root.mkdir(parents=True, exist_ok=True)
-        for sub in ("audio", "chunks", "transcripts", "exports", "logs"):
+        for sub in ("audio", "chunks", "transcripts", "transcripts/revisions", "exports", "logs"):
             (project.root / sub).mkdir(parents=True, exist_ok=True)
 
         project._manifest = {
-            "schema": 1,
+            "schema": 2,
             "name": name or slugify(project.root.name),
             "title": title or name or project.root.name,
             "language": language,
@@ -194,6 +194,9 @@ class Project:
             "sources": [dataclasses.asdict(s) for s in (sources or [])],
             "state": JobState.PENDING.value,
             "runs": [],
+            "revisions": [],
+            "exports": [],
+            "events": [],
             "notes": "",
         }
         project.save()
@@ -222,10 +225,24 @@ class Project:
     def load(self) -> Project:
         try:
             self._manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            self._migrate_manifest()
         except (OSError, json.JSONDecodeError) as exc:
             msg = f"could not read {self.manifest_path}: {exc}"
             raise ConfigError(msg) from exc
         return self
+
+    def _migrate_manifest(self) -> None:
+        """Upgrade an old manifest in memory and persist it atomically."""
+        schema = int(self._manifest.get("schema", 1))
+        changed = False
+        if schema < 2:
+            self._manifest.setdefault("revisions", [])
+            self._manifest.setdefault("exports", [])
+            self._manifest.setdefault("events", [])
+            self._manifest["schema"] = 2
+            changed = True
+        if changed:
+            self.save()
 
     def save(self) -> None:
         self._manifest["updated_at"] = utcnow()
@@ -258,6 +275,10 @@ class Project:
     @property
     def name(self) -> str:
         return str(self._manifest.get("name") or self.root.name)
+
+    @property
+    def schema_version(self) -> int:
+        return int(self._manifest.get("schema", 1))
 
     @property
     def title(self) -> str:
@@ -332,6 +353,10 @@ class Project:
         return self.root / "transcripts"
 
     @property
+    def revisions_dir(self) -> Path:
+        return self.transcripts_dir / "revisions"
+
+    @property
     def exports_dir(self) -> Path:
         return self.root / "exports"
 
@@ -364,6 +389,22 @@ class Project:
 
     def final_transcript(self) -> Path:
         return self.transcripts_dir / "final.json"
+
+    @property
+    def revision_records(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._manifest.get("revisions", []) if isinstance(item, dict)]
+
+    @property
+    def export_records(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._manifest.get("exports", []) if isinstance(item, dict)]
+
+    @property
+    def activity_events(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._manifest.get("events", []) if isinstance(item, dict)]
+
+    def append_event(self, event: dict[str, Any]) -> None:
+        self._manifest.setdefault("events", []).append(dict(event))
+        self.save()
 
     # -- settings ----------------------------------------------------------
     def settings(self, **overrides: Any) -> Settings:

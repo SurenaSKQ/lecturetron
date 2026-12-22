@@ -438,6 +438,14 @@ class ChunkStore:
             (time.time(), fmt, str(p), p.stat().st_size if p.is_file() else 0, segments),
         )
 
+    def recent_exports(self, limit: int = 50) -> list[dict[str, Any]]:
+        """Return export records newest first for workspace history."""
+        rows = self._conn.execute(
+            "SELECT created_at, format, path, bytes, segments FROM exports ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     # -- maintenance -------------------------------------------------------
     def stats(self) -> dict[str, Any]:
         chunks = self._conn.execute(

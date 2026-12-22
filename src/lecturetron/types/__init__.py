@@ -15,6 +15,7 @@ from lecturetron.types.core import (
     Word,
     digest_of,
     short_digest,
+    stable_segment_id,
 )
 from lecturetron.types.model import (
     CATALOG,
@@ -46,4 +47,5 @@ __all__ = [
     "list_specs",
     "short_digest",
     "specs_for_stack",
+    "stable_segment_id",
 ]

@@ -32,6 +32,7 @@ __all__ = [
     "Word",
     "digest_of",
     "short_digest",
+    "stable_segment_id",
 ]
 
 CHUNK_DIGEST_LENGTH = 16
@@ -182,6 +183,18 @@ class Segment(BaseModel):
         if self.words:
             update["text"] = " ".join(w.word for w in words).strip()
         return self.model_copy(update=update)
+
+
+def stable_segment_id(segment: Segment, index: int = 0) -> str:
+    """Return a deterministic identifier for a transcript segment.
+
+    Engine output from older projects has no identifier. The timing, chunk and
+    text fields provide enough identity to keep edits attached after a reload;
+    the index breaks ties for genuinely identical adjacent segments.
+    """
+    if segment.id:
+        return segment.id
+    return f"seg-{digest_of(index, round(segment.start, 6), round(segment.end, 6), segment.text, segment.chunk_id)}"
 
 
 @dataclass(frozen=True, slots=True)
