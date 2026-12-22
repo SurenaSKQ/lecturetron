@@ -290,13 +290,33 @@ def _copy_wav_that_already_matches(
         raise AudioError(msg) from exc
 
     if info.sample_rate != sample_rate or info.channels != channels:
-        msg = (
-            f"{ffmpeg_binary} not found on PATH and {src_p.name} is "
-            f"{info.sample_rate} Hz {info.channels} ch, while the run needs "
-            f"{sample_rate} Hz {channels} ch. Install ffmpeg, or use a source "
-            "that already matches."
-        )
-        raise AudioError(msg)
+        if info.channels != channels:
+            msg = (
+                f"{ffmpeg_binary} not found on PATH and {src_p.name} is "
+                f"{info.sample_rate} Hz {info.channels} ch, while the run needs "
+                f"{sample_rate} Hz {channels} ch. Install ffmpeg, or use a source "
+                "that already matches."
+            )
+            raise AudioError(msg)
+        try:
+            import numpy as np
+            import soundfile as sf
+
+            data, rate = sf.read(str(src_p), dtype="float32", always_2d=True)
+            if rate != sample_rate:
+                data = _resample(data, int(rate), sample_rate)
+            scratch = dst_p.with_name(f"{dst_p.stem}.part{dst_p.suffix}")
+            sf.write(str(scratch), np.clip(data, -1.0, 1.0), sample_rate, subtype="PCM_16")
+            os.replace(scratch, dst_p)
+            return dst_p
+        except (ImportError, OSError, ValueError) as exc:
+            msg = (
+                f"{ffmpeg_binary} not found on PATH and {src_p.name} is "
+                f"{info.sample_rate} Hz {info.channels} ch, while the run needs "
+                f"{sample_rate} Hz {channels} ch. Install ffmpeg, or use a source "
+                "that already matches."
+            )
+            raise AudioError(msg) from exc
 
     scratch = dst_p.with_name(f"{dst_p.stem}.part{dst_p.suffix}")
     shutil.copy2(src_p, scratch)
@@ -341,9 +361,26 @@ def load_audio(
 
     frames = -1
     start_frame = 0
+    crop_start = 0
+    crop_frames: int | None = None
     if duration is not None:
-        frames = max(1, round(duration * native_rate))
-    if offset:
+        requested_frames = max(1, round(duration * sample_rate))
+        if native_rate != sample_rate:
+            # Resampling a short slice independently changes its filter edges
+            # compared with resampling the full recording and then slicing.
+            # Read a bounded context around the request, resample that block,
+            # and crop the requested target-rate interval afterwards.
+            context = 1.0
+            context_start = max(0.0, offset - context)
+            start_frame = max(0, round(context_start * native_rate))
+            end_frame = round((offset + duration + context) * native_rate)
+            frames = max(1, end_frame - start_frame)
+            crop_start = max(0, round((offset - start_frame / native_rate) * sample_rate))
+            crop_frames = requested_frames
+        else:
+            frames = max(1, round(duration * native_rate))
+            start_frame = max(0, round(offset * native_rate))
+    elif offset:
         start_frame = max(0, round(offset * native_rate))
 
     try:
@@ -360,31 +397,31 @@ def load_audio(
 
     if rate != sample_rate:
         data = _resample(data, rate, sample_rate)
+        if crop_frames is not None:
+            data = data[crop_start : crop_start + crop_frames]
     if mono and data.shape[1] > 1:
         data = data.mean(axis=1, keepdims=True)
     return np.ascontiguousarray(data, dtype="float32").reshape(-1)
 
 
 def _resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
-    """Polyphase resample with a scipy kernel when available, else linear."""
+    """Deterministically resample a block with linear interpolation.
+
+    The sample grid uses source-rate coordinates directly, so a slice and the
+    corresponding range of a full-file resample produce identical samples.
+    """
     import numpy as np
 
     if src_rate == dst_rate or data.size == 0:
         return data
-    try:
-        from math import gcd
-
-        from scipy.signal import resample_poly
-
-        g = gcd(int(src_rate), int(dst_rate))
-        return resample_poly(data, dst_rate // g, src_rate // g, axis=0).astype("float32")
-    except ImportError:
-        log.debug("scipy unavailable, using linear resampling %d -> %d", src_rate, dst_rate)
-        n_out = round(data.shape[0] * dst_rate / src_rate)
-        src_idx = np.linspace(0.0, data.shape[0] - 1.0, num=n_out, dtype="float64")
-        return np.interp(src_idx, np.arange(data.shape[0], dtype="float64"), data[:, 0]).astype(
-            "float32"
-        )[:, None]
+    n_out = round(data.shape[0] * dst_rate / src_rate)
+    source_positions = np.arange(n_out, dtype="float64") * src_rate / dst_rate
+    source_grid = np.arange(data.shape[0], dtype="float64")
+    channels = [
+        np.interp(source_positions, source_grid, data[:, channel])
+        for channel in range(data.shape[1])
+    ]
+    return np.stack(channels, axis=1).astype("float32")
 
 
 def to_mono_16k(
