@@ -83,6 +83,9 @@ Extras stay separate, so you install only the ones you need:
   +----------------+--------------------------------------------+
 
 Python 3.10 or newer. ffmpeg on PATH for input that is not already wav or flac.
+The faster-whisper extra is available through Python 3.14. On Python 3.15,
+lecturetron[all,dev] skips that optional backend until ONNX Runtime publishes
+compatible wheels; use Python 3.14 for local CTranslate2 Whisper inference.
 Run lecturetron doctor to check a machine.
 
 
