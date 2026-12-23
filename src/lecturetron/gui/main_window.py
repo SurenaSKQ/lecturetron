@@ -157,6 +157,8 @@ class LectureTronWindow(QMainWindow):
     def __init__(self, project_name: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle(f"{__app_name__} {__version__}")
+        self.setMinimumSize(900, 620)
+        self.resize(1180, 760)
         self.inspector: InspectorPanel
         self.workspace_state = WorkspaceStateStore()
         self.workspace_state.subscribe(self._workspace_state_changed)
@@ -195,7 +197,8 @@ class LectureTronWindow(QMainWindow):
     def _build_ui(self) -> None:
         self.workspace_nav = QListWidget()
         self.workspace_nav.setAccessibleName("Workspace navigation")
-        self.workspace_nav.setMaximumWidth(190)
+        self.workspace_nav.setMinimumWidth(145)
+        self.workspace_nav.setMaximumWidth(210)
         for nav_label in NAVIGATION:
             item = QListWidgetItem(nav_label)
             item.setData(Qt.ItemDataRole.UserRole, nav_label)
@@ -219,17 +222,23 @@ class LectureTronWindow(QMainWindow):
         projects_layout.addWidget(
             QLabel("Choose a project to continue its audio and transcript workflow.")
         )
+        self.project_import = ProjectImportPanel(projects_page)
+        self.project_import.submitted.connect(self._submit_project_import)
+        projects_layout.addWidget(self.project_import)
         # The directory that was looked at, so a reader who sees no
         # projects knows where to look.
         self.projects_root = QLabel(projects_root_label())
         self.projects_root.setStyleSheet("padding: 0 6px 4px 6px; color: palette(mid);")
         self.projects_root.setToolTip(projects_root_label(full=True))
         projects_layout.addWidget(self.projects_root)
-        projects_layout.addWidget(self.projects, 1)
+        self.projects_empty = QLabel("No projects yet. Create one above to get started.")
+        self.projects_empty.setProperty("role", "muted")
+        self.projects_empty.setWordWrap(True)
+        projects_layout.addWidget(self.projects_empty)
+        self.projects.setMinimumHeight(80)
+        self.projects.setMaximumHeight(190)
+        projects_layout.addWidget(self.projects)
         projects_layout.addWidget(self.detail)
-        self.project_import = ProjectImportPanel(projects_page)
-        self.project_import.submitted.connect(self._submit_project_import)
-        projects_layout.addWidget(self.project_import)
 
         self.transcript = TranscriptView()
         self.transcript.list.clicked.connect(self._inspect_transcript_row)
@@ -713,7 +722,11 @@ class LectureTronWindow(QMainWindow):
             "Selection", "Select a segment, chunk, run, or export to inspect it."
         )
         splitter.addWidget(self.inspector)
+        self.inspector.setMinimumWidth(190)
+        self.inspector.setMaximumWidth(320)
+        splitter.setChildrenCollapsible(False)
         splitter.setStretchFactor(1, 3)
+        splitter.setSizes([165, 770, 220])
 
         # The progress of a run belongs above everything, where it is
         # seen without changing tabs. It is hidden until a run starts.
@@ -1901,6 +1914,9 @@ class LectureTronWindow(QMainWindow):
         if self.projects.currentRow() < 0 and self.project_rows:
             self.projects.setCurrentRow(0)
         self.projects.blockSignals(False)
+        has_projects = bool(self.project_rows)
+        self.projects.setVisible(has_projects)
+        self.projects_empty.setVisible(not has_projects)
 
         index = self.projects.currentRow()
         if 0 <= index < len(self.project_rows):
@@ -2233,6 +2249,8 @@ class LectureTronWindow(QMainWindow):
 
     def new_project(self) -> None:
         self._show_page("Projects")
+        if self.workspace_alert.severity != "busy":
+            self.workspace_alert.clear()
         self.project_import.set_mode("create")
         self.project_import.name.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -2240,6 +2258,8 @@ class LectureTronWindow(QMainWindow):
         if self._require_project() is None:
             return
         self._show_page("Projects")
+        if self.workspace_alert.severity != "busy":
+            self.workspace_alert.clear()
         self.project_import.set_mode("add")
         self.project_import.sources.setFocus(Qt.FocusReason.OtherFocusReason)
 

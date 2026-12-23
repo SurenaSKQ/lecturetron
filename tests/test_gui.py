@@ -1005,6 +1005,39 @@ def test_add_audio_action_uses_inline_import_workspace(window, monkeypatch, tmp_
     assert calls == [("demo", [audio], True)]
 
 
+def test_empty_projects_page_keeps_import_controls_visible(qt_app) -> None:
+    win = build_window()
+    win.resize(1100, 700)
+    win.show()
+    qt_app.processEvents()
+
+    assert win.projects.isHidden()
+    assert win.projects_empty.isVisible()
+    assert win.project_import.isVisible()
+    assert win.project_import.browse_button.isVisible()
+    assert win.workspace_nav.width() >= 145
+    assert win.inspector.width() >= 190
+
+    win.close()
+
+
+def test_project_creation_from_workspace_saves_selected_audio(window, lecture, monkeypatch) -> None:
+    source = lecture.project.sources[0].path
+
+    def run_inline(target, *, on_success):
+        on_success(target())
+
+    monkeypatch.setattr(window, "_start", run_inline)
+    window.new_project()
+    window.project_import.name.setText("created-from-workspace")
+    window.project_import.sources.setPlainText(str(source))
+    window.project_import.submit()
+
+    assert any(row.name == "created-from-workspace" for row in window.project_rows)
+    assert "created-from-workspace" in window.workspace_alert.message.text()
+    assert pump(lambda: not window._running_tasks())
+
+
 def test_clean_dialog_defaults_to_keeping_the_cache(qt_app) -> None:
     assert CleanDialog().drop_cache() is False
 
