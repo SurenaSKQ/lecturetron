@@ -59,20 +59,20 @@ from lecturetron.errors import LectureTronError
 from lecturetron.gui.audio import AudioPanel
 from lecturetron.gui.dialogs import (
     EXPORT_FORMATS,
-    AddSourcesDialog,
     CleanDialog,
     ConfigGetDialog,
     ConfigSetDialog,
     ConfirmDialog,
     ConvertDialog,
     InfoDialog,
-    NewProjectDialog,
     ProbeDialog,
     RecordDialog,
     TableDialog,
     TranscriptRangeDialog,
+    path_list,
 )
 from lecturetron.gui.export_page import ExportComposer
+from lecturetron.gui.project_import import ProjectImportPanel
 from lecturetron.gui.revision_editor import RevisionEditor
 from lecturetron.gui.run_page import RunOptionsForm
 from lecturetron.gui.state import WorkspaceEvent, WorkspaceState, WorkspaceStateStore
@@ -227,6 +227,9 @@ class LectureTronWindow(QMainWindow):
         projects_layout.addWidget(self.projects_root)
         projects_layout.addWidget(self.projects, 1)
         projects_layout.addWidget(self.detail)
+        self.project_import = ProjectImportPanel(projects_page)
+        self.project_import.submitted.connect(self._submit_project_import)
+        projects_layout.addWidget(self.project_import)
 
         self.transcript = TranscriptView()
         self.transcript.list.clicked.connect(self._inspect_transcript_row)
@@ -1904,9 +1907,11 @@ class LectureTronWindow(QMainWindow):
             # Signals are blocked above, so the pane is loaded here whatever
             # the row the window opened on.
             self.selected_project = self.project_rows[index].name
+            self.project_import.set_existing_project_available(True)
             self.load_project_views()
         else:
             self.selected_project = None
+            self.project_import.set_existing_project_available(False)
             self.workspace_header.setText("Projects")
             self._refresh_workspace_pages()
         self._say(f"{len(self.project_rows)} project(s)")
@@ -1958,6 +1963,7 @@ class LectureTronWindow(QMainWindow):
             elif answer == QMessageBox.StandardButton.Discard:
                 self.revision_editor.discard_changes()
         self.selected_project = name
+        self.project_import.set_existing_project_available(True)
         self._loaded_project = name
         self.workspace_state.apply_event(WorkspaceEvent("project.selected", name))
         self.load_project_views()
@@ -2226,60 +2232,78 @@ class LectureTronWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.plan_pane)
 
     def new_project(self) -> None:
-        dialog = NewProjectDialog(self)
-        if not dialog.exec():
-            return
-        values = dialog.values()
-        if not values["sources"]:
-            self._error("give at least one audio file")
-            return
-
-        def target() -> Any:
-            return create_project(
-                values["name"],
-                values["sources"],
-                title=values["title"],
-                language=values["language"],
-                move=values["move"],
-                dry_run=values["dry_run"],
-            )
-
-        def done(result: Any) -> None:
-            lines = [
-                f"{name}: {format_hms(info.duration)}, {info.channels}ch @ "
-                f"{info.sample_rate} Hz, {info.codec}"
-                for name, info in result.files
-            ]
-            if result.dry_run:
-                lines.append(f"ok: {result.total_hms} total. Nothing written.")
-            else:
-                self.selected_project = result.name
-                self._refresh_after_change()
-                lines.append(f"created {result.name} at {result.root}")
-            self._info("New project", "\n".join(lines))
-
-        self._start(target, on_success=done)
+        self._show_page("Projects")
+        self.project_import.set_mode("create")
+        self.project_import.name.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def add_sources(self) -> None:
+        if self._require_project() is None:
+            return
+        self._show_page("Projects")
+        self.project_import.set_mode("add")
+        self.project_import.sources.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _submit_project_import(self, values: dict[str, Any]) -> None:
+        try:
+            sources = path_list(values["sources_text"])
+        except (TypeError, ValueError) as exc:
+            self.workspace_alert.show_message(f"Audio paths are invalid: {exc}", "error")
+            return
+        if not sources:
+            self.workspace_alert.show_message("Choose or paste at least one audio file.", "error")
+            self.project_import.sources.setFocus(Qt.FocusReason.OtherFocusReason)
+            return
+        if values["mode"] == "create":
+            if not values["name"]:
+                self.workspace_alert.show_message("Enter a name for the new project.", "error")
+                self.project_import.name.setFocus(Qt.FocusReason.OtherFocusReason)
+                return
+
+            def target() -> Any:
+                return create_project(
+                    values["name"],
+                    sources,
+                    title=values["title"],
+                    language=values["language"],
+                    move=values["move"],
+                    dry_run=values["dry_run"],
+                )
+
+            def done(result: Any) -> None:
+                lines = [
+                    f"{name}: {format_hms(info.duration)}, {info.channels}ch @ "
+                    f"{info.sample_rate} Hz, {info.codec}"
+                    for name, info in result.files
+                ]
+                if result.dry_run:
+                    lines.append(f"ok: {result.total_hms} total. Nothing written.")
+                else:
+                    self.selected_project = result.name
+                    self._refresh_after_change()
+                    lines.append(f"created {result.name} at {result.root}")
+                self.project_import.clear_sources()
+                self.workspace_alert.show_message("\n".join(lines), "success")
+                self._say(
+                    f"created project {result.name}" if not result.dry_run else "preview complete"
+                )
+
+            self._start(target, on_success=done)
+            return
+
         name = self._require_project()
         if name is None:
-            return
-        dialog = AddSourcesDialog(self)
-        if not dialog.exec():
-            return
-        values = dialog.values()
-        if not values["sources"]:
-            self._error("give at least one audio file")
             return
 
         def done(result: Any) -> None:
             lines = [f"+ {file} ({format_hms(info.duration)})" for file, info in result.files]
             lines.append(f"project now holds {result.total_hms}")
             self._refresh_after_change()
-            self._info("Add audio", "\n".join(lines))
+            self.project_import.clear_sources()
+            self.workspace_alert.show_message("\n".join(lines), "success")
+            self._say(f"added {len(result.files)} audio file(s) to {name}")
 
         self._start(
-            lambda: add_sources(name, values["sources"], move=values["move"]),
+            lambda: add_sources(name, sources, move=values["move"]),
             on_success=done,
         )
 

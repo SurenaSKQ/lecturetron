@@ -943,6 +943,68 @@ def test_new_project_dialog_splits_paths(qt_app) -> None:
     assert values["language"] == "fa"
 
 
+def test_new_project_action_uses_inline_import_workspace(window, monkeypatch, tmp_path) -> None:
+    calls: list[dict[str, Any]] = []
+    started: dict[str, Any] = {}
+
+    def fake_create_project(name, sources, **options):
+        calls.append({"name": name, "sources": sources, **options})
+
+    monkeypatch.setattr("lecturetron.gui.main_window.create_project", fake_create_project)
+    monkeypatch.setattr(
+        window,
+        "_start",
+        lambda target, *, on_success: started.update(target=target, on_success=on_success),
+    )
+    audio = tmp_path / "week 3.wav"
+
+    window.new_project()
+    assert window.workspace_nav.currentItem().text() == "Projects"
+    assert window.project_import.mode.currentData() == "create"
+    window.project_import.name.setText("CS101 week 3")
+    window.project_import.title.setText("Week 3 lecture")
+    window.project_import.sources.setPlainText(str(audio))
+    window.project_import.submit()
+    started["target"]()
+
+    assert calls == [
+        {
+            "name": "CS101 week 3",
+            "sources": [audio],
+            "title": "Week 3 lecture",
+            "language": "fa",
+            "move": False,
+            "dry_run": False,
+        }
+    ]
+
+
+def test_add_audio_action_uses_inline_import_workspace(window, monkeypatch, tmp_path) -> None:
+    calls: list[tuple[str, list[Path], bool]] = []
+    started: dict[str, Any] = {}
+
+    def fake_add_sources(name, sources, *, move=False):
+        calls.append((name, sources, move))
+
+    monkeypatch.setattr("lecturetron.gui.main_window.add_sources", fake_add_sources)
+    monkeypatch.setattr(
+        window,
+        "_start",
+        lambda target, *, on_success: started.update(target=target, on_success=on_success),
+    )
+    audio = tmp_path / "extra.wav"
+
+    window.add_sources()
+    assert window.workspace_nav.currentItem().text() == "Projects"
+    assert window.project_import.mode.currentData() == "add"
+    window.project_import.sources.setPlainText(str(audio))
+    window.project_import.move_files.setChecked(True)
+    window.project_import.submit()
+    started["target"]()
+
+    assert calls == [("demo", [audio], True)]
+
+
 def test_clean_dialog_defaults_to_keeping_the_cache(qt_app) -> None:
     assert CleanDialog().drop_cache() is False
 
