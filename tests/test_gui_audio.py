@@ -16,6 +16,8 @@ pytest.importorskip("PyQt6", reason="the GUI needs `pip install 'lecturetron[gui
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from lecturetron.audio.io import waveform_peaks
@@ -80,15 +82,36 @@ def test_the_waveform_finds_the_time_under_the_pointer(qt_app) -> None:
     assert view.time_at(track.right()) == pytest.approx(60.0)
 
 
-def test_the_waveform_reports_a_click(qt_app) -> None:
+def test_the_waveform_click_seeks(qt_app) -> None:
     view = WaveformView()
     view.resize(400, 92)
     view.set_peaks([(0.0, 0.5)] * 100, 60.0)
+    view.show()
     seen: list[float] = []
     view.seekRequested.connect(seen.append)
     track = view.track_rect()
-    view.seekRequested.emit(view.time_at(track.left() + track.width() / 4))
+    QTest.mouseClick(
+        view, Qt.MouseButton.LeftButton, pos=QPoint(int(track.left() + track.width() / 4), 40)
+    )
     assert seen == [pytest.approx(15.0)]
+
+
+def test_the_waveform_drag_selects_a_time_range(qt_app) -> None:
+    view = WaveformView()
+    view.resize(400, 92)
+    view.set_peaks([(0.0, 0.5)] * 100, 60.0)
+    view.show()
+    seen: list[tuple[float, float]] = []
+    view.rangeSelected.connect(lambda start, end: seen.append((start, end)))
+    track = view.track_rect()
+    QTest.mousePress(
+        view, Qt.MouseButton.LeftButton, pos=QPoint(int(track.left() + track.width() / 4), 40)
+    )
+    QTest.mouseMove(view, QPoint(int(track.left() + track.width() * 3 / 4), 40))
+    QTest.mouseRelease(
+        view, Qt.MouseButton.LeftButton, pos=QPoint(int(track.left() + track.width() * 3 / 4), 40)
+    )
+    assert seen == [(pytest.approx(15.0), pytest.approx(45.0))]
 
 
 def test_an_empty_waveform_has_no_audio(qt_app) -> None:
@@ -153,6 +176,25 @@ def test_the_panel_reports_the_position(qt_app, tone: Path) -> None:
     assert seen[-1] == pytest.approx(1.0, abs=0.2)
 
 
+def test_ab_context_playback_seeks_and_stops_at_the_selected_revision_range(qt_app) -> None:
+    panel = AudioPanel()
+    sought: list[float] = []
+    played: list[bool] = []
+    paused: list[bool] = []
+    panel.seek = sought.append
+    panel.play = lambda: played.append(True)
+    panel.pause = lambda: paused.append(True)
+    panel.set_ab_ranges((1.0, 2.0), (1.25, 2.75))
+
+    panel.play_ab("revision")
+    assert sought == [1.25]
+    assert played == [True]
+    assert panel._playback_limit == 2.75
+    panel._check_playback_limit(2.75)
+    assert paused == [True]
+    assert panel._playback_limit is None
+
+
 def test_a_seek_before_the_file_is_ready_is_kept(qt_app, tone: Path) -> None:
     """A reader who clicks a line at once must still hear from that point."""
     panel = AudioPanel()
@@ -167,6 +209,13 @@ def test_the_panel_with_no_audio_says_so(qt_app) -> None:
     panel.set_audio(None)
     assert panel.play_button.isEnabled() is False
     assert "no audio" in panel.hint.text()
+
+
+def test_the_panel_offers_review_speeds(qt_app) -> None:
+    panel = AudioPanel()
+    index = panel.speed.findData(1.5)
+    panel.speed.setCurrentIndex(index)
+    assert panel.player._player.playbackRate() == pytest.approx(1.5)
 
 
 def test_the_panel_clears(qt_app, tone: Path) -> None:

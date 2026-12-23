@@ -10,15 +10,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, pyqtSignal
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import (
+    QDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
+    QProgressBar,
     QScrollArea,
     QSplitter,
     QStackedWidget,
@@ -27,13 +30,82 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-__all__ = ["InspectorPanel", "WorkspaceShell", "workspace_card"]
+__all__ = [
+    "CommandPalette",
+    "InlineAlert",
+    "InspectorPanel",
+    "WorkspaceShell",
+    "workspace_card",
+]
 
 
 NAVIGATION = ("Projects", "Overview", "Transcript", "Audio", "Runs", "Exports", "Settings")
 
 
-def workspace_card(title: str, value: str = "", detail: str = "", parent: QWidget | None = None) -> QFrame:
+class InlineAlert(QFrame):
+    """A persistent, accessible status banner for workspace feedback."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.severity = ""
+        self.message = QLabel(self)
+        self.message.setWordWrap(True)
+        self.message.setAccessibleName("Workspace notification")
+        self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.progress = QProgressBar(self)
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedWidth(72)
+        self.dismiss = QToolButton(self)
+        self.dismiss.setText("Dismiss")
+        self.dismiss.setAccessibleName("Dismiss workspace notification")
+        self.dismiss.clicked.connect(self.clear)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 4, 8, 4)
+        layout.addWidget(self.message, 1)
+        layout.addWidget(self.progress)
+        layout.addWidget(self.dismiss)
+        self.setVisible(False)
+
+    def show_message(self, message: str, severity: str = "info") -> None:
+        """Show feedback until dismissed or replaced by another message."""
+        self.severity = severity
+        self.message.setText(message)
+        self.message.setAccessibleDescription(f"{severity}: {message}")
+        self.progress.setVisible(severity == "busy")
+        self.dismiss.setVisible(severity != "busy")
+        self.setProperty("severity", severity)
+        self._apply_semantic_style()
+        self.setVisible(bool(message))
+
+    def clear(self) -> None:
+        """Hide the current message and stop any visible activity indicator."""
+        self.severity = ""
+        self.message.clear()
+        self.progress.setVisible(False)
+        self.setVisible(False)
+
+    def _apply_semantic_style(self) -> None:
+        from lecturetron.gui.theme import mix, theme_for
+
+        theme = theme_for(self.palette())
+        color = {
+            "error": theme.bad,
+            "warning": theme.warn,
+            "busy": theme.accent,
+        }.get(self.severity, theme.accent)
+        background = mix(theme.track, color, 0.16)
+        self.setStyleSheet(
+            "QFrame {"
+            f"background-color: {background.name()}; "
+            f"border: 1px solid {color.name()}; "
+            "border-radius: 6px; }"
+        )
+
+
+def workspace_card(
+    title: str, value: str = "", detail: str = "", parent: QWidget | None = None
+) -> QFrame:
     """Create a compact semantic card used by overview and inspector pages."""
     card = QFrame(parent)
     card.setFrameShape(QFrame.Shape.StyledPanel)
@@ -76,6 +148,68 @@ class InspectorPanel(QFrame):
             self.body.setPlainText("\n".join(lines))
         else:
             self.body.setPlainText(str(record) if record is not None else "")
+
+
+class CommandPalette(QDialog):
+    """Searchable, keyboard-first picker for workspace commands."""
+
+    def __init__(self, commands: list[str], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Command palette")
+        self.setAccessibleName("Command palette")
+        self.setModal(True)
+        self.setMinimumWidth(420)
+        self.command: str | None = None
+        self._commands = tuple(commands)
+
+        self.search = QLineEdit(self)
+        self.search.setAccessibleName("Search workspace commands")
+        self.search.setPlaceholderText("Type a command or page name")
+        self.search.installEventFilter(self)
+        self.results = QListWidget(self)
+        self.results.setAccessibleName("Matching workspace commands")
+        self.results.itemActivated.connect(self._accept_item)
+        self.search.textChanged.connect(self._filter_commands)
+        self.search.returnPressed.connect(self._accept_current)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.search)
+        layout.addWidget(self.results, 1)
+        self._filter_commands("")
+        self.resize(500, 340)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self.search.setFocus()
+
+    def eventFilter(self, watched: Any, event: QEvent) -> bool:
+        if (
+            watched is self.search
+            and event.type() == QEvent.Type.KeyPress
+            and event.key() == Qt.Key.Key_Down
+            and self.results.count()
+        ):
+            self.results.setFocus()
+            self.results.setCurrentRow(0)
+            return True
+        return super().eventFilter(watched, event)
+
+    def _filter_commands(self, query: str) -> None:
+        needle = query.casefold().strip()
+        self.results.clear()
+        for command in self._commands:
+            if needle in command.casefold():
+                self.results.addItem(command)
+        if self.results.count():
+            self.results.setCurrentRow(0)
+
+    def _accept_current(self) -> None:
+        item = self.results.currentItem()
+        if item is not None:
+            self._accept_item(item)
+
+    def _accept_item(self, item: QListWidgetItem) -> None:
+        self.command = item.text()
+        self.accept()
 
 
 class WorkspaceShell(QWidget):
@@ -163,7 +297,9 @@ class WorkspaceShell(QWidget):
             action = QAction(self)
             action.setShortcut(QKeySequence(sequence))
             action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            action.triggered.connect(lambda _checked=False, command=command: self.commandRequested.emit(command))
+            action.triggered.connect(
+                lambda _checked=False, command=command: self.commandRequested.emit(command)
+            )
             self.addAction(action)
             self._actions[name] = action
 
@@ -197,4 +333,6 @@ class WorkspaceShell(QWidget):
         return button
 
     def set_rtl(self, enabled: bool) -> None:
-        self.setLayoutDirection(Qt.LayoutDirection.RightToLeft if enabled else Qt.LayoutDirection.LeftToRight)
+        self.setLayoutDirection(
+            Qt.LayoutDirection.RightToLeft if enabled else Qt.LayoutDirection.LeftToRight
+        )

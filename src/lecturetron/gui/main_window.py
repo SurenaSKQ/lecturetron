@@ -1,10 +1,7 @@
-"""The main window.
+"""The persistent desktop workspace for project, transcript and run workflows.
 
-Projects sit on the left, and transcript, chunk plan, status and run log fill
-four tabs on the right. Every action calls lecturetron.ops, so the window
-offers the commands the CLI and the TUI offer. BackgroundTask runs the long
-ones on their own thread and reports back over signals, and RunControl stops a
-run the way Ctrl+C does in a terminal.
+Every data operation goes through ``lecturetron.ops``. BackgroundTask runs
+long actions on worker threads and reports their progress through Qt signals.
 """
 
 from __future__ import annotations
@@ -13,13 +10,24 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -27,12 +35,19 @@ from PyQt6.QtWidgets import (
     QMenuBar,
     QMessageBox,
     QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
     QToolBar,
+    QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -43,13 +58,13 @@ from lecturetron.config import load_settings
 from lecturetron.errors import LectureTronError
 from lecturetron.gui.audio import AudioPanel
 from lecturetron.gui.dialogs import (
+    EXPORT_FORMATS,
     AddSourcesDialog,
     CleanDialog,
     ConfigGetDialog,
     ConfigSetDialog,
     ConfirmDialog,
     ConvertDialog,
-    ExportDialog,
     InfoDialog,
     NewProjectDialog,
     ProbeDialog,
@@ -58,10 +73,19 @@ from lecturetron.gui.dialogs import (
     TableDialog,
     TranscriptRangeDialog,
 )
+from lecturetron.gui.export_page import ExportComposer
+from lecturetron.gui.revision_editor import RevisionEditor
+from lecturetron.gui.state import WorkspaceEvent, WorkspaceState, WorkspaceStateStore
 from lecturetron.gui.theme import state_label
 from lecturetron.gui.views import ChunkGrid, ProjectDelegate, RunProgressPanel, TranscriptView
 from lecturetron.gui.worker import BackgroundTask, ChunkProgress, RunStarted, SignalReporter
-from lecturetron.gui.workspace import NAVIGATION, InspectorPanel
+from lecturetron.gui.workspace import (
+    NAVIGATION,
+    CommandPalette,
+    InlineAlert,
+    InspectorPanel,
+    workspace_card,
+)
 from lecturetron.logging_setup import get_logger
 from lecturetron.ops import (
     ConvertResult,
@@ -72,6 +96,7 @@ from lecturetron.ops import (
     RunOptions,
     RunOutcome,
     add_sources,
+    chunk_diagnostics,
     clean_project,
     config_env_vars,
     config_get,
@@ -81,27 +106,41 @@ from lecturetron.ops import (
     config_view,
     convert_model,
     create_project,
+    create_revision,
+    diff_revisions,
     doctor_report,
+    export_history,
     export_transcript,
     format_hms,
     list_projects,
+    list_revisions,
+    load_revision,
     model_fits,
     models_rows,
+    open_export_folder,
     open_project,
     plan_for,
     probe_files,
     profiles_rows,
+    project_config_overrides,
+    project_config_reset,
+    project_config_set,
+    project_config_set_many,
     project_info,
     projects_root_label,
     record_audio,
     remove_project,
-    resume_project,
+    rerun_range,
+    retry_failed_chunks,
+    reveal_export,
+    run_history,
     run_project,
     settings_for,
     transcript_window,
     user_config_path,
     variant_rows,
     vram_picture,
+    workspace_snapshot,
 )
 
 log = get_logger(__name__)
@@ -118,6 +157,9 @@ class LectureTronWindow(QMainWindow):
     def __init__(self, project_name: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle(f"{__app_name__} {__version__}")
+        self.inspector: InspectorPanel
+        self.workspace_state = WorkspaceStateStore()
+        self.workspace_state.subscribe(self._workspace_state_changed)
         self.project_rows: list[Any] = []
         self.selected_project: str | None = project_name
         self._task: BackgroundTask | None = None
@@ -138,6 +180,10 @@ class LectureTronWindow(QMainWindow):
         self._catalog_rows: dict[str, Any] | None = None
         # How long the audio of the selected project is.
         self._audio_seconds = 0.0
+        self._selected_range: tuple[float, float] | None = None
+        self._engine_segment_ranges: list[tuple[float, float]] = []
+        self._settings_effective: dict[str, Any] = {}
+        self._settings_overrides: dict[str, Any] = {}
 
         self._build_ui()
         self._build_toolbar()
@@ -148,13 +194,13 @@ class LectureTronWindow(QMainWindow):
     def _build_ui(self) -> None:
         self.workspace_nav = QListWidget()
         self.workspace_nav.setAccessibleName("Workspace navigation")
-        self.workspace_nav.setMaximumHeight(190)
+        self.workspace_nav.setMaximumWidth(190)
         for nav_label in NAVIGATION:
             item = QListWidgetItem(nav_label)
             item.setData(Qt.ItemDataRole.UserRole, nav_label)
             self.workspace_nav.addItem(item)
         self.workspace_nav.currentRowChanged.connect(self._navigate_workspace)
-        self.workspace_nav.setCurrentRow(1)
+        self.workspace_nav.setCurrentRow(0)
 
         self.projects = QListWidget()
         self.projects.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -165,21 +211,24 @@ class LectureTronWindow(QMainWindow):
         self.detail.setWordWrap(True)
         self.detail.setStyleSheet("padding: 4px; color: palette(mid);")
 
-        sidebar = QWidget()
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(0, 0, 0, 0)
-        sidebar_layout.addWidget(self.workspace_nav)
-        sidebar_layout.addWidget(QLabel("PROJECTS"))
+        projects_page = QWidget()
+        projects_layout = QVBoxLayout(projects_page)
+        projects_layout.setContentsMargins(14, 14, 14, 14)
+        projects_layout.addWidget(QLabel("Projects"))
+        projects_layout.addWidget(
+            QLabel("Choose a project to continue its audio and transcript workflow.")
+        )
         # The directory that was looked at, so a reader who sees no
         # projects knows where to look.
         self.projects_root = QLabel(projects_root_label())
         self.projects_root.setStyleSheet("padding: 0 6px 4px 6px; color: palette(mid);")
         self.projects_root.setToolTip(projects_root_label(full=True))
-        sidebar_layout.addWidget(self.projects_root)
-        sidebar_layout.addWidget(self.projects, 1)
-        sidebar_layout.addWidget(self.detail)
+        projects_layout.addWidget(self.projects_root)
+        projects_layout.addWidget(self.projects, 1)
+        projects_layout.addWidget(self.detail)
 
         self.transcript = TranscriptView()
+        self.transcript.list.clicked.connect(self._inspect_transcript_row)
         self.status_view = _read_only_view()
         self.log_view = _read_only_view()
         self.plan_table = QTableWidget(0, 5)
@@ -203,32 +252,429 @@ class LectureTronWindow(QMainWindow):
         plan_layout.addWidget(self.plan_table, 1)
 
         self.tabs = QTabWidget()
-        # The audio sits above the transcript, because the two belong
-        # together: a reader clicks a line to hear it, and hears the
-        # audio to know which line to look at.
         self.audio = AudioPanel()
         self.audio.seekRequested.connect(self._play_from)
         self.transcript.seekRequested.connect(self._play_from)
         self.audio.positionChanged.connect(self._follow_audio)
+        self.audio.rangeSelected.connect(self._range_selected)
+        self.audio.rangeCleared.connect(self._clear_selected_range)
 
         transcript_pane = QWidget()
         transcript_layout = QVBoxLayout(transcript_pane)
         transcript_layout.setContentsMargins(8, 8, 8, 8)
-        transcript_layout.setSpacing(6)
-        transcript_layout.addWidget(self.audio)
-        transcript_layout.addWidget(self.transcript, 1)
+        transcript_modes = QTabWidget(transcript_pane)
+        transcript_modes.addTab(self.transcript, "Read transcript")
+        revision_page = QWidget(transcript_modes)
+        revision_layout = QVBoxLayout(revision_page)
+        revision_actions = QHBoxLayout()
+        self.revision_choice = QComboBox(revision_page)
+        self.revision_choice.setAccessibleName("Transcript revision")
+        self.revision_choice.currentIndexChanged.connect(self._open_selected_revision)
+        self.compare_revision_choice = QComboBox(revision_page)
+        self.compare_revision_choice.setAccessibleName("Revision to compare from")
+        self.compare_revision_choice.setMinimumWidth(150)
+        self.compare_revision_choice.addItem("Compare from: engine output", "engine")
+        self.compare_revision_button = QPushButton("Compare revisions", revision_page)
+        self.compare_revision_button.clicked.connect(self._compare_revisions)
+        self.compare_revision_button.setEnabled(False)
+        self.create_revision_button = QPushButton("Create revision", revision_page)
+        self.create_revision_button.clicked.connect(self._create_revision)
+        revision_actions.addWidget(self.revision_choice, 1)
+        revision_actions.addWidget(self.compare_revision_choice)
+        revision_actions.addWidget(self.compare_revision_button)
+        revision_actions.addWidget(self.create_revision_button)
+        revision_layout.addLayout(revision_actions)
+        self.revision_editor = RevisionEditor(revision_page)
+        self.revision_editor.seekRequested.connect(self._play_from)
+        self.revision_editor.selectionChanged.connect(self._revision_selection_changed)
+        self.revision_editor.saved.connect(self._revision_saved)
+        self.revision_editor.dirtyChanged.connect(
+            lambda dirty: self.workspace_state.update(dirty=dirty)
+        )
+        self.revision_editor.saveFailed.connect(self._say)
+        revision_layout.addWidget(self.revision_editor, 1)
+        transcript_modes.addTab(revision_page, "Edit revision")
+        transcript_layout.addWidget(transcript_modes, 1)
         self.transcript_pane = transcript_pane
 
-        self.tabs.addTab(transcript_pane, "Transcript")
         self.tabs.addTab(plan_pane, "Chunk plan")
         self.tabs.addTab(self.status_view, "Status")
         self.tabs.addTab(self.log_view, "Run log")
 
+        self.page_stack = QStackedWidget()
+        self.page_stack.setAccessibleName("Workspace pages")
+        self.overview_view = _read_only_view()
+        overview_page = QWidget()
+        overview_layout = QVBoxLayout(overview_page)
+        self.overview_cards = QWidget(overview_page)
+        self.overview_cards_layout = QGridLayout(self.overview_cards)
+        self.overview_cards_layout.setContentsMargins(0, 0, 0, 0)
+        self.overview_cards_layout.setSpacing(12)
+        overview_layout.addWidget(self.overview_cards)
+        self.overview_action = QPushButton("Choose a next action")
+        self.overview_action.clicked.connect(self._run_overview_action)
+        overview_layout.addWidget(self.overview_action)
+        activity_heading = QLabel("Project activity")
+        activity_heading.setProperty("role", "section-title")
+        overview_layout.addWidget(activity_heading)
+        overview_layout.addWidget(self.overview_view, 1)
+        self._overview_action_callback: Callable[[], Any] | None = None
+        self.runs_table = _history_table(
+            ["Run", "State", "Model", "Device", "Chunks", "Elapsed", "RTF"]
+        )
+        self.exports_table = _history_table(["Created", "Revision", "Range", "Files", "State"])
+        self.export_composer = ExportComposer()
+        self.export_composer.previewRequested.connect(self._preview_export)
+        self.export_composer.writeRequested.connect(self._write_export)
+        self._export_preview_context: tuple[str, Any, dict[str, Any]] | None = None
+        self.settings_tree = QTreeWidget()
+        self.settings_tree.setHeaderLabels(["Setting", "Global default", "Effective value"])
+        self.settings_tree.setAccessibleName("Effective project settings")
+        self.settings_tree.setColumnWidth(0, 260)
+        self.settings_tree.currentItemChanged.connect(self._select_setting_item)
+        self.settings_profile = QComboBox()
+        self.settings_profile.setAccessibleName("Default profile for the next run")
+        self.settings_profile.addItem("Keep configured profile", "")
+        self.settings_profile_button = QPushButton("Use for next run")
+        self.settings_profile_button.setToolTip(
+            "Use this profile as the default in run dialogs for this workspace session"
+        )
+        self.settings_profile_button.clicked.connect(self._apply_settings_profile)
+        self.settings_model = QComboBox()
+        self.settings_model.setAccessibleName("Project model override")
+        self.settings_model.addItem("Keep configured model", "")
+        self.settings_model.currentIndexChanged.connect(self._update_model_fit_hint)
+        self.settings_device = QComboBox()
+        self.settings_device.setAccessibleName("Project compute device override")
+        self.settings_device.addItem("Keep configured device", "")
+        for device in ("auto", "cuda", "cpu"):
+            self.settings_device.addItem(device, device)
+        self.settings_fit = QLabel("Hardware fit is checked when model details are available")
+        self.settings_fit.setWordWrap(True)
+        self.settings_fit.setProperty("role", "muted")
+        self.apply_compute_button = QPushButton("Save project model/device")
+        self.apply_compute_button.clicked.connect(self._apply_compute_overrides)
+        self._settings_model_rows: dict[str, dict[str, Any]] = {}
+        self._settings_free_vram_gb = 0.0
+        self.denoise_enabled = QCheckBox("Prepare audio with denoising")
+        self.denoise_method = QComboBox()
+        for method in ("none", "spectral_gate", "noisereduce", "afftdn"):
+            self.denoise_method.addItem(method.replace("_", " ").title(), method)
+        self.audio_sample_rate = QSpinBox()
+        self.audio_sample_rate.setRange(8_000, 48_000)
+        self.audio_sample_rate.setSingleStep(1_000)
+        self.audio_sample_rate.setSuffix(" Hz")
+        self.audio_sample_rate.setAccessibleName("Prepared audio sample rate")
+        self.audio_sample_rate.setToolTip("Speech models usually expect 16 kHz audio.")
+        self.audio_channels = QComboBox()
+        self.audio_channels.addItem("Mono", 1)
+        self.audio_channels.addItem("Stereo", 2)
+        self.audio_channels.setAccessibleName("Prepared audio channels")
+        self.denoise_strength = QDoubleSpinBox()
+        self.denoise_strength.setRange(0.0, 1.0)
+        self.denoise_strength.setSingleStep(0.05)
+        self.denoise_strength.setDecimals(2)
+        self.denoise_strength.setAccessibleName("Noise reduction strength")
+        self.denoise_strength.setToolTip(
+            "Higher values remove more background noise but can introduce speech artifacts."
+        )
+        self.highpass_hz = QDoubleSpinBox()
+        self.highpass_hz.setRange(0.0, 1_000.0)
+        self.highpass_hz.setSingleStep(5.0)
+        self.highpass_hz.setDecimals(0)
+        self.highpass_hz.setSuffix(" Hz")
+        self.highpass_hz.setAccessibleName("Denoise high-pass filter cutoff")
+        self.highpass_hz.setToolTip(
+            "Removes low-frequency rumble below this cutoff; use 0 to disable it."
+        )
+        self.vad_backend = QComboBox()
+        self.vad_backend.setAccessibleName("Speech detection method")
+        for method in ("energy", "silero", "none"):
+            self.vad_backend.addItem(method.title(), method)
+        self.vad_threshold = QDoubleSpinBox()
+        self.vad_threshold.setRange(0.0, 1.0)
+        self.vad_threshold.setSingleStep(0.05)
+        self.vad_threshold.setDecimals(2)
+        self.vad_threshold.setAccessibleName("Speech detection sensitivity threshold")
+        self.vad_threshold.setToolTip(
+            "Raise the threshold to ignore more background sound; lower it to keep quieter speech."
+        )
+        self.chunk_target = QDoubleSpinBox()
+        self.chunk_target.setRange(2.0, 1800.0)
+        self.chunk_target.setDecimals(1)
+        self.chunk_target.setSuffix(" s")
+        self.chunk_target.setAccessibleName("Target chunk duration in seconds")
+        self.chunk_min = QDoubleSpinBox()
+        self.chunk_min.setRange(0.1, 1_800.0)
+        self.chunk_min.setDecimals(1)
+        self.chunk_min.setSuffix(" s")
+        self.chunk_min.setAccessibleName("Minimum chunk duration in seconds")
+        self.chunk_max = QDoubleSpinBox()
+        self.chunk_max.setRange(0.1, 1_800.0)
+        self.chunk_max.setDecimals(1)
+        self.chunk_max.setSuffix(" s")
+        self.chunk_max.setAccessibleName("Maximum chunk duration in seconds")
+        self.chunk_context_before = QDoubleSpinBox()
+        self.chunk_context_before.setRange(0.0, 30.0)
+        self.chunk_context_before.setDecimals(1)
+        self.chunk_context_before.setSuffix(" s")
+        self.chunk_context_before.setAccessibleName("Audio context before each chunk")
+        self.chunk_context_before.setToolTip(
+            "Audio included before a chunk to help the model recognize its opening words."
+        )
+        self.chunk_context_after = QDoubleSpinBox()
+        self.chunk_context_after.setRange(0.0, 30.0)
+        self.chunk_context_after.setDecimals(1)
+        self.chunk_context_after.setSuffix(" s")
+        self.chunk_context_after.setAccessibleName("Audio context after each chunk")
+        self.chunk_context_after.setToolTip(
+            "Audio included after a chunk to help the model recognize its final words."
+        )
+        self.parallel_chunks = QSpinBox()
+        self.parallel_chunks.setRange(1, 16)
+        self.parallel_chunks.setAccessibleName("Parallel transcription chunks")
+        self.postprocess_enabled = QCheckBox("Apply transcript cleanup")
+        self.persian_normalize = QCheckBox("Normalize Persian spelling and spacing")
+        self.persian_digits = QCheckBox("Use Persian digits")
+        preparation_group = QGroupBox("Audio preparation and transcript cleanup")
+        preparation_layout = QVBoxLayout(preparation_group)
+        audio_group = QGroupBox("Audio conversion and denoising")
+        audio_form = QFormLayout(audio_group)
+        audio_form.addRow("Prepared sample rate", self.audio_sample_rate)
+        audio_form.addRow("Prepared channels", self.audio_channels)
+        audio_form.addRow(self.denoise_enabled)
+        audio_form.addRow("Denoise method", self.denoise_method)
+        audio_form.addRow("Noise reduction strength", self.denoise_strength)
+        audio_form.addRow("High-pass filter", self.highpass_hz)
+        chunking_group = QGroupBox("Speech detection and chunking")
+        chunking_form = QFormLayout(chunking_group)
+        chunking_form.addRow("Speech detection", self.vad_backend)
+        chunking_form.addRow("Speech sensitivity", self.vad_threshold)
+        chunking_form.addRow("Target chunk length", self.chunk_target)
+        chunking_form.addRow("Minimum chunk length", self.chunk_min)
+        chunking_form.addRow("Maximum chunk length", self.chunk_max)
+        chunking_form.addRow("Context before chunk", self.chunk_context_before)
+        chunking_form.addRow("Context after chunk", self.chunk_context_after)
+        chunking_form.addRow("Parallel chunks", self.parallel_chunks)
+        transcript_group = QGroupBox("Transcript cleanup")
+        transcript_layout = QVBoxLayout(transcript_group)
+        transcript_layout.addWidget(self.postprocess_enabled)
+        transcript_layout.addWidget(self.persian_normalize)
+        transcript_layout.addWidget(self.persian_digits)
+        preparation_layout.addWidget(audio_group)
+        preparation_layout.addWidget(chunking_group)
+        preparation_layout.addWidget(transcript_group)
+        self._settings_control_map: dict[str, QWidget] = {
+            "audio.target_sample_rate": self.audio_sample_rate,
+            "audio.channels": self.audio_channels,
+            "denoise.enabled": self.denoise_enabled,
+            "denoise.method": self.denoise_method,
+            "denoise.noise_reduction_strength": self.denoise_strength,
+            "denoise.highpass_hz": self.highpass_hz,
+            "chunking.vad.backend": self.vad_backend,
+            "chunking.vad.threshold": self.vad_threshold,
+            "chunking.target_seconds": self.chunk_target,
+            "chunking.min_seconds": self.chunk_min,
+            "chunking.max_seconds": self.chunk_max,
+            "chunking.context_before": self.chunk_context_before,
+            "chunking.context_after": self.chunk_context_after,
+            "chunking.parallel_chunks": self.parallel_chunks,
+            "postprocess.enabled": self.postprocess_enabled,
+            "postprocess.persian_normalize": self.persian_normalize,
+            "postprocess.persian_digits": self.persian_digits,
+        }
+        self.export_format_checks: dict[str, QCheckBox] = {}
+        export_formats_widget = QWidget()
+        export_formats_layout = QGridLayout(export_formats_widget)
+        export_formats_layout.setContentsMargins(0, 0, 0, 0)
+        for index, name in enumerate(EXPORT_FORMATS):
+            check = QCheckBox(name)
+            check.stateChanged.connect(self._update_structured_settings_dirty)
+            self.export_format_checks[name] = check
+            export_formats_layout.addWidget(check, index // 4, index % 4)
+        self.export_write_both_ends = QCheckBox("Write both caption endpoints")
+        self.export_max_chars = QSpinBox()
+        self.export_max_chars.setRange(10, 200)
+        self.export_max_chars.setAccessibleName("Maximum characters per caption line")
+        self.export_max_lines = QSpinBox()
+        self.export_max_lines.setRange(1, 8)
+        self.export_max_lines.setAccessibleName("Maximum lines per caption")
+        self.export_min_duration = QDoubleSpinBox()
+        self.export_min_duration.setRange(0.1, 60.0)
+        self.export_min_duration.setDecimals(1)
+        self.export_min_duration.setSuffix(" s")
+        self.export_min_duration.setAccessibleName("Minimum caption duration in seconds")
+        self.export_gap = QDoubleSpinBox()
+        self.export_gap.setRange(0.0, 30.0)
+        self.export_gap.setDecimals(1)
+        self.export_gap.setSuffix(" s")
+        self.export_gap.setAccessibleName("Gap between captions in seconds")
+        self.export_filename = QLineEdit()
+        self.export_filename.setAccessibleName("Export filename template")
+        self._settings_control_map.update(
+            {
+                "export.write_both_ends": self.export_write_both_ends,
+                "export.max_chars_per_line": self.export_max_chars,
+                "export.max_lines_per_caption": self.export_max_lines,
+                "export.min_caption_duration_s": self.export_min_duration,
+                "export.gap_s": self.export_gap,
+                "export.filename_template": self.export_filename,
+            }
+        )
+        export_group = QGroupBox("Export defaults and caption layout")
+        export_form = QFormLayout(export_group)
+        export_form.addRow("Default formats", export_formats_widget)
+        export_form.addRow(self.export_write_both_ends)
+        export_form.addRow("Characters per line", self.export_max_chars)
+        export_form.addRow("Lines per caption", self.export_max_lines)
+        export_form.addRow("Minimum caption duration", self.export_min_duration)
+        export_form.addRow("Caption gap", self.export_gap)
+        export_form.addRow("Filename template", self.export_filename)
+        self._settings_form_baseline: dict[str, Any] = {}
+        for control in self._settings_control_map.values():
+            signal = (
+                control.currentIndexChanged
+                if isinstance(control, QComboBox)
+                else control.valueChanged
+                if isinstance(control, (QDoubleSpinBox, QSpinBox))
+                else control.textChanged
+                if isinstance(control, QLineEdit)
+                else control.toggled
+            )
+            signal.connect(self._update_structured_settings_dirty)
+        self.save_preparation_button = QPushButton("Save changed project settings")
+        self.save_preparation_button.setToolTip(
+            "Only changed controls become project overrides; unchanged global defaults stay inherited"
+        )
+        self.save_preparation_button.setEnabled(False)
+        self.save_preparation_button.clicked.connect(self._save_structured_settings)
+        quick_settings = QVBoxLayout()
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(QLabel("Next-run profile"))
+        profile_row.addWidget(self.settings_profile, 1)
+        profile_row.addWidget(self.settings_profile_button)
+        model_row = QHBoxLayout()
+        model_row.addWidget(self.settings_model, 2)
+        model_row.addWidget(self.settings_device)
+        model_row.addWidget(self.settings_fit, 2)
+        model_row.addWidget(self.apply_compute_button)
+        quick_settings.addLayout(profile_row)
+        quick_settings.addLayout(model_row)
+        settings_editor = QHBoxLayout()
+        self.setting_key_label = QLabel("Select a setting to edit a project override")
+        self.setting_key_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.setting_value = QLineEdit()
+        self.setting_value.setAccessibleName("Project setting value")
+        self.setting_value.setPlaceholderText('Enter a TOML value, for example 30 or "fa"')
+        self.apply_project_override_button = QPushButton("Set project override")
+        self.apply_project_override_button.clicked.connect(self._set_project_override)
+        self.reset_project_override_button = QPushButton("Reset override")
+        self.reset_project_override_button.clicked.connect(self._reset_project_override)
+        self.apply_project_override_button.setEnabled(False)
+        self.reset_project_override_button.setEnabled(False)
+        settings_editor.addWidget(self.setting_key_label, 1)
+        settings_editor.addWidget(self.setting_value, 2)
+        settings_editor.addWidget(self.apply_project_override_button)
+        settings_editor.addWidget(self.reset_project_override_button)
+        self.page_stack.addWidget(projects_page)
+        self.page_stack.addWidget(overview_page)
+        self.page_stack.addWidget(transcript_pane)
+        audio_page = QWidget()
+        audio_layout = QVBoxLayout(audio_page)
+        audio_layout.setContentsMargins(8, 8, 8, 8)
+        audio_layout.addWidget(self.audio)
+        range_actions = QHBoxLayout()
+        self.range_status = QLabel("Drag across the waveform to select a range")
+        self.review_range_button = QPushButton("Review range")
+        self.review_range_button.clicked.connect(self._review_selected_range)
+        self.rerun_range_button = QPushButton("Retranscribe range")
+        self.rerun_range_button.setToolTip(
+            "Re-run chunks that overlap this selection; chunk boundaries can extend past it"
+        )
+        self.rerun_range_button.clicked.connect(self._rerun_selected_range)
+        self.review_range_button.setEnabled(False)
+        self.rerun_range_button.setEnabled(False)
+        range_actions.addWidget(self.range_status, 1)
+        range_actions.addWidget(self.review_range_button)
+        range_actions.addWidget(self.rerun_range_button)
+        audio_layout.addLayout(range_actions)
+        audio_layout.addWidget(self.plan_grid, 1)
+        self.page_stack.addWidget(audio_page)
+        runs_page = QWidget()
+        runs_layout = QVBoxLayout(runs_page)
+        runs_controls = QHBoxLayout()
+        runs_controls.addWidget(QLabel("Run history"))
+        self.run_filter = QComboBox()
+        self.run_filter.setAccessibleName("Filter run history")
+        for label, state in (
+            ("All runs", "all"),
+            ("Running", "running"),
+            ("Complete", "done"),
+            ("Failed", "failed"),
+            ("Interrupted", "interrupted"),
+        ):
+            self.run_filter.addItem(label, state)
+        self.run_filter.currentIndexChanged.connect(self._filter_run_rows)
+        runs_controls.addWidget(self.run_filter)
+        runs_controls.addStretch(1)
+        self.retry_failed_button = QPushButton("Retry failed chunks")
+        self.retry_failed_button.clicked.connect(self.resume_project)
+        runs_controls.addWidget(self.retry_failed_button)
+        self.chunk_diagnostics_button = QPushButton("Chunk diagnostics")
+        self.chunk_diagnostics_button.setToolTip(
+            "Inspect persisted timing and output metrics for the selected run"
+        )
+        self.chunk_diagnostics_button.clicked.connect(self._show_run_diagnostics)
+        runs_controls.addWidget(self.chunk_diagnostics_button)
+        runs_layout.addLayout(runs_controls)
+        runs_layout.addWidget(self.runs_table, 1)
+        runs_layout.addWidget(self.tabs, 1)
+        self.page_stack.addWidget(runs_page)
+        self.runs_table.cellClicked.connect(self._inspect_run_row)
+        exports_page = QWidget()
+        exports_layout = QVBoxLayout(exports_page)
+        export_actions = QHBoxLayout()
+        export_actions.addWidget(QLabel("Export history"))
+        export_actions.addStretch(1)
+        self.copy_export_button = QPushButton("Copy path")
+        self.copy_export_button.clicked.connect(self._copy_export_path)
+        self.reexport_button = QPushButton("Re-export")
+        self.reexport_button.clicked.connect(self._reexport_selected)
+        export_actions.addWidget(self.copy_export_button)
+        export_actions.addWidget(self.reexport_button)
+        self.open_exports_button = QPushButton("Open export folder")
+        self.open_exports_button.clicked.connect(self._open_export_folder)
+        export_actions.addWidget(self.open_exports_button)
+        exports_layout.addLayout(export_actions)
+        exports_layout.addWidget(self.export_composer)
+        exports_layout.addWidget(self.exports_table, 1)
+        self.exports_table.cellDoubleClicked.connect(self._reveal_export_row)
+        self.exports_table.cellClicked.connect(self._inspect_export_row)
+        self.page_stack.addWidget(exports_page)
+        settings_page = QWidget()
+        settings_layout = QVBoxLayout(settings_page)
+        settings_layout.addWidget(
+            QLabel("Effective configuration · global defaults and resolved project values")
+        )
+        settings_layout.addLayout(quick_settings)
+        settings_layout.addWidget(preparation_group)
+        settings_layout.addWidget(self.save_preparation_button, 0, Qt.AlignmentFlag.AlignRight)
+        settings_layout.addWidget(export_group)
+        settings_layout.addWidget(self.settings_tree, 1)
+        settings_layout.addLayout(settings_editor)
+        settings_scroll = QScrollArea()
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setAccessibleName("Scrollable settings page")
+        settings_scroll.setWidget(settings_page)
+        self.page_stack.addWidget(settings_scroll)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.addWidget(sidebar)
-        splitter.addWidget(self.tabs)
+        splitter.addWidget(self.workspace_nav)
+        splitter.addWidget(self.page_stack)
         self.inspector = InspectorPanel(self)
-        self.inspector.set_record("Selection", "Select a segment, chunk, run, or export to inspect it.")
+        self._set_inspector_record(
+            "Selection", "Select a segment, chunk, run, or export to inspect it."
+        )
         splitter.addWidget(self.inspector)
         splitter.setStretchFactor(1, 3)
 
@@ -236,12 +682,43 @@ class LectureTronWindow(QMainWindow):
         # seen without changing tabs. It is hidden until a run starts.
         self.progress = RunProgressPanel()
         self.progress.cancelRequested.connect(self.cancel_run)
+        self.progress.pauseRequested.connect(self.pause_run)
+        self.progress.resumeRequested.connect(self.resume_run)
         self.progress.setVisible(False)
+        self.workspace_header = QLabel("Projects")
+        self.workspace_header.setObjectName("workspace-header")
+        self.workspace_header.setStyleSheet(
+            "font-size: 16px; font-weight: 600; padding: 10px 14px;"
+        )
+        self.workspace_context = QLabel("Projects")
+        self.workspace_context.setObjectName("workspace-context")
+        self.workspace_context.setProperty("role", "muted")
+        self.workspace_context.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.navigation_toggle = QToolButton()
+        self.navigation_toggle.setText("Navigation")
+        self.navigation_toggle.setAccessibleName("Toggle project navigation")
+        self.navigation_toggle.setCheckable(True)
+        self.navigation_toggle.setChecked(True)
+        self.navigation_toggle.toggled.connect(self.workspace_nav.setVisible)
+        self.inspector_toggle = QToolButton()
+        self.inspector_toggle.setText("Inspector")
+        self.inspector_toggle.setAccessibleName("Toggle selection inspector")
+        self.inspector_toggle.setCheckable(True)
+        self.inspector_toggle.setChecked(True)
+        self.inspector_toggle.toggled.connect(self.inspector.setVisible)
+        header_row = QHBoxLayout()
+        header_row.addWidget(self.workspace_header, 1)
+        header_row.addWidget(self.workspace_context, 2)
+        header_row.addWidget(self.navigation_toggle)
+        header_row.addWidget(self.inspector_toggle)
 
         central = QWidget()
         central_layout = QVBoxLayout(central)
         central_layout.setContentsMargins(0, 0, 0, 0)
         central_layout.setSpacing(0)
+        central_layout.addLayout(header_row)
+        self.workspace_alert = InlineAlert(central)
+        central_layout.addWidget(self.workspace_alert)
         central_layout.addWidget(self.progress)
         central_layout.addWidget(splitter, 1)
         self.setCentralWidget(central)
@@ -253,9 +730,9 @@ class LectureTronWindow(QMainWindow):
         self._state_project = QLabel("")
         self._state_model = QLabel("")
         self._state_device = QLabel("")
-        for label in (self._state_project, self._state_model, self._state_device):
-            label.setStyleSheet("padding: 0 10px; color: palette(mid);")
-            self.status.addPermanentWidget(label)
+        for state_widget in (self._state_project, self._state_model, self._state_device):
+            state_widget.setStyleSheet("padding: 0 10px; color: palette(mid);")
+            self.status.addPermanentWidget(state_widget)
 
         # The elapsed time and the estimate need a tick of their own, or
         # they only move when a chunk finishes, which can be minutes.
@@ -264,18 +741,76 @@ class LectureTronWindow(QMainWindow):
         self._clock.timeout.connect(self._tick_clock)
         self._run_started_at = 0.0
         self._run_total = 0
+        self._run_terminal_state: str | None = None
 
     def _navigate_workspace(self, row: int) -> None:
-        """Map persistent workspace navigation onto the existing views."""
+        """Show the page named by persistent workspace navigation."""
         if row < 0:
             return
         item = self.workspace_nav.item(row)
         if item is None:
             return
         page = item.data(Qt.ItemDataRole.UserRole)
-        targets = {"Overview": 2, "Transcript": 0, "Audio": 0, "Runs": 1, "Exports": 0, "Settings": 2}
-        if page in targets and hasattr(self, "tabs"):
-            self.tabs.setCurrentIndex(targets[page])
+        if isinstance(page, str) and page in NAVIGATION:
+            if hasattr(self, "page_stack"):
+                self.page_stack.setCurrentIndex(NAVIGATION.index(page))
+            if hasattr(self, "workspace_context"):
+                self._render_workspace_context(page=page)
+            self.workspace_state.update(page=page)
+
+    def _workspace_state_changed(self, state: WorkspaceState) -> None:
+        """Render shared header state from the latest immutable snapshot."""
+        if not hasattr(self, "workspace_header"):
+            return
+        if state.project is None:
+            self.workspace_header.setText("Projects")
+            self._render_workspace_context(page=state.page)
+            return
+        snapshot = state.snapshot
+        title = snapshot.get("title")
+        project_state = snapshot.get("state")
+        if title and project_state:
+            active = snapshot.get("active_run") or snapshot.get("latest_run") or {}
+            self.workspace_header.setText(str(title))
+            self._render_workspace_context(
+                page=state.page,
+                project_state=state_label(str(project_state)),
+                duration=format_hms(float(snapshot.get("duration", 0.0))),
+                sources=int(snapshot.get("source_count", 0)),
+                active_run=str(active.get("state", "not started")),
+            )
+
+    def _render_workspace_context(
+        self,
+        *,
+        page: str,
+        project_state: str = "",
+        duration: str = "",
+        sources: int = 0,
+        active_run: str = "",
+    ) -> None:
+        """Keep page location and project health readable as separate cues."""
+        if not hasattr(self, "workspace_context"):
+            return
+        details = [page]
+        if project_state:
+            details.extend([project_state, duration, f"{sources} source(s)", f"run {active_run}"])
+        self.workspace_context.setText("  /  ".join(details))
+
+    def _set_inspector_record(self, title: str, record: Any) -> None:
+        self.inspector.set_record(title, record)
+        selected = record if isinstance(record, dict) else {"details": str(record)}
+        self.workspace_state.update(selected=selected)
+
+    def _revision_saved(self, snapshot: Any) -> None:
+        self.workspace_state.apply_event(
+            WorkspaceEvent(
+                "transcript.revision_saved",
+                self.selected_project,
+                {"revision_id": snapshot.record.id},
+            )
+        )
+        self._refresh_workspace_pages({"overview"})
 
     def _build_toolbar(self) -> None:
         """The actions a reader reaches for, on the window and not in a menu.
@@ -295,7 +830,7 @@ class LectureTronWindow(QMainWindow):
         _tool_action(bar, "Add audio", self.add_sources, "Ctrl+A")
         bar.addSeparator()
         _tool_action(bar, "Run", self.run_project, "Ctrl+R")
-        _tool_action(bar, "Resume", self.resume_project, "Ctrl+Shift+R")
+        _tool_action(bar, "Resume", self.resume_workflow, "Ctrl+Shift+R")
         self.cancel_action = _tool_action(bar, "Cancel", self.cancel_run, "Ctrl+.")
         bar.addSeparator()
         _tool_action(bar, "Export", self.export_transcript, "Ctrl+E")
@@ -320,7 +855,7 @@ class LectureTronWindow(QMainWindow):
 
         run_menu = _menu(bar, "&Run")
         _add_action(run_menu, "&Run project...", self.run_project, "Ctrl+R")
-        _add_action(run_menu, "&Resume project", self.resume_project, "Ctrl+Shift+R")
+        _add_action(run_menu, "&Resume project", self.resume_workflow, "Ctrl+Shift+R")
         _add_action(run_menu, "&Cancel run", self.cancel_run, "Ctrl+.")
         _add_action(run_menu, "&Stop recording", self.stop_recording)
 
@@ -353,6 +888,64 @@ class LectureTronWindow(QMainWindow):
 
         help_menu = _menu(bar, "&Help")
         _add_action(help_menu, "&About", self.show_about)
+        self._add_shortcut("Ctrl+K", self._show_command_palette)
+        self._add_shortcut("F6", self.audio.toggle)
+        self._add_shortcut("Alt+Left", self._skip_back)
+        self._add_shortcut("Alt+Right", self._skip_forward)
+        for index, page in enumerate(NAVIGATION[1:], start=1):
+            self._add_shortcut(f"Ctrl+{index}", partial(self._show_page, page))
+
+    def _add_shortcut(self, sequence: str, callback: Callable[[], Any]) -> QAction:
+        action = QAction(self)
+        action.setShortcut(sequence)
+        action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        action.triggered.connect(callback)
+        self.addAction(action)
+        return action
+
+    def _show_page(self, page: str) -> None:
+        self.workspace_nav.setCurrentRow(NAVIGATION.index(page))
+
+    def _skip_back(self) -> None:
+        self.audio.skip(-5.0)
+
+    def _skip_forward(self) -> None:
+        self.audio.skip(5.0)
+
+    def _show_command_palette(self) -> None:
+        commands = [
+            "Overview",
+            "Transcript",
+            "Audio",
+            "Runs",
+            "Exports",
+            "Settings",
+            "New project",
+            "Add audio",
+            "Run",
+            "Resume",
+            "Pause",
+            "Cancel",
+            "Export",
+        ]
+        palette = CommandPalette(commands, self)
+        if not palette.exec() or palette.command is None:
+            return
+        command = palette.command
+        pages = set(NAVIGATION)
+        if command in pages:
+            self._show_page(command)
+            return
+        actions = {
+            "New project": self.new_project,
+            "Add audio": self.add_sources,
+            "Run": self.run_project,
+            "Resume": self.resume_workflow,
+            "Pause": self.pause_run,
+            "Cancel": self.cancel_run,
+            "Export": self.export_transcript,
+        }
+        actions[command]()
 
     # -- plumbing ----------------------------------------------------------
     def _say(self, message: str) -> None:
@@ -379,8 +972,9 @@ class LectureTronWindow(QMainWindow):
         self._say(message.splitlines()[0][:160] if message else "")
 
     def _error(self, message: str) -> None:
-        self._log(f"error: {message}")
-        QMessageBox.warning(self, __app_name__, message)
+        self.log_view.appendPlainText(f"error: {message}")
+        self.status.showMessage(message, 8_000)
+        self.workspace_alert.show_message(message, "error")
 
     def _info(self, title: str, body: str) -> None:
         InfoDialog(title, body, self).exec()
@@ -401,6 +995,7 @@ class LectureTronWindow(QMainWindow):
         target: Callable[[], Any] | None = None,
         *,
         on_success: Callable[[Any], None],
+        on_failure: Callable[[str], None] | None = None,
         reporter: SignalReporter | None = None,
         task: BackgroundTask | None = None,
     ) -> None:
@@ -408,6 +1003,7 @@ class LectureTronWindow(QMainWindow):
         if self._busy():
             self._say("a task is already running")
             return
+        self.workspace_alert.show_message("Working…", "busy")
         if task is None:
             assert target is not None
             task = BackgroundTask(target, self)
@@ -416,8 +1012,8 @@ class LectureTronWindow(QMainWindow):
             task.chunkFailed.connect(self._on_chunk)
             task.runStarted.connect(self._run_begun)
         task.succeeded.connect(on_success)
-        task.failed.connect(self._error)
-        task.phase.connect(self._log)
+        task.failed.connect(on_failure or self._error)
+        task.phase.connect(self._on_task_phase)
         task.finished.connect(self._task_finished)
         self._task = task
         task.start()
@@ -426,6 +1022,8 @@ class LectureTronWindow(QMainWindow):
         self._run_control = None
         self._record_stop = None
         self._task = None
+        if self.workspace_alert.severity == "busy":
+            self.workspace_alert.clear()
         self._run_ended()
         self._close_when_idle()
 
@@ -502,8 +1100,34 @@ class LectureTronWindow(QMainWindow):
         rate = f" {progress.realtime_factor:.1f}x" if progress.realtime_factor else ""
         self._log(f"  {progress.start / 60:.1f}m {progress.state}{rate}")
 
+    def _on_task_phase(self, message: str) -> None:
+        phase, separator, detail = message.partition(":")
+        phase_key = phase.strip().casefold()
+        labels = {
+            "prepare": "Preparing audio",
+            "plan": "Planning speech chunks",
+            "transcribe": "Transcribing chunks",
+            "postprocess": "Cleaning transcript",
+            "export": "Writing run exports",
+        }
+        if phase_key == "paused":
+            self.progress.set_paused()
+            self._refresh_workspace_pages({"overview", "runs"})
+        elif phase_key == "resume":
+            self.progress.set_running("Resuming from saved checkpoint")
+            self._refresh_workspace_pages({"overview", "runs"})
+        elif phase_key in labels:
+            self.progress.set_running(
+                f"{labels[phase_key]} · {detail.strip()}"
+                if separator and detail.strip()
+                else labels[phase_key]
+            )
+        self._log(message)
+
     def _run_begun(self, info: RunStarted) -> None:
         """The run told the window how big the job is."""
+        if self.workspace_alert.severity == "busy":
+            self.workspace_alert.clear()
         self._run_started_at = time.monotonic()
         self._run_total = info.total_chunks
         self.progress.begin(info.total_chunks, info.total_seconds)
@@ -524,17 +1148,693 @@ class LectureTronWindow(QMainWindow):
         self.progress.set_elapsed(elapsed, remaining)
 
     def _run_ended(self) -> None:
-        """The run is over, so the progress panel goes away."""
+        """Hide transient progress or leave the terminal run result visible."""
         self._clock.stop()
         self._run_started_at = 0.0
         self._run_total = 0
-        self.progress.setVisible(False)
-        self.progress.grid.clear()
+        if self._run_terminal_state is None:
+            self.progress.setVisible(False)
+            self.progress.grid.clear()
+        else:
+            self.progress.finish(self._run_terminal_state)
+            self.progress.setVisible(True)
         self.cancel_action.setEnabled(False)
+        self._refresh_workspace_pages({"overview", "runs", "exports"})
 
     def _refresh_after_change(self) -> None:
+        self.workspace_state.apply_event(WorkspaceEvent("project.changed", self.selected_project))
         self.refresh_projects()
         self.load_project_views()
+
+    def _refresh_workspace_pages(self, sections: set[str] | None = None) -> None:
+        """Refresh only the read models invalidated by a workflow event."""
+        requested = sections or {"overview", "runs", "exports", "settings"}
+        name = self.selected_project
+        if name is None:
+            if "overview" in requested:
+                self.workspace_state.update(
+                    project=None,
+                    snapshot={},
+                    selected={},
+                    dirty=False,
+                    last_event=WorkspaceEvent("project.cleared"),
+                )
+                self.overview_view.setPlainText("Select or create a project to begin.")
+                self._set_overview_cards(
+                    [
+                        (
+                            "Project health",
+                            "No project selected",
+                            "Choose a project to see its next step.",
+                        )
+                    ]
+                )
+                self.overview_action.setText("Create or select a project")
+                self.overview_action.setEnabled(False)
+            if "runs" in requested:
+                self.runs_table.setRowCount(0)
+            if "exports" in requested:
+                self.exports_table.setRowCount(0)
+                self.export_composer.set_project_data([], ())
+            if "settings" in requested:
+                self.settings_tree.clear()
+            return
+        try:
+            if "overview" in requested:
+                self._render_overview(workspace_snapshot(name))
+            if "runs" in requested:
+                self._render_run_history(name)
+            if "exports" in requested:
+                self._render_export_history(name)
+            if "settings" in requested:
+                global_config = config_view().settings.model_dump(mode="json")
+                effective = settings_for(
+                    RequestOptions(profile=self._profile or None),
+                    project_dir=self._project.root if self._project is not None else None,
+                    log_to_console=False,
+                ).model_dump(mode="json")
+                overrides = project_config_overrides(name)
+                self._render_settings_tree(global_config, effective, overrides)
+        except (LectureTronError, OSError, ValueError) as exc:
+            message = f"Could not load workspace details: {exc}"
+            self.overview_view.setPlainText(message)
+            self.workspace_alert.show_message(message, "error")
+
+    def _render_overview(self, overview: Any) -> None:
+        name = self.selected_project
+        if name is None:
+            return
+        self.workspace_state.apply_event(
+            WorkspaceEvent("workspace.snapshot", name, overview.as_dict())
+        )
+        latest = overview.latest_run or {}
+        next_action = (
+            "Import audio"
+            if not overview.source_count
+            else "View active run"
+            if overview.active_run is not None
+            else "Resume run"
+            if overview.state in {"failed", "interrupted"}
+            else "Run transcription"
+            if not overview.transcript_available
+            else "Review transcript"
+            if overview.doubtful_segments or overview.unresolved_items
+            else "Export transcript"
+        )
+        callbacks = {
+            "Import audio": self.add_sources,
+            "View active run": lambda: self._show_page("Runs"),
+            "Resume run": self.resume_project,
+            "Run transcription": self.run_project,
+            "Review transcript": lambda: self._show_page("Transcript"),
+            "Export transcript": self.export_transcript,
+        }
+        self.overview_action.setText(next_action)
+        self.overview_action.setEnabled(True)
+        self._overview_action_callback = callbacks[next_action]
+        self._set_overview_cards(
+            [
+                (
+                    "Project health",
+                    state_label(overview.state),
+                    f"{overview.source_count} sources · prepared audio {'ready' if overview.prepared else 'needed'} · transcript {'available' if overview.transcript_available else 'not available'}",
+                ),
+                (
+                    "Audio",
+                    format_hms(overview.duration),
+                    f"{overview.source_count} source(s) · estimated speech ratio {'unknown' if overview.speech_ratio is None else f'{overview.speech_ratio:.0%}'}",
+                ),
+                (
+                    "Needs review",
+                    str(
+                        overview.doubtful_segments
+                        + overview.flagged_segments
+                        + overview.unresolved_items
+                    ),
+                    f"{overview.doubtful_segments} doubtful · {overview.flagged_segments} flagged · {overview.unresolved_items} unresolved",
+                ),
+                (
+                    "Latest run",
+                    str(latest.get("state", "No runs yet")),
+                    f"{latest.get('model_id') or 'Model unavailable'} · {latest.get('device') or 'device unavailable'} · {latest.get('elapsed_s', 0):.1f}s · {latest.get('realtime_factor') or '—'}x realtime",
+                ),
+            ]
+        )
+        lines = [
+            overview.title,
+            f"Next action: {next_action}",
+            f"Project state: {overview.state}",
+            f"Audio: {format_hms(overview.duration)} across {overview.source_count} source(s)",
+            f"Prepared audio: {'ready' if overview.prepared else 'not prepared'}",
+            f"Transcript: {'available' if overview.transcript_available else 'not available'}",
+            f"Review: {overview.doubtful_segments} doubtful segment(s), {overview.flagged_segments} flagged, {overview.unresolved_items} unresolved item(s)",
+            "",
+            "Latest run",
+            f"#{latest.get('id', '—')} · {latest.get('state', 'no runs yet')} · "
+            f"{latest.get('model_id') or 'model unavailable'} · {latest.get('device') or 'device unavailable'} · "
+            f"{latest.get('chunks_done', 0)}/{latest.get('chunks_total', 0)} chunks · "
+            f"{latest.get('elapsed_s', 0):.1f}s elapsed · "
+            f"{latest.get('realtime_factor') or '—'}x realtime",
+        ]
+        if overview.activity:
+            lines.extend(["", "Recent activity"])
+            lines.extend(f"{item.at} · {item.label}" for item in overview.activity[:8])
+        self.overview_view.setPlainText("\n".join(lines))
+
+    def _render_run_history(self, name: str) -> None:
+        runs = run_history(name)
+        self.runs_table.setRowCount(len(runs))
+        for row, run in enumerate(runs):
+            run_values = (
+                str(run.id),
+                run.state,
+                run.model_id or "—",
+                run.device or "—",
+                f"{run.chunks_done}/{run.chunks_total}",
+                f"{run.elapsed_s:.1f}s",
+                f"{run.realtime_factor:.2f}x" if run.realtime_factor is not None else "—",
+            )
+            for column, value in enumerate(run_values):
+                self.runs_table.setItem(row, column, QTableWidgetItem(value))
+        self.runs_table.resizeColumnsToContents()
+        self._filter_run_rows()
+
+    def _render_export_history(self, name: str) -> None:
+        exports = export_history(name)
+        revisions = [(revision.id, revision.name) for revision in list_revisions(name)]
+        settings = self._export_settings()
+        self.export_composer.set_project_data(
+            revisions,
+            tuple(settings.export.default_formats),
+            self._project.exports_dir if self._project is not None else None,
+            settings.export.model_dump(mode="json"),
+        )
+        self.exports_table.setRowCount(len(exports))
+        for row, record in enumerate(exports):
+            paths = record.get("paths", record.get("files", []))
+            if not paths and record.get("path"):
+                paths = [record["path"]]
+            if isinstance(paths, str):
+                paths = [paths]
+            export_values = (
+                str(record.get("created_at", record.get("at", "—"))),
+                str(record.get("revision_id") or "Engine output"),
+                f"{record.get('start', 0)}–{record.get('end', 'end')}",
+                "; ".join(str(path) for path in paths),
+                str(record.get("state", "complete")),
+            )
+            for column, value in enumerate(export_values):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.ItemDataRole.UserRole, record)
+                self.exports_table.setItem(row, column, cell)
+        self.exports_table.resizeColumnsToContents()
+
+    def _set_overview_cards(self, cards: list[tuple[str, str, str]]) -> None:
+        while self.overview_cards_layout.count():
+            item = self.overview_cards_layout.takeAt(0)
+            if item is None:
+                continue
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        for index, (title, value, detail) in enumerate(cards):
+            self.overview_cards_layout.addWidget(
+                workspace_card(title, value, detail, self.overview_cards), index // 2, index % 2
+            )
+
+    def _render_settings_tree(
+        self, defaults: dict[str, Any], effective: dict[str, Any], overrides: dict[str, Any]
+    ) -> None:
+        self._load_settings_choices()
+        self.settings_tree.clear()
+        self._settings_effective = effective
+        self._settings_overrides = overrides
+
+        def add_values(
+            parent: QTreeWidgetItem | None,
+            default_value: Any,
+            effective_value: Any,
+            prefix: str = "",
+        ) -> None:
+            keys = (
+                sorted(set(default_value) | set(effective_value))
+                if isinstance(default_value, dict) and isinstance(effective_value, dict)
+                else []
+            )
+            if keys:
+                for key in keys:
+                    left = default_value.get(key) if isinstance(default_value, dict) else None
+                    right = effective_value.get(key) if isinstance(effective_value, dict) else None
+                    title = str(key)
+                    if isinstance(left, dict) or isinstance(right, dict):
+                        node = QTreeWidgetItem([title, "", ""])
+                        if parent is None:
+                            self.settings_tree.addTopLevelItem(node)
+                        else:
+                            parent.addChild(node)
+                        add_values(node, left or {}, right or {}, f"{prefix}{title}.")
+                        continue
+                    cell = QTreeWidgetItem([title, _setting_value(left), _setting_value(right)])
+                    full_key = f"{prefix}{title}"
+                    cell.setToolTip(0, full_key)
+                    is_project_override = _has_setting(overrides, full_key)
+                    if is_project_override or left != right:
+                        source = "project override" if is_project_override else "resolved override"
+                        cell.setText(0, f"{title} · {source}")
+                    if parent is None:
+                        self.settings_tree.addTopLevelItem(cell)
+                    else:
+                        parent.addChild(cell)
+
+        add_values(None, defaults, effective)
+        self.settings_tree.expandToDepth(1)
+        self.settings_profile.blockSignals(True)
+        profile_index = self.settings_profile.findData(self._profile)
+        self.settings_profile.setCurrentIndex(max(0, profile_index))
+        self.settings_profile.blockSignals(False)
+        model_value = _setting_at(effective, "model.model_id") or ""
+        model_index = self.settings_model.findData(model_value)
+        if model_index < 0 and model_value:
+            self.settings_model.addItem(f"{model_value} · configured", model_value)
+            model_index = self.settings_model.count() - 1
+        self.settings_model.blockSignals(True)
+        self.settings_model.setCurrentIndex(max(0, model_index))
+        self.settings_model.blockSignals(False)
+        device_value = _setting_at(effective, "model.device") or ""
+        device_index = self.settings_device.findData(device_value)
+        if device_index < 0 and device_value:
+            self.settings_device.addItem(f"{device_value} · configured", device_value)
+            device_index = self.settings_device.count() - 1
+        self.settings_device.blockSignals(True)
+        self.settings_device.setCurrentIndex(max(0, device_index))
+        self.settings_device.blockSignals(False)
+        self._update_model_fit_hint()
+        baseline: dict[str, Any] = {}
+        for key, control in self._settings_control_map.items():
+            value = _setting_at(effective, key)
+            self._set_structured_control(control, value)
+            baseline[key] = value
+        formats = list(_setting_at(effective, "export.default_formats") or [])
+        for name, check in self.export_format_checks.items():
+            check.blockSignals(True)
+            check.setChecked(name in formats)
+            check.blockSignals(False)
+        baseline["export.default_formats"] = formats
+        self._settings_form_baseline = baseline
+        self._update_structured_settings_dirty()
+        self.setting_key_label.setText("Select a setting to edit a project override")
+        self.setting_value.clear()
+        self.apply_project_override_button.setEnabled(False)
+        self.reset_project_override_button.setEnabled(False)
+
+    def _set_structured_control(self, control: QWidget, value: Any) -> None:
+        control.blockSignals(True)
+        if isinstance(control, QCheckBox):
+            control.setChecked(bool(value))
+        elif isinstance(control, QComboBox):
+            index = control.findData(value)
+            if index < 0:
+                control.addItem(str(value), value)
+                index = control.count() - 1
+            control.setCurrentIndex(index)
+        elif isinstance(control, QDoubleSpinBox):
+            control.setValue(float(value))
+        elif isinstance(control, QSpinBox):
+            control.setValue(int(value))
+        elif isinstance(control, QLineEdit):
+            control.setText(str(value or ""))
+        control.blockSignals(False)
+
+    def _structured_control_value(self, control: QWidget) -> Any:
+        if isinstance(control, QCheckBox):
+            return control.isChecked()
+        if isinstance(control, QComboBox):
+            return control.currentData()
+        if isinstance(control, (QDoubleSpinBox, QSpinBox)):
+            return control.value()
+        if isinstance(control, QLineEdit):
+            return control.text()
+        return None
+
+    def _update_structured_settings_dirty(self, *_args: Any) -> None:
+        changed = [
+            key
+            for key, control in self._settings_control_map.items()
+            if key in self._settings_form_baseline
+            and self._structured_control_value(control) != self._settings_form_baseline[key]
+        ]
+        current_formats = [
+            name for name, check in self.export_format_checks.items() if check.isChecked()
+        ]
+        if (
+            "export.default_formats" in self._settings_form_baseline
+            and current_formats != self._settings_form_baseline["export.default_formats"]
+        ):
+            changed.append("export.default_formats")
+        self.save_preparation_button.setEnabled(bool(changed) and self.selected_project is not None)
+        self.save_preparation_button.setToolTip(
+            "Changed: " + ", ".join(changed)
+            if changed
+            else "Only changed controls become project overrides; unchanged global defaults stay inherited"
+        )
+
+    def _save_structured_settings(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        values = {
+            key: json.dumps(self._structured_control_value(control))
+            for key, control in self._settings_control_map.items()
+            if key in self._settings_form_baseline
+            and self._structured_control_value(control) != self._settings_form_baseline[key]
+        }
+        current_formats = [
+            name for name, check in self.export_format_checks.items() if check.isChecked()
+        ]
+        if current_formats != self._settings_form_baseline.get("export.default_formats"):
+            if not current_formats:
+                self._error("Select at least one default export format.")
+                return
+            values["export.default_formats"] = json.dumps(current_formats)
+        if not values:
+            self._say("no preparation settings have changed")
+            return
+        try:
+            project_config_set_many(name, values)
+        except (LectureTronError, OSError, ValueError) as exc:
+            self._error(str(exc))
+            return
+        self.workspace_state.apply_event(
+            WorkspaceEvent("settings.project_override_set", name, {"settings": list(values)})
+        )
+        self._say(f"Saved {len(values)} project setting(s)")
+        self._refresh_workspace_pages({"settings", "overview"})
+
+    def _load_settings_choices(self) -> None:
+        """Load model/profile catalog metadata through ops, once per window."""
+        if self._settings_model_rows:
+            return
+        try:
+            profiles = profiles_rows()
+            models = models_rows()
+            hardware = vram_picture()
+        except LectureTronError as exc:
+            self.settings_fit.setText(f"Catalog unavailable: {exc}")
+            return
+        self._settings_free_vram_gb = float(hardware.get("free_gb", 0.0))
+        self.settings_profile.blockSignals(True)
+        for name, description in profiles:
+            self.settings_profile.addItem(name, name)
+            self.settings_profile.setItemData(
+                self.settings_profile.count() - 1, description, Qt.ItemDataRole.ToolTipRole
+            )
+        self.settings_profile.blockSignals(False)
+        self.settings_model.blockSignals(True)
+        for row in models:
+            model_id = str(row.get("id", ""))
+            if not model_id:
+                continue
+            self._settings_model_rows[model_id] = row
+            required = row.get("min_vram_gb")
+            fit = (
+                "fits available VRAM"
+                if required and model_fits(float(required), self._settings_free_vram_gb)
+                else "may exceed available VRAM"
+                if required and self._settings_free_vram_gb > 0
+                else "VRAM requirement not listed"
+            )
+            status = "ready" if row.get("implemented") and row.get("usable") else "catalog only"
+            hint = f"{fit} · {status}"
+            if required:
+                hint += f" · minimum {float(required):.1f} GiB"
+            self.settings_model.addItem(model_id, model_id)
+            self.settings_model.setItemData(
+                self.settings_model.count() - 1, hint, Qt.ItemDataRole.ToolTipRole
+            )
+        self.settings_model.blockSignals(False)
+
+    def _update_model_fit_hint(self, _index: int = -1) -> None:
+        model_id = str(self.settings_model.currentData() or "")
+        row = self._settings_model_rows.get(model_id)
+        if row is None:
+            self.settings_fit.setText("Keep the configured model; see its effective value below.")
+            return
+        needed = row.get("min_vram_gb")
+        if not needed:
+            fit = "No minimum VRAM estimate is listed."
+        elif self._settings_free_vram_gb <= 0:
+            fit = f"Estimated minimum: {float(needed):.1f} GiB; GPU memory is unavailable."
+        elif model_fits(float(needed), self._settings_free_vram_gb):
+            fit = f"Fits: {float(needed):.1f} GiB minimum, {self._settings_free_vram_gb:.1f} GiB free."
+        else:
+            fit = f"Tight: {float(needed):.1f} GiB minimum, {self._settings_free_vram_gb:.1f} GiB free."
+        if not row.get("implemented") or not row.get("usable"):
+            fit += " Model backend or weights may not be ready."
+        self.settings_fit.setText(fit)
+
+    def _apply_settings_profile(self) -> None:
+        self._profile = str(self.settings_profile.currentData() or "")
+        self._refresh_workspace_pages({"settings"})
+        self._say(f"Next-run profile: {self._profile or 'configured defaults'}")
+
+    def _apply_compute_overrides(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        model_id = str(self.settings_model.currentData() or "")
+        device = str(self.settings_device.currentData() or "")
+        if not model_id and not device:
+            self._say("choose a model or device to save a project override")
+            return
+        values: dict[str, str] = {}
+        if model_id:
+            values["model.model_id"] = json.dumps(model_id)
+        if device:
+            values["model.device"] = json.dumps(device)
+        try:
+            project_config_set_many(name, values)
+        except (LectureTronError, OSError, ValueError) as exc:
+            self._error(str(exc))
+            return
+        self.workspace_state.apply_event(
+            WorkspaceEvent("settings.project_override_set", name, {"setting": "model"})
+        )
+        self._say("Saved project model/device override")
+        self._refresh_workspace_pages({"settings", "overview"})
+
+    def _select_setting_item(
+        self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None
+    ) -> None:
+        key = current.toolTip(0) if current is not None else ""
+        if not key:
+            self.setting_key_label.setText("Select a setting to edit a project override")
+            self.setting_value.clear()
+            self.apply_project_override_button.setEnabled(False)
+            self.reset_project_override_button.setEnabled(False)
+            return
+        value = _setting_at(self._settings_effective, key)
+        self.setting_key_label.setText(key)
+        self.setting_value.setText(json.dumps(value, ensure_ascii=False))
+        self.apply_project_override_button.setEnabled(self.selected_project is not None)
+        self.reset_project_override_button.setEnabled(_has_setting(self._settings_overrides, key))
+
+    def _set_project_override(self) -> None:
+        name = self._require_project()
+        item = self.settings_tree.currentItem()
+        key = item.toolTip(0) if item is not None else ""
+        if name is None or not key:
+            return
+        try:
+            project_config_set(name, key, self.setting_value.text())
+        except (LectureTronError, OSError, ValueError) as exc:
+            self._error(str(exc))
+            return
+        self.workspace_state.apply_event(
+            WorkspaceEvent("settings.project_override_set", name, {"setting": key})
+        )
+        self._say(f"Saved project override for {key}")
+        self._refresh_workspace_pages({"settings"})
+
+    def _reset_project_override(self) -> None:
+        name = self._require_project()
+        item = self.settings_tree.currentItem()
+        key = item.toolTip(0) if item is not None else ""
+        if name is None or not key:
+            return
+        try:
+            _path, removed = project_config_reset(name, key)
+        except (LectureTronError, OSError, ValueError) as exc:
+            self._error(str(exc))
+            return
+        if not removed:
+            self._say(f"No project override is set for {key}")
+            return
+        self.workspace_state.apply_event(
+            WorkspaceEvent("settings.project_override_reset", name, {"setting": key})
+        )
+        self._say(f"Reset project override for {key}")
+        self._refresh_workspace_pages({"settings"})
+
+    def _open_export_folder(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        try:
+            open_export_folder(name)
+        except (LectureTronError, OSError) as exc:
+            self._error(str(exc))
+
+    def _run_overview_action(self) -> None:
+        if self._overview_action_callback is not None:
+            self._overview_action_callback()
+
+    def _reveal_export_row(self, row: int, _column: int) -> None:
+        item = self.exports_table.item(row, 3)
+        if item is None or not item.text():
+            return
+        self._set_inspector_record("Export", item.data(Qt.ItemDataRole.UserRole))
+        path = item.text().split("; ", 1)[0]
+        try:
+            reveal_export(path)
+        except (LectureTronError, OSError) as exc:
+            self._error(str(exc))
+
+    def _inspect_export_row(self, row: int, _column: int) -> None:
+        item = self.exports_table.item(row, 3)
+        if item is not None:
+            self._set_inspector_record("Export", item.data(Qt.ItemDataRole.UserRole))
+
+    def _inspect_transcript_row(self, index: Any) -> None:
+        segment = self.transcript.model.segment_at(index.row())
+        if segment is not None:
+            self._set_inspector_record(
+                "Transcript segment",
+                {
+                    "time": f"{segment.start:.2f}–{segment.end:.2f}s",
+                    "speaker": segment.speaker or "unknown",
+                    "confidence": segment.confidence,
+                    "text": segment.text,
+                },
+            )
+
+    def _inspect_run_row(self, row: int, _column: int) -> None:
+        if self.selected_project is None:
+            return
+        item = self.runs_table.item(row, 0)
+        if item is None:
+            return
+        run_id = item.text()
+        try:
+            details = next(
+                (run for run in run_history(self.selected_project) if str(run.id) == run_id), None
+            )
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        if details is not None:
+            self._set_inspector_record("Run", details.as_dict())
+
+    def _show_run_diagnostics(self) -> None:
+        if self.selected_project is None:
+            return
+        row = self.runs_table.currentRow()
+        item = self.runs_table.item(row, 0) if row >= 0 else None
+        if item is None:
+            self._say("select a run to inspect its chunk diagnostics")
+            return
+        run_id = item.text()
+        try:
+            run = next(
+                (entry for entry in run_history(self.selected_project) if str(entry.id) == run_id),
+                None,
+            )
+            if run is None:
+                self._say("that run is no longer available")
+                return
+            chunks = chunk_diagnostics(self.selected_project, run.id)
+        except (LectureTronError, OSError, ValueError) as exc:
+            self._error(str(exc))
+            return
+        if not chunks:
+            detail = (
+                f"Run {run.id}: {run.chunks_done} completed, {run.chunks_failed} failed.\n"
+                "No per-chunk checkpoint records are available for this run."
+            )
+            if run.notes:
+                detail += f"\n\nRun notes: {run.notes}"
+            self._info("Chunk diagnostics", detail)
+            return
+        rows = [
+            [
+                str(chunk["state"]),
+                str(chunk["chunk_id"]),
+                f"{chunk['start']:.2f}–{chunk['end']:.2f}s",
+                str(chunk["segments"]),
+                str(chunk["words"]),
+                f"{chunk['elapsed_s']:.2f}s",
+                f"{chunk['realtime_factor']:.2f}x" if chunk["realtime_factor"] is not None else "—",
+                str(chunk["attempts"]),
+                "yes" if chunk["cached"] else "no",
+                str(chunk["device"] or "—"),
+                str(chunk["error"] or "—"),
+            ]
+            for chunk in chunks
+        ]
+        TableDialog(
+            f"Chunk diagnostics · run {run.id}",
+            [
+                (
+                    f"{run.chunks_done} completed · {run.chunks_failed} failed",
+                    [
+                        "State",
+                        "Chunk",
+                        "Time",
+                        "Segments",
+                        "Words",
+                        "Elapsed",
+                        "RTF",
+                        "Attempts",
+                        "Cached",
+                        "Device",
+                        "Error",
+                    ],
+                    rows,
+                )
+            ],
+            self,
+        ).exec()
+
+    def _filter_run_rows(self, _index: int = -1) -> None:
+        if not hasattr(self, "run_filter"):
+            return
+        state = str(self.run_filter.currentData() or "all")
+        for row in range(self.runs_table.rowCount()):
+            item = self.runs_table.item(row, 1)
+            self.runs_table.setRowHidden(
+                row, state != "all" and item is not None and item.text() != state
+            )
+
+    def _copy_export_path(self) -> None:
+        row = self.exports_table.currentRow()
+        item = self.exports_table.item(row, 3) if row >= 0 else None
+        if item is None or not item.text():
+            self._say("select an export first")
+            return
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(item.text())
+        self._say("export path copied")
+
+    def _reexport_selected(self) -> None:
+        row = self.exports_table.currentRow()
+        item = self.exports_table.item(row, 0) if row >= 0 else None
+        record = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(record, dict):
+            self.export_transcript()
+            return
+        self._show_page("Exports")
+        self._refresh_workspace_pages({"exports"})
+        self.export_composer.set_from_record(record)
 
     # -- projects ----------------------------------------------------------
     def refresh_projects(self) -> None:
@@ -573,6 +1873,8 @@ class LectureTronWindow(QMainWindow):
             self.load_project_views()
         else:
             self.selected_project = None
+            self.workspace_header.setText("Projects")
+            self._refresh_workspace_pages()
         self._say(f"{len(self.project_rows)} project(s)")
 
     def _on_project_selected(self, row: int) -> None:
@@ -581,8 +1883,49 @@ class LectureTronWindow(QMainWindow):
         name = self.project_rows[row].name
         if name == self.selected_project and self._loaded_project == name:
             return
+        if self.revision_editor.has_unsaved_changes:
+            answer = QMessageBox.question(
+                self,
+                "Unsaved transcript edit",
+                "Save this segment before switching projects?",
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save,
+            )
+            if answer == QMessageBox.StandardButton.Cancel:
+                previous = next(
+                    (
+                        i
+                        for i, item in enumerate(self.project_rows)
+                        if item.name == self._loaded_project
+                    ),
+                    -1,
+                )
+                self.projects.blockSignals(True)
+                self.projects.setCurrentRow(previous)
+                self.projects.blockSignals(False)
+                return
+            if answer == QMessageBox.StandardButton.Save:
+                self.revision_editor.save()
+                if self.revision_editor.has_unsaved_changes:
+                    previous = next(
+                        (
+                            i
+                            for i, item in enumerate(self.project_rows)
+                            if item.name == self._loaded_project
+                        ),
+                        -1,
+                    )
+                    self.projects.blockSignals(True)
+                    self.projects.setCurrentRow(previous)
+                    self.projects.blockSignals(False)
+                    return
+            elif answer == QMessageBox.StandardButton.Discard:
+                self.revision_editor.discard_changes()
         self.selected_project = name
         self._loaded_project = name
+        self.workspace_state.apply_event(WorkspaceEvent("project.selected", name))
         self.load_project_views()
 
     def load_project_views(self) -> None:
@@ -595,6 +1938,8 @@ class LectureTronWindow(QMainWindow):
             self.detail.setText(str(exc))
             return
         self._project = project
+        self._apply_transcript_layout_direction(project.language)
+        self.workspace_state.update(project=name)
         self.detail.setText(
             f"{project.title}\n{project.state.value} | "
             f"{format_hms(project.total_duration)} | {len(project.sources)} file(s)\n"
@@ -605,6 +1950,169 @@ class LectureTronWindow(QMainWindow):
         self._load_audio(project)
         self.render_status()
         self._load_plan(name)
+        self._load_revision_choices()
+        self._refresh_workspace_pages()
+
+    def _apply_transcript_layout_direction(self, language: str) -> None:
+        """Set page direction from the project language; keep workspace chrome LTR."""
+        rtl = language.split("-", 1)[0].casefold() in {
+            "ar",
+            "fa",
+            "he",
+            "ps",
+            "sd",
+            "ur",
+            "yi",
+        }
+        direction = Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight
+        self.transcript_pane.setLayoutDirection(direction)
+        self.revision_editor.setLayoutDirection(direction)
+        self.transcript.setLayoutDirection(direction)
+
+    def _load_revision_choices(self) -> None:
+        name = self.selected_project
+        if name is None:
+            return
+        try:
+            revisions = list_revisions(name)
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        try:
+            engine = load_revision(name, "engine")
+            self._engine_segment_ranges = [
+                (segment.start, segment.end) for segment in engine.segments
+            ]
+        except LectureTronError:
+            self._engine_segment_ranges = []
+        self.revision_choice.blockSignals(True)
+        self.revision_choice.clear()
+        self.compare_revision_choice.blockSignals(True)
+        self.compare_revision_choice.clear()
+        self.compare_revision_choice.addItem("Compare from: engine output", "engine")
+        for revision in revisions:
+            self.revision_choice.addItem(revision.name, revision.id)
+            self.compare_revision_choice.addItem(revision.name, revision.id)
+        if revisions:
+            self.revision_choice.setCurrentIndex(self.revision_choice.count() - 1)
+        else:
+            self.revision_choice.addItem("No saved revisions", "")
+        self.revision_choice.blockSignals(False)
+        self.compare_revision_choice.blockSignals(False)
+        self.compare_revision_button.setEnabled(bool(revisions))
+        if revisions:
+            self.revision_editor.load(name, revisions[-1].id)
+        else:
+            self.revision_editor.clear()
+            self.audio.set_ab_ranges(None, None)
+
+    def _revision_selection_changed(self, record: dict[str, Any]) -> None:
+        """Keep the inspector and A/B audio context on the selected revision row."""
+        self._set_inspector_record("Transcript segment", record)
+        segment_id = record.get("id")
+        segment = self.revision_editor.model.segment_by_id(
+            str(segment_id) if segment_id is not None else None
+        )
+        if segment is None:
+            self.audio.set_ab_ranges(None, None)
+            return
+        source_ranges = [
+            (start, end)
+            for start, end in self._engine_segment_ranges
+            if end > segment.start and start < segment.end
+        ]
+        engine_range = (
+            (min(start for start, _end in source_ranges), max(end for _start, end in source_ranges))
+            if source_ranges
+            else None
+        )
+        self.audio.set_ab_ranges(engine_range, (segment.start, segment.end))
+
+    def _compare_revisions(self) -> None:
+        name = self._require_project()
+        left_id = self.compare_revision_choice.currentData()
+        right_id = self.revision_choice.currentData()
+        if name is None or not left_id or not right_id:
+            return
+        if str(left_id) == str(right_id):
+            self._say("choose two different revisions to compare")
+            return
+        try:
+            changes = diff_revisions(name, str(left_id), str(right_id))
+        except (LectureTronError, OSError, ValueError) as exc:
+            self._error(str(exc))
+            return
+        rows: list[list[str]] = []
+        for change in changes:
+            before = change.get("before")
+            after = change.get("after")
+            segment = after or before
+            if segment is None:
+                continue
+            if before is None:
+                state = "Added"
+            elif after is None:
+                state = "Deleted"
+            else:
+                state = "Changed"
+            start = getattr(segment, "start", 0.0)
+            end = getattr(segment, "end", start)
+            rows.append(
+                [
+                    state,
+                    str(change.get("segment_id") or "—"),
+                    f"{start:.2f}–{end:.2f}s",
+                    getattr(before, "text", "") if before is not None else "",
+                    getattr(after, "text", "") if after is not None else "",
+                ]
+            )
+        if not rows:
+            self._info("Revision comparison", "These revisions contain no segment changes.")
+            return
+        left_label = self.compare_revision_choice.currentText()
+        right_label = self.revision_choice.currentText()
+        TableDialog(
+            f"Compare {left_label} → {right_label}",
+            [("Changed segments", ["Change", "Segment", "Time", "Before", "After"], rows)],
+            self,
+        ).exec()
+
+    def _open_selected_revision(self, _index: int) -> None:
+        name = self.selected_project
+        revision_id = self.revision_choice.currentData()
+        if name is None or not revision_id:
+            return
+        try:
+            if not self.revision_editor.load(name, str(revision_id)):
+                current = self.revision_choice.findData(self.revision_editor.revision_id)
+                self.revision_choice.blockSignals(True)
+                self.revision_choice.setCurrentIndex(current)
+                self.revision_choice.blockSignals(False)
+        except LectureTronError as exc:
+            self._error(str(exc))
+
+    def _create_revision(self) -> None:
+        name = self._require_project()
+        if name is None:
+            return
+        revision_name, accepted = QInputDialog.getText(
+            self, "Create transcript revision", "Revision name:"
+        )
+        if not accepted:
+            return
+        try:
+            snapshot = create_revision(name, revision_name or "Working revision")
+        except LectureTronError as exc:
+            self._error(str(exc))
+            return
+        self.workspace_state.apply_event(
+            WorkspaceEvent("transcript.revision_created", name, {"revision_id": snapshot.record.id})
+        )
+        self._load_revision_choices()
+        self._refresh_workspace_pages({"overview"})
+        index = self.revision_choice.findData(snapshot.record.id)
+        if index >= 0:
+            self.revision_choice.setCurrentIndex(index)
 
     def _load_plan(self, name: str) -> None:
         """Build a plan off the GUI thread and keep it only if it is current.
@@ -660,6 +2168,7 @@ class LectureTronWindow(QMainWindow):
     def _plan_failed(self, message: str) -> None:
         self.plan_table.setRowCount(0)
         self.plan_grid.clear_plan()
+        self.workspace_alert.show_message(f"Chunk plan unavailable: {message}", "error")
         self._say(f"chunk plan unavailable: {message}")
 
     def show_info_and_status(self) -> None:
@@ -672,12 +2181,14 @@ class LectureTronWindow(QMainWindow):
         if name is None:
             return
         self.render_status()
+        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
         self.tabs.setCurrentWidget(self.status_view)
         self._say(f"info and status for {name}")
 
     def show_chunk_plan(self) -> None:
         if self._require_project() is None:
             return
+        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
         self.tabs.setCurrentWidget(self.plan_pane)
 
     def new_project(self) -> None:
@@ -817,7 +2328,20 @@ class LectureTronWindow(QMainWindow):
         # cache, and the whole lecture is transcribed again.
         self._launch_run({"profile": self._profile or None}, resume=True)
 
-    def _launch_run(self, values: dict[str, Any], *, resume: bool) -> None:
+    def resume_workflow(self) -> None:
+        """Resume a paused live run, or retry saved work after interruption."""
+        if self._busy() and self._run_control is not None and self._run_control.pause_requested:
+            self.resume_run()
+            return
+        self.resume_project()
+
+    def _launch_run(
+        self,
+        values: dict[str, Any],
+        *,
+        resume: bool,
+        requested_range: tuple[float, float] | None = None,
+    ) -> None:
         if self._busy():
             self._say("a run is already in progress")
             return
@@ -852,12 +2376,29 @@ class LectureTronWindow(QMainWindow):
 
         task = BackgroundTask(lambda: None, self)
         reporter = SignalReporter(task)
+        self._run_terminal_state = None
+        self.progress.begin(0, 0.0)
+        self.progress.setVisible(True)
+        self.progress.set_phase("Preparing audio")
+        self.cancel_action.setEnabled(True)
 
         def target() -> RunOutcome:
             if resume:
-                return resume_project(
+                return retry_failed_chunks(
                     name,
                     options=options,
+                    run=run,
+                    reporter=reporter,
+                    control=control,
+                    log_to_console=False,
+                )
+            if requested_range is not None:
+                return rerun_range(
+                    name,
+                    requested_range[0],
+                    requested_range[1],
+                    options=options,
+                    run=run,
                     reporter=reporter,
                     control=control,
                     log_to_console=False,
@@ -872,9 +2413,32 @@ class LectureTronWindow(QMainWindow):
             )
 
         task.target = target
-        self._start(on_success=self._run_finished, reporter=reporter, task=task)
+        self._start(
+            on_success=self._run_finished,
+            on_failure=self._run_failed,
+            reporter=reporter,
+            task=task,
+        )
 
     def _run_finished(self, outcome: RunOutcome) -> None:
+        run_state = (
+            "cancelled"
+            if outcome.cancelled
+            else outcome.summary.state.value
+            if outcome.summary is not None
+            else "planned"
+            if outcome.plan_only
+            else "finished"
+        )
+        self.workspace_state.apply_event(
+            WorkspaceEvent(
+                "run.finished",
+                self.selected_project,
+                {"run_state": run_state},
+            )
+        )
+        self._run_terminal_state = run_state
+        self.progress.finish(run_state)
         if outcome.cancelled:
             self._log(f"cancelled {outcome.project}: cached chunks stay reusable")
             self._refresh_after_change()
@@ -895,13 +2459,40 @@ class LectureTronWindow(QMainWindow):
             self._say(f"run finished with state {summary.state.value}")
         self._refresh_after_change()
 
+    def _run_failed(self, message: str) -> None:
+        self._run_terminal_state = "failed"
+        self.progress.finish("failed", message)
+        self._error(message)
+
     def cancel_run(self) -> None:
         control = self._run_control
         if control is None or not self._busy():
             self._say("no run in progress")
             return
         control.request_cancel()
+        self.progress.pause.setEnabled(False)
+        self.progress.resume.setEnabled(False)
+        self.progress.set_phase("Cancelling · the current chunk will finish first")
         self._say("cancelling: the chunk in flight finishes first")
+
+    def pause_run(self) -> None:
+        control = self._run_control
+        if control is None or not self._busy():
+            self._say("no run in progress")
+            return
+        if control.pause_requested or control.paused:
+            self._say("the run is already pausing or paused")
+            return
+        control.request_pause()
+        self.progress.set_pause_pending()
+
+    def resume_run(self) -> None:
+        control = self._run_control
+        if control is None or not self._busy() or not control.pause_requested:
+            self._say("the run is not paused")
+            return
+        control.request_resume()
+        self.progress.set_running("Resuming from saved checkpoint")
 
     def stop_recording(self) -> None:
         stop = self._record_stop
@@ -941,6 +2532,45 @@ class LectureTronWindow(QMainWindow):
         self.audio.seek(seconds)
         self.audio.play()
 
+    def _range_selected(self, start: float, end: float) -> None:
+        self._selected_range = (start, end)
+        self.range_status.setText(f"Selected {format_hms(start)} to {format_hms(end)}")
+        self.review_range_button.setEnabled(True)
+        self.rerun_range_button.setEnabled(True)
+        self._set_inspector_record(
+            "Audio range", {"start": format_hms(start), "end": format_hms(end)}
+        )
+
+    def _clear_selected_range(self) -> None:
+        self._selected_range = None
+        self.range_status.setText("Drag across the waveform to select a range")
+        self.review_range_button.setEnabled(False)
+        self.rerun_range_button.setEnabled(False)
+
+    def _review_selected_range(self) -> None:
+        if self._selected_range is None:
+            return
+        self.workspace_nav.setCurrentRow(NAVIGATION.index("Transcript"))
+        self.render_transcript(start=self._selected_range[0], end=self._selected_range[1])
+
+    def _rerun_selected_range(self) -> None:
+        if self._selected_range is None:
+            return
+        name = self._require_project()
+        if name is None:
+            return
+        dialog = RunDialog(
+            name,
+            self,
+            self._profile,
+            default_formats=self._default_formats(),
+            **self._catalog(),
+        )
+        if dialog.exec():
+            values = dialog.options()
+            self._profile = values.get("profile") or ""
+            self._launch_run(values, resume=False, requested_range=self._selected_range)
+
     def _follow_audio(self, seconds: float) -> None:
         """Move the transcript to the line that is being heard."""
         self.transcript.set_current_time(seconds)
@@ -951,6 +2581,7 @@ class LectureTronWindow(QMainWindow):
         The prepared file is the 16 kHz mono wav the pipeline works on, so
         it is the one that matches the timings in the transcript.
         """
+        self._clear_selected_range()
         path = project.prepared_audio
         if not path.is_file():
             self.audio.clear()
@@ -980,9 +2611,9 @@ class LectureTronWindow(QMainWindow):
         """Show the numbers behind a band of the plan."""
         if not (0 <= index < self.plan_grid.chunk_count):
             return
-        self.tabs.setCurrentWidget(self.plan_pane)
         chunk = self.plan_grid._chunks[index]
-        self.inspector.set_record(
+        self._play_from(chunk.core.start)
+        self._set_inspector_record(
             f"Chunk {index}",
             {
                 "core": f"{format_hms(chunk.core.start)} - {format_hms(chunk.core.end)}",
@@ -1094,31 +2725,100 @@ class LectureTronWindow(QMainWindow):
         self._say(", ".join(parts))
 
     def export_transcript(self) -> None:
+        if self._require_project() is None:
+            return
+        self._show_page("Exports")
+        if self._selected_range is not None:
+            self.export_composer.set_range(*self._selected_range)
+        self._refresh_workspace_pages({"exports"})
+
+    def _export_settings(self, caption_settings: dict[str, Any] | None = None) -> Any:
+        settings = settings_for(
+            RequestOptions(profile=self._profile or None),
+            project_dir=self._project.root if self._project is not None else None,
+            log_to_console=False,
+        )
+        if caption_settings:
+            export = settings.export.model_copy(update=caption_settings)
+            return settings.model_copy(update={"export": export})
+        return settings
+
+    def _preview_export(self, values: dict[str, Any]) -> None:
         name = self._require_project()
         if name is None:
+            self.export_composer.operation_failed()
             return
-        dialog = ExportDialog(name, self, default_formats=self._default_formats())
-        if not dialog.exec():
+        if self._busy():
+            self._say("a task is already running")
+            self.export_composer.operation_failed()
             return
-        values = dialog.values()
+        settings = self._export_settings(values.get("caption_settings"))
+        export_values = {key: value for key, value in values.items() if key != "caption_settings"}
 
-        def target() -> ExportResult:
+        def preview() -> ExportResult:
             return export_transcript(
-                name, settings=settings_for(RequestOptions(), log_to_console=False), **values
+                name,
+                settings=settings,
+                **(export_values | {"dry_run": True}),
             )
 
-        self._start(target, on_success=self._export_finished)
+        self._start(
+            preview,
+            on_success=partial(self._export_preview_ready, name, settings, values),
+            on_failure=self._export_failed,
+        )
+
+    def _export_preview_ready(
+        self,
+        name: str,
+        settings: Any,
+        values: dict[str, Any],
+        preview: ExportResult,
+    ) -> None:
+        """Render resolved export metadata before enabling the write action."""
+        output = values["out"] or (
+            self._project.exports_dir if self._project else "project exports"
+        )
+        self._export_preview_context = (name, settings, values.copy())
+        self.export_composer.preview_ready(preview, output)
+
+    def _write_export(self, values: dict[str, Any]) -> None:
+        context = self._export_preview_context
+        if context is None or context[0] != self.selected_project or context[2] != values:
+            self.export_composer.operation_failed()
+            return
+        if self._busy():
+            self._say("a task is already running")
+            self.export_composer.operation_failed()
+            return
+        name, settings, _previewed_values = context
+        export_values = {key: value for key, value in values.items() if key != "caption_settings"}
+
+        def write_export() -> ExportResult:
+            return export_transcript(name, settings=settings, **export_values)
+
+        self._start(
+            write_export,
+            on_success=self._export_finished,
+            on_failure=self._export_failed,
+        )
+
+    def _export_failed(self, message: str) -> None:
+        self._error(message)
+        self.export_composer.operation_failed()
 
     def _export_finished(self, result: ExportResult) -> None:
         if result.dry_run:
-            self._info(
-                "Export",
-                f"{result.segment_count} segment(s), formats: {', '.join(result.formats)}",
-            )
             return
+        self._export_preview_context = None
+        self.workspace_state.apply_event(
+            WorkspaceEvent("export.created", self.selected_project, {"paths": result.paths})
+        )
         for path in result.paths:
             self._log(f"exported -> {path}")
         self.render_status()
+        self._refresh_workspace_pages({"overview", "exports"})
+        self.export_composer.write_finished(result.paths)
 
     def clean(self) -> None:
         name = self._require_project()
@@ -1462,3 +3162,41 @@ def _read_only_view() -> QPlainTextEdit:
     view.setReadOnly(True)
     view.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
     return view
+
+
+def _history_table(headers: list[str]) -> QTableWidget:
+    table = QTableWidget(0, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    vertical_header = table.verticalHeader()
+    if vertical_header is not None:
+        vertical_header.setVisible(False)
+    return table
+
+
+def _setting_value(value: Any) -> str:
+    if value is None:
+        return "—"
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return str(value)
+
+
+def _setting_at(values: dict[str, Any], key: str) -> Any:
+    value: Any = values
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def _has_setting(values: dict[str, Any], key: str) -> bool:
+    value: Any = values
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return False
+        value = value[part]
+    return True

@@ -7,6 +7,7 @@ menu items call.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from pathlib import Path
@@ -18,7 +19,8 @@ pytest.importorskip("PyQt6", reason="the GUI needs `pip install 'lecturetron[gui
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtWidgets import QApplication, QMenu, QTableWidget
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QApplication, QMenu, QTableWidget, QTableWidgetItem
 
 from lecturetron.errors import LectureTronError
 from lecturetron.gui import build_window
@@ -51,6 +53,29 @@ def pump(condition: Any, timeout_ms: int = 60_000) -> bool:
         waited += 10
     app.processEvents()
     return bool(condition())
+
+
+def test_command_palette_filters_and_accepts_the_selected_command(qt_app) -> None:
+    from lecturetron.gui.workspace import CommandPalette
+
+    palette = CommandPalette(["Overview", "Transcript", "Audio", "Export"])
+    palette.search.setText("tra")
+
+    assert palette.results.count() == 1
+    assert palette.results.item(0).text() == "Transcript"
+    palette._accept_current()
+    assert palette.command == "Transcript"
+
+
+def test_command_palette_empty_search_results_cannot_accept(qt_app) -> None:
+    from lecturetron.gui.workspace import CommandPalette
+
+    palette = CommandPalette(["Overview", "Transcript"])
+    palette.search.setText("missing")
+    palette._accept_current()
+
+    assert palette.results.count() == 0
+    assert palette.command is None
 
 
 def _close_event() -> Any:
@@ -113,9 +138,349 @@ def test_window_lists_projects(window) -> None:
     assert "demo" in window.detail.text()
 
 
-def test_window_has_a_tab_per_view(window) -> None:
+def test_workspace_navigation_has_a_destination_per_view(window) -> None:
     titles = [window.tabs.tabText(index) for index in range(window.tabs.count())]
-    assert titles == ["Transcript", "Chunk plan", "Status", "Run log"]
+    assert titles == ["Chunk plan", "Status", "Run log"]
+    from lecturetron.gui.workspace import NAVIGATION
+
+    assert [
+        window.workspace_nav.item(index).text() for index in range(window.workspace_nav.count())
+    ] == list(NAVIGATION)
+    assert window.page_stack.count() == len(NAVIGATION)
+    window._show_page("Settings")
+    assert window.page_stack.currentIndex() == NAVIGATION.index("Settings")
+    assert window.settings_tree.topLevelItemCount() > 0
+    assert window.overview_action.isEnabled()
+    assert window.overview_cards_layout.count() == 4
+
+
+def test_transcript_page_direction_follows_language_without_reversing_navigation(window) -> None:
+    window._apply_transcript_layout_direction("fa")
+    assert window.transcript_pane.layoutDirection() == Qt.LayoutDirection.RightToLeft
+    assert window.revision_editor.layoutDirection() == Qt.LayoutDirection.RightToLeft
+    assert window.workspace_nav.layoutDirection() == Qt.LayoutDirection.LeftToRight
+
+    window._apply_transcript_layout_direction("en")
+    assert window.transcript_pane.layoutDirection() == Qt.LayoutDirection.LeftToRight
+    assert window.revision_editor.layoutDirection() == Qt.LayoutDirection.LeftToRight
+
+
+def test_background_errors_persist_in_a_dismissible_workspace_banner(window) -> None:
+    window._error("decoder is unavailable")
+
+    assert not window.workspace_alert.isHidden()
+    assert window.workspace_alert.severity == "error"
+    assert window.workspace_alert.message.text() == "decoder is unavailable"
+    assert not window.workspace_alert.dismiss.isHidden()
+
+    window.workspace_alert.dismiss.click()
+    assert window.workspace_alert.isHidden()
+
+
+def test_revision_editor_direction_tracks_the_selected_and_edited_script(qt_app) -> None:
+    from lecturetron.gui.revision_editor import RevisionEditor
+    from lecturetron.types import Segment
+
+    editor = RevisionEditor()
+    editor.model.set_segments(
+        [
+            Segment(id="fa", start=0, end=1, text="متن فارسی"),
+            Segment(id="en", start=1, end=2, text="English words"),
+        ]
+    )
+    editor.list.setCurrentIndex(editor.model.index(0, 0))
+    assert editor.editor.layoutDirection() == Qt.LayoutDirection.RightToLeft
+
+    editor.editor.setPlainText("English replacement")
+    assert editor.editor.layoutDirection() == Qt.LayoutDirection.LeftToRight
+
+    editor.list.setCurrentIndex(editor.model.index(1, 0))
+    assert editor.editor.layoutDirection() == Qt.LayoutDirection.LeftToRight
+
+
+def test_revision_event_refreshes_overview_without_rebuilding_other_pages(
+    window, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    refreshed: list[str] = []
+    monkeypatch.setattr(
+        "lecturetron.gui.main_window.workspace_snapshot",
+        lambda _name: SimpleNamespace(as_dict=lambda: {"title": "Lecture"}),
+    )
+    monkeypatch.setattr(window, "_render_overview", lambda _snapshot: refreshed.append("overview"))
+    monkeypatch.setattr(window, "_render_run_history", lambda _name: refreshed.append("runs"))
+    monkeypatch.setattr(window, "_render_export_history", lambda _name: refreshed.append("exports"))
+    monkeypatch.setattr(
+        window, "_render_settings_tree", lambda *_args: refreshed.append("settings")
+    )
+
+    window._refresh_workspace_pages({"overview"})
+
+    assert refreshed == ["overview"]
+
+
+def test_settings_page_sets_and_resets_project_override(window) -> None:
+    from lecturetron.ops import project_config_overrides
+
+    window._refresh_workspace_pages({"settings"})
+
+    def find_setting(key):
+        stack = [
+            window.settings_tree.topLevelItem(index)
+            for index in range(window.settings_tree.topLevelItemCount())
+        ]
+        while stack:
+            item = stack.pop()
+            if item.toolTip(0) == key:
+                return item
+            stack.extend(item.child(index) for index in range(item.childCount()))
+        return None
+
+    item = find_setting("chunking.target_seconds")
+    assert item is not None
+    window.settings_tree.setCurrentItem(item)
+    window.setting_value.setText("18")
+    window._set_project_override()
+    assert project_config_overrides("demo")["chunking"]["target_seconds"] == 18
+
+    item = find_setting("chunking.target_seconds")
+    assert item is not None
+    window.settings_tree.setCurrentItem(item)
+    window._reset_project_override()
+    assert project_config_overrides("demo") == {}
+
+
+def test_structured_settings_save_only_the_changed_project_field(window) -> None:
+    from lecturetron.ops import project_config_overrides
+
+    window._refresh_workspace_pages({"settings"})
+    initial = window.chunk_target.value()
+    window.chunk_target.setValue(initial + 1.0)
+
+    assert window.save_preparation_button.isEnabled()
+    window._save_structured_settings()
+
+    assert project_config_overrides("demo") == {"chunking": {"target_seconds": initial + 1.0}}
+    assert window.save_preparation_button.isEnabled() is False
+
+
+def test_audio_preparation_controls_save_typed_project_overrides(window) -> None:
+    from lecturetron.ops import project_config_overrides
+
+    window._refresh_workspace_pages({"settings"})
+    window.audio_sample_rate.setValue(24_000)
+    window.audio_channels.setCurrentIndex(window.audio_channels.findData(2))
+    window.denoise_strength.setValue(0.65)
+    window.vad_threshold.setValue(0.4)
+    window.chunk_context_before.setValue(3.0)
+    window.chunk_context_after.setValue(1.5)
+
+    window._save_structured_settings()
+
+    assert project_config_overrides("demo") == {
+        "audio": {"target_sample_rate": 24_000, "channels": 2},
+        "denoise": {"noise_reduction_strength": 0.65},
+        "chunking": {
+            "vad": {"threshold": 0.4},
+            "context_before": 3.0,
+            "context_after": 1.5,
+        },
+    }
+
+
+def test_export_defaults_save_formats_and_caption_settings_together(window) -> None:
+    from lecturetron.ops import project_config_overrides
+
+    window._refresh_workspace_pages({"settings"})
+    window.export_format_checks["docx"].setChecked(True)
+    window.export_max_chars.setValue(window.export_max_chars.value() + 3)
+    window._save_structured_settings()
+
+    assert project_config_overrides("demo")["export"] == {
+        "default_formats": ["txt", "srt", "vtt", "md", "json", "docx"],
+        "max_chars_per_line": 45,
+    }
+
+
+def test_export_defaults_require_at_least_one_format(window) -> None:
+    from lecturetron.ops import project_config_overrides
+
+    window._refresh_workspace_pages({"settings"})
+    for check in window.export_format_checks.values():
+        check.setChecked(False)
+
+    window._save_structured_settings()
+
+    assert project_config_overrides("demo") == {}
+    assert window.workspace_alert.message.text() == "Select at least one default export format."
+
+
+def test_run_history_filters_by_persisted_state(window) -> None:
+    window.runs_table.setRowCount(2)
+    window.runs_table.setItem(0, 1, QTableWidgetItem("done"))
+    window.runs_table.setItem(1, 1, QTableWidgetItem("failed"))
+    window.run_filter.setCurrentIndex(window.run_filter.findData("failed"))
+    window._filter_run_rows()
+    assert window.runs_table.isRowHidden(0) is True
+    assert window.runs_table.isRowHidden(1) is False
+
+
+def test_run_progress_panel_exposes_checkpoint_pause_and_terminal_state(qt_app) -> None:
+    from lecturetron.gui.views import RunProgressPanel
+
+    panel = RunProgressPanel()
+    panel.begin(4, 120.0)
+    assert panel.pause.isEnabled() is True
+    assert panel.resume.isEnabled() is False
+
+    panel.set_pause_pending()
+    assert panel.pause.isEnabled() is False
+    panel.set_paused()
+    assert panel.resume.isEnabled() is True
+    assert "Paused" in panel.phase.text()
+    panel.set_running("Resuming from saved checkpoint")
+    assert panel.pause.isEnabled() is True
+    assert panel.resume.isEnabled() is False
+    panel.finish("done")
+    assert panel.cancel.isEnabled() is False
+    assert panel.phase.text() == "Complete"
+
+
+def test_revision_comparison_shows_before_and_after_text(window, monkeypatch) -> None:
+    from lecturetron.types import Segment
+
+    shown: dict[str, Any] = {}
+
+    class CapturedTable:
+        def __init__(self, title, sections, _parent):
+            shown["title"] = title
+            shown["sections"] = sections
+
+        def exec(self):
+            return None
+
+    monkeypatch.setattr(
+        "lecturetron.gui.main_window.diff_revisions",
+        lambda *_args, **_kwargs: [
+            {
+                "segment_id": "stable-1",
+                "before": Segment(id="stable-1", start=1.0, end=2.5, text="before"),
+                "after": Segment(id="stable-1", start=1.0, end=2.5, text="after"),
+            }
+        ],
+    )
+    monkeypatch.setattr("lecturetron.gui.main_window.TableDialog", CapturedTable)
+    window.compare_revision_choice.blockSignals(True)
+    window.revision_choice.blockSignals(True)
+    window.compare_revision_choice.addItem("Engine output", "engine")
+    window.revision_choice.addItem("Reviewed", "revision-1")
+    window.compare_revision_choice.setCurrentIndex(window.compare_revision_choice.count() - 1)
+    window.revision_choice.setCurrentIndex(window.revision_choice.count() - 1)
+    window.compare_revision_choice.blockSignals(False)
+    window.revision_choice.blockSignals(False)
+
+    window._compare_revisions()
+
+    assert shown["sections"][0][2][0] == [
+        "Changed",
+        "stable-1",
+        "1.00–2.50s",
+        "before",
+        "after",
+    ]
+
+
+def test_run_diagnostics_show_persisted_chunk_metrics(window, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    shown: dict[str, Any] = {}
+
+    class CapturedTable:
+        def __init__(self, title, sections, _parent):
+            shown["title"] = title
+            shown["sections"] = sections
+
+        def exec(self):
+            return None
+
+    monkeypatch.setattr(
+        "lecturetron.gui.main_window.run_history",
+        lambda *_args, **_kwargs: [SimpleNamespace(id=7, chunks_done=1, chunks_failed=0, notes="")],
+    )
+    monkeypatch.setattr(
+        "lecturetron.gui.main_window.chunk_diagnostics",
+        lambda *_args, **_kwargs: [
+            {
+                "state": "done",
+                "chunk_id": "c0",
+                "start": 0.0,
+                "end": 30.0,
+                "segments": 4,
+                "words": 22,
+                "elapsed_s": 8.2,
+                "realtime_factor": 3.65,
+                "attempts": 2,
+                "cached": False,
+                "device": "cpu",
+                "error": "",
+            },
+            {
+                "state": "failed",
+                "chunk_id": "c1",
+                "start": 30.0,
+                "end": 60.0,
+                "segments": 0,
+                "words": 0,
+                "elapsed_s": 0.0,
+                "realtime_factor": None,
+                "attempts": 1,
+                "cached": False,
+                "device": "cpu",
+                "error": "decoder unavailable",
+            },
+        ],
+    )
+    monkeypatch.setattr("lecturetron.gui.main_window.TableDialog", CapturedTable)
+    window.runs_table.setRowCount(1)
+    window.runs_table.setItem(0, 0, QTableWidgetItem("7"))
+    window.runs_table.setCurrentCell(0, 0)
+
+    window._show_run_diagnostics()
+
+    assert shown["sections"][0][2][0] == [
+        "done",
+        "c0",
+        "0.00–30.00s",
+        "4",
+        "22",
+        "8.20s",
+        "3.65x",
+        "2",
+        "no",
+        "cpu",
+        "—",
+    ]
+    assert shown["sections"][0][2][1][-1] == "decoder unavailable"
+
+
+def test_resume_uses_the_retry_failed_chunks_ops_command(window, monkeypatch) -> None:
+    from lecturetron.ops.run import RunOutcome
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "lecturetron.gui.main_window.retry_failed_chunks",
+        lambda name, **kwargs: captured.update(name=name, **kwargs) or RunOutcome(project=name),
+    )
+    monkeypatch.setattr(window, "_start", lambda **kwargs: captured.update(start=kwargs))
+
+    window._launch_run({"profile": "persian"}, resume=True)
+    outcome = captured["start"]["task"].target()
+
+    assert outcome.project == "demo"
+    assert captured["name"] == "demo"
+    assert captured["options"].profile == "persian"
+    assert captured["run"].formats is None
 
 
 def test_window_menu_covers_the_cli_surface(window) -> None:
@@ -272,14 +637,300 @@ def test_the_advanced_settings_start_out_of_the_way(qt_app) -> None:
 
 
 def test_export_dialog_returns_formats_and_paths(qt_app) -> None:
-    dialog = ExportDialog("demo")
+    dialog = ExportDialog("demo", revisions=[("rev-1", "Reviewed copy")])
     dialog.formats.set_defaults(("srt",))
     dialog.out.setText("C:/tmp/out")
+    dialog.revision.setCurrentIndex(dialog.revision.findData("rev-1"))
+    dialog.use_range.setChecked(True)
+    dialog.start.setValue(25.0)
+    dialog.end.setValue(90.0)
     values = dialog.values()
     assert values["formats"] == ["srt"]
     assert values["out"].name == "out"
     assert values["input_path"] is None
+    assert values["revision_id"] == "rev-1"
+    assert values["start"] == 25.0
+    assert values["end"] == 90.0
     assert values["dry_run"] is False
+
+
+def test_export_composer_requires_preview_and_invalidates_stale_scope(qt_app) -> None:
+    from types import SimpleNamespace
+
+    from lecturetron.gui.export_page import ExportComposer
+
+    composer = ExportComposer()
+    composer.set_project_data([("rev-1", "Reviewed copy")], ("srt", "vtt"))
+    composer.revision.setCurrentIndex(composer.revision.findData("rev-1"))
+    composer.output.setText("C:/exports")
+    composer.set_range(25.0, 90.0)
+    previews: list[dict[str, Any]] = []
+    writes: list[dict[str, Any]] = []
+    composer.previewRequested.connect(previews.append)
+    composer.writeRequested.connect(writes.append)
+
+    composer.preview.click()
+
+    assert previews == [
+        {
+            "formats": ["srt", "vtt"],
+            "out": Path("C:/exports"),
+            "input_path": None,
+            "revision_id": "rev-1",
+            "start": 25.0,
+            "end": 90.0,
+            "caption_settings": {},
+        }
+    ]
+    assert composer.write.isEnabled() is False
+    composer.preview_ready(
+        SimpleNamespace(
+            end=90.0,
+            start=25.0,
+            segment_count=17,
+            revision_id="rev-1",
+            formats=["srt", "vtt"],
+        ),
+        Path("C:/exports"),
+    )
+    assert composer.write.isEnabled() is True
+    assert "17 segment(s)" in composer.status.text()
+
+    composer.formats["vtt"].setChecked(False)
+
+    assert composer.write.isEnabled() is False
+    composer.write.click()
+    assert writes == []
+
+
+def test_export_composer_rejects_empty_formats_and_invalid_range(qt_app) -> None:
+    from lecturetron.gui.export_page import ExportComposer
+
+    composer = ExportComposer()
+    composer.set_project_data([], ())
+    composer.set_range(20.0, 10.0)
+    composer.preview.click()
+    assert composer.status.text() == "Select at least one export format."
+
+    composer.formats["srt"].setChecked(True)
+    composer.preview.click()
+    assert composer.status.text() == "The range end must be later than the range start."
+
+
+def test_export_action_opens_the_workspace_export_composer(window) -> None:
+    window._selected_range = (25.0, 90.0)
+
+    window.export_transcript()
+
+    assert window.workspace_nav.currentItem().text() == "Exports"
+    assert window.export_composer.use_range.isChecked() is True
+    assert window.export_composer.start.value() == 25.0
+    assert window.export_composer.end.value() == 90.0
+
+
+def test_reexport_selected_history_row_restores_the_previous_scope(window, monkeypatch) -> None:
+    record = {
+        "revision_id": "rev-2",
+        "formats": ["srt", "vtt"],
+        "start": 30.0,
+        "end": 75.0,
+        "paths": ["C:/exports/lecture.srt", "C:/exports/lecture.vtt"],
+    }
+    window.export_composer.set_project_data([("rev-2", "Reviewed")], ("txt",))
+    window.exports_table.setRowCount(1)
+    cell = QTableWidgetItem("previous export")
+    cell.setData(Qt.ItemDataRole.UserRole, record)
+    window.exports_table.setItem(0, 0, cell)
+    window.exports_table.setCurrentCell(0, 0)
+    monkeypatch.setattr(window, "_refresh_workspace_pages", lambda _pages: None)
+
+    window._reexport_selected()
+
+    values = window.export_composer.values()
+    assert values["revision_id"] == "rev-2"
+    assert values["formats"] == ["srt", "vtt"]
+    assert values["start"] == 30.0
+    assert values["end"] == 75.0
+    assert values["out"] == Path("C:/exports")
+    assert values["caption_settings"] == {}
+
+
+def test_export_composer_can_override_caption_layout_per_export(qt_app) -> None:
+    from lecturetron.gui.export_page import ExportComposer
+
+    composer = ExportComposer()
+    composer.set_project_data(
+        [],
+        ("srt",),
+        export_defaults={
+            "max_chars_per_line": 48,
+            "max_lines_per_caption": 3,
+            "min_caption_duration_s": 1.2,
+            "gap_s": 0.2,
+            "filename_template": "{project}-captions",
+        },
+    )
+    assert composer.max_chars.value() == 48
+    assert composer.max_lines.value() == 3
+    composer.caption_group.setChecked(True)
+    composer.max_chars.setValue(52)
+
+    assert composer.values()["caption_settings"] == {
+        "write_both_ends": False,
+        "max_chars_per_line": 52,
+        "max_lines_per_caption": 3,
+        "min_caption_duration_s": 1.2,
+        "gap_s": 0.2,
+        "filename_template": "{project}-captions",
+    }
+
+
+def test_per_export_caption_overrides_apply_to_the_ops_settings(window) -> None:
+    settings = window._export_settings(
+        {"max_chars_per_line": 56, "gap_s": 0.3, "filename_template": "{project}-fa"}
+    )
+
+    assert settings.export.max_chars_per_line == 56
+    assert settings.export.gap_s == 0.3
+    assert settings.export.filename_template == "{project}-fa"
+    assert settings.export.max_lines_per_caption == 2
+
+
+def test_export_preview_routes_caption_settings_through_ops(window, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    captured: dict[str, Any] = {}
+
+    def fake_export(name, *, settings, **kwargs):
+        captured.update(name=name, settings=settings, kwargs=kwargs)
+        return SimpleNamespace(
+            dry_run=True,
+            end=80.0,
+            start=20.0,
+            segment_count=4,
+            revision_id="rev-3",
+            formats=["srt"],
+        )
+
+    def run_synchronously(target, *, on_success, on_failure):
+        try:
+            on_success(target())
+        except Exception as exc:  # pragma: no cover - surfaced by assertion below
+            on_failure(str(exc))
+
+    monkeypatch.setattr("lecturetron.gui.main_window.export_transcript", fake_export)
+    monkeypatch.setattr(window, "_start", run_synchronously)
+    values = {
+        "formats": ["srt"],
+        "out": Path("C:/exports"),
+        "input_path": None,
+        "revision_id": "rev-3",
+        "start": 20.0,
+        "end": 80.0,
+        "caption_settings": {"max_chars_per_line": 58},
+    }
+
+    window._preview_export(values)
+
+    assert captured["kwargs"] == {
+        "formats": ["srt"],
+        "out": Path("C:/exports"),
+        "input_path": None,
+        "revision_id": "rev-3",
+        "start": 20.0,
+        "end": 80.0,
+        "dry_run": True,
+    }
+    assert captured["settings"].export.max_chars_per_line == 58
+    assert window._export_preview_context[2] == values
+
+
+def test_revision_editor_filters_quality_and_review_items(qt_app) -> None:
+    from lecturetron.gui.revision_editor import RevisionListModel
+    from lecturetron.ops.revisions import RevisionRecord
+    from lecturetron.types import Segment, Word
+
+    model = RevisionListModel()
+    model.set_segments(
+        [
+            Segment(
+                id="doubtful",
+                start=0,
+                end=2,
+                text="واژه اول",
+                confidence=0.3,
+                words=[Word(start=0, end=1, word="واژه", probability=0.1)],
+                speaker="A",
+            ),
+            Segment(id="clear", start=3, end=5, text="clear words", confidence=0.9),
+        ]
+    )
+    record = RevisionRecord(
+        id="rev-1",
+        name="Review",
+        parent_id="engine",
+        source_revision="engine",
+        created_at="",
+        updated_at="",
+        notes={"clear": ["check terminology"]},
+        flags={"doubtful": ["review"]},
+    )
+    model.set_review_record(record)
+    model.set_filter("doubtful")
+    assert model.rowCount() == 1
+    assert model.segment_at(0).id == "doubtful"
+    model.set_filter("low-confidence")
+    assert model.rowCount() == 1
+    model.set_filter("flagged")
+    assert model.rowCount() == 1
+    model.set_filter("unresolved")
+    assert model.rowCount() == 1
+    assert model.segment_at(0).id == "clear"
+    model.set_filter("speaker:A")
+    assert model.rowCount() == 1
+    alignment = model.data(model.index(0, 0), Qt.ItemDataRole.TextAlignmentRole)
+    assert alignment & int(Qt.AlignmentFlag.AlignRight)
+    model.set_filter("all")
+    model.set_time_range(2.1, 3.5)
+    assert model.rowCount() == 1
+    assert model.segment_at(0).id == "clear"
+    model.set_time_range(4.0, 3.0)
+    assert model.rowCount() == 0
+
+
+def test_revision_editor_saves_to_the_selected_revision(qt_app, lecture) -> None:
+    from lecturetron.gui.revision_editor import RevisionEditor
+    from lecturetron.ops import create_revision, load_revision
+
+    transcript = lecture.project.raw_transcript()
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text(
+        json.dumps(
+            {
+                "meta": {"language": "fa"},
+                "segments": [
+                    {"start": 0.0, "end": 2.0, "text": "متن اولیه"},
+                    {"start": 2.0, "end": 4.0, "text": "بخش دوم"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    revision = create_revision("demo", "Reviewed", projects_dir=lecture.project.root.parent)
+    editor = RevisionEditor()
+    assert editor.load("demo", revision.record.id, projects_dir=lecture.project.root.parent)
+    editor.editor.setPlainText("discard this")
+    editor.model.set_time_range(2.1, 4.0)
+    editor.discard_changes()
+    assert editor.editor.toPlainText() == "متن اولیه"
+    editor.model.set_time_range(None, None)
+    editor.editor.setPlainText("اصلاح شده")
+    assert editor.has_unsaved_changes
+    editor.save()
+    saved = load_revision("demo", revision.record.id, projects_dir=lecture.project.root.parent)
+    assert saved.segments[0].text == "اصلاح شده"
+    assert editor.has_unsaved_changes is False
 
 
 def test_new_project_dialog_splits_paths(qt_app) -> None:

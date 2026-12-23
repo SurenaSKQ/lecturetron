@@ -69,6 +69,7 @@ __all__ = [
     "RunProgressPanel",
     "TranscriptModel",
     "TranscriptView",
+    "text_is_rtl",
     "word_spans",
 ]
 
@@ -196,7 +197,12 @@ def is_rtl(segment: Segment) -> bool:
     The columns of the row follow the script, so a Persian line has its
     timestamp on the right and a Latin one on the left.
     """
-    return persian_ratio(segment.text) > 0.5
+    return text_is_rtl(segment.text)
+
+
+def text_is_rtl(text: str) -> bool:
+    """Whether a text run is primarily written right to left."""
+    return persian_ratio(text) > 0.5
 
 
 def segment_is_doubtful(segment: Segment) -> bool:
@@ -935,6 +941,8 @@ class RunProgressPanel(QWidget):
 
     #: The reader asked to stop the run.
     cancelRequested = pyqtSignal()
+    pauseRequested = pyqtSignal()
+    resumeRequested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -947,9 +955,19 @@ class RunProgressPanel(QWidget):
         self.elapsed = QLabel("")
         self.remaining = QLabel("")
         self.summary = QLabel("")
+        self.phase = QLabel("Waiting to start")
+        self.phase.setAccessibleName("Current run phase")
 
         self.grid = ChunkStateGrid()
 
+        self.pause = QPushButton("Pause after chunk")
+        self.pause.setToolTip(
+            "Finish active chunk work, save it, then pause before more chunks start."
+        )
+        self.pause.clicked.connect(self.pauseRequested.emit)
+        self.resume = QPushButton("Resume")
+        self.resume.setEnabled(False)
+        self.resume.clicked.connect(self.resumeRequested.emit)
         self.cancel = QPushButton("Cancel")
         self.cancel.clicked.connect(self.cancelRequested.emit)
 
@@ -960,6 +978,8 @@ class RunProgressPanel(QWidget):
         numbers.addWidget(self.elapsed)
         numbers.addWidget(self.remaining)
         numbers.addStretch(1)
+        numbers.addWidget(self.pause)
+        numbers.addWidget(self.resume)
         numbers.addWidget(self.cancel)
 
         top = QHBoxLayout()
@@ -972,6 +992,7 @@ class RunProgressPanel(QWidget):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
         layout.addLayout(top)
+        layout.addWidget(self.phase)
         layout.addWidget(self.grid)
         layout.addWidget(self.summary)
 
@@ -981,7 +1002,46 @@ class RunProgressPanel(QWidget):
         self.bar.setRange(0, max(1, total_chunks))
         self.bar.setValue(0)
         self.grid.set_total(total_chunks)
+        self.set_running("Transcribing chunks")
+        self.cancel.setEnabled(True)
         self._refresh(total_seconds)
+
+    def set_phase(self, phase: str) -> None:
+        """Show the latest pipeline phase in readable language."""
+        self.phase.setText(phase)
+
+    def set_pause_pending(self) -> None:
+        """Show that the current work must reach a chunk checkpoint first."""
+        self.pause.setEnabled(False)
+        self.resume.setEnabled(False)
+        self.set_phase("Pause requested · finishing active chunk work before checkpoint")
+
+    def set_paused(self) -> None:
+        """Expose resume after the runner has persisted its paused state."""
+        self.pause.setEnabled(False)
+        self.resume.setEnabled(True)
+        self.set_phase("Paused · completed chunks are saved and reusable")
+
+    def set_running(self, phase: str = "Transcribing chunks") -> None:
+        """Expose pause while the run can reach another chunk checkpoint."""
+        self.pause.setEnabled(True)
+        self.resume.setEnabled(False)
+        self.set_phase(phase)
+
+    def finish(self, state: str, detail: str = "") -> None:
+        """Keep the final run result visible until another run starts."""
+        labels = {
+            "done": "Complete",
+            "failed": "Failed",
+            "cancelled": "Cancelled · completed chunks remain reusable",
+            "interrupted": "Interrupted · resume to continue from saved chunks",
+            "planned": "Plan complete",
+        }
+        self.pause.setEnabled(False)
+        self.resume.setEnabled(False)
+        self.cancel.setEnabled(False)
+        label = labels.get(state, state.title())
+        self.set_phase(f"{label}: {detail}" if detail else label)
 
     def chunk_done(self, index: int, state: str) -> None:
         """Record what became of one chunk."""

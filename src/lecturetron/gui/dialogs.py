@@ -326,18 +326,39 @@ class ExportDialog(_Base):
         parent: QWidget | None = None,
         *,
         default_formats: tuple[str, ...] = ("txt", "srt", "vtt", "md", "json"),
+        revisions: list[tuple[str, str]] | None = None,
     ) -> None:
         super().__init__(f"Export {project}", parent)
         self.formats = _FormatBox()
         self.formats.set_defaults(default_formats)
+        self.revision = QComboBox()
+        self.revision.addItem("Engine output", "")
+        for revision_id, name in revisions or []:
+            self.revision.addItem(name, revision_id)
         self.out = QLineEdit()
         self.out.setPlaceholderText("blank writes into the project")
         self.input_path = QLineEdit()
         self.input_path.setPlaceholderText("blank uses the project final")
+        self.use_range = QCheckBox("export selected time range")
+        self.start = QDoubleSpinBox()
+        self.start.setRange(0.0, 10_000_000.0)
+        self.start.setSuffix(" s")
+        self.end = QDoubleSpinBox()
+        self.end.setRange(0.0, 10_000_000.0)
+        self.end.setSpecialValueText("end of transcript")
+        self.end.setSuffix(" s")
+        self.start.setEnabled(False)
+        self.end.setEnabled(False)
+        self.use_range.toggled.connect(self.start.setEnabled)
+        self.use_range.toggled.connect(self.end.setEnabled)
         self.dry_run = QCheckBox("dry run, write nothing")
+        self.body.addRow("revision", self.revision)
         self.body.addRow("formats", self.formats)
         self.body.addRow("output directory", self.out)
         self.body.addRow("transcript json", self.input_path)
+        self.body.addRow("range", self.use_range)
+        self.body.addRow("start", self.start)
+        self.body.addRow("end", self.end)
         self._layout.insertWidget(self._layout.count() - 1, self.dry_run)
 
     def values(self) -> dict[str, Any]:
@@ -346,6 +367,9 @@ class ExportDialog(_Base):
             "formats": self.formats.selected() or None,
             "out": Path(self.out.text().strip()) if self.out.text().strip() else None,
             "input_path": Path(text) if text else None,
+            "revision_id": str(self.revision.currentData()) or None,
+            "start": self.start.value() if self.use_range.isChecked() else 0.0,
+            "end": (self.end.value() or None) if self.use_range.isChecked() else None,
             "dry_run": self.dry_run.isChecked(),
         }
 
