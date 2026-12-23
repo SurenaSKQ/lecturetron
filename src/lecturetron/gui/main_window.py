@@ -69,12 +69,12 @@ from lecturetron.gui.dialogs import (
     NewProjectDialog,
     ProbeDialog,
     RecordDialog,
-    RunDialog,
     TableDialog,
     TranscriptRangeDialog,
 )
 from lecturetron.gui.export_page import ExportComposer
 from lecturetron.gui.revision_editor import RevisionEditor
+from lecturetron.gui.run_page import RunOptionsForm
 from lecturetron.gui.state import WorkspaceEvent, WorkspaceState, WorkspaceStateStore
 from lecturetron.gui.theme import state_label
 from lecturetron.gui.views import ChunkGrid, ProjectDelegate, RunProgressPanel, TranscriptView
@@ -181,6 +181,7 @@ class LectureTronWindow(QMainWindow):
         # How long the audio of the selected project is.
         self._audio_seconds = 0.0
         self._selected_range: tuple[float, float] | None = None
+        self._pending_run_range: tuple[float, float] | None = None
         self._engine_segment_ranges: list[tuple[float, float]] = []
         self._settings_effective: dict[str, Any] = {}
         self._settings_overrides: dict[str, Any] = {}
@@ -616,6 +617,10 @@ class LectureTronWindow(QMainWindow):
             self.run_filter.addItem(label, state)
         self.run_filter.currentIndexChanged.connect(self._filter_run_rows)
         runs_controls.addWidget(self.run_filter)
+        self.start_run_button = QPushButton("Start run")
+        self.start_run_button.setAccessibleName("Start transcription with these settings")
+        self.start_run_button.clicked.connect(self._start_configured_run)
+        runs_controls.addWidget(self.start_run_button)
         runs_controls.addStretch(1)
         self.retry_failed_button = QPushButton("Retry failed chunks")
         self.retry_failed_button.clicked.connect(self.resume_project)
@@ -627,6 +632,9 @@ class LectureTronWindow(QMainWindow):
         self.chunk_diagnostics_button.clicked.connect(self._show_run_diagnostics)
         runs_controls.addWidget(self.chunk_diagnostics_button)
         runs_layout.addLayout(runs_controls)
+        self.run_options = RunOptionsForm(default_formats=self._default_formats())
+        runs_layout.addWidget(self.run_options)
+        self._run_options_catalog_loaded = False
         runs_layout.addWidget(self.runs_table, 1)
         runs_layout.addWidget(self.tabs, 1)
         self.page_stack.addWidget(runs_page)
@@ -2273,20 +2281,30 @@ class LectureTronWindow(QMainWindow):
         name = self._require_project()
         if name is None:
             return
-        dialog = RunDialog(
-            name,
-            self,
-            self._profile,
-            default_formats=self._default_formats(),
-            **self._catalog(),
-        )
-        if not dialog.exec():
+        self._prepare_run_options()
+        self._pending_run_range = None
+        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
+        self.start_run_button.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _prepare_run_options(self) -> None:
+        if not self._run_options_catalog_loaded:
+            self.run_options.set_catalog(**self._catalog())
+            self._run_options_catalog_loaded = True
+        if self._profile and self.run_options.selected_profile() is None:
+            self.run_options.select_profile(self._profile)
+
+    def _start_configured_run(self) -> None:
+        name = self._require_project()
+        if name is None:
             return
-        values = dialog.options()
+        self._prepare_run_options()
+        values = self.run_options.options()
         # The profile the run uses becomes the profile the plan view shows,
         # so the plan on screen keeps describing the run.
         self._profile = values.get("profile") or ""
-        self._launch_run(values, resume=False)
+        requested_range = getattr(self, "_pending_run_range", None)
+        self._pending_run_range = None
+        self._launch_run(values, resume=False, requested_range=requested_range)
 
     def _default_formats(self) -> tuple[str, ...]:
         """The export formats of the configuration.
@@ -2559,17 +2577,15 @@ class LectureTronWindow(QMainWindow):
         name = self._require_project()
         if name is None:
             return
-        dialog = RunDialog(
-            name,
-            self,
-            self._profile,
-            default_formats=self._default_formats(),
-            **self._catalog(),
+        self._prepare_run_options()
+        self._pending_run_range = self._selected_range
+        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
+        start, end = self._selected_range
+        self.status.showMessage(
+            f"Range queued: {format_hms(start)} to {format_hms(end)} · review settings, then start run",
+            8000,
         )
-        if dialog.exec():
-            values = dialog.options()
-            self._profile = values.get("profile") or ""
-            self._launch_run(values, resume=False, requested_range=self._selected_range)
+        self.start_run_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _follow_audio(self, seconds: float) -> None:
         """Move the transcript to the line that is being heard."""

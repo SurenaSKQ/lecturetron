@@ -1037,6 +1037,67 @@ def test_the_run_dialog_starts_from_the_profile_in_effect(qt_app) -> None:
     assert dialog.options()["profile"] == "tiny-vram"
 
 
+def test_run_action_opens_workspace_configuration_before_starting(window, monkeypatch) -> None:
+    calls: list[tuple[dict[str, Any], bool, tuple[float, float] | None]] = []
+    monkeypatch.setattr(
+        window,
+        "_catalog",
+        lambda: {
+            "profiles": [("tiny-vram", "for a small card")],
+            "models": ["whisper-small"],
+            "variants": ["gguf-q6_k_xl"],
+        },
+    )
+    monkeypatch.setattr(
+        window,
+        "_launch_run",
+        lambda values, *, resume, requested_range=None: calls.append(
+            (values, resume, requested_range)
+        ),
+    )
+
+    window.run_project()
+    assert window.workspace_nav.currentItem().text() == "Runs"
+    assert window.run_options.profile.findData("tiny-vram") >= 0
+    assert calls == []
+
+    window.run_options.profile.setCurrentIndex(window.run_options.profile.findData("tiny-vram"))
+    window.run_options.no_cache.setChecked(True)
+    window.start_run_button.click()
+    assert calls == [
+        (
+            {**window.run_options.options(), "profile": "tiny-vram", "no_cache": True},
+            False,
+            None,
+        )
+    ]
+
+
+def test_range_rerun_uses_workspace_configuration(window, monkeypatch) -> None:
+    calls: list[tuple[dict[str, Any], bool, tuple[float, float] | None]] = []
+    monkeypatch.setattr(
+        window,
+        "_catalog",
+        lambda: {"profiles": [], "models": [], "variants": []},
+    )
+    monkeypatch.setattr(
+        window,
+        "_launch_run",
+        lambda values, *, resume, requested_range=None: calls.append(
+            (values, resume, requested_range)
+        ),
+    )
+    window._selected_range = (12.5, 48.0)
+
+    window._rerun_selected_range()
+    assert window.workspace_nav.currentItem().text() == "Runs"
+    assert calls == []
+
+    window.start_run_button.click()
+    assert len(calls) == 1
+    assert calls[0][1:] == (False, (12.5, 48.0))
+
+
 def test_status_tab_reports_the_project(window) -> None:
     window.render_status()
     text = window.status_view.toPlainText()
