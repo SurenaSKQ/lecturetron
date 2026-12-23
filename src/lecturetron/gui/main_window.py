@@ -670,6 +670,32 @@ class LectureTronWindow(QMainWindow):
         settings_layout.addWidget(export_group)
         settings_layout.addWidget(self.settings_tree, 1)
         settings_layout.addLayout(settings_editor)
+        diagnostics_group = QGroupBox("Machine diagnostics")
+        diagnostics_layout = QVBoxLayout(diagnostics_group)
+        diagnostics_intro = QLabel(
+            "Check runtime dependencies and model fit for this machine. Select a row to inspect its details."
+        )
+        diagnostics_intro.setWordWrap(True)
+        diagnostics_layout.addWidget(diagnostics_intro)
+        self.doctor_button = QPushButton("Run machine diagnostics")
+        self.doctor_button.clicked.connect(self.show_doctor)
+        diagnostics_layout.addWidget(self.doctor_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.diagnostics_status = QLabel("Diagnostics have not been run in this session.")
+        self.diagnostics_status.setProperty("role", "muted")
+        diagnostics_layout.addWidget(self.diagnostics_status)
+        self.diagnostics_checks_table = QTableWidget(0, 3)
+        self.diagnostics_checks_table.setHorizontalHeaderLabels(["Check", "Status", "Details"])
+        self.diagnostics_checks_table.setAccessibleName("Machine dependency diagnostics")
+        self.diagnostics_checks_table.setSortingEnabled(True)
+        diagnostics_layout.addWidget(self.diagnostics_checks_table)
+        self.diagnostics_models_table = QTableWidget(0, 5)
+        self.diagnostics_models_table.setHorizontalHeaderLabels(
+            ["Model", "Label", "VRAM", "Fit", "Availability"]
+        )
+        self.diagnostics_models_table.setAccessibleName("Model hardware fit diagnostics")
+        self.diagnostics_models_table.setSortingEnabled(True)
+        diagnostics_layout.addWidget(self.diagnostics_models_table)
+        settings_layout.addWidget(diagnostics_group)
         settings_scroll = QScrollArea()
         settings_scroll.setWidgetResizable(True)
         settings_scroll.setAccessibleName("Scrollable settings page")
@@ -2955,13 +2981,15 @@ class LectureTronWindow(QMainWindow):
 
     # -- machine, catalog and configuration -------------------------------
     def show_doctor(self) -> None:
+        self.workspace_nav.setCurrentRow(NAVIGATION.index("Settings"))
+        self.diagnostics_status.setText("Checking dependencies and model hardware fit…")
         self._start(
             lambda: doctor_report(RequestOptions(), log_to_console=False),
             on_success=self._show_doctor_report,
         )
 
     def _show_doctor_report(self, report: Any) -> None:
-        """The doctor output as two tables: the checks and the models."""
+        """Render dependency and model fit results in the Settings workspace."""
         checks = [
             [check.name, "ok" if check.ok else "missing", check.detail] for check in report.checks
         ]
@@ -2980,18 +3008,21 @@ class LectureTronWindow(QMainWindow):
                     "ready" if model.get("usable") else "no repository",
                 ]
             )
-        TableDialog(
-            "doctor",
-            [
-                ("checks", ["check", "verdict", "detail"], checks),
-                (
-                    f"models for this machine ({free:.1f} GiB of VRAM)",
-                    ["model", "label", "vram", "fit", "state"],
-                    models,
-                ),
-            ],
-            self,
-        ).exec()
+        self._fill_diagnostics_table(self.diagnostics_checks_table, checks)
+        self._fill_diagnostics_table(self.diagnostics_models_table, models)
+        self.diagnostics_status.setText(
+            f"Diagnostics complete · {len(checks)} checks · {free:.1f} GiB VRAM available"
+        )
+
+    @staticmethod
+    def _fill_diagnostics_table(table: QTableWidget, rows: list[list[str]]) -> None:
+        table.setSortingEnabled(False)
+        table.setRowCount(len(rows))
+        for row_index, row in enumerate(rows):
+            for column_index, value in enumerate(row):
+                table.setItem(row_index, column_index, QTableWidgetItem(value))
+        table.setSortingEnabled(True)
+        table.resizeColumnsToContents()
 
     def show_models(self) -> None:
         self._start(models_rows, on_success=self._show_model_catalog)

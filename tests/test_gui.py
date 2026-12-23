@@ -1098,6 +1098,34 @@ def test_range_rerun_uses_workspace_configuration(window, monkeypatch) -> None:
     assert calls[0][1:] == (False, (12.5, 48.0))
 
 
+def test_machine_diagnostics_render_in_settings_workspace(window, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        "lecturetron.gui.main_window.vram_picture",
+        lambda: {"free_gb": 8.0},
+    )
+    monkeypatch.setattr("lecturetron.gui.main_window.model_fits", lambda needed, free: True)
+    report = SimpleNamespace(
+        checks=[SimpleNamespace(name="ffmpeg", ok=True, detail="available")],
+        models=[
+            {
+                "id": "whisper-small",
+                "label": "Whisper Small",
+                "min_vram_gb": 2.0,
+                "usable": True,
+            }
+        ],
+    )
+
+    window._show_doctor_report(report)
+
+    assert window.diagnostics_checks_table.rowCount() == 1
+    assert window.diagnostics_checks_table.item(0, 1).text() == "ok"
+    assert window.diagnostics_models_table.item(0, 3).text() == "fits"
+    assert "1 checks" in window.diagnostics_status.text()
+
+
 def test_status_tab_reports_the_project(window) -> None:
     window.render_status()
     text = window.status_view.toPlainText()
