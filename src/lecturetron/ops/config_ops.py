@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,10 @@ __all__ = [
     "config_paths",
     "config_set",
     "config_view",
+    "project_config_overrides",
+    "project_config_reset",
+    "project_config_set",
+    "project_config_set_many",
 ]
 
 
@@ -188,6 +194,113 @@ def config_set(key: str, value: str) -> tuple[Path, Any]:
 
     path.write_text(dump_toml(data), encoding="utf-8")
     return path, parsed
+
+
+def project_config_overrides(name: str, *, projects_dir: Path | None = None) -> dict[str, Any]:
+    """Read the project-only overrides without applying global defaults."""
+    from lecturetron.ops.common import open_project
+
+    path = open_project(name, projects_dir=projects_dir).root / "lecturetron.toml"
+    return _read_toml(path) if path.is_file() else {}
+
+
+def project_config_set(
+    name: str, key: str, value: str, *, projects_dir: Path | None = None
+) -> tuple[Path, Any]:
+    """Atomically set one validated override in a project's lecturetron.toml."""
+    path, parsed = project_config_set_many(name, {key: value}, projects_dir=projects_dir)
+    return path, parsed[key]
+
+
+def project_config_set_many(
+    name: str, values: dict[str, str], *, projects_dir: Path | None = None
+) -> tuple[Path, dict[str, Any]]:
+    """Validate and atomically write several project overrides together."""
+    from lecturetron.ops.common import open_project
+
+    parsed = {key: _parse_value(value) for key, value in values.items()}
+    for key, value in parsed.items():
+        if value is None:
+            raise ConfigError(f"cannot set {key}: TOML has no null")
+    project = open_project(name, projects_dir=projects_dir)
+    path = project.root / "lecturetron.toml"
+    data = _read_toml(path) if path.is_file() else {}
+    for key, value in parsed.items():
+        _set_dotted_value(data, key, value)
+    _validate_settings(data, ", ".join(parsed))
+    _atomic_write_toml(path, data)
+    return path, parsed
+
+
+def project_config_reset(
+    name: str, key: str, *, projects_dir: Path | None = None
+) -> tuple[Path, bool]:
+    """Remove one project override so the next configuration layer applies."""
+    from lecturetron.ops.common import open_project
+
+    project = open_project(name, projects_dir=projects_dir)
+    path = project.root / "lecturetron.toml"
+    data = _read_toml(path) if path.is_file() else {}
+    parts = key.split(".")
+    if not parts or any(not part for part in parts):
+        raise ConfigError(f"invalid setting key: {key}")
+    stack: list[tuple[dict[str, Any], str]] = []
+    node = data
+    for part in parts[:-1]:
+        child = node.get(part)
+        if not isinstance(child, dict):
+            return path, False
+        stack.append((node, part))
+        node = child
+    removed = node.pop(parts[-1], None) is not None
+    if removed:
+        for parent, part in reversed(stack):
+            child = parent.get(part)
+            if isinstance(child, dict) and not child:
+                del parent[part]
+            else:
+                break
+        _validate_settings(data, key)
+        _atomic_write_toml(path, data)
+    return path, removed
+
+
+def _set_dotted_value(data: dict[str, Any], key: str, value: Any) -> None:
+    parts = key.split(".")
+    if not parts or any(not part for part in parts):
+        raise ConfigError(f"invalid setting key: {key}")
+    node = data
+    for part in parts[:-1]:
+        child = node.setdefault(part, {})
+        if not isinstance(child, dict):
+            raise ConfigError(f"cannot set {key}: {part} is not a table")
+        node = child
+    node[parts[-1]] = value
+
+
+def _atomic_write_toml(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(dump_toml(data))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except OSError as exc:
+        raise ConfigError(f"could not write {path}: {exc}") from exc
+    finally:
+        if temporary is not None:
+            with suppress(OSError):
+                temporary.unlink(missing_ok=True)
 
 
 def config_env_vars() -> dict[str, str]:

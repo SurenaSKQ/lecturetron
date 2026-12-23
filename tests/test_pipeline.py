@@ -185,13 +185,63 @@ def test_store_collects_by_plan(tmp_path: Path) -> None:
 
 def test_store_run_journal(tmp_path: Path) -> None:
     with open_store(tmp_path / "state.sqlite3") as store:
+        store.put_chunk(
+            key=_key(),
+            chunk_id="c0",
+            plan_fingerprint="p",
+            audio_digest="a",
+            start=0.0,
+            end=30.0,
+            result=_result(),
+        )
+        other_model = _result()
+        other_model.model_id = "other"
+        other_model.device = "cuda"
+        store.put_chunk(
+            key=_key(chunk_id="c1", model_id="other"),
+            chunk_id="c1",
+            plan_fingerprint="p",
+            audio_digest="a",
+            start=30.0,
+            end=60.0,
+            result=other_model,
+        )
         run_id = store.start_run(
             model_id="m", device="cpu", state=JobState.RUNNING, plan_fingerprint="p", chunks_total=2
+        )
+        cached = _result()
+        cached.cached = True
+        store.record_run_chunk(
+            run_id=run_id,
+            chunk_id="c0",
+            start=0.0,
+            end=30.0,
+            state="cached",
+            result=cached,
+        )
+        store.record_run_chunk(
+            run_id=run_id,
+            chunk_id="c1",
+            start=30.0,
+            end=60.0,
+            state="failed",
+            error="decoder unavailable",
         )
         store.finish_run(run_id, state=JobState.DONE, chunks_done=2, chunks_cached=1)
         runs = store.recent_runs()
         assert runs[0].state is JobState.DONE
         assert runs[0].chunks_cached == 1
+        assert runs[0].plan_fingerprint == "p"
+        diagnostics = store.chunk_diagnostics(runs[0].plan_fingerprint or "")
+        assert diagnostics[0].chunk_id == "c0"
+        assert diagnostics[0].segments == 1
+        assert diagnostics[0].attempts == 1
+        assert len(store.chunk_diagnostics("p", model_id="m", device="cpu")) == 1
+        assert len(store.chunk_diagnostics("p")) == 2
+        run_chunks = store.run_chunk_diagnostics(run_id)
+        assert [item.state for item in run_chunks] == ["cached", "failed"]
+        assert run_chunks[0].cached is True
+        assert run_chunks[1].error == "decoder unavailable"
         assert store.stats()["runs"] == 1
 
 
@@ -438,13 +488,17 @@ def test_parallel_workers_only_transcribe_and_pipeline_thread_caches(
 
     def transcribe_one(
         chunk: PlannedChunk, backend: object, store: object, build_request: object
-    ) -> ChunkResult:
+    ) -> tuple[ChunkResult, None, int]:
         worker_threads.append(threading.get_ident())
-        return ChunkResult(
-            chunk_id=chunk.id,
-            segments=[Segment(start=chunk.core.start, end=chunk.core.end, text="سلام")],
-            model_id="echo",
-            device="cpu",
+        return (
+            ChunkResult(
+                chunk_id=chunk.id,
+                segments=[Segment(start=chunk.core.start, end=chunk.core.end, text="سلام")],
+                model_id="echo",
+                device="cpu",
+            ),
+            None,
+            1,
         )
 
     def put_chunk(**kwargs: object) -> None:
@@ -661,6 +715,43 @@ def test_second_run_uses_the_cache(tmp_path: Path, wav_factory, settings) -> Non
 
 
 @pytest.mark.slow
+def test_range_rerun_bypasses_cache_only_for_overlapping_chunks(
+    tmp_path: Path, wav_factory, settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lecturetron.backends.echo import EchoBackend
+
+    monkeypatch.setattr(EchoBackend, "accepts_whole_lecture", property(lambda self: False))
+    monkeypatch.setattr(EchoBackend, "window_seconds", property(lambda self: 6.0))
+
+    audio = wav_factory(seconds=12.0)
+    project = Project.create(tmp_path / "range-demo", name="range-demo")
+    shutil_copy(audio, project.audio_dir / audio.name)
+    project.add_source(
+        SourceEntry(path=str(project.audio_dir / audio.name), duration=12.0, copied=True)
+    )
+    project.save()
+
+    settings.model.model_id = "echo"
+    settings.denoise.enabled = False
+    settings.chunking.target_seconds = 4.0
+    settings.chunking.max_seconds = 6.0
+    settings.chunking.min_seconds = 2.0
+
+    first = PipelineRunner(project, settings).run(formats=["json"])
+    assert first.chunks_total >= 2
+    with open_store(project.db_path) as store:
+        first_run = store.recent_runs(1)[0]
+        first_chunk = store.run_chunk_diagnostics(first_run.id)[0]
+
+    ranged = PipelineRunner(project, settings).run(
+        formats=["json"], force_range=(first_chunk.start_s, first_chunk.end_s)
+    )
+    assert ranged.chunks_failed == 0
+    assert ranged.chunks_done == ranged.chunks_total
+    assert ranged.chunks_cached == ranged.chunks_total - 1
+
+
+@pytest.mark.slow
 def test_downstream_changes_reuse_asr_chunks(
     tmp_path: Path, wav_factory, settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -820,6 +911,12 @@ def test_a_run_where_every_chunk_failed_is_not_done(
     assert summary.chunks_failed > 0
     assert summary.segments == 0
     assert summary.state is JobState.FAILED, "a transcript with no segments is not a success"
+    with open_store(project.db_path) as persisted:
+        run = persisted.recent_runs()[0]
+        chunks = persisted.run_chunk_diagnostics(run.id)
+    assert chunks
+    assert all(chunk.state == "failed" for chunk in chunks)
+    assert any("synthetic backend failure" in chunk.error for chunk in chunks)
 
 
 def test_a_partial_run_is_still_done(tmp_path, wav_factory, settings, monkeypatch) -> None:
@@ -877,6 +974,10 @@ def test_a_partial_run_is_still_done(tmp_path, wav_factory, settings, monkeypatc
     # The failed chunk reaches the reporter, so a surface that draws the
     # progress of a run can mark it rather than leaving it pending.
     assert len(reporter.failed) == 1
+    with open_store(project.db_path) as persisted:
+        chunks = persisted.run_chunk_diagnostics(persisted.recent_runs()[0].id)
+    assert sum(chunk.state == "failed" for chunk in chunks) == 1
+    assert any(chunk.state == "done" for chunk in chunks)
 
 
 # ---------------------------------------------------------------------------

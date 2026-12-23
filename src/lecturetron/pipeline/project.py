@@ -392,7 +392,9 @@ class Project:
 
     @property
     def revision_records(self) -> list[dict[str, Any]]:
-        return [dict(item) for item in self._manifest.get("revisions", []) if isinstance(item, dict)]
+        return [
+            dict(item) for item in self._manifest.get("revisions", []) if isinstance(item, dict)
+        ]
 
     @property
     def export_records(self) -> list[dict[str, Any]]:
@@ -489,6 +491,16 @@ class Project:
             # entry is the one it means.
             if runs:
                 runs[-1] = record.as_dict()
+        self.state = state
+        self.save()
+
+    def set_run_state(self, record: RunRecord, state: JobState) -> None:
+        """Persist a live run transition while keeping it open for resume."""
+        record.state = state
+        for index, entry in enumerate(self._manifest.setdefault("runs", [])):
+            if entry.get("id") == record.id:
+                self._manifest["runs"][index] = record.as_dict()
+                break
         self.state = state
         self.save()
 

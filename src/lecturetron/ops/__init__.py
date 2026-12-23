@@ -37,6 +37,10 @@ from lecturetron.ops.config_ops import (
     config_paths,
     config_set,
     config_view,
+    project_config_overrides,
+    project_config_reset,
+    project_config_set,
+    project_config_set_many,
 )
 from lecturetron.ops.events import WorkspaceEvent, event
 from lecturetron.ops.exports import (
@@ -64,6 +68,7 @@ from lecturetron.ops.info import (
 from lecturetron.ops.jobs import (
     JobSnapshot,
     active_run,
+    chunk_diagnostics,
     job_status,
     rerun_range,
     retry_failed_chunks,
@@ -149,6 +154,7 @@ __all__ = [
     "active_run",
     "add_review_note",
     "add_sources",
+    "chunk_diagnostics",
     "clean_project",
     "config_env_vars",
     "config_get",
@@ -185,6 +191,10 @@ __all__ = [
     "plan_for_project",
     "probe_files",
     "profiles_rows",
+    "project_config_overrides",
+    "project_config_reset",
+    "project_config_set",
+    "project_config_set_many",
     "project_info",
     "projects_root",
     "projects_root_label",

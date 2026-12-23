@@ -23,7 +23,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from lecturetron.audio.denoise import AudioProcessor
 from lecturetron.audio.io import AudioStore, decode_to_wav, probe
@@ -98,6 +98,15 @@ class ProgressReporter(abc.ABC):
         return _NullReporter()
 
 
+class CheckpointControl(Protocol):
+    """The small pause/cancel contract the runner needs from a caller."""
+
+    pause_requested: bool
+    cancel_requested: bool
+
+    def wait_until_resumed(self) -> bool: ...
+
+
 class _NullReporter(ProgressReporter):
     def on_start(self, plan: ChunkPlan, *, model_id: str, device: str) -> None:
         return None
@@ -156,10 +165,12 @@ class PipelineRunner:
         *,
         reporter: ProgressReporter | None = None,
         backend: Any = None,
+        pause_control: CheckpointControl | None = None,
     ) -> None:
         self.project = project
         self.settings = settings
         self.reporter = reporter or ProgressReporter.null()
+        self.pause_control = pause_control
         self._backend = backend
         self._owns_backend = False
         self.store = open_store(project.db_path)
@@ -179,6 +190,7 @@ class PipelineRunner:
         formats: Sequence[str] | None = None,
         export: bool = True,
         transcribe: bool = True,
+        force_range: tuple[float, float] | None = None,
     ) -> RunSummary:
         started = time.perf_counter()
         self._started_at = started
@@ -186,9 +198,10 @@ class PipelineRunner:
             prepared = self.prepare()
             plan = self.plan_chunks(prepared)
             if transcribe:
-                segments, merge = self.transcribe(plan, prepared)
+                segments, merge = self.transcribe(plan, prepared, force_range=force_range)
             else:
                 segments, merge = [], MergeReport()
+            self._pause_at_checkpoint()
             processed = self.write_transcripts(segments)
             if export and processed:
                 self._summary.exports = self.export(processed, formats)
@@ -348,8 +361,14 @@ class PipelineRunner:
         )
         return plan
 
-    def transcribe(self, plan: ChunkPlan, store: AudioStore) -> tuple[list[Segment], MergeReport]:
-        """Transcribe every chunk, using the cache where possible."""
+    def transcribe(
+        self,
+        plan: ChunkPlan,
+        store: AudioStore,
+        *,
+        force_range: tuple[float, float] | None = None,
+    ) -> tuple[list[Segment], MergeReport]:
+        """Transcribe chunks, optionally bypassing cache inside a time range."""
         started = time.perf_counter()
         backend = self._get_backend()
         model_id = backend.model_id
@@ -367,18 +386,47 @@ class PipelineRunner:
         self._keys = keys
 
         self.reporter.on_start(plan, model_id=model_id, device=backend.device.kind)
-        cached = self.store.collect(plan, keys) if self.settings.runtime.use_cache else {}
+        all_cached = self.store.collect(plan, keys) if self.settings.runtime.use_cache else {}
+        forced_ids: set[str] = set()
+        if force_range is not None:
+            start, end = force_range
+            if start < 0 or end <= start:
+                msg = f"invalid retranscription range {start:.2f}–{end:.2f} seconds"
+                raise LectureTronError(msg)
+            forced_ids = {
+                chunk.id for chunk in plan if chunk.core.start < end and chunk.core.end > start
+            }
+            if not forced_ids:
+                msg = f"no planned chunks overlap {start:.2f}–{end:.2f} seconds"
+                raise LectureTronError(msg)
+        cached = {
+            chunk_id: result
+            for chunk_id, result in all_cached.items()
+            if chunk_id not in forced_ids
+        }
+        fallback_cached = {
+            chunk_id: result for chunk_id, result in all_cached.items() if chunk_id in forced_ids
+        }
         if cached:
             log.info("reusing %s/%s cached chunks", len(cached), len(plan))
+        if forced_ids:
+            log.info("retranscribing %s chunk(s) overlapping the selected range", len(forced_ids))
         self._summary.chunks_total = len(plan)
         self._summary.chunks_cached = len(cached)
         self._summary.model_id = model_id
         self._summary.device = backend.device.kind
 
+        for chunk in plan:
+            result = cached.get(chunk.id)
+            if result is not None:
+                self._record_run_chunk(chunk, "cached", result=result)
+
         results: dict[str, ChunkResult] = dict(cached)
         pending = [c for c in plan if c.id not in results]
 
         if pending:
+            self._pause_at_checkpoint()
+            self.reporter.on_phase("transcribe", f"{len(pending)} chunk(s) remain")
             # The jobs setting caps the workers. The chunking setting asks
             # for that many, and the cap wins.
             wanted = min(self.settings.chunking.parallel_chunks, self.settings.runtime.jobs)
@@ -395,6 +443,12 @@ class PipelineRunner:
             # which can take longer than the transcription did.
             self.store.commit_group()
 
+        # Keep the last durable result for a selected chunk if its fresh
+        # attempt fails. The run still records the failure, while the lecture
+        # transcript remains complete and usable.
+        fallback_used = {chunk_id for chunk_id in fallback_cached if chunk_id not in results}
+        results.update({chunk_id: fallback_cached[chunk_id] for chunk_id in fallback_used})
+
         ordered: dict[str, list[Segment]] = {
             chunk.id: results[chunk.id].segments for chunk in plan if chunk.id in results
         }
@@ -410,7 +464,11 @@ class PipelineRunner:
         # always yielded 0.0 and the ratio never got reported. Only the audio
         # transcribed this pass counts, and a fully cached run has no throughput
         # to report, so the factor stays unset.
-        fresh = [c.id for c in plan if c.id in results and c.id not in cached]
+        fresh = [
+            c.id
+            for c in plan
+            if c.id in results and c.id not in cached and c.id not in fallback_used
+        ]
         audio_done = sum(results[cid].audio_seconds for cid in fresh)
         if fresh and audio_done > 0:
             elapsed = time.perf_counter() - started
@@ -427,12 +485,20 @@ class PipelineRunner:
         from lecturetron.transcribe.request import build_request
 
         for chunk in pending:
-            result = self._transcribe_one(chunk, backend, store, build_request)
+            result, error, attempts = self._transcribe_one(chunk, backend, store, build_request)
             if result is None:
                 self._summary.chunks_failed += 1
+                self._record_run_chunk(
+                    chunk,
+                    "failed",
+                    error=error or "transcription failed",
+                    attempts=attempts,
+                )
                 self.reporter.on_chunk_failed(chunk)
+                self._pause_at_checkpoint()
                 continue
             self._cache_chunk(chunk, result)
+            self._record_run_chunk(chunk, "done", result=result)
             results[chunk.id] = result
             # The counter follows the work, so a run that is interrupted
             # reports the chunks it did. The run journal is what the status
@@ -440,6 +506,7 @@ class PipelineRunner:
             # the resumability the run has.
             self._summary.chunks_done = len(results)
             self.reporter.on_chunk(chunk, result)
+            self._pause_at_checkpoint()
 
     def _transcribe_parallel(
         self,
@@ -452,29 +519,72 @@ class PipelineRunner:
         from lecturetron.transcribe.request import build_request
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="lt-chunk") as pool:
-            futures = {
-                pool.submit(self._transcribe_one, chunk, backend, store, build_request): chunk
-                for chunk in pending
-            }
-            # The pool only transcribes. Reading each future back in submission
-            # order puts every cache write on this thread, which keeps the store
-            # single-threaded. See _cache_chunk.
-            for future, chunk in futures.items():
-                try:
-                    result = future.result()
-                except Exception as exc:
-                    log.error("chunk %s failed: %s", chunk.id, exc)
-                    self._summary.chunks_failed += 1
-                    self.reporter.on_chunk_failed(chunk, exc)
-                    continue
-                if result is None:
-                    self._summary.chunks_failed += 1
-                    self.reporter.on_chunk_failed(chunk)
-                    continue
-                self._cache_chunk(chunk, result)
-                results[chunk.id] = result
-                self._summary.chunks_done = len(results)
-                self.reporter.on_chunk(chunk, result)
+            # A bounded batch leaves a real checkpoint between groups. If all
+            # pending chunks were submitted at once, a pause request could not
+            # stop later chunks from starting.
+            for offset in range(0, len(pending), workers):
+                batch = pending[offset : offset + workers]
+                futures = {
+                    pool.submit(self._transcribe_one, chunk, backend, store, build_request): chunk
+                    for chunk in batch
+                }
+                # The pool only transcribes. Cache writes stay on this thread.
+                for future, chunk in futures.items():
+                    try:
+                        result, error, attempts = future.result()
+                    except Exception as exc:
+                        log.error("chunk %s failed: %s", chunk.id, exc)
+                        self._summary.chunks_failed += 1
+                        self._record_run_chunk(
+                            chunk,
+                            "failed",
+                            error=str(exc),
+                            attempts=max(1, int(getattr(exc, "attempts", 1) or 1)),
+                        )
+                        self.reporter.on_chunk_failed(chunk, exc)
+                        continue
+                    if result is None:
+                        self._summary.chunks_failed += 1
+                        self._record_run_chunk(
+                            chunk,
+                            "failed",
+                            error=error or "transcription failed",
+                            attempts=attempts,
+                        )
+                        self.reporter.on_chunk_failed(chunk)
+                        continue
+                    self._cache_chunk(chunk, result)
+                    self._record_run_chunk(chunk, "done", result=result)
+                    results[chunk.id] = result
+                    self._summary.chunks_done = len(results)
+                    self.reporter.on_chunk(chunk, result)
+                self.store.commit_group()
+                self._pause_at_checkpoint()
+
+    def _pause_at_checkpoint(self) -> None:
+        """Persist pause state after committed work, then wait for resume."""
+        control = self.pause_control
+        if control is None or not control.pause_requested:
+            return
+        self.store.commit_group()
+        if self._run_id is not None:
+            self.store.set_run_state(self._run_id, JobState.PAUSED)
+        if self._run_record is not None:
+            self.project.set_run_state(self._run_record, JobState.PAUSED)
+        else:
+            self.project.state = JobState.PAUSED
+            self.project.save()
+        self.reporter.on_phase("paused", "waiting at a committed chunk checkpoint")
+        if not control.wait_until_resumed():
+            raise KeyboardInterrupt
+        if self._run_id is not None:
+            self.store.set_run_state(self._run_id, JobState.RUNNING)
+        if self._run_record is not None:
+            self.project.set_run_state(self._run_record, JobState.RUNNING)
+        else:
+            self.project.state = JobState.RUNNING
+            self.project.save()
+        self.reporter.on_phase("resume", "continuing from the saved checkpoint")
 
     def _cache_chunk(self, chunk: PlannedChunk, result: ChunkResult) -> None:
         """Persist one finished chunk. Only the pipeline's thread calls this.
@@ -511,20 +621,42 @@ class PipelineRunner:
                 self._chunks_since_commit = 0
                 self.store.commit_group()
 
+    def _record_run_chunk(
+        self,
+        chunk: PlannedChunk,
+        state: str,
+        *,
+        result: ChunkResult | None = None,
+        error: str = "",
+        attempts: int = 1,
+    ) -> None:
+        if self._run_id is None:
+            return
+        self.store.record_run_chunk(
+            run_id=self._run_id,
+            chunk_id=chunk.id,
+            start=chunk.core.start,
+            end=chunk.core.end,
+            state=state,
+            result=result,
+            error=error,
+            attempts=attempts,
+        )
+
     def _transcribe_one(
         self,
         chunk: PlannedChunk,
         backend: Any,
         store: AudioStore,
         build_request: Any,
-    ) -> ChunkResult | None:
+    ) -> tuple[ChunkResult | None, str | None, int]:
         from lecturetron.backends.base import OutOfMemoryError
 
         wanted_rate = int(getattr(backend, "sample_rate", store.sample_rate) or store.sample_rate)
         audio = store.slice(chunk.audio, sample_rate=wanted_rate)
         if audio.size == 0:
             log.warning("chunk %s is empty; skipping", chunk.id)
-            return None
+            return None, "audio slice was empty", 0
 
         if self.settings.runtime.keep_chunks:
             from lecturetron.audio.io import write_wav
@@ -546,11 +678,11 @@ class PipelineRunner:
             result = backend.transcribe(request)
         except OutOfMemoryError as exc:
             log.error("chunk %s exhausted memory: %s", chunk.id, exc)
-            return None
+            return None, str(exc), max(1, int(getattr(exc, "attempts", 1) or 1))
         except Exception as exc:
             log.error("chunk %s failed: %s", chunk.id, exc)
             self._summary.notes.append(f"{chunk.id}: {exc}")
-            return None
+            return None, str(exc), max(1, int(getattr(exc, "attempts", 1) or 1))
 
         elapsed = time.perf_counter() - started
         out = ChunkResult(
@@ -565,8 +697,9 @@ class PipelineRunner:
             elapsed_s=elapsed,
             realtime_factor=result.realtime_factor,
             audio_seconds=chunk.audio.duration,
+            attempts=max(1, int(result.meta.get("attempts", 1) or 1)),
         )
-        return out
+        return out, None, out.attempts
 
     # -- outputs -----------------------------------------------------------
     def write_transcripts(self, segments: Sequence[Segment]) -> list[Segment]:

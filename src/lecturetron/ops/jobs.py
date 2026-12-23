@@ -6,11 +6,20 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from lecturetron.errors import LectureTronError
 from lecturetron.ops.common import RequestOptions, open_project
 from lecturetron.ops.run import RunOptions, RunOutcome, resume_project, run_project
 from lecturetron.pipeline.store import open_store
 
-__all__ = ["JobSnapshot", "active_run", "job_status", "rerun_range", "retry_failed_chunks", "run_history"]
+__all__ = [
+    "JobSnapshot",
+    "active_run",
+    "chunk_diagnostics",
+    "job_status",
+    "rerun_range",
+    "retry_failed_chunks",
+    "run_history",
+]
 
 
 @dataclass(slots=True)
@@ -29,6 +38,7 @@ class JobSnapshot:
     elapsed_s: float = 0.0
     realtime_factor: float | None = None
     notes: str = ""
+    plan_fingerprint: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -53,7 +63,9 @@ def _manifest_runs(name: str, projects_dir: Path | None) -> list[JobSnapshot]:
     ]
 
 
-def run_history(name: str, *, projects_dir: Path | None = None, limit: int = 50) -> list[JobSnapshot]:
+def run_history(
+    name: str, *, projects_dir: Path | None = None, limit: int = 50
+) -> list[JobSnapshot]:
     """Return persisted runs, newest first, with SQLite diagnostics when present."""
     project = open_project(name, projects_dir=projects_dir)
     if project.db_path.is_file():
@@ -75,36 +87,113 @@ def run_history(name: str, *, projects_dir: Path | None = None, limit: int = 50)
                 elapsed_s=row.elapsed_s,
                 realtime_factor=row.realtime_factor,
                 notes=row.notes,
+                plan_fingerprint=row.plan_fingerprint,
             )
             for row in rows
         ]
     return list(reversed(_manifest_runs(name, projects_dir)))[:limit]
 
 
-def job_status(name: str, run_id: str | int | None = None, *, projects_dir: Path | None = None) -> JobSnapshot | None:
+def job_status(
+    name: str, run_id: str | int | None = None, *, projects_dir: Path | None = None
+) -> JobSnapshot | None:
     rows = run_history(name, projects_dir=projects_dir, limit=1000)
     if run_id is None:
         return rows[0] if rows else None
     return next((row for row in rows if str(row.id) == str(run_id)), None)
 
 
+def chunk_diagnostics(
+    name: str, run_id: str | int, *, projects_dir: Path | None = None
+) -> list[dict[str, Any]]:
+    """Return persisted completed-chunk metrics for one run."""
+    project = open_project(name, projects_dir=projects_dir)
+    if not project.db_path.is_file():
+        return []
+    run = job_status(name, run_id, projects_dir=projects_dir)
+    if run is None:
+        return []
+    try:
+        stored_run_id = int(run.id)
+    except (TypeError, ValueError):
+        return []
+    with open_store(project.db_path) as store:
+        return [
+            {
+                "chunk_id": row.chunk_id,
+                "start": row.start_s,
+                "end": row.end_s,
+                "state": row.state,
+                "model_id": row.model_id,
+                "device": row.device,
+                "segments": row.segments,
+                "words": row.words,
+                "audio_seconds": row.audio_seconds,
+                "elapsed_s": row.elapsed_s,
+                "realtime_factor": row.realtime_factor,
+                "attempts": row.attempts,
+                "cached": row.cached,
+                "error": row.error,
+            }
+            for row in store.run_chunk_diagnostics(stored_run_id)
+        ]
+
+
 def active_run(name: str, *, projects_dir: Path | None = None) -> JobSnapshot | None:
-    return next((row for row in run_history(name, projects_dir=projects_dir) if row.state in {"running", "paused", "interrupted"}), None)
+    return next(
+        (
+            row
+            for row in run_history(name, projects_dir=projects_dir)
+            if row.state in {"running", "paused", "interrupted"}
+        ),
+        None,
+    )
 
 
-def retry_failed_chunks(name: str, *, options: RequestOptions | None = None, run: RunOptions | None = None, projects_dir: Path | None = None, **kwargs: Any) -> RunOutcome:
+def retry_failed_chunks(
+    name: str,
+    *,
+    options: RequestOptions | None = None,
+    run: RunOptions | None = None,
+    projects_dir: Path | None = None,
+    **kwargs: Any,
+) -> RunOutcome:
     """Resume a run so cached chunks stay intact and failed work is retried."""
-    return resume_project(name, options=options or RequestOptions(), run=run or RunOptions(), projects_dir=projects_dir, **kwargs)
+    return resume_project(
+        name,
+        options=options or RequestOptions(),
+        run=run or RunOptions(),
+        projects_dir=projects_dir,
+        **kwargs,
+    )
 
 
-def rerun_range(name: str, start: float, end: float, *, options: RequestOptions | None = None, run: RunOptions | None = None, projects_dir: Path | None = None, **kwargs: Any) -> RunOutcome:
-    """Run a project with a selected range recorded for the caller.
+def rerun_range(
+    name: str,
+    start: float,
+    end: float,
+    *,
+    options: RequestOptions | None = None,
+    run: RunOptions | None = None,
+    projects_dir: Path | None = None,
+    **kwargs: Any,
+) -> RunOutcome:
+    """Re-transcribe chunks whose core audio intersects the requested range.
 
-    The current pipeline resumes at chunk granularity. The range is retained
-    in the run notes so a GUI can show the requested scope while the shared
-    runner handles cache and checkpoint semantics.
+    Chunk boundaries remain the unit of work, so a chunk may extend outside
+    the selected range. Cached results for all other chunks stay reusable.
     """
-    outcome = run_project(name, options=options or RequestOptions(), run=run or RunOptions(), projects_dir=projects_dir, **kwargs)
+    if start < 0 or end <= start:
+        msg = f"invalid retranscription range {start:.2f}–{end:.2f} seconds"
+        raise LectureTronError(msg)
+    outcome = run_project(
+        name,
+        options=options or RequestOptions(),
+        run=run or RunOptions(),
+        projects_dir=projects_dir,
+        force_range=(start, end),
+        **kwargs,
+    )
     project = open_project(name, projects_dir=projects_dir)
     project.append_event({"type": "run.range_requested", "start": start, "end": end})
     return outcome

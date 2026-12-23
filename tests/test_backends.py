@@ -109,6 +109,7 @@ def test_echo_backend_transcribes_deterministically(settings, fake_segments) -> 
     assert first.segments == second.segments
     assert first.language == "fa"
     assert first.model_id == "echo"
+    assert first.meta["attempts"] == 1
     assert all(isinstance(s, Segment) for s in first.segments)
     backend.unload()
 
@@ -144,6 +145,39 @@ def test_backend_boundary_envelopes_untimed_output(settings) -> None:
 
     assert [(segment.start, segment.end) for segment in result.segments] == [(0.0, 4.0)]
     assert result.segments[0].flags == ["no-timestamps"]
+
+
+def test_backend_reports_successful_retry_count(settings) -> None:
+    numpy = pytest.importorskip("numpy")
+
+    class RetryBackend(ASRBackend):
+        model_id = "echo"
+
+        def __init__(self, settings) -> None:
+            super().__init__(settings)
+            self.calls = 0
+
+        def _load(self) -> object:
+            return object()
+
+        def _transcribe(self, request: TranscribeRequest) -> TranscribeResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("temporary failure")
+            return TranscribeResult(
+                segments=[Segment(start=0.0, end=request.duration, text="recovered")],
+                duration=request.duration,
+            )
+
+    settings.model.retries = 1
+    settings.model.retry_backoff_s = 0.0
+    backend = RetryBackend(settings)
+    result = backend.transcribe(
+        TranscribeRequest(audio=numpy.zeros(4_000, dtype="float32"), sample_rate=1_000)
+    )
+
+    assert backend.calls == 2
+    assert result.meta["attempts"] == 2
 
 
 def test_backend_capabilities_declared() -> None:

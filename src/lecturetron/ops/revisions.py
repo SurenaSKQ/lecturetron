@@ -68,8 +68,14 @@ class RevisionRecord:
             author=str(raw.get("author", "user")),
             status=str(raw.get("status", "draft")),
             stale_segments=[str(item) for item in cast(list[object], stale or [])],
-            notes={str(k): [str(item) for item in cast(list[object], value)] for k, value in cast(dict[object, object], notes or {}).items()},
-            flags={str(k): [str(item) for item in cast(list[object], value)] for k, value in cast(dict[object, object], flags or {}).items()},
+            notes={
+                str(k): [str(item) for item in cast(list[object], value)]
+                for k, value in cast(dict[object, object], notes or {}).items()
+            },
+            flags={
+                str(k): [str(item) for item in cast(list[object], value)]
+                for k, value in cast(dict[object, object], flags or {}).items()
+            },
             resolved=[str(item) for item in cast(list[object], resolved or [])],
         )
 
@@ -174,7 +180,9 @@ def load_revision(
         revision_id = records[-1].id if records else "engine"
     if revision_id == "engine":
         _meta, segments = load_transcript(_engine_source(project))
-        record = RevisionRecord("engine", "Engine output", None, "engine", "", "", "engine", "immutable")
+        record = RevisionRecord(
+            "engine", "Engine output", None, "engine", "", "", "engine", "immutable"
+        )
         return RevisionSnapshot(record, segments)
     found = next((item for item in records if item.id == revision_id), None)
     if found is None:
@@ -196,18 +204,35 @@ def create_revision(
     projects_dir: Path | None = None,
 ) -> RevisionSnapshot:
     project = open_project(name, projects_dir=projects_dir)
-    parent = source_revision or (project.revision_records[-1].get("id") if project.revision_records else "engine")
+    parent = source_revision or (
+        project.revision_records[-1].get("id") if project.revision_records else "engine"
+    )
     base = load_revision(name, str(parent), projects_dir=projects_dir)
     now = utcnow()
-    record = RevisionRecord(uuid4().hex[:12], revision_name.strip() or "Untitled revision", base.record.id, base.record.id, now, now, author)
-    segments = [segment.model_copy(update={"id": stable_segment_id(segment, index)}) for index, segment in enumerate(base.segments)]
+    record = RevisionRecord(
+        uuid4().hex[:12],
+        revision_name.strip() or "Untitled revision",
+        base.record.id,
+        base.record.id,
+        now,
+        now,
+        author,
+    )
+    segments = [
+        segment.model_copy(update={"id": stable_segment_id(segment, index)})
+        for index, segment in enumerate(base.segments)
+    ]
     _write_snapshot(project, record, segments)
     _save_record(project, record)
-    project.append_event({"type": "revision.created", "at": now, "revision_id": record.id, "name": record.name})
+    project.append_event(
+        {"type": "revision.created", "at": now, "revision_id": record.id, "name": record.name}
+    )
     return RevisionSnapshot(record, segments)
 
 
-def _open_edit(name: str, revision_id: str, projects_dir: Path | None) -> tuple[Project, RevisionRecord, list[Segment]]:
+def _open_edit(
+    name: str, revision_id: str, projects_dir: Path | None
+) -> tuple[Project, RevisionRecord, list[Segment]]:
     project = open_project(name, projects_dir=projects_dir)
     snapshot = load_revision(name, revision_id, projects_dir=projects_dir)
     if snapshot.record.id == "engine":
@@ -215,15 +240,21 @@ def _open_edit(name: str, revision_id: str, projects_dir: Path | None) -> tuple[
     return project, snapshot.record, snapshot.segments
 
 
-def _finish(project: Project, record: RevisionRecord, segments: list[Segment], event: str) -> RevisionSnapshot:
+def _finish(
+    project: Project, record: RevisionRecord, segments: list[Segment], event: str
+) -> RevisionSnapshot:
     record.updated_at = utcnow()
     _write_snapshot(project, record, segments)
     _save_record(project, record)
-    project.append_event({"type": f"revision.{event}", "at": record.updated_at, "revision_id": record.id})
+    project.append_event(
+        {"type": f"revision.{event}", "at": record.updated_at, "revision_id": record.id}
+    )
     return RevisionSnapshot(record, segments)
 
 
-def edit_segment(name: str, revision_id: str, segment_id: str, text: str, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def edit_segment(
+    name: str, revision_id: str, segment_id: str, text: str, *, projects_dir: Path | None = None
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
     for index, segment in enumerate(segments):
         if segment.id == segment_id:
@@ -235,7 +266,15 @@ def edit_segment(name: str, revision_id: str, segment_id: str, text: str, *, pro
     raise LectureTronError(f"unknown segment: {segment_id}")
 
 
-def split_segment(name: str, revision_id: str, segment_id: str, *, at: float | None = None, text: tuple[str, str] | None = None, projects_dir: Path | None = None) -> RevisionSnapshot:
+def split_segment(
+    name: str,
+    revision_id: str,
+    segment_id: str,
+    *,
+    at: float | None = None,
+    text: tuple[str, str] | None = None,
+    projects_dir: Path | None = None,
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
     for index, segment in enumerate(segments):
         if segment.id != segment_id:
@@ -244,21 +283,34 @@ def split_segment(name: str, revision_id: str, segment_id: str, *, at: float | N
         if not segment.start < midpoint < segment.end:
             raise LectureTronError("split point must fall inside the segment")
         left_text, right_text = text or (segment.text, segment.text)
-        left = segment.model_copy(update={"id": uuid4().hex[:12], "end": midpoint, "text": left_text, "words": []})
-        right = segment.model_copy(update={"id": uuid4().hex[:12], "start": midpoint, "text": right_text, "words": []})
+        left = segment.model_copy(
+            update={"id": uuid4().hex[:12], "end": midpoint, "text": left_text, "words": []}
+        )
+        right = segment.model_copy(
+            update={"id": uuid4().hex[:12], "start": midpoint, "text": right_text, "words": []}
+        )
         segments[index : index + 1] = [left, right]
         record.stale_segments.extend([left.id or "", right.id or ""])
         return _finish(project, record, segments, "split")
     raise LectureTronError(f"unknown segment: {segment_id}")
 
 
-def merge_segments(name: str, revision_id: str, segment_ids: list[str], *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def merge_segments(
+    name: str, revision_id: str, segment_ids: list[str], *, projects_dir: Path | None = None
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
     selected = [segment for segment in segments if segment.id in segment_ids]
     if len(selected) < 2:
         raise LectureTronError("merge needs at least two segments")
     selected.sort(key=lambda segment: segment.start)
-    merged = selected[0].model_copy(update={"id": uuid4().hex[:12], "end": selected[-1].end, "text": " ".join(s.text for s in selected), "words": []})
+    merged = selected[0].model_copy(
+        update={
+            "id": uuid4().hex[:12],
+            "end": selected[-1].end,
+            "text": " ".join(s.text for s in selected),
+            "words": [],
+        }
+    )
     first = min(segments.index(item) for item in selected)
     segments[:] = [item for item in segments if item not in selected]
     segments.insert(first, merged)
@@ -266,7 +318,9 @@ def merge_segments(name: str, revision_id: str, segment_ids: list[str], *, proje
     return _finish(project, record, segments, "merged")
 
 
-def delete_segment(name: str, revision_id: str, segment_id: str, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def delete_segment(
+    name: str, revision_id: str, segment_id: str, *, projects_dir: Path | None = None
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
     kept = [segment for segment in segments if segment.id != segment_id]
     if len(kept) == len(segments):
@@ -274,9 +328,18 @@ def delete_segment(name: str, revision_id: str, segment_id: str, *, projects_dir
     return _finish(project, record, kept, "deleted")
 
 
-def restore_original(name: str, revision_id: str, segment_id: str, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def restore_original(
+    name: str, revision_id: str, segment_id: str, *, projects_dir: Path | None = None
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
-    original = next((item for item in load_revision(name, "engine", projects_dir=projects_dir).segments if item.id == segment_id), None)
+    original = next(
+        (
+            item
+            for item in load_revision(name, "engine", projects_dir=projects_dir).segments
+            if item.id == segment_id
+        ),
+        None,
+    )
     if original is None:
         raise LectureTronError(f"unknown engine segment: {segment_id}")
     for index, segment in enumerate(segments):
@@ -287,7 +350,15 @@ def restore_original(name: str, revision_id: str, segment_id: str, *, projects_d
     raise LectureTronError(f"unknown segment: {segment_id}")
 
 
-def set_review_flag(name: str, revision_id: str, segment_id: str, flag: str, enabled: bool = True, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def set_review_flag(
+    name: str,
+    revision_id: str,
+    segment_id: str,
+    flag: str,
+    enabled: bool = True,
+    *,
+    projects_dir: Path | None = None,
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
     flags = set(record.flags.setdefault(segment_id, []))
     if enabled:
@@ -298,13 +369,22 @@ def set_review_flag(name: str, revision_id: str, segment_id: str, flag: str, ena
     return _finish(project, record, segments, "reviewed")
 
 
-def add_review_note(name: str, revision_id: str, segment_id: str, note: str, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def add_review_note(
+    name: str, revision_id: str, segment_id: str, note: str, *, projects_dir: Path | None = None
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
     record.notes.setdefault(segment_id, []).append(note)
     return _finish(project, record, segments, "noted")
 
 
-def mark_resolved(name: str, revision_id: str, segment_id: str, resolved: bool = True, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def mark_resolved(
+    name: str,
+    revision_id: str,
+    segment_id: str,
+    resolved: bool = True,
+    *,
+    projects_dir: Path | None = None,
+) -> RevisionSnapshot:
     project, record, segments = _open_edit(name, revision_id, projects_dir)
     done = set(record.resolved)
     if resolved:
@@ -315,7 +395,9 @@ def mark_resolved(name: str, revision_id: str, segment_id: str, resolved: bool =
     return _finish(project, record, segments, "resolved")
 
 
-def publish_revision(name: str, revision_id: str, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def publish_revision(
+    name: str, revision_id: str, *, projects_dir: Path | None = None
+) -> RevisionSnapshot:
     project = open_project(name, projects_dir=projects_dir)
     snapshot = load_revision(name, revision_id, projects_dir=projects_dir)
     snapshot.record.status = "published"
@@ -324,16 +406,26 @@ def publish_revision(name: str, revision_id: str, *, projects_dir: Path | None =
     return snapshot
 
 
-def revert_revision(name: str, revision_id: str, *, projects_dir: Path | None = None) -> RevisionSnapshot:
+def revert_revision(
+    name: str, revision_id: str, *, projects_dir: Path | None = None
+) -> RevisionSnapshot:
     project, record, _segments = _open_edit(name, revision_id, projects_dir)
     source = load_revision(name, record.parent_id or "engine", projects_dir=projects_dir)
     record.status = "reverted"
     return _finish(project, record, source.segments, "reverted")
 
 
-def diff_revisions(name: str, left_id: str, right_id: str, *, projects_dir: Path | None = None) -> list[dict[str, object]]:
-    left = {segment.id: segment for segment in load_revision(name, left_id, projects_dir=projects_dir).segments}
-    right = {segment.id: segment for segment in load_revision(name, right_id, projects_dir=projects_dir).segments}
+def diff_revisions(
+    name: str, left_id: str, right_id: str, *, projects_dir: Path | None = None
+) -> list[dict[str, object]]:
+    left = {
+        segment.id: segment
+        for segment in load_revision(name, left_id, projects_dir=projects_dir).segments
+    }
+    right = {
+        segment.id: segment
+        for segment in load_revision(name, right_id, projects_dir=projects_dir).segments
+    }
     changes: list[dict[str, object]] = []
     for segment_id in sorted(set(left) | set(right), key=lambda item: item or ""):
         before, after = left.get(segment_id), right.get(segment_id)

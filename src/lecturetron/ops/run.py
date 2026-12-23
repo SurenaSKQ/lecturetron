@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Condition
 from typing import Any
 
 from lecturetron.config.settings import Settings
@@ -47,20 +48,46 @@ class RunOptions:
 
 @dataclass(slots=True)
 class RunControl:
-    """Cancellation handle shared between a surface and a running pipeline.
+    """Pause and cancellation handle shared by a surface and pipeline.
 
-    A surface sets cancel_requested from its own thread. The pipeline thread
-    observes the flag through the wrapped reporter and unwinds with
-    KeyboardInterrupt, which the runner already treats as a first-class
-    outcome: committed chunks stay committed and the project reads
-    interrupted afterwards.
+    Cancellation unwinds at the next reporter or chunk checkpoint. Pausing
+    waits for the current chunk checkpoint, then blocks before more work is
+    scheduled. Committed chunks remain reusable after either action.
     """
 
     cancel_requested: bool = False
     cancelled: bool = False
+    pause_requested: bool = False
+    paused: bool = False
+    _condition: Condition = field(default_factory=Condition, init=False, repr=False)
 
     def request_cancel(self) -> None:
-        self.cancel_requested = True
+        with self._condition:
+            self.cancel_requested = True
+            self.pause_requested = False
+            self._condition.notify_all()
+
+    def request_pause(self) -> None:
+        """Pause after the currently active chunk checkpoint."""
+        with self._condition:
+            if not self.cancel_requested:
+                self.pause_requested = True
+
+    def request_resume(self) -> None:
+        """Continue a run paused at a chunk checkpoint."""
+        with self._condition:
+            self.pause_requested = False
+            self._condition.notify_all()
+
+    def wait_until_resumed(self) -> bool:
+        """Wait while paused and return false when cancellation wakes the run."""
+        with self._condition:
+            while self.pause_requested and not self.cancel_requested:
+                self.paused = True
+                self._condition.notify_all()
+                self._condition.wait()
+            self.paused = False
+            return not self.cancel_requested
 
 
 @dataclass(slots=True)
@@ -145,6 +172,7 @@ def run_project(
     control: RunControl | None = None,
     settings: Settings | None = None,
     log_to_console: bool = True,
+    force_range: tuple[float, float] | None = None,
 ) -> RunOutcome:
     """Transcribe a project, resuming whatever a previous run left uncached.
 
@@ -182,9 +210,14 @@ def run_project(
         settings = _with_echo_backend(settings)
 
     chosen = [f.strip() for f in (run.formats or ()) if f.strip()] or None
-    runner = PipelineRunner(project, settings, reporter=_ControlledReporter(reporter, control))
+    runner = PipelineRunner(
+        project,
+        settings,
+        reporter=_ControlledReporter(reporter, control),
+        pause_control=control,
+    )
     try:
-        summary = runner.run(formats=chosen)
+        summary = runner.run(formats=chosen, force_range=force_range)
     except KeyboardInterrupt:
         if control is None or not control.cancel_requested:
             raise

@@ -18,10 +18,17 @@ class WorkspaceEvent:
     payload: Mapping[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
-        return {"type": self.kind, "at": self.at, "project": self.project, "payload": dict(self.payload)}
+        return {
+            "type": self.kind,
+            "at": self.at,
+            "project": self.project,
+            "payload": dict(self.payload),
+        }
 
 
-def event(kind: str, *, project: str = "", payload: Mapping[str, Any] | None = None) -> WorkspaceEvent:
+def event(
+    kind: str, *, project: str = "", payload: Mapping[str, Any] | None = None
+) -> WorkspaceEvent:
     return WorkspaceEvent(
         kind=kind,
         at=datetime.now(timezone.utc).isoformat(timespec="seconds"),

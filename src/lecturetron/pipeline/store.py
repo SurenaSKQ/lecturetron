@@ -36,11 +36,18 @@ from lecturetron.errors import ConfigError
 from lecturetron.logging_setup import get_logger
 from lecturetron.types import ChunkPlan, JobState, Segment, digest_of
 
-__all__ = ["ChunkResult", "ChunkStore", "StoredRun", "open_store"]
+__all__ = [
+    "ChunkDiagnostic",
+    "ChunkResult",
+    "ChunkStore",
+    "RunChunkDiagnostic",
+    "StoredRun",
+    "open_store",
+]
 
 log = get_logger(__name__)
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -98,6 +105,26 @@ CREATE TABLE IF NOT EXISTS exports (
     bytes      INTEGER NOT NULL DEFAULT 0,
     segments   INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS run_chunks (
+    run_id          INTEGER NOT NULL,
+    chunk_id        TEXT NOT NULL,
+    start_s         REAL NOT NULL,
+    end_s           REAL NOT NULL,
+    state           TEXT NOT NULL,
+    model_id        TEXT NOT NULL DEFAULT '',
+    device          TEXT NOT NULL DEFAULT '',
+    segments        INTEGER NOT NULL DEFAULT 0,
+    words           INTEGER NOT NULL DEFAULT 0,
+    audio_seconds   REAL NOT NULL DEFAULT 0,
+    elapsed_s       REAL NOT NULL DEFAULT 0,
+    realtime_factor REAL,
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    cached          INTEGER NOT NULL DEFAULT 0,
+    error           TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(run_id, chunk_id)
+);
+CREATE INDEX IF NOT EXISTS idx_run_chunks_run ON run_chunks(run_id, start_s);
 """
 
 
@@ -141,6 +168,45 @@ class StoredRun:
     elapsed_s: float
     realtime_factor: float | None
     notes: str
+    plan_fingerprint: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ChunkDiagnostic:
+    """Persisted metrics for one completed chunk checkpoint."""
+
+    chunk_id: str
+    start_s: float
+    end_s: float
+    model_id: str
+    device: str
+    segments: int
+    words: int
+    audio_seconds: float
+    elapsed_s: float
+    realtime_factor: float | None
+    attempts: int
+
+
+@dataclass(frozen=True, slots=True)
+class RunChunkDiagnostic:
+    """One chunk's outcome within a particular run."""
+
+    run_id: int
+    chunk_id: str
+    start_s: float
+    end_s: float
+    state: str
+    model_id: str
+    device: str
+    segments: int
+    words: int
+    audio_seconds: float
+    elapsed_s: float
+    realtime_factor: float | None
+    attempts: int
+    cached: bool
+    error: str
 
 
 class ChunkStore:
@@ -406,6 +472,10 @@ class ChunkStore:
         values.append(run_id)
         self._conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", values)
 
+    def set_run_state(self, run_id: int, state: JobState) -> None:
+        """Update a live run state without marking the journal finished."""
+        self._conn.execute("UPDATE runs SET state = ? WHERE id = ?", (state.value, run_id))
+
     def recent_runs(self, limit: int = 10) -> list[StoredRun]:
         rows = self._conn.execute(
             "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)
@@ -426,9 +496,81 @@ class ChunkStore:
                 elapsed_s=row["elapsed_s"],
                 realtime_factor=row["realtime_factor"],
                 notes=row["notes"],
+                plan_fingerprint=row["plan_fingerprint"],
             )
             for row in rows
         ]
+
+    def chunk_diagnostics(
+        self, plan_fingerprint: str, *, model_id: str | None = None, device: str | None = None
+    ) -> list[ChunkDiagnostic]:
+        """Return completed chunk metrics for a run's plan, in audio order."""
+        filters = ["plan_fingerprint = ?"]
+        values: list[str] = [plan_fingerprint]
+        if model_id is not None:
+            filters.append("model_id = ?")
+            values.append(model_id)
+        if device is not None:
+            filters.append("device = ?")
+            values.append(device)
+        rows = self._conn.execute(
+            f"""
+            SELECT chunk_id, start_s, end_s, model_id, device, segments, words,
+                   audio_seconds, elapsed_s, realtime_factor, attempts
+            FROM chunks
+            WHERE {" AND ".join(filters)}
+            ORDER BY start_s, end_s, chunk_id
+            """,
+            values,
+        ).fetchall()
+        return [ChunkDiagnostic(**dict(row)) for row in rows]
+
+    def record_run_chunk(
+        self,
+        *,
+        run_id: int,
+        chunk_id: str,
+        start: float,
+        end: float,
+        state: str,
+        result: ChunkResult | None = None,
+        error: str = "",
+        attempts: int = 1,
+    ) -> None:
+        """Persist one run-specific success, cache hit, or failure."""
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO run_chunks(
+                run_id, chunk_id, start_s, end_s, state, model_id, device,
+                segments, words, audio_seconds, elapsed_s, realtime_factor,
+                attempts, cached, error
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                run_id,
+                chunk_id,
+                start,
+                end,
+                state,
+                result.model_id if result else "",
+                result.device if result else "",
+                result.segments_count if result else 0,
+                result.words_count if result else 0,
+                result.audio_seconds if result else 0.0,
+                result.elapsed_s if result else 0.0,
+                result.realtime_factor if result else None,
+                result.attempts if result else attempts,
+                int(bool(result and result.cached)),
+                error,
+            ),
+        )
+
+    def run_chunk_diagnostics(self, run_id: int) -> list[RunChunkDiagnostic]:
+        rows = self._conn.execute(
+            "SELECT * FROM run_chunks WHERE run_id = ? ORDER BY start_s, end_s, chunk_id",
+            (run_id,),
+        ).fetchall()
+        return [RunChunkDiagnostic(**{**dict(row), "cached": bool(row["cached"])}) for row in rows]
 
     # -- exports -----------------------------------------------------------
     def record_export(self, path: str | Path, fmt: str, segments: int) -> None:

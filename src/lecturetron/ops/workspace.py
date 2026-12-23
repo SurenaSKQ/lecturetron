@@ -48,11 +48,20 @@ class ProjectOverview:
 
 def workspace_snapshot(name: str, *, projects_dir: Path | None = None) -> ProjectOverview:
     project = open_project(name, projects_dir=projects_dir)
-    source = project.final_transcript() if project.final_transcript().is_file() else project.raw_transcript()
+    source = (
+        project.final_transcript()
+        if project.final_transcript().is_file()
+        else project.raw_transcript()
+    )
     segments: list[Any] = []
     if source.is_file():
         _meta, segments = load_transcript(source)
-    doubtful = sum(1 for segment in segments if (segment.confidence is not None and segment.confidence < 0.5) or any((word.probability or 1.0) < 0.35 for word in segment.words))
+    doubtful = sum(
+        1
+        for segment in segments
+        if (segment.confidence is not None and segment.confidence < 0.5)
+        or any(word.probability is not None and word.probability < 0.35 for word in segment.words)
+    )
     flagged = sum(bool(segment.flags) for segment in segments)
     revisions = list_revisions(name, projects_dir=projects_dir)
     unresolved = 0
@@ -62,7 +71,12 @@ def workspace_snapshot(name: str, *, projects_dir: Path | None = None) -> Projec
     runs = run_history(name, projects_dir=projects_dir)
     latest = runs[0].as_dict() if runs else None
     active = active_run(name, projects_dir=projects_dir)
-    events = [ActivityItem(str(item.get("at", "")), str(item.get("type", "event")), str(item.get("type", "event"))) for item in project.activity_events]
+    events = [
+        ActivityItem(
+            str(item.get("at", "")), str(item.get("type", "event")), str(item.get("type", "event"))
+        )
+        for item in project.activity_events
+    ]
     return ProjectOverview(
         name=project.name,
         title=project.title,
@@ -78,6 +92,37 @@ def workspace_snapshot(name: str, *, projects_dir: Path | None = None) -> Projec
         doubtful_segments=doubtful,
         flagged_segments=flagged,
         unresolved_items=unresolved,
-        speech_ratio=None,
+        speech_ratio=_transcript_speech_ratio(segments, project.total_duration),
         activity=tuple(sorted(events, key=lambda item: item.at, reverse=True)),
     )
+
+
+def _transcript_speech_ratio(segments: list[Any], duration: float) -> float | None:
+    """Estimate speech occupancy from transcript timings without decoding audio."""
+    if duration <= 0 or not segments:
+        return None
+    intervals = [
+        (max(0.0, word.start), min(duration, word.end))
+        for segment in segments
+        for word in segment.words
+        if word.end > word.start
+    ]
+    if not intervals:
+        intervals = [
+            (max(0.0, segment.start), min(duration, segment.end))
+            for segment in segments
+            if segment.end > segment.start
+        ]
+    intervals = sorted((start, end) for start, end in intervals if end > start)
+    if not intervals:
+        return 0.0
+    covered = 0.0
+    start, end = intervals[0]
+    for next_start, next_end in intervals[1:]:
+        if next_start <= end:
+            end = max(end, next_end)
+        else:
+            covered += end - start
+            start, end = next_start, next_end
+    covered += end - start
+    return min(1.0, max(0.0, covered / duration))

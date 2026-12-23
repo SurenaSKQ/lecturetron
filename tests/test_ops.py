@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -21,6 +22,7 @@ from lecturetron.ops import (
     RunControl,
     RunOptions,
     add_sources,
+    chunk_diagnostics,
     clean_project,
     config_env_vars,
     config_get,
@@ -41,6 +43,10 @@ from lecturetron.ops import (
     plan_for_project,
     probe_files,
     profiles_rows,
+    project_config_overrides,
+    project_config_reset,
+    project_config_set,
+    project_config_set_many,
     project_info,
     remove_project,
     resolve_project,
@@ -49,6 +55,7 @@ from lecturetron.ops import (
     settings_for_run,
     transcript_window,
     variant_rows,
+    workspace_snapshot,
 )
 
 
@@ -142,6 +149,37 @@ def test_list_projects_reports_state_and_duration(tmp_path: Path, project) -> No
     assert rows[0].state == "pending"
     assert rows[0].total_seconds > 0
     assert rows[0].summary["name"] == "demo"
+
+
+def test_workspace_snapshot_estimates_speech_ratio_from_merged_word_timings(
+    tmp_path: Path, project
+) -> None:
+    assert project.project is not None
+    project.project.raw_transcript().write_text(
+        json.dumps(
+            {
+                "segments": [
+                    {
+                        "start": 1.0,
+                        "end": 2.0,
+                        "text": "first",
+                        "words": [{"start": 1.0, "end": 2.0, "word": "first"}],
+                    },
+                    {
+                        "start": 1.5,
+                        "end": 2.5,
+                        "text": "second",
+                        "words": [{"start": 1.5, "end": 2.5, "word": "second"}],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    overview = workspace_snapshot("demo", projects_dir=tmp_path / "projects")
+
+    assert overview.speech_ratio == pytest.approx(1.5 / 6.0)
 
 
 def test_list_projects_marks_a_broken_directory(tmp_path: Path) -> None:
@@ -409,6 +447,69 @@ def test_a_cancelled_run_reports_cancelled(tmp_path: Path, project) -> None:
     )
     assert outcome.cancelled is True
     assert control.cancelled is True
+
+
+def test_pause_waits_for_resume_and_cancel_wakes_the_checkpoint() -> None:
+    control = RunControl()
+    control.request_pause()
+    result: list[bool] = []
+    worker = threading.Thread(target=lambda: result.append(control.wait_until_resumed()))
+    worker.start()
+    deadline = time.monotonic() + 2.0
+    while not control.paused and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert control.paused is True
+
+    control.request_cancel()
+    worker.join(timeout=2.0)
+
+    assert not worker.is_alive()
+    assert result == [False]
+    assert control.cancel_requested is True
+
+
+def test_run_pause_state_is_persisted_at_checkpoint_before_resume(tmp_path: Path, project) -> None:
+    from lecturetron.ops import run_history
+
+    base = tmp_path / "projects"
+    control = RunControl()
+    states: list[str] = []
+
+    class PauseAtFirstChunk:
+        requested = False
+
+        def on_start(self, _plan, *, model_id: str, device: str) -> None:
+            return None
+
+        def on_chunk(self, _chunk, _result) -> None:
+            if not self.requested:
+                self.requested = True
+                control.request_pause()
+
+        def on_phase(self, phase: str, message: str = "") -> None:
+            if phase == "paused":
+                states.append(run_history("demo", projects_dir=base)[0].state)
+                control.request_resume()
+
+        def on_finish(self, _summary) -> None:
+            return None
+
+        def on_error(self, _exc) -> None:
+            return None
+
+    outcome = run_project(
+        "demo",
+        options=RequestOptions(),
+        run=RunOptions(formats=("txt",), dry_run=True, no_denoise=True),
+        projects_dir=base,
+        reporter=PauseAtFirstChunk(),
+        control=control,
+    )
+
+    assert outcome.summary is not None
+    assert outcome.summary.state.value == "done"
+    assert states == ["paused"]
+    assert run_history("demo", projects_dir=base)[0].state == "done"
 
 
 def test_a_resume_reuses_the_cached_chunks(tmp_path: Path, project) -> None:
@@ -783,6 +884,104 @@ def test_config_set_refuses_a_null() -> None:
     """M7: TOML has no null, and the writer raised a raw TypeError."""
     with pytest.raises(ConfigError, match="null"):
         config_set("llm.model", "null")
+
+
+def test_project_override_roundtrips_and_resets_to_global_value(tmp_path: Path, project) -> None:
+    projects_dir = tmp_path / "projects"
+    path, parsed = project_config_set(
+        "demo", "chunking.target_seconds", "20", projects_dir=projects_dir
+    )
+    assert path == project.project.root / "lecturetron.toml"
+    assert parsed == 20
+    assert project_config_overrides("demo", projects_dir=projects_dir) == {
+        "chunking": {"target_seconds": 20}
+    }
+    effective = settings_for(
+        RequestOptions(), project_dir=project.project.root, log_to_console=False
+    )
+    assert effective.chunking.target_seconds == 20
+
+    path, removed = project_config_reset(
+        "demo", "chunking.target_seconds", projects_dir=projects_dir
+    )
+    assert path.is_file()
+    assert removed is True
+    assert project_config_overrides("demo", projects_dir=projects_dir) == {}
+    reset = settings_for(RequestOptions(), project_dir=project.project.root, log_to_console=False)
+    assert reset.chunking.target_seconds != 20
+
+
+def test_project_override_rejects_invalid_value_without_writing(tmp_path: Path, project) -> None:
+    with pytest.raises(ConfigError, match=r"model\.beam_size"):
+        project_config_set("demo", "model.beam_size", "999", projects_dir=tmp_path / "projects")
+    assert not (project.project.root / "lecturetron.toml").exists()
+
+
+def test_project_override_set_many_validates_before_atomic_write(tmp_path: Path, project) -> None:
+    projects_dir = tmp_path / "projects"
+    with pytest.raises(ConfigError, match=r"model.device"):
+        project_config_set_many(
+            "demo",
+            {"model.model_id": '"whisper-small"', "model.device": '"vulkan"'},
+            projects_dir=projects_dir,
+        )
+    assert not (project.project.root / "lecturetron.toml").exists()
+
+    path, values = project_config_set_many(
+        "demo",
+        {"model.model_id": '"whisper-small"', "model.device": '"cpu"'},
+        projects_dir=projects_dir,
+    )
+    assert path.is_file()
+    assert values == {"model.model_id": "whisper-small", "model.device": "cpu"}
+    assert project_config_overrides("demo", projects_dir=projects_dir) == {
+        "model": {"model_id": "whisper-small", "device": "cpu"}
+    }
+
+
+def test_project_override_write_is_atomic(tmp_path: Path, project, monkeypatch) -> None:
+    path = project.project.root / "lecturetron.toml"
+    path.write_text("[chunking]\ntarget_seconds = 24\n", encoding="utf-8")
+    before = path.read_bytes()
+
+    def fail_replace(_source, _target) -> None:
+        raise OSError("simulated replacement failure")
+
+    monkeypatch.setattr("lecturetron.ops.config_ops.os.replace", fail_replace)
+    with pytest.raises(ConfigError, match="simulated replacement failure"):
+        project_config_set(
+            "demo", "chunking.target_seconds", "18", projects_dir=tmp_path / "projects"
+        )
+
+    assert path.read_bytes() == before
+    assert list(path.parent.glob(".lecturetron.toml.*.tmp")) == []
+
+
+def test_ops_chunk_diagnostics_are_scoped_to_a_run(tmp_path: Path, project) -> None:
+    from lecturetron.pipeline.store import open_store
+    from lecturetron.types import JobState
+
+    with open_store(project.project.db_path) as store:
+        run_id = store.start_run(
+            model_id="model-a",
+            device="cpu",
+            state=JobState.RUNNING,
+            plan_fingerprint="plan-a",
+            chunks_total=1,
+        )
+        store.record_run_chunk(
+            run_id=run_id,
+            chunk_id="c0",
+            start=0.0,
+            end=20.0,
+            state="failed",
+            error="out of memory",
+        )
+        store.finish_run(run_id, state=JobState.FAILED, chunks_failed=1)
+
+    rows = chunk_diagnostics("demo", run_id, projects_dir=tmp_path / "projects")
+    assert rows[0]["state"] == "failed"
+    assert rows[0]["error"] == "out of memory"
 
 
 def test_config_get_reports_an_unknown_key() -> None:

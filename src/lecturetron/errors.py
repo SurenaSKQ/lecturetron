@@ -54,6 +54,10 @@ class ModelLoadError(LectureTronError):
 class BackendError(LectureTronError):
     """The inference backend failed while transcribing."""
 
+    def __init__(self, message: str, *, attempts: int | None = None) -> None:
+        super().__init__(message)
+        self.attempts = attempts
+
 
 class OutOfMemoryError(BackendError):
     """CUDA/VRAM exhaustion. Callers may retry with a degraded profile."""

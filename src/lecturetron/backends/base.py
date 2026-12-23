@@ -296,7 +296,9 @@ class ASRBackend(abc.ABC):
         for attempt in range(attempts):
             req = request if attempt == 0 else request.scaled(gains[min(attempt, len(gains) - 1)])
             try:
-                return self._run(req)
+                result = self._run(req)
+                result.meta["attempts"] = attempt + 1
+                return result
             except NonRetryableError:
                 # A 4xx, a malformed response or a missing model will not improve
                 # on a second attempt; retrying only costs wall clock.
@@ -333,7 +335,7 @@ class ASRBackend(abc.ABC):
                 break
 
         msg = f"{self.model_id} failed after {attempts} attempts: {last_error}"
-        raise BackendError(msg) from last_error
+        raise BackendError(msg, attempts=attempts) from last_error
 
     def _run(self, request: TranscribeRequest) -> TranscribeResult:
         started = _now()
@@ -495,9 +497,7 @@ def normalize_segments(
     return sorted(out, key=lambda s: (s.start, s.end))
 
 
-def envelope_untimed_segments(
-    segments: Sequence[Segment], duration: float
-) -> list[Segment]:
+def envelope_untimed_segments(segments: Sequence[Segment], duration: float) -> list[Segment]:
     """Give untimed text the full request span before chunk merging.
 
     Several engines return a text-only segment as 0..0. Once the runner
