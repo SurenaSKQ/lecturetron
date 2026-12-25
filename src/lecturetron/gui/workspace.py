@@ -1,18 +1,17 @@
-"""Reusable workspace shell for the desktop application.
+"""Reusable navigation and framing components for the desktop workspace.
 
-The shell owns navigation, page framing, inspector selection and keyboard
-commands. Feature widgets can be placed into its pages without importing
-pipeline or storage objects; callers provide immutable ops snapshots.
+Feature widgets can use these controls without importing pipeline or storage
+objects; callers provide immutable ops snapshots.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
 
 from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QKeySequence
+from PyQt6.QtGui import QKeyEvent
 from PyQt6.QtWidgets import (
+    QButtonGroup,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -22,9 +21,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QPlainTextEdit,
     QProgressBar,
-    QScrollArea,
-    QSplitter,
-    QStackedWidget,
+    QStyle,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -34,12 +31,99 @@ __all__ = [
     "CommandPalette",
     "InlineAlert",
     "InspectorPanel",
-    "WorkspaceShell",
+    "WorkspaceRail",
     "workspace_card",
 ]
 
 
 NAVIGATION = ("Projects", "Overview", "Transcript", "Audio", "Runs", "Exports", "Settings")
+
+
+class WorkspaceRail(QFrame):
+    """Compact icon rail for the persistent workspace destinations."""
+
+    currentRowChanged = pyqtSignal(int)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("workspace-rail")
+        self.setAccessibleName("Workspace navigation")
+        self.setMinimumWidth(46)
+        self.setMaximumWidth(52)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self._current_row = -1
+        self._buttons: list[QToolButton] = []
+        self._items = [_NavigationItem(label) for label in NAVIGATION]
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 6, 4, 6)
+        layout.setSpacing(3)
+        icons = (
+            QStyle.StandardPixmap.SP_DirIcon,
+            QStyle.StandardPixmap.SP_DesktopIcon,
+            QStyle.StandardPixmap.SP_FileDialogDetailedView,
+            QStyle.StandardPixmap.SP_MediaVolume,
+            QStyle.StandardPixmap.SP_MediaPlay,
+            QStyle.StandardPixmap.SP_DialogSaveButton,
+            QStyle.StandardPixmap.SP_FileDialogContentsView,
+        )
+        style = self.style()
+        for index, (label, icon_id) in enumerate(zip(NAVIGATION, icons, strict=True)):
+            button = QToolButton(self)
+            button.setObjectName(f"workspace-nav-{label.casefold()}")
+            button.setAccessibleName(label)
+            button.setToolTip(label)
+            button.setCheckable(True)
+            button.setAutoRaise(True)
+            if style is not None:
+                button.setIcon(style.standardIcon(icon_id))
+            button.setIconSize(button.iconSize().scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio))
+            button.setFixedSize(36, 36)
+            button.clicked.connect(lambda _checked=False, row=index: self.setCurrentRow(row))
+            group.addButton(button, index)
+            self._buttons.append(button)
+            if label == "Settings":
+                layout.addStretch(1)
+            layout.addWidget(button, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.setCurrentRow(0)
+
+    def currentRow(self) -> int:
+        return self._current_row
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def item(self, row: int) -> _NavigationItem | None:
+        return self._items[row] if 0 <= row < len(self._items) else None
+
+    def currentItem(self) -> _NavigationItem | None:
+        if self._current_row < 0:
+            return None
+        return self._items[self._current_row]
+
+    def setCurrentRow(self, row: int) -> None:
+        if row < 0 or row >= len(self._buttons):
+            return
+        if row == self._current_row:
+            self._buttons[row].setChecked(True)
+            return
+        self._current_row = row
+        self._buttons[row].setChecked(True)
+        self.currentRowChanged.emit(row)
+
+
+class _NavigationItem:
+    """Text view of a rail destination for callers that need its label."""
+
+    def __init__(self, label: str) -> None:
+        self._label = label
+
+    def text(self) -> str:
+        return self._label
+
+    def data(self, _role: int) -> str:
+        return self._label
 
 
 class InlineAlert(QFrame):
@@ -181,9 +265,10 @@ class CommandPalette(QDialog):
         super().showEvent(event)
         self.search.setFocus()
 
-    def eventFilter(self, watched: Any, event: QEvent) -> bool:
+    def eventFilter(self, watched: Any, event: QEvent | None) -> bool:
         if (
             watched is self.search
+            and isinstance(event, QKeyEvent)
             and event.type() == QEvent.Type.KeyPress
             and event.key() == Qt.Key.Key_Down
             and self.results.count()
@@ -210,129 +295,3 @@ class CommandPalette(QDialog):
     def _accept_item(self, item: QListWidgetItem) -> None:
         self.command = item.text()
         self.accept()
-
-
-class WorkspaceShell(QWidget):
-    """Persistent navigation and page frame used by the desktop workspace."""
-
-    pageChanged = pyqtSignal(str)
-    selectionChanged = pyqtSignal(object)
-    commandRequested = pyqtSignal(str)
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setObjectName("workspace-shell")
-        # Keep navigation on the left while transcript pages can opt into RTL.
-        self.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
-        self._pages: dict[str, QWidget] = {}
-        self._actions: dict[str, QAction] = {}
-        self._build()
-        self._install_shortcuts()
-
-    def _build(self) -> None:
-        self.header_title = QLabel("Project workspace", self)
-        self.header_title.setProperty("role", "title")
-        self.header_state = QLabel("", self)
-        self.header_state.setProperty("role", "muted")
-        self.header_actions = QHBoxLayout()
-        self.header_actions.setContentsMargins(0, 0, 0, 0)
-
-        header = QFrame(self)
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(14, 10, 14, 10)
-        header_layout.addWidget(self.header_title)
-        header_layout.addWidget(self.header_state)
-        header_layout.addStretch(1)
-        header_layout.addLayout(self.header_actions)
-
-        self.navigation = QListWidget(self)
-        self.navigation.setAccessibleName("Workspace navigation")
-        self.navigation.setMaximumWidth(210)
-        for label in NAVIGATION:
-            item = QListWidgetItem(label)
-            item.setData(Qt.ItemDataRole.UserRole, label)
-            self.navigation.addItem(item)
-        self.navigation.currentRowChanged.connect(self._on_navigation)
-
-        self.page_stack = QStackedWidget(self)
-        self.page_stack.setAccessibleName("Workspace pages")
-        for label in NAVIGATION:
-            page = QScrollArea(self)
-            page.setWidgetResizable(True)
-            content = QWidget(page)
-            content.setLayout(QVBoxLayout())
-            content.layout().setContentsMargins(18, 18, 18, 18)  # type: ignore[union-attr]
-            content.layout().addWidget(QLabel(f"{label} is ready"))  # type: ignore[union-attr]
-            content.layout().addStretch(1)  # type: ignore[union-attr]
-            page.setWidget(content)
-            self._pages[label] = content
-            self.page_stack.addWidget(page)
-
-        self.inspector = InspectorPanel(self)
-        self.inspector.setMinimumWidth(220)
-        body = QSplitter(Qt.Orientation.Horizontal, self)
-        body.addWidget(self.navigation)
-        body.addWidget(self.page_stack)
-        body.addWidget(self.inspector)
-        body.setStretchFactor(1, 1)
-        body.setStretchFactor(2, 0)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(header)
-        layout.addWidget(body, 1)
-        self.navigation.setCurrentRow(1)
-
-    def _install_shortcuts(self) -> None:
-        commands = {
-            "save": ("Ctrl+S", "save"),
-            "undo": ("Ctrl+Z", "undo"),
-            "redo": ("Ctrl+Shift+Z", "redo"),
-            "run": ("Ctrl+R", "run"),
-            "cancel": ("Ctrl+.", "cancel"),
-            "export": ("Ctrl+E", "export"),
-            "palette": ("Ctrl+K", "command_palette"),
-        }
-        for name, (sequence, command) in commands.items():
-            action = QAction(self)
-            action.setShortcut(QKeySequence(sequence))
-            action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            action.triggered.connect(
-                lambda _checked=False, command=command: self.commandRequested.emit(command)
-            )
-            self.addAction(action)
-            self._actions[name] = action
-
-    def _on_navigation(self, row: int) -> None:
-        if row < 0:
-            return
-        item = self.navigation.item(row)
-        if item is None:
-            return
-        label = item.data(Qt.ItemDataRole.UserRole)
-        self.page_stack.setCurrentIndex(row)
-        self.pageChanged.emit(str(label))
-
-    def page(self, name: str) -> QWidget:
-        return self._pages[name]
-
-    def set_project(self, title: str, state: str = "", summary: str = "") -> None:
-        self.header_title.setText(title)
-        self.header_state.setText(" · ".join(item for item in (state, summary) if item))
-
-    def set_inspector(self, title: str, record: Any) -> None:
-        self.inspector.set_record(title, record)
-        self.selectionChanged.emit(record)
-
-    def add_header_action(self, label: str, callback: Callable[[], None]) -> QToolButton:
-        button = QToolButton(self)
-        button.setText(label)
-        button.setAccessibleName(label)
-        button.clicked.connect(callback)
-        self.header_actions.addWidget(button)
-        return button
-
-    def set_rtl(self, enabled: bool) -> None:
-        self.setLayoutDirection(
-            Qt.LayoutDirection.RightToLeft if enabled else Qt.LayoutDirection.LeftToRight
-        )

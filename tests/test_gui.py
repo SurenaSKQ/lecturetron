@@ -147,8 +147,12 @@ def test_workspace_navigation_has_a_destination_per_view(window) -> None:
         window.workspace_nav.item(index).text() for index in range(window.workspace_nav.count())
     ] == list(NAVIGATION)
     assert window.page_stack.count() == len(NAVIGATION)
+    assert window.workspace_nav.currentRow() == window.page_stack.currentIndex()
+    assert window.page_title.text() == "Projects"
+    assert not window.toolbar.isVisible()
     window._show_page("Settings")
     assert window.page_stack.currentIndex() == NAVIGATION.index("Settings")
+    assert window.page_title.text() == "Settings"
     assert window.settings_tree.topLevelItemCount() > 0
     assert window.overview_action.isEnabled()
     assert window.overview_cards_layout.count() == 4
@@ -1015,10 +1019,67 @@ def test_empty_projects_page_keeps_import_controls_visible(qt_app) -> None:
     assert win.projects_empty.isVisible()
     assert win.project_import.isVisible()
     assert win.project_import.browse_button.isVisible()
-    assert win.workspace_nav.width() >= 145
+    assert win.project_import.height() <= 330
+    assert 46 <= win.workspace_nav.width() <= 52
+    assert 200 <= win.explorer.width() <= 300
     assert win.inspector.width() >= 190
 
     win.close()
+
+
+def test_project_import_browse_appends_selected_audio(qt_app, monkeypatch, tmp_path) -> None:
+    from lecturetron.gui.project_import import ProjectImportPanel
+
+    paths = [str(tmp_path / "part one.wav"), str(tmp_path / "part two.flac")]
+    monkeypatch.setattr(
+        "lecturetron.gui.project_import.QFileDialog.getOpenFileNames",
+        lambda *_args, **_kwargs: (paths, "Audio files (*.wav *.flac)"),
+    )
+    panel = ProjectImportPanel()
+    panel.sources.setPlainText("existing.wav")
+    panel.browse_button.click()
+
+    assert panel.sources.toPlainText().splitlines() == ["existing.wav", *paths]
+
+
+def test_partow_theme_switch_and_workspace_panes(window) -> None:
+    assert window._theme_mode in {"light", "dark"}
+    assert "#E0E0E0" in window.styleSheet() or "#222729" in window.styleSheet()
+
+    previous = window._theme_mode
+    window.theme_toggle.click()
+    assert window._theme_mode == ("dark" if previous == "light" else "light")
+    assert window.property("partowMode") == window._theme_mode
+
+    window.navigation_toggle.click()
+    assert window.explorer.isHidden()
+    window._toggle_explorer()
+    assert not window.explorer.isHidden()
+    window.inspector_toggle.click()
+    assert window.inspector.isHidden()
+    window._toggle_inspector()
+    assert not window.inspector.isHidden()
+
+
+def test_partow_shell_has_compact_primary_actions(window) -> None:
+    assert not window.header_new_button.isHidden()
+    assert not window.header_add_button.isHidden()
+    assert not window.header_run_button.isHidden()
+    assert not window.header_export_button.isHidden()
+    assert window.workspace_splitter.sizes()[0] <= 52
+    assert window.inspector.minimumWidth() >= 220
+
+    window._show_page("Audio")
+    assert window.page_title.text() == "Audio & Chunk Plan"
+    assert "select a range" in window.page_subtitle.text().casefold()
+
+
+def test_project_explorer_filter_keeps_project_rows_aligned(window) -> None:
+    window._filter_projects("missing")
+    assert window.projects.item(0).isHidden()
+    window._filter_projects("demo")
+    assert not window.projects.item(0).isHidden()
+    assert window.project_rows[window.projects.currentRow()].name == "demo"
 
 
 def test_project_creation_from_workspace_saves_selected_audio(window, lecture, monkeypatch) -> None:

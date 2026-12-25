@@ -41,6 +41,7 @@ class ProjectOverview:
     unresolved_items: int = 0
     speech_ratio: float | None = None
     activity: tuple[ActivityItem, ...] = ()
+    sources: tuple[dict[str, Any], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -94,6 +95,14 @@ def workspace_snapshot(name: str, *, projects_dir: Path | None = None) -> Projec
         unresolved_items=unresolved,
         speech_ratio=_transcript_speech_ratio(segments, project.total_duration),
         activity=tuple(sorted(events, key=lambda item: item.at, reverse=True)),
+        sources=tuple(
+            {
+                "name": Path(item.path).name,
+                "duration": item.duration,
+                "size_bytes": item.size_bytes,
+            }
+            for item in project.sources
+        ),
     )
 
 

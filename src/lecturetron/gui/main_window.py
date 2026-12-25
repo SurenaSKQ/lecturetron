@@ -11,7 +11,8 @@ import threading
 import time
 from collections.abc import Callable
 from functools import partial
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QAction
@@ -22,6 +23,7 @@ from PyQt6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -76,7 +78,7 @@ from lecturetron.gui.project_import import ProjectImportPanel
 from lecturetron.gui.revision_editor import RevisionEditor
 from lecturetron.gui.run_page import RunOptionsForm
 from lecturetron.gui.state import WorkspaceEvent, WorkspaceState, WorkspaceStateStore
-from lecturetron.gui.theme import state_label
+from lecturetron.gui.theme import apply_partow_theme, state_label
 from lecturetron.gui.views import ChunkGrid, ProjectDelegate, RunProgressPanel, TranscriptView
 from lecturetron.gui.worker import BackgroundTask, ChunkProgress, RunStarted, SignalReporter
 from lecturetron.gui.workspace import (
@@ -84,6 +86,7 @@ from lecturetron.gui.workspace import (
     CommandPalette,
     InlineAlert,
     InspectorPanel,
+    WorkspaceRail,
     workspace_card,
 )
 from lecturetron.logging_setup import get_logger
@@ -191,20 +194,13 @@ class LectureTronWindow(QMainWindow):
         self._build_ui()
         self._build_toolbar()
         self._build_menu()
+        self._navigate_workspace(self.workspace_nav.currentRow())
         self.refresh_projects()
 
     # -- construction ------------------------------------------------------
     def _build_ui(self) -> None:
-        self.workspace_nav = QListWidget()
-        self.workspace_nav.setAccessibleName("Workspace navigation")
-        self.workspace_nav.setMinimumWidth(145)
-        self.workspace_nav.setMaximumWidth(210)
-        for nav_label in NAVIGATION:
-            item = QListWidgetItem(nav_label)
-            item.setData(Qt.ItemDataRole.UserRole, nav_label)
-            self.workspace_nav.addItem(item)
+        self.workspace_nav = WorkspaceRail()
         self.workspace_nav.currentRowChanged.connect(self._navigate_workspace)
-        self.workspace_nav.setCurrentRow(0)
 
         self.projects = QListWidget()
         self.projects.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -213,9 +209,40 @@ class LectureTronWindow(QMainWindow):
 
         self.detail = QLabel("no project selected")
         self.detail.setWordWrap(True)
-        self.detail.setStyleSheet("padding: 4px; color: palette(mid);")
+        self.detail.setProperty("role", "muted")
+        self.detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        self.project_filter = QLineEdit()
+        self.project_filter.setAccessibleName("Filter projects")
+        self.project_filter.setPlaceholderText("Filter projects…")
+        self.project_filter.textChanged.connect(self._filter_projects)
+        self.projects_root = QLabel(projects_root_label())
+        self.projects_root.setProperty("role", "muted")
+        self.projects_root.setToolTip(projects_root_label(full=True))
+        self.explorer = QFrame()
+        self.explorer.setObjectName("workspace-explorer")
+        self.explorer.setMinimumWidth(200)
+        self.explorer.setMaximumWidth(300)
+        explorer_layout = QVBoxLayout(self.explorer)
+        explorer_layout.setContentsMargins(10, 10, 10, 10)
+        explorer_layout.setSpacing(8)
+        explorer_heading = QHBoxLayout()
+        explorer_title = QLabel("Projects")
+        explorer_title.setProperty("role", "section-title")
+        explorer_heading.addWidget(explorer_title, 1)
+        self.explorer_new_button = QPushButton("+ New")
+        self.explorer_new_button.setAccessibleName("Create new project")
+        self.explorer_new_button.clicked.connect(self.new_project)
+        explorer_heading.addWidget(self.explorer_new_button)
+        explorer_layout.addLayout(explorer_heading)
+        explorer_layout.addWidget(self.project_filter)
+        self.projects.setMinimumHeight(100)
+        explorer_layout.addWidget(self.projects, 1)
+        explorer_layout.addWidget(self.projects_root)
+        explorer_layout.addWidget(self.detail)
 
         projects_page = QWidget()
+        projects_page.setObjectName("page-projects")
         projects_layout = QVBoxLayout(projects_page)
         projects_layout.setContentsMargins(14, 14, 14, 14)
         projects_layout.addWidget(QLabel("Projects"))
@@ -225,20 +252,11 @@ class LectureTronWindow(QMainWindow):
         self.project_import = ProjectImportPanel(projects_page)
         self.project_import.submitted.connect(self._submit_project_import)
         projects_layout.addWidget(self.project_import)
-        # The directory that was looked at, so a reader who sees no
-        # projects knows where to look.
-        self.projects_root = QLabel(projects_root_label())
-        self.projects_root.setStyleSheet("padding: 0 6px 4px 6px; color: palette(mid);")
-        self.projects_root.setToolTip(projects_root_label(full=True))
-        projects_layout.addWidget(self.projects_root)
         self.projects_empty = QLabel("No projects yet. Create one above to get started.")
         self.projects_empty.setProperty("role", "muted")
         self.projects_empty.setWordWrap(True)
         projects_layout.addWidget(self.projects_empty)
-        self.projects.setMinimumHeight(80)
-        self.projects.setMaximumHeight(190)
-        projects_layout.addWidget(self.projects)
-        projects_layout.addWidget(self.detail)
+        projects_layout.addStretch(1)
 
         self.transcript = TranscriptView()
         self.transcript.list.clicked.connect(self._inspect_transcript_row)
@@ -273,6 +291,7 @@ class LectureTronWindow(QMainWindow):
         self.audio.rangeCleared.connect(self._clear_selected_range)
 
         transcript_pane = QWidget()
+        transcript_pane.setObjectName("page-transcript")
         transcript_layout = QVBoxLayout(transcript_pane)
         transcript_layout.setContentsMargins(8, 8, 8, 8)
         transcript_modes = QTabWidget(transcript_pane)
@@ -315,9 +334,13 @@ class LectureTronWindow(QMainWindow):
         self.tabs.addTab(self.log_view, "Run log")
 
         self.page_stack = QStackedWidget()
+        self.page_stack.setObjectName("workspace-page-stack")
         self.page_stack.setAccessibleName("Workspace pages")
-        self.overview_view = _read_only_view()
+        self.overview_view = QListWidget()
+        self.overview_view.setObjectName("overview-activity")
+        self.overview_view.setAccessibleName("Project activity timeline")
         overview_page = QWidget()
+        overview_page.setObjectName("page-overview")
         overview_layout = QVBoxLayout(overview_page)
         self.overview_cards = QWidget(overview_page)
         self.overview_cards_layout = QGridLayout(self.overview_cards)
@@ -325,8 +348,40 @@ class LectureTronWindow(QMainWindow):
         self.overview_cards_layout.setSpacing(12)
         overview_layout.addWidget(self.overview_cards)
         self.overview_action = QPushButton("Choose a next action")
+        self.overview_action.setProperty("primary", True)
         self.overview_action.clicked.connect(self._run_overview_action)
         overview_layout.addWidget(self.overview_action)
+
+        overview_sections = QWidget(overview_page)
+        overview_sections_layout = QGridLayout(overview_sections)
+        overview_sections_layout.setContentsMargins(0, 0, 0, 0)
+        overview_sections_layout.setSpacing(10)
+        timeline_section = QWidget(overview_sections)
+        timeline_layout = QVBoxLayout(timeline_section)
+        timeline_layout.setContentsMargins(0, 0, 0, 0)
+        timeline_layout.setSpacing(5)
+        timeline_heading = QLabel("Audio chunk map")
+        timeline_heading.setProperty("role", "section-title")
+        timeline_layout.addWidget(timeline_heading)
+        self.overview_chunk_grid = ChunkGrid(timeline_section)
+        self.overview_chunk_grid.setAccessibleName("Project chunk timeline")
+        self.overview_chunk_grid.chunkPicked.connect(self._on_overview_chunk_picked)
+        timeline_layout.addWidget(self.overview_chunk_grid)
+        source_section = QWidget(overview_sections)
+        source_layout = QVBoxLayout(source_section)
+        source_layout.setContentsMargins(0, 0, 0, 0)
+        source_layout.setSpacing(5)
+        source_heading = QLabel("Source audio")
+        source_heading.setProperty("role", "section-title")
+        source_layout.addWidget(source_heading)
+        self.overview_sources_table = _history_table(["File", "Duration", "Size"])
+        self.overview_sources_table.setAccessibleName("Project source audio files")
+        source_layout.addWidget(self.overview_sources_table, 1)
+        overview_sections_layout.addWidget(timeline_section, 0, 0)
+        overview_sections_layout.addWidget(source_section, 0, 1)
+        overview_sections_layout.setColumnStretch(0, 3)
+        overview_sections_layout.setColumnStretch(1, 2)
+        overview_layout.addWidget(overview_sections)
         activity_heading = QLabel("Project activity")
         activity_heading.setProperty("role", "section-title")
         overview_layout.addWidget(activity_heading)
@@ -553,8 +608,11 @@ class LectureTronWindow(QMainWindow):
                 else control.textChanged
                 if isinstance(control, QLineEdit)
                 else control.toggled
+                if isinstance(control, QCheckBox)
+                else None
             )
-            signal.connect(self._update_structured_settings_dirty)
+            if signal is not None:
+                signal.connect(self._update_structured_settings_dirty)
         self.save_preparation_button = QPushButton("Save changed project settings")
         self.save_preparation_button.setToolTip(
             "Only changed controls become project overrides; unchanged global defaults stay inherited"
@@ -593,6 +651,7 @@ class LectureTronWindow(QMainWindow):
         self.page_stack.addWidget(overview_page)
         self.page_stack.addWidget(transcript_pane)
         audio_page = QWidget()
+        audio_page.setObjectName("page-audio")
         audio_layout = QVBoxLayout(audio_page)
         audio_layout.setContentsMargins(8, 8, 8, 8)
         audio_layout.addWidget(self.audio)
@@ -614,6 +673,7 @@ class LectureTronWindow(QMainWindow):
         audio_layout.addWidget(self.plan_grid, 1)
         self.page_stack.addWidget(audio_page)
         runs_page = QWidget()
+        runs_page.setObjectName("page-runs")
         runs_layout = QVBoxLayout(runs_page)
         runs_controls = QHBoxLayout()
         runs_controls.addWidget(QLabel("Run history"))
@@ -652,6 +712,7 @@ class LectureTronWindow(QMainWindow):
         self.page_stack.addWidget(runs_page)
         self.runs_table.cellClicked.connect(self._inspect_run_row)
         exports_page = QWidget()
+        exports_page.setObjectName("page-exports")
         exports_layout = QVBoxLayout(exports_page)
         export_actions = QHBoxLayout()
         export_actions.addWidget(QLabel("Export history"))
@@ -709,24 +770,52 @@ class LectureTronWindow(QMainWindow):
         diagnostics_layout.addWidget(self.diagnostics_models_table)
         settings_layout.addWidget(diagnostics_group)
         settings_scroll = QScrollArea()
+        settings_scroll.setObjectName("page-settings")
         settings_scroll.setWidgetResizable(True)
         settings_scroll.setAccessibleName("Scrollable settings page")
         settings_scroll.setWidget(settings_page)
         self.page_stack.addWidget(settings_scroll)
 
+        self.page_title = QLabel("Projects")
+        self.page_title.setObjectName("page-title")
+        self.page_subtitle = QLabel("Your local lecture workspaces")
+        self.page_subtitle.setObjectName("page-subtitle")
+        self.page_subtitle.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        page_heading = QWidget()
+        page_heading.setObjectName("page-heading")
+        page_heading_layout = QHBoxLayout(page_heading)
+        page_heading_layout.setContentsMargins(14, 8, 14, 8)
+        page_heading_layout.setSpacing(4)
+        page_labels = QVBoxLayout()
+        page_labels.setSpacing(1)
+        page_labels.addWidget(self.page_title)
+        page_labels.addWidget(self.page_subtitle)
+        page_heading_layout.addLayout(page_labels, 1)
+
+        self.page_frame = QFrame()
+        self.page_frame.setObjectName("workspace-page")
+        page_frame_layout = QVBoxLayout(self.page_frame)
+        page_frame_layout.setContentsMargins(0, 0, 0, 0)
+        page_frame_layout.setSpacing(0)
+        page_frame_layout.addWidget(page_heading)
+        page_frame_layout.addWidget(self.page_stack, 1)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.addWidget(self.workspace_nav)
-        splitter.addWidget(self.page_stack)
+        splitter.addWidget(self.explorer)
+        splitter.addWidget(self.page_frame)
         self.inspector = InspectorPanel(self)
+        self.inspector.setObjectName("workspace-inspector")
         self._set_inspector_record(
             "Selection", "Select a segment, chunk, run, or export to inspect it."
         )
         splitter.addWidget(self.inspector)
-        self.inspector.setMinimumWidth(190)
-        self.inspector.setMaximumWidth(320)
+        self.inspector.setMinimumWidth(244)
+        self.inspector.setMaximumWidth(284)
         splitter.setChildrenCollapsible(False)
-        splitter.setStretchFactor(1, 3)
-        splitter.setSizes([165, 770, 220])
+        splitter.setStretchFactor(2, 1)
+        splitter.setSizes([46, 232, 770, 284])
+        self.workspace_splitter = splitter
 
         # The progress of a run belongs above everything, where it is
         # seen without changing tabs. It is hidden until a run starts.
@@ -735,34 +824,81 @@ class LectureTronWindow(QMainWindow):
         self.progress.pauseRequested.connect(self.pause_run)
         self.progress.resumeRequested.connect(self.resume_run)
         self.progress.setVisible(False)
-        self.workspace_header = QLabel("Projects")
+        self.workspace_header = QLabel("")
         self.workspace_header.setObjectName("workspace-header")
-        self.workspace_header.setStyleSheet(
-            "font-size: 16px; font-weight: 600; padding: 10px 14px;"
-        )
         self.workspace_context = QLabel("Projects")
         self.workspace_context.setObjectName("workspace-context")
         self.workspace_context.setProperty("role", "muted")
         self.workspace_context.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._page_subtitles = {
+            "Projects": "Create a project, import sources, or open recent lecture work.",
+            "Overview": "Project health, recent activity, and the next recommended action.",
+            "Transcript": "Review confidence, edit a versioned transcript, and preserve engine output.",
+            "Audio": "Listen, inspect the chunk plan, and select a range for review or rerun.",
+            "Runs": "Run configuration, checkpoint status, and persisted job history.",
+            "Exports": "Choose a transcript revision, formats, caption options, and destination.",
+            "Settings": "Effective project configuration, model fit, and machine diagnostics.",
+        }
         self.navigation_toggle = QToolButton()
-        self.navigation_toggle.setText("Navigation")
-        self.navigation_toggle.setAccessibleName("Toggle project navigation")
+        self.navigation_toggle.setText("Projects")
+        self.navigation_toggle.setAccessibleName("Toggle project explorer")
         self.navigation_toggle.setCheckable(True)
         self.navigation_toggle.setChecked(True)
-        self.navigation_toggle.toggled.connect(self.workspace_nav.setVisible)
+        self.navigation_toggle.setToolTip("Show or hide the project explorer (Ctrl+B)")
+        self.navigation_toggle.toggled.connect(self.explorer.setVisible)
         self.inspector_toggle = QToolButton()
         self.inspector_toggle.setText("Inspector")
         self.inspector_toggle.setAccessibleName("Toggle selection inspector")
         self.inspector_toggle.setCheckable(True)
         self.inspector_toggle.setChecked(True)
+        self.inspector_toggle.setToolTip("Show or hide the selection inspector (Ctrl+I)")
         self.inspector_toggle.toggled.connect(self.inspector.setVisible)
+        self.theme_toggle = QToolButton()
+        self.theme_toggle.setText("◐")
+        self.theme_toggle.setAccessibleName("Toggle light and dark theme")
+        self.theme_toggle.setToolTip("Switch between the Partow light and dark palettes")
+        self.theme_toggle.clicked.connect(self._toggle_theme)
+        self.command_button = QToolButton()
+        self.command_button.setText("Search commands…  Ctrl+K")
+        self.command_button.setAccessibleName("Open command palette")
+        self.command_button.clicked.connect(self._show_command_palette)
+        self.brand_label = QLabel(f"LectureTron {__version__}")
+        self.brand_label.setObjectName("brand-name")
+        self.header_new_button = QToolButton()
+        self.header_new_button.setText("New")
+        self.header_new_button.setToolTip("Create a project and import audio (Ctrl+N)")
+        self.header_new_button.clicked.connect(self.new_project)
+        self.header_add_button = QToolButton()
+        self.header_add_button.setText("Add audio")
+        self.header_add_button.setToolTip("Add source audio to this project (Ctrl+A)")
+        self.header_add_button.clicked.connect(self.add_sources)
+        self.header_run_button = QToolButton()
+        self.header_run_button.setText("Run")
+        self.header_run_button.setProperty("primary", True)
+        self.header_run_button.setToolTip("Start transcription (Ctrl+R)")
+        self.header_run_button.clicked.connect(self.run_project)
+        self.header_export_button = QToolButton()
+        self.header_export_button.setText("Export")
+        self.header_export_button.setToolTip("Export a transcript (Ctrl+E)")
+        self.header_export_button.clicked.connect(self.export_transcript)
         header_row = QHBoxLayout()
-        header_row.addWidget(self.workspace_header, 1)
-        header_row.addWidget(self.workspace_context, 2)
+        header_row.setContentsMargins(10, 5, 10, 5)
+        header_row.setSpacing(8)
+        header_row.addWidget(self.brand_label)
+        header_row.addWidget(QLabel("/"))
+        header_row.addWidget(self.workspace_header)
+        header_row.addWidget(self.workspace_context, 1)
+        header_row.addWidget(self.header_new_button)
+        header_row.addWidget(self.header_add_button)
+        header_row.addWidget(self.header_run_button)
+        header_row.addWidget(self.header_export_button)
+        header_row.addWidget(self.command_button)
+        header_row.addWidget(self.theme_toggle)
         header_row.addWidget(self.navigation_toggle)
         header_row.addWidget(self.inspector_toggle)
 
         central = QWidget()
+        central.setObjectName("central-workspace")
         central_layout = QVBoxLayout(central)
         central_layout.setContentsMargins(0, 0, 0, 0)
         central_layout.setSpacing(0)
@@ -772,6 +908,7 @@ class LectureTronWindow(QMainWindow):
         central_layout.addWidget(self.progress)
         central_layout.addWidget(splitter, 1)
         self.setCentralWidget(central)
+        self._theme_mode = apply_partow_theme(self, "system")
         self.status = QStatusBar()
         self.setStatusBar(self.status)
 
@@ -783,6 +920,7 @@ class LectureTronWindow(QMainWindow):
         for state_widget in (self._state_project, self._state_model, self._state_device):
             state_widget.setStyleSheet("padding: 0 10px; color: palette(mid);")
             self.status.addPermanentWidget(state_widget)
+        self._update_page_heading("Projects")
 
         # The elapsed time and the estimate need a tick of their own, or
         # they only move when a chunk finishes, which can be minutes.
@@ -804,16 +942,28 @@ class LectureTronWindow(QMainWindow):
         if isinstance(page, str) and page in NAVIGATION:
             if hasattr(self, "page_stack"):
                 self.page_stack.setCurrentIndex(NAVIGATION.index(page))
+            self._update_page_heading(page)
             if hasattr(self, "workspace_context"):
                 self._render_workspace_context(page=page)
             self.workspace_state.update(page=page)
+
+    def _update_page_heading(self, page: str) -> None:
+        """Keep the page heading and its project context aligned to navigation."""
+        if not hasattr(self, "page_title"):
+            return
+        self.page_title.setText("Audio & Chunk Plan" if page == "Audio" else page)
+        if self._project is None:
+            subtitle = self._page_subtitles[page]
+        else:
+            subtitle = f"{self._project.title} · {self._page_subtitles[page]}"
+        self.page_subtitle.setText(subtitle)
 
     def _workspace_state_changed(self, state: WorkspaceState) -> None:
         """Render shared header state from the latest immutable snapshot."""
         if not hasattr(self, "workspace_header"):
             return
         if state.project is None:
-            self.workspace_header.setText("Projects")
+            self.workspace_header.clear()
             self._render_workspace_context(page=state.page)
             return
         snapshot = state.snapshot
@@ -822,6 +972,7 @@ class LectureTronWindow(QMainWindow):
         if title and project_state:
             active = snapshot.get("active_run") or snapshot.get("latest_run") or {}
             self.workspace_header.setText(str(title))
+            self._update_page_heading(state.page)
             self._render_workspace_context(
                 page=state.page,
                 project_state=state_label(str(project_state)),
@@ -846,6 +997,7 @@ class LectureTronWindow(QMainWindow):
         if project_state:
             details.extend([project_state, duration, f"{sources} source(s)", f"run {active_run}"])
         self.workspace_context.setText("  /  ".join(details))
+        self._update_page_heading(page)
 
     def _set_inspector_record(self, title: str, record: Any) -> None:
         self.inspector.set_record(title, record)
@@ -875,6 +1027,7 @@ class LectureTronWindow(QMainWindow):
         bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.addToolBar(bar)
         self.toolbar = bar
+        bar.hide()
 
         _tool_action(bar, "New project", self.new_project, "Ctrl+N")
         _tool_action(bar, "Add audio", self.add_sources, "Ctrl+A")
@@ -896,7 +1049,7 @@ class LectureTronWindow(QMainWindow):
         _add_action(project_menu, "&Add audio...", self.add_sources, "Ctrl+A")
         _add_action(project_menu, "&Remove project...", self.remove_project)
         project_menu.addSeparator()
-        _add_action(project_menu, "&Info and status...", self.show_info_and_status, "Ctrl+I")
+        _add_action(project_menu, "&Info and status...", self.show_info_and_status, "Ctrl+Shift+I")
         _add_action(project_menu, "Chunk &plan...", self.show_chunk_plan, "Ctrl+P")
         project_menu.addSeparator()
         _add_action(project_menu, "&Refresh", self.refresh_projects, "F5")
@@ -939,6 +1092,8 @@ class LectureTronWindow(QMainWindow):
         help_menu = _menu(bar, "&Help")
         _add_action(help_menu, "&About", self.show_about)
         self._add_shortcut("Ctrl+K", self._show_command_palette)
+        self._add_shortcut("Ctrl+B", self._toggle_explorer)
+        self._add_shortcut("Ctrl+I", self._toggle_inspector)
         self._add_shortcut("F6", self.audio.toggle)
         self._add_shortcut("Alt+Left", self._skip_back)
         self._add_shortcut("Alt+Right", self._skip_forward)
@@ -956,6 +1111,27 @@ class LectureTronWindow(QMainWindow):
     def _show_page(self, page: str) -> None:
         self.workspace_nav.setCurrentRow(NAVIGATION.index(page))
 
+    def _toggle_theme(self) -> None:
+        self._theme_mode = apply_partow_theme(
+            self, "dark" if self._theme_mode == "light" else "light"
+        )
+        self.theme_toggle.setToolTip(
+            f"Switch to the Partow {'light' if self._theme_mode == 'dark' else 'dark'} palette"
+        )
+
+    def _toggle_explorer(self) -> None:
+        self.navigation_toggle.setChecked(not self.navigation_toggle.isChecked())
+
+    def _toggle_inspector(self) -> None:
+        self.inspector_toggle.setChecked(not self.inspector_toggle.isChecked())
+
+    def _filter_projects(self, query: str) -> None:
+        needle = query.casefold().strip()
+        for index in range(self.projects.count()):
+            item = self.projects.item(index)
+            if item is not None:
+                item.setHidden(needle not in item.text().casefold())
+
     def _skip_back(self) -> None:
         self.audio.skip(-5.0)
 
@@ -964,6 +1140,7 @@ class LectureTronWindow(QMainWindow):
 
     def _show_command_palette(self) -> None:
         commands = [
+            "Projects",
             "Overview",
             "Transcript",
             "Audio",
@@ -1229,7 +1406,10 @@ class LectureTronWindow(QMainWindow):
                     dirty=False,
                     last_event=WorkspaceEvent("project.cleared"),
                 )
-                self.overview_view.setPlainText("Select or create a project to begin.")
+                self.overview_view.clear()
+                self.overview_view.addItem("Select or create a project to begin.")
+                self.overview_chunk_grid.clear_plan()
+                self.overview_sources_table.setRowCount(0)
                 self._set_overview_cards(
                     [
                         (
@@ -1267,7 +1447,8 @@ class LectureTronWindow(QMainWindow):
                 self._render_settings_tree(global_config, effective, overrides)
         except (LectureTronError, OSError, ValueError) as exc:
             message = f"Could not load workspace details: {exc}"
-            self.overview_view.setPlainText(message)
+            self.overview_view.clear()
+            self.overview_view.addItem(message)
             self.workspace_alert.show_message(message, "error")
 
     def _render_overview(self, overview: Any) -> None:
@@ -1330,26 +1511,32 @@ class LectureTronWindow(QMainWindow):
                 ),
             ]
         )
-        lines = [
-            overview.title,
-            f"Next action: {next_action}",
-            f"Project state: {overview.state}",
-            f"Audio: {format_hms(overview.duration)} across {overview.source_count} source(s)",
-            f"Prepared audio: {'ready' if overview.prepared else 'not prepared'}",
-            f"Transcript: {'available' if overview.transcript_available else 'not available'}",
-            f"Review: {overview.doubtful_segments} doubtful segment(s), {overview.flagged_segments} flagged, {overview.unresolved_items} unresolved item(s)",
-            "",
-            "Latest run",
-            f"#{latest.get('id', '—')} · {latest.get('state', 'no runs yet')} · "
-            f"{latest.get('model_id') or 'model unavailable'} · {latest.get('device') or 'device unavailable'} · "
-            f"{latest.get('chunks_done', 0)}/{latest.get('chunks_total', 0)} chunks · "
-            f"{latest.get('elapsed_s', 0):.1f}s elapsed · "
-            f"{latest.get('realtime_factor') or '—'}x realtime",
-        ]
-        if overview.activity:
-            lines.extend(["", "Recent activity"])
-            lines.extend(f"{item.at} · {item.label}" for item in overview.activity[:8])
-        self.overview_view.setPlainText("\n".join(lines))
+        self.overview_view.clear()
+        for item in overview.activity[:8]:
+            activity_row = QListWidgetItem(f"{item.at}  ·  {item.label}")
+            if item.details:
+                activity_row.setToolTip(item.details)
+            activity_row.setData(Qt.ItemDataRole.UserRole, item.kind)
+            self.overview_view.addItem(activity_row)
+        if not overview.activity:
+            self.overview_view.addItem("No project activity recorded yet.")
+
+        self.overview_sources_table.setRowCount(len(overview.sources))
+        for source_row, source in enumerate(overview.sources):
+            values = (
+                str(source.get("name", "Audio source")),
+                format_hms(float(source.get("duration", 0) or 0)),
+                f"{int(source.get('size_bytes', 0) or 0) / 1024:.1f} KiB",
+            )
+            for column, value in enumerate(values):
+                self.overview_sources_table.setItem(source_row, column, QTableWidgetItem(value))
+        self.overview_sources_table.resizeColumnsToContents()
+        # fill_plan updates the overview map from the same async plan used by
+        # the Audio workspace. No extra audio preparation is triggered here.
+
+    def _on_overview_chunk_picked(self, index: int) -> None:
+        self._show_page("Audio")
+        self._on_chunk_picked(index)
 
     def _render_run_history(self, name: str) -> None:
         runs = run_history(name)
@@ -2224,6 +2411,7 @@ class LectureTronWindow(QMainWindow):
     def _plan_failed(self, message: str) -> None:
         self.plan_table.setRowCount(0)
         self.plan_grid.clear_plan()
+        self.overview_chunk_grid.clear_plan()
         self.workspace_alert.show_message(f"Chunk plan unavailable: {message}", "error")
         self._say(f"chunk plan unavailable: {message}")
 
@@ -2314,7 +2502,7 @@ class LectureTronWindow(QMainWindow):
         if name is None:
             return
 
-        def done(result: Any) -> None:
+        def add_done(result: Any) -> None:
             lines = [f"+ {file} ({format_hms(info.duration)})" for file, info in result.files]
             lines.append(f"project now holds {result.total_hms}")
             self._refresh_after_change()
@@ -2324,7 +2512,7 @@ class LectureTronWindow(QMainWindow):
 
         self._start(
             lambda: add_sources(name, sources, move=values["move"]),
-            on_success=done,
+            on_success=add_done,
         )
 
     def remove_project(self) -> None:
@@ -2774,6 +2962,7 @@ class LectureTronWindow(QMainWindow):
         if info.needs_run_first:
             self.plan_table.setRowCount(0)
             self.plan_grid.clear_plan()
+            self.overview_chunk_grid.clear_plan()
             self.audio.set_chunks([])
             self._say("multi-file project: run it once to prepare the audio")
             return
@@ -2787,6 +2976,7 @@ class LectureTronWindow(QMainWindow):
         """Show a ChunkPlan in the plan tab."""
         chunks = plan.chunks
         self.plan_grid.set_plan(plan, duration)
+        self.overview_chunk_grid.set_plan(plan, duration)
         # The same chunks are drawn behind the waveform, so the reader can
         # see where the model found speech in the recording itself.
         self.audio.set_chunks(
@@ -2845,7 +3035,7 @@ class LectureTronWindow(QMainWindow):
             return export_transcript(
                 name,
                 settings=settings,
-                **(export_values | {"dry_run": True}),
+                **cast(Any, export_values | {"dry_run": True}),
             )
 
         self._start(
@@ -2866,7 +3056,7 @@ class LectureTronWindow(QMainWindow):
             self._project.exports_dir if self._project else "project exports"
         )
         self._export_preview_context = (name, settings, values.copy())
-        self.export_composer.preview_ready(preview, output)
+        self.export_composer.preview_ready(preview, Path(output))
 
     def _write_export(self, values: dict[str, Any]) -> None:
         context = self._export_preview_context

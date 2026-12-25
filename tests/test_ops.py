@@ -180,6 +180,10 @@ def test_workspace_snapshot_estimates_speech_ratio_from_merged_word_timings(
     overview = workspace_snapshot("demo", projects_dir=tmp_path / "projects")
 
     assert overview.speech_ratio == pytest.approx(1.5 / 6.0)
+    assert overview.source_count == 1
+    assert overview.sources[0]["name"] == "lecture.wav"
+    assert overview.sources[0]["duration"] == pytest.approx(6.0)
+    assert overview.sources[0]["size_bytes"] > 0
 
 
 def test_list_projects_marks_a_broken_directory(tmp_path: Path) -> None:

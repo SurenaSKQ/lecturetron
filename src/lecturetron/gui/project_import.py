@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtGui import QStandardItemModel
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -15,6 +16,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -27,6 +29,8 @@ class ProjectImportPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self.setObjectName("project-import-panel")
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(8)
@@ -83,14 +87,16 @@ class ProjectImportPanel(QWidget):
 
     def set_mode(self, mode: str) -> None:
         index = self.mode.findData(mode)
-        item = self.mode.model().item(index) if index >= 0 else None
+        model = self.mode.model()
+        item = model.item(index) if index >= 0 and isinstance(model, QStandardItemModel) else None
         if index >= 0 and (item is None or item.isEnabled()):
             self.mode.setCurrentIndex(index)
 
     def set_existing_project_available(self, available: bool) -> None:
         index = self.mode.findData("add")
         if index >= 0:
-            item = self.mode.model().item(index)
+            model = self.mode.model()
+            item = model.item(index) if isinstance(model, QStandardItemModel) else None
             if item is not None:
                 item.setEnabled(available)
         if not available and self.mode.currentData() == "add":
