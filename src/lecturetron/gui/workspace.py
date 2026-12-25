@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
-from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtCore import QEvent, QPointF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QButtonGroup,
     QDialog,
@@ -21,7 +21,6 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QPlainTextEdit,
     QProgressBar,
-    QStyle,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -42,7 +41,7 @@ NAVIGATION = ("Projects", "Overview", "Transcript", "Audio", "Runs", "Exports", 
 class WorkspaceRail(QFrame):
     """Compact icon rail for the persistent workspace destinations."""
 
-    currentRowChanged = pyqtSignal(int)
+    pageChanged = pyqtSignal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -51,79 +50,123 @@ class WorkspaceRail(QFrame):
         self.setMinimumWidth(46)
         self.setMaximumWidth(52)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self._current_row = -1
+        self._current_page = ""
         self._buttons: list[QToolButton] = []
-        self._items = [_NavigationItem(label) for label in NAVIGATION]
         group = QButtonGroup(self)
         group.setExclusive(True)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 6, 4, 6)
         layout.setSpacing(3)
-        icons = (
-            QStyle.StandardPixmap.SP_DirIcon,
-            QStyle.StandardPixmap.SP_DesktopIcon,
-            QStyle.StandardPixmap.SP_FileDialogDetailedView,
-            QStyle.StandardPixmap.SP_MediaVolume,
-            QStyle.StandardPixmap.SP_MediaPlay,
-            QStyle.StandardPixmap.SP_DialogSaveButton,
-            QStyle.StandardPixmap.SP_FileDialogContentsView,
-        )
-        style = self.style()
-        for index, (label, icon_id) in enumerate(zip(NAVIGATION, icons, strict=True)):
+        for index, label in enumerate(NAVIGATION):
             button = QToolButton(self)
             button.setObjectName(f"workspace-nav-{label.casefold()}")
             button.setAccessibleName(label)
             button.setToolTip(label)
             button.setCheckable(True)
             button.setAutoRaise(True)
-            if style is not None:
-                button.setIcon(style.standardIcon(icon_id))
             button.setIconSize(button.iconSize().scaled(18, 18, Qt.AspectRatioMode.KeepAspectRatio))
             button.setFixedSize(36, 36)
-            button.clicked.connect(lambda _checked=False, row=index: self.setCurrentRow(row))
+            button.clicked.connect(lambda _checked=False, page=label: self.set_page(page))
             group.addButton(button, index)
             self._buttons.append(button)
             if label == "Settings":
                 layout.addStretch(1)
             layout.addWidget(button, 0, Qt.AlignmentFlag.AlignHCenter)
-        self.setCurrentRow(0)
+        self._theme_mode = "light"
+        self.set_theme_mode(self._theme_mode)
+        self.set_page(NAVIGATION[0])
 
-    def currentRow(self) -> int:
-        return self._current_row
+    def set_theme_mode(self, mode: str) -> None:
+        """Tint platform icon shapes with the active Partow semantic colors."""
+        self._theme_mode = mode if mode in {"light", "dark"} else "light"
+        from lecturetron.gui.theme import PARTOW_PALETTES
 
-    def count(self) -> int:
-        return len(self._items)
+        colors = PARTOW_PALETTES[self._theme_mode]
+        for index, button in enumerate(self._buttons):
+            color = QColor(
+                colors["blue"] if NAVIGATION[index] == self._current_page else colors["muted"]
+            )
+            button.setIcon(QIcon(_navigation_icon(index, color)))
 
-    def item(self, row: int) -> _NavigationItem | None:
-        return self._items[row] if 0 <= row < len(self._items) else None
+    @property
+    def current_page(self) -> str:
+        return self._current_page
 
-    def currentItem(self) -> _NavigationItem | None:
-        if self._current_row < 0:
-            return None
-        return self._items[self._current_row]
+    @property
+    def pages(self) -> tuple[str, ...]:
+        return NAVIGATION
 
-    def setCurrentRow(self, row: int) -> None:
-        if row < 0 or row >= len(self._buttons):
+    def set_page(self, page: str) -> None:
+        if page not in NAVIGATION:
             return
-        if row == self._current_row:
-            self._buttons[row].setChecked(True)
+        index = NAVIGATION.index(page)
+        if page == self._current_page:
+            self._buttons[index].setChecked(True)
             return
-        self._current_row = row
-        self._buttons[row].setChecked(True)
-        self.currentRowChanged.emit(row)
+        self._current_page = page
+        self._buttons[index].setChecked(True)
+        self.set_theme_mode(self._theme_mode)
+        self.pageChanged.emit(page)
 
 
-class _NavigationItem:
-    """Text view of a rail destination for callers that need its label."""
-
-    def __init__(self, label: str) -> None:
-        self._label = label
-
-    def text(self) -> str:
-        return self._label
-
-    def data(self, _role: int) -> str:
-        return self._label
+def _navigation_icon(index: int, color: QColor) -> QPixmap:
+    """Draw small monochrome Partow line icons at a fixed 18px grid."""
+    pixmap = QPixmap(QSize(18, 18))
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(color, 1.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    if index == 0:  # project folder
+        path = QPainterPath(QPointF(2.5, 5.0))
+        path.lineTo(8.0, 5.0)
+        path.lineTo(10.0, 7.0)
+        path.lineTo(15.5, 7.0)
+        path.lineTo(15.5, 14.5)
+        path.lineTo(2.5, 14.5)
+        path.closeSubpath()
+        painter.drawPath(path)
+    elif index == 1:  # four-panel overview
+        for left, top, width, height in ((2, 2, 6, 6), (10, 2, 6, 4), (10, 8, 6, 8), (2, 10, 6, 6)):
+            painter.drawRect(left, top, width, height)
+    elif index == 2:  # transcript lines
+        for y, end in ((4, 15), (7, 13), (10, 15), (13, 11)):
+            painter.drawLine(QPointF(3, y), QPointF(end, y))
+    elif index == 3:  # audio waveform
+        for x, top, bottom in ((3, 7, 11), (6, 4, 14), (9, 2, 16), (12, 5, 13), (15, 7, 11)):
+            painter.drawLine(QPointF(x, top), QPointF(x, bottom))
+    elif index == 4:  # run
+        path = QPainterPath(QPointF(5, 3))
+        path.lineTo(15, 9)
+        path.lineTo(5, 15)
+        path.closeSubpath()
+        painter.drawPath(path)
+    elif index == 5:  # export
+        painter.drawLine(QPointF(9, 2), QPointF(9, 11))
+        painter.drawLine(QPointF(6, 8), QPointF(9, 11))
+        painter.drawLine(QPointF(12, 8), QPointF(9, 11))
+        painter.drawLine(QPointF(3, 12), QPointF(3, 15))
+        painter.drawLine(QPointF(3, 15), QPointF(15, 15))
+        painter.drawLine(QPointF(15, 15), QPointF(15, 12))
+    else:  # settings
+        painter.drawEllipse(QPointF(9, 9), 3, 3)
+        spokes: tuple[tuple[tuple[float, float], tuple[float, float]], ...] = (
+            ((9, 1.5), (9, 4)),
+            ((9, 14), (9, 16.5)),
+            ((1.5, 9), (4, 9)),
+            ((14, 9), (16.5, 9)),
+            ((3.7, 3.7), (5.5, 5.5)),
+            ((12.5, 12.5), (14.3, 14.3)),
+            ((3.7, 14.3), (5.5, 12.5)),
+            ((12.5, 5.5), (14.3, 3.7)),
+        )
+        for segment_start, segment_end in spokes:
+            painter.drawLine(
+                QPointF(segment_start[0], segment_start[1]),
+                QPointF(segment_end[0], segment_end[1]),
+            )
+    painter.end()
+    return pixmap
 
 
 class InlineAlert(QFrame):

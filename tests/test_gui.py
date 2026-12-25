@@ -67,6 +67,32 @@ def test_command_palette_filters_and_accepts_the_selected_command(qt_app) -> Non
     assert palette.command == "Transcript"
 
 
+def test_command_palette_exposes_workspace_and_machine_actions(window, monkeypatch) -> None:
+    captured: dict[str, list[str]] = {}
+
+    class ClosedPalette:
+        def __init__(self, commands, _parent) -> None:
+            captured["commands"] = commands
+
+        def exec(self) -> bool:
+            return False
+
+    monkeypatch.setattr("lecturetron.gui.main_window.CommandPalette", ClosedPalette)
+    window._show_command_palette()
+
+    assert {
+        "Overview",
+        "Transcript",
+        "Audio",
+        "Runs",
+        "Exports",
+        "Settings",
+        "Switch theme",
+        "Doctor",
+        "Open export folder",
+    } <= set(captured["commands"])
+
+
 def test_command_palette_empty_search_results_cannot_accept(qt_app) -> None:
     from lecturetron.gui.workspace import CommandPalette
 
@@ -135,6 +161,9 @@ def test_package_imports_without_pyqt() -> None:
 def test_window_lists_projects(window) -> None:
     assert [row.name for row in window.project_rows] == ["demo"]
     assert window.projects.count() == 1
+    assert window.projects_table.rowCount() == 1
+    assert window.projects_table.item(0, 0).text() == "demo"
+    assert window.projects_table.item(0, 3).text() == "3s"
     assert "demo" in window.detail.text()
 
 
@@ -143,19 +172,71 @@ def test_workspace_navigation_has_a_destination_per_view(window) -> None:
     assert titles == ["Chunk plan", "Status", "Run log"]
     from lecturetron.gui.workspace import NAVIGATION
 
-    assert [
-        window.workspace_nav.item(index).text() for index in range(window.workspace_nav.count())
-    ] == list(NAVIGATION)
+    assert window.workspace_nav.pages == NAVIGATION
     assert window.page_stack.count() == len(NAVIGATION)
-    assert window.workspace_nav.currentRow() == window.page_stack.currentIndex()
+    assert NAVIGATION.index(window.workspace_nav.current_page) == window.page_stack.currentIndex()
     assert window.page_title.text() == "Projects"
     assert not window.toolbar.isVisible()
+    assert window.menuBar().isHidden()
+    assert window.more_button.menu() is window.more_menu
+    assert window.more_menu.actions()
     window._show_page("Settings")
     assert window.page_stack.currentIndex() == NAVIGATION.index("Settings")
     assert window.page_title.text() == "Settings"
     assert window.settings_tree.topLevelItemCount() > 0
     assert window.overview_action.isEnabled()
     assert window.overview_cards_layout.count() == 4
+
+
+def test_overview_renders_sources_runs_exports_activity_and_scrolls(window, monkeypatch) -> None:
+    from dataclasses import replace
+
+    from lecturetron.ops.workspace import ActivityItem, workspace_snapshot
+
+    overview = workspace_snapshot("demo")
+    run = {
+        "id": 12,
+        "state": "interrupted",
+        "model_id": "whisper-test",
+        "chunks_done": 3,
+        "chunks_total": 5,
+        "realtime_factor": 1.25,
+    }
+    overview = replace(
+        overview,
+        runs=(run,),
+        exports=(
+            {
+                "created_at": "2026-01-01T12:01:00+00:00",
+                "revision_id": "rev-2",
+                "formats": ["srt"],
+                "paths": ["captions.srt"],
+                "state": "complete",
+            },
+        ),
+        activity=(ActivityItem("2026-01-01T12:00:00+00:00", "run", "Run 12 · interrupted"),),
+    )
+
+    window._render_overview(overview)
+
+    assert window.overview_sources_table.rowCount() == 1
+    assert window.overview_sources_table.item(0, 0).text() == "lecture.wav"
+    assert window.overview_runs_table.rowCount() == 1
+    assert window.overview_runs_table.item(0, 0).text() == "12"
+    assert window.overview_runs_table.item(0, 2).text() == "3/5"
+    assert window.overview_exports_table.rowCount() == 1
+    assert window.overview_exports_table.item(0, 1).text() == "rev-2"
+    assert window.overview_view.count() == 1
+    assert "Run 12" in window.overview_view.item(0).text()
+    assert window.page_stack.widget(1).accessibleName() == "Scrollable project overview"
+    assert window.overview_chunk_grid.chunk_count == window.plan_grid.chunk_count
+
+    revealed: list[str] = []
+    monkeypatch.setattr("lecturetron.gui.main_window.reveal_export", revealed.append)
+    window._inspect_overview_export_row(0, 0)
+    window._reveal_overview_export_row(0, 0)
+    assert window.inspector.title.text() == "Export"
+    assert revealed == ["captions.srt"]
 
 
 def test_transcript_page_direction_follows_language_without_reversing_navigation(window) -> None:
@@ -726,7 +807,7 @@ def test_export_action_opens_the_workspace_export_composer(window) -> None:
 
     window.export_transcript()
 
-    assert window.workspace_nav.currentItem().text() == "Exports"
+    assert window.workspace_nav.current_page == "Exports"
     assert window.export_composer.use_range.isChecked() is True
     assert window.export_composer.start.value() == 25.0
     assert window.export_composer.end.value() == 90.0
@@ -963,7 +1044,7 @@ def test_new_project_action_uses_inline_import_workspace(window, monkeypatch, tm
     audio = tmp_path / "week 3.wav"
 
     window.new_project()
-    assert window.workspace_nav.currentItem().text() == "Projects"
+    assert window.workspace_nav.current_page == "Projects"
     assert window.project_import.mode.currentData() == "create"
     window.project_import.name.setText("CS101 week 3")
     window.project_import.title.setText("Week 3 lecture")
@@ -999,7 +1080,7 @@ def test_add_audio_action_uses_inline_import_workspace(window, monkeypatch, tmp_
     audio = tmp_path / "extra.wav"
 
     window.add_sources()
-    assert window.workspace_nav.currentItem().text() == "Projects"
+    assert window.workspace_nav.current_page == "Projects"
     assert window.project_import.mode.currentData() == "add"
     window.project_import.sources.setPlainText(str(audio))
     window.project_import.move_files.setChecked(True)
@@ -1213,7 +1294,7 @@ def test_run_action_opens_workspace_configuration_before_starting(window, monkey
     )
 
     window.run_project()
-    assert window.workspace_nav.currentItem().text() == "Runs"
+    assert window.workspace_nav.current_page == "Runs"
     assert window.run_options.profile.findData("tiny-vram") >= 0
     assert calls == []
 
@@ -1246,7 +1327,7 @@ def test_range_rerun_uses_workspace_configuration(window, monkeypatch) -> None:
     window._selected_range = (12.5, 48.0)
 
     window._rerun_selected_range()
-    assert window.workspace_nav.currentItem().text() == "Runs"
+    assert window.workspace_nav.current_page == "Runs"
     assert calls == []
 
     window.start_run_button.click()

@@ -18,6 +18,7 @@ from lecturetron.audio.io import probe
 from lecturetron.config import Settings
 from lecturetron.errors import ConfigError, LectureTronError
 from lecturetron.ops import (
+    JobSnapshot,
     RequestOptions,
     RunControl,
     RunOptions,
@@ -163,13 +164,27 @@ def test_workspace_snapshot_estimates_speech_ratio_from_merged_word_timings(
                         "start": 1.0,
                         "end": 2.0,
                         "text": "first",
-                        "words": [{"start": 1.0, "end": 2.0, "word": "first"}],
+                        "words": [
+                            {
+                                "start": 1.0,
+                                "end": 2.0,
+                                "word": "first",
+                                "probability": 0.2,
+                            }
+                        ],
                     },
                     {
                         "start": 1.5,
                         "end": 2.5,
                         "text": "second",
-                        "words": [{"start": 1.5, "end": 2.5, "word": "second"}],
+                        "words": [
+                            {
+                                "start": 1.5,
+                                "end": 2.5,
+                                "word": "second",
+                                "probability": 0.7,
+                            }
+                        ],
                     },
                 ]
             }
@@ -180,10 +195,53 @@ def test_workspace_snapshot_estimates_speech_ratio_from_merged_word_timings(
     overview = workspace_snapshot("demo", projects_dir=tmp_path / "projects")
 
     assert overview.speech_ratio == pytest.approx(1.5 / 6.0)
+    assert overview.doubtful_segments == 1
+    assert overview.low_probability_words == 1
     assert overview.source_count == 1
     assert overview.sources[0]["name"] == "lecture.wav"
     assert overview.sources[0]["duration"] == pytest.approx(6.0)
     assert overview.sources[0]["size_bytes"] > 0
+
+
+def test_workspace_snapshot_includes_recent_runs_and_exports_in_activity(
+    tmp_path: Path, project, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from lecturetron.ops import workspace as workspace_ops
+
+    run = JobSnapshot(
+        id=7,
+        state="interrupted",
+        started_at=1_700_000_000.0,
+        finished_at=1_700_000_030.0,
+        model_id="whisper-test",
+        device="cpu",
+        chunks_done=4,
+        chunks_total=8,
+        elapsed_s=30.0,
+    )
+    monkeypatch.setattr(workspace_ops, "run_history", lambda *_args, **_kwargs: [run])
+    monkeypatch.setattr(workspace_ops, "active_run", lambda *_args, **_kwargs: run)
+    monkeypatch.setattr(
+        workspace_ops,
+        "export_history",
+        lambda *_args, **_kwargs: [
+            {
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "revision_id": "rev-2",
+                "formats": ["srt", "txt"],
+                "paths": ["captions.srt", "transcript.txt"],
+            }
+        ],
+    )
+
+    overview = workspace_ops.workspace_snapshot("demo", projects_dir=tmp_path / "projects")
+
+    assert overview.runs[0]["id"] == 7
+    assert overview.latest_run == overview.runs[0]
+    assert [item.kind for item in overview.activity[:2]] == ["export", "run"]
+    assert overview.activity[0].label == "Transcript export"
+    assert "rev-2" in overview.activity[0].details
+    assert "4/8 chunks" in overview.activity[1].details
 
 
 def test_list_projects_marks_a_broken_directory(tmp_path: Path) -> None:

@@ -194,13 +194,13 @@ class LectureTronWindow(QMainWindow):
         self._build_ui()
         self._build_toolbar()
         self._build_menu()
-        self._navigate_workspace(self.workspace_nav.currentRow())
+        self._navigate_workspace(self.workspace_nav.current_page)
         self.refresh_projects()
 
     # -- construction ------------------------------------------------------
     def _build_ui(self) -> None:
         self.workspace_nav = WorkspaceRail()
-        self.workspace_nav.currentRowChanged.connect(self._navigate_workspace)
+        self.workspace_nav.pageChanged.connect(self._navigate_workspace)
 
         self.projects = QListWidget()
         self.projects.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -245,13 +245,20 @@ class LectureTronWindow(QMainWindow):
         projects_page.setObjectName("page-projects")
         projects_layout = QVBoxLayout(projects_page)
         projects_layout.setContentsMargins(14, 14, 14, 14)
-        projects_layout.addWidget(QLabel("Projects"))
-        projects_layout.addWidget(
-            QLabel("Choose a project to continue its audio and transcript workflow.")
-        )
         self.project_import = ProjectImportPanel(projects_page)
         self.project_import.submitted.connect(self._submit_project_import)
         projects_layout.addWidget(self.project_import)
+        project_list_heading = QLabel("All projects", projects_page)
+        project_list_heading.setProperty("role", "section-title")
+        projects_layout.addWidget(project_list_heading)
+        self.projects_table = _history_table(
+            ["Project", "Language", "State", "Duration", "Sources", "Updated"]
+        )
+        self.projects_table.setAccessibleName("All lecture projects")
+        self.projects_table.setMinimumHeight(118)
+        self.projects_table.setMaximumHeight(230)
+        self.projects_table.cellClicked.connect(self._on_project_table_selected)
+        projects_layout.addWidget(self.projects_table)
         self.projects_empty = QLabel("No projects yet. Create one above to get started.")
         self.projects_empty.setProperty("role", "muted")
         self.projects_empty.setWordWrap(True)
@@ -376,15 +383,42 @@ class LectureTronWindow(QMainWindow):
         source_layout.addWidget(source_heading)
         self.overview_sources_table = _history_table(["File", "Duration", "Size"])
         self.overview_sources_table.setAccessibleName("Project source audio files")
+        self.overview_sources_table.setMaximumHeight(156)
         source_layout.addWidget(self.overview_sources_table, 1)
         overview_sections_layout.addWidget(timeline_section, 0, 0)
         overview_sections_layout.addWidget(source_section, 0, 1)
         overview_sections_layout.setColumnStretch(0, 3)
         overview_sections_layout.setColumnStretch(1, 2)
         overview_layout.addWidget(overview_sections)
+        recent_runs_heading = QLabel("Recent runs")
+        recent_runs_heading.setProperty("role", "section-title")
+        overview_layout.addWidget(recent_runs_heading)
+        self.overview_runs_table = _history_table(["Run", "Model", "Chunks", "RTF", "State"])
+        self.overview_runs_table.setAccessibleName("Recent project runs")
+        self.overview_runs_table.setMinimumHeight(76)
+        self.overview_runs_table.setMaximumHeight(194)
+        self.overview_runs_table.cellClicked.connect(self._inspect_overview_run_row)
+        overview_layout.addWidget(self.overview_runs_table)
+        recent_exports_heading = QHBoxLayout()
+        recent_exports_title = QLabel("Recent exports")
+        recent_exports_title.setProperty("role", "section-title")
+        recent_exports_heading.addWidget(recent_exports_title, 1)
+        self.overview_open_exports_button = QPushButton("Open export folder")
+        self.overview_open_exports_button.clicked.connect(self._open_export_folder)
+        recent_exports_heading.addWidget(self.overview_open_exports_button)
+        overview_layout.addLayout(recent_exports_heading)
+        self.overview_exports_table = _history_table(["Created", "Revision", "Files", "State"])
+        self.overview_exports_table.setAccessibleName("Recent transcript exports")
+        self.overview_exports_table.setMinimumHeight(76)
+        self.overview_exports_table.setMaximumHeight(194)
+        self.overview_exports_table.cellClicked.connect(self._inspect_overview_export_row)
+        self.overview_exports_table.cellDoubleClicked.connect(self._reveal_overview_export_row)
+        overview_layout.addWidget(self.overview_exports_table)
         activity_heading = QLabel("Project activity")
         activity_heading.setProperty("role", "section-title")
         overview_layout.addWidget(activity_heading)
+        self.overview_view.setMinimumHeight(72)
+        self.overview_view.setMaximumHeight(144)
         overview_layout.addWidget(self.overview_view, 1)
         self._overview_action_callback: Callable[[], Any] | None = None
         self.runs_table = _history_table(
@@ -647,8 +681,20 @@ class LectureTronWindow(QMainWindow):
         settings_editor.addWidget(self.setting_value, 2)
         settings_editor.addWidget(self.apply_project_override_button)
         settings_editor.addWidget(self.reset_project_override_button)
-        self.page_stack.addWidget(projects_page)
-        self.page_stack.addWidget(overview_page)
+        projects_scroll = QScrollArea()
+        projects_scroll.setObjectName("page-projects-scroll")
+        projects_scroll.setWidgetResizable(True)
+        projects_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        projects_scroll.setAccessibleName("Scrollable project list and import form")
+        projects_scroll.setWidget(projects_page)
+        self.page_stack.addWidget(projects_scroll)
+        overview_scroll = QScrollArea()
+        overview_scroll.setObjectName("page-overview")
+        overview_scroll.setWidgetResizable(True)
+        overview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        overview_scroll.setAccessibleName("Scrollable project overview")
+        overview_scroll.setWidget(overview_page)
+        self.page_stack.addWidget(overview_scroll)
         self.page_stack.addWidget(transcript_pane)
         audio_page = QWidget()
         audio_page.setObjectName("page-audio")
@@ -862,6 +908,10 @@ class LectureTronWindow(QMainWindow):
         self.command_button.setText("Search commands…  Ctrl+K")
         self.command_button.setAccessibleName("Open command palette")
         self.command_button.clicked.connect(self._show_command_palette)
+        self.more_button = QToolButton()
+        self.more_button.setText("More")
+        self.more_button.setAccessibleName("Open additional workspace commands")
+        self.more_button.setToolTip("Project, run, transcript, machine, and configuration commands")
         self.brand_label = QLabel(f"LectureTron {__version__}")
         self.brand_label.setObjectName("brand-name")
         self.header_new_button = QToolButton()
@@ -893,6 +943,7 @@ class LectureTronWindow(QMainWindow):
         header_row.addWidget(self.header_run_button)
         header_row.addWidget(self.header_export_button)
         header_row.addWidget(self.command_button)
+        header_row.addWidget(self.more_button)
         header_row.addWidget(self.theme_toggle)
         header_row.addWidget(self.navigation_toggle)
         header_row.addWidget(self.inspector_toggle)
@@ -909,6 +960,7 @@ class LectureTronWindow(QMainWindow):
         central_layout.addWidget(splitter, 1)
         self.setCentralWidget(central)
         self._theme_mode = apply_partow_theme(self, "system")
+        self.workspace_nav.set_theme_mode(self._theme_mode)
         self.status = QStatusBar()
         self.setStatusBar(self.status)
 
@@ -931,21 +983,16 @@ class LectureTronWindow(QMainWindow):
         self._run_total = 0
         self._run_terminal_state: str | None = None
 
-    def _navigate_workspace(self, row: int) -> None:
+    def _navigate_workspace(self, page: str) -> None:
         """Show the page named by persistent workspace navigation."""
-        if row < 0:
+        if page not in NAVIGATION:
             return
-        item = self.workspace_nav.item(row)
-        if item is None:
-            return
-        page = item.data(Qt.ItemDataRole.UserRole)
-        if isinstance(page, str) and page in NAVIGATION:
-            if hasattr(self, "page_stack"):
-                self.page_stack.setCurrentIndex(NAVIGATION.index(page))
-            self._update_page_heading(page)
-            if hasattr(self, "workspace_context"):
-                self._render_workspace_context(page=page)
-            self.workspace_state.update(page=page)
+        if hasattr(self, "page_stack"):
+            self.page_stack.setCurrentIndex(NAVIGATION.index(page))
+        self._update_page_heading(page)
+        if hasattr(self, "workspace_context"):
+            self._render_workspace_context(page=page)
+        self.workspace_state.update(page=page)
 
     def _update_page_heading(self, page: str) -> None:
         """Keep the page heading and its project context aligned to navigation."""
@@ -996,6 +1043,10 @@ class LectureTronWindow(QMainWindow):
         details = [page]
         if project_state:
             details.extend([project_state, duration, f"{sources} source(s)", f"run {active_run}"])
+        if page == "Transcript" and hasattr(self, "revision_choice"):
+            revision = self.revision_choice.currentText()
+            if revision:
+                details.append(revision)
         self.workspace_context.setText("  /  ".join(details))
         self._update_page_heading(page)
 
@@ -1091,6 +1142,14 @@ class LectureTronWindow(QMainWindow):
 
         help_menu = _menu(bar, "&Help")
         _add_action(help_menu, "&About", self.show_about)
+        self.more_menu = QMenu(self)
+        for menu_action in bar.actions():
+            menu = menu_action.menu()
+            if menu is not None:
+                self.more_menu.addMenu(menu)
+        self.more_button.setMenu(self.more_menu)
+        self.more_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        bar.hide()
         self._add_shortcut("Ctrl+K", self._show_command_palette)
         self._add_shortcut("Ctrl+B", self._toggle_explorer)
         self._add_shortcut("Ctrl+I", self._toggle_inspector)
@@ -1109,12 +1168,13 @@ class LectureTronWindow(QMainWindow):
         return action
 
     def _show_page(self, page: str) -> None:
-        self.workspace_nav.setCurrentRow(NAVIGATION.index(page))
+        self.workspace_nav.set_page(page)
 
     def _toggle_theme(self) -> None:
         self._theme_mode = apply_partow_theme(
             self, "dark" if self._theme_mode == "light" else "light"
         )
+        self.workspace_nav.set_theme_mode(self._theme_mode)
         self.theme_toggle.setToolTip(
             f"Switch to the Partow {'light' if self._theme_mode == 'dark' else 'dark'} palette"
         )
@@ -1154,6 +1214,18 @@ class LectureTronWindow(QMainWindow):
             "Pause",
             "Cancel",
             "Export",
+            "Doctor",
+            "Model catalog",
+            "Profiles",
+            "Record audio",
+            "Probe audio files",
+            "Clean derived files",
+            "Convert checkpoint",
+            "Project status",
+            "Chunk plan",
+            "Refresh projects",
+            "Switch theme",
+            "Open export folder",
         ]
         palette = CommandPalette(commands, self)
         if not palette.exec() or palette.command is None:
@@ -1171,6 +1243,18 @@ class LectureTronWindow(QMainWindow):
             "Pause": self.pause_run,
             "Cancel": self.cancel_run,
             "Export": self.export_transcript,
+            "Doctor": self.show_doctor,
+            "Model catalog": self.show_models,
+            "Profiles": self.show_profiles,
+            "Record audio": self.record,
+            "Probe audio files": self.probe_files,
+            "Clean derived files": self.clean,
+            "Convert checkpoint": self.convert_model,
+            "Project status": self.show_info_and_status,
+            "Chunk plan": self.show_chunk_plan,
+            "Refresh projects": self.refresh_projects,
+            "Switch theme": self._toggle_theme,
+            "Open export folder": self._open_export_folder,
         }
         actions[command]()
 
@@ -1410,6 +1494,8 @@ class LectureTronWindow(QMainWindow):
                 self.overview_view.addItem("Select or create a project to begin.")
                 self.overview_chunk_grid.clear_plan()
                 self.overview_sources_table.setRowCount(0)
+                self.overview_runs_table.setRowCount(0)
+                self.overview_exports_table.setRowCount(0)
                 self._set_overview_cards(
                     [
                         (
@@ -1449,6 +1535,10 @@ class LectureTronWindow(QMainWindow):
             message = f"Could not load workspace details: {exc}"
             self.overview_view.clear()
             self.overview_view.addItem(message)
+            self.overview_runs_table.setRowCount(0)
+            self.overview_exports_table.setRowCount(0)
+            self.overview_sources_table.setRowCount(0)
+            self.overview_chunk_grid.clear_plan()
             self.workspace_alert.show_message(message, "error")
 
     def _render_overview(self, overview: Any) -> None:
@@ -1502,12 +1592,12 @@ class LectureTronWindow(QMainWindow):
                         + overview.flagged_segments
                         + overview.unresolved_items
                     ),
-                    f"{overview.doubtful_segments} doubtful · {overview.flagged_segments} flagged · {overview.unresolved_items} unresolved",
+                    f"{overview.doubtful_segments} doubtful segments · {overview.low_probability_words} low-probability words · {overview.flagged_segments} flagged · {overview.unresolved_items} unresolved",
                 ),
                 (
                     "Latest run",
                     str(latest.get("state", "No runs yet")),
-                    f"{latest.get('model_id') or 'Model unavailable'} · {latest.get('device') or 'device unavailable'} · {latest.get('elapsed_s', 0):.1f}s · {latest.get('realtime_factor') or '—'}x realtime",
+                    f"{latest.get('model_id') or 'Model unavailable'} · {latest.get('device') or 'device unavailable'} · {latest.get('chunks_cached', 0)} cached · {latest.get('chunks_failed', 0)} failed · {latest.get('elapsed_s', 0):.1f}s · {latest.get('realtime_factor') or '—'}× realtime",
                 ),
             ]
         )
@@ -1523,20 +1613,83 @@ class LectureTronWindow(QMainWindow):
 
         self.overview_sources_table.setRowCount(len(overview.sources))
         for source_row, source in enumerate(overview.sources):
-            values = (
+            source_values = (
                 str(source.get("name", "Audio source")),
                 format_hms(float(source.get("duration", 0) or 0)),
                 f"{int(source.get('size_bytes', 0) or 0) / 1024:.1f} KiB",
             )
-            for column, value in enumerate(values):
+            for column, value in enumerate(source_values):
                 self.overview_sources_table.setItem(source_row, column, QTableWidgetItem(value))
         self.overview_sources_table.resizeColumnsToContents()
+        self.overview_runs_table.setRowCount(min(5, len(overview.runs)))
+        for row, run in enumerate(overview.runs[:5]):
+            rtf = run.get("realtime_factor")
+            run_values = (
+                str(run.get("id", "—")),
+                str(run.get("model_id") or "—"),
+                f"{run.get('chunks_done', 0)}/{run.get('chunks_total', 0)}",
+                f"{rtf:.2f}×" if isinstance(rtf, (int, float)) else "—",
+                state_label(str(run.get("state", "unknown"))),
+            )
+            for column, value in enumerate(run_values):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.ItemDataRole.UserRole, run)
+                self.overview_runs_table.setItem(row, column, cell)
+        self.overview_runs_table.resizeColumnsToContents()
+        self.overview_exports_table.setRowCount(min(5, len(overview.exports)))
+        for row, record in enumerate(overview.exports[:5]):
+            paths = record.get("paths", record.get("files", []))
+            if not paths and record.get("path"):
+                paths = [record["path"]]
+            if isinstance(paths, str):
+                paths = [paths]
+            export_values = (
+                str(record.get("created_at", record.get("at", "—"))),
+                str(record.get("revision_id") or "Engine output"),
+                str(len(paths)),
+                str(record.get("state", "complete")),
+            )
+            for column, value in enumerate(export_values):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.ItemDataRole.UserRole, record)
+                self.overview_exports_table.setItem(row, column, cell)
+        self.overview_exports_table.resizeColumnsToContents()
         # fill_plan updates the overview map from the same async plan used by
         # the Audio workspace. No extra audio preparation is triggered here.
 
     def _on_overview_chunk_picked(self, index: int) -> None:
         self._show_page("Audio")
         self._on_chunk_picked(index)
+
+    def _inspect_overview_run_row(self, row: int, _column: int) -> None:
+        item = self.overview_runs_table.item(row, 0)
+        if item is not None:
+            self._set_inspector_record("Run", item.data(Qt.ItemDataRole.UserRole))
+
+    def _inspect_overview_export_row(self, row: int, _column: int) -> None:
+        item = self.overview_exports_table.item(row, 0)
+        if item is not None:
+            self._set_inspector_record("Export", item.data(Qt.ItemDataRole.UserRole))
+
+    def _reveal_overview_export_row(self, row: int, _column: int) -> None:
+        item = self.overview_exports_table.item(row, 0)
+        record = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if not isinstance(record, dict):
+            return
+        paths = record.get("paths", record.get("files", []))
+        if not paths and record.get("path"):
+            paths = [record["path"]]
+        if isinstance(paths, str):
+            paths = [paths]
+        if not paths:
+            self._say("this export has no file path to reveal")
+            return
+        try:
+            reveal_export(paths[0])
+        except (OSError, LectureTronError, ValueError) as exc:
+            self._error(str(exc))
+        else:
+            self._say(f"revealed {paths[0]}")
 
     def _render_run_history(self, name: str) -> None:
         runs = run_history(name)
@@ -2079,8 +2232,11 @@ class LectureTronWindow(QMainWindow):
             self.project_rows = list_projects()
         except LectureTronError as exc:
             self.project_rows = []
+            self._render_projects_table()
             self._error(str(exc))
             return
+
+        self._render_projects_table()
 
         wanted = self.selected_project
         self.projects.blockSignals(True)
@@ -2118,6 +2274,31 @@ class LectureTronWindow(QMainWindow):
             self.workspace_header.setText("Projects")
             self._refresh_workspace_pages()
         self._say(f"{len(self.project_rows)} project(s)")
+
+    def _render_projects_table(self) -> None:
+        self.projects_table.setRowCount(len(self.project_rows))
+        for row_index, project in enumerate(self.project_rows):
+            values = (
+                project.title,
+                project.language,
+                state_label(project.state),
+                project.total_hms,
+                str(project.source_count),
+                project.updated_at,
+            )
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                cell.setData(Qt.ItemDataRole.UserRole, project.name)
+                cell.setToolTip(project.path)
+                self.projects_table.setItem(row_index, column, cell)
+            if project.name == self.selected_project:
+                self.projects_table.selectRow(row_index)
+        self.projects_table.resizeColumnsToContents()
+
+    def _on_project_table_selected(self, row: int, _column: int) -> None:
+        if 0 <= row < len(self.project_rows):
+            self.projects.setCurrentRow(row)
+            self._on_project_selected(row)
 
     def _on_project_selected(self, row: int) -> None:
         if not (0 <= row < len(self.project_rows)):
@@ -2425,14 +2606,14 @@ class LectureTronWindow(QMainWindow):
         if name is None:
             return
         self.render_status()
-        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
+        self.workspace_nav.set_page("Runs")
         self.tabs.setCurrentWidget(self.status_view)
         self._say(f"info and status for {name}")
 
     def show_chunk_plan(self) -> None:
         if self._require_project() is None:
             return
-        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
+        self.workspace_nav.set_page("Runs")
         self.tabs.setCurrentWidget(self.plan_pane)
 
     def new_project(self) -> None:
@@ -2541,7 +2722,7 @@ class LectureTronWindow(QMainWindow):
             return
         self._prepare_run_options()
         self._pending_run_range = None
-        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
+        self.workspace_nav.set_page("Runs")
         self.start_run_button.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _prepare_run_options(self) -> None:
@@ -2826,7 +3007,7 @@ class LectureTronWindow(QMainWindow):
     def _review_selected_range(self) -> None:
         if self._selected_range is None:
             return
-        self.workspace_nav.setCurrentRow(NAVIGATION.index("Transcript"))
+        self.workspace_nav.set_page("Transcript")
         self.render_transcript(start=self._selected_range[0], end=self._selected_range[1])
 
     def _rerun_selected_range(self) -> None:
@@ -2837,7 +3018,7 @@ class LectureTronWindow(QMainWindow):
             return
         self._prepare_run_options()
         self._pending_run_range = self._selected_range
-        self.workspace_nav.setCurrentRow(NAVIGATION.index("Runs"))
+        self.workspace_nav.set_page("Runs")
         start, end = self._selected_range
         self.status.showMessage(
             f"Range queued: {format_hms(start)} to {format_hms(end)} · review settings, then start run",
@@ -3215,7 +3396,7 @@ class LectureTronWindow(QMainWindow):
 
     # -- machine, catalog and configuration -------------------------------
     def show_doctor(self) -> None:
-        self.workspace_nav.setCurrentRow(NAVIGATION.index("Settings"))
+        self.workspace_nav.set_page("Settings")
         self.diagnostics_status.setText("Checking dependencies and model hardware fit…")
         self._start(
             lambda: doctor_report(RequestOptions(), log_to_console=False),
