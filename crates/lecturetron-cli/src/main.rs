@@ -6,14 +6,15 @@ use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
     LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, ReviewItemSummary,
-    RevisionDiff, RunDetailSnapshot, RunExecutionSummary, RunRequest, SourcePlanSummary,
-    WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
-    create_draft_revision, create_normalized_revision, create_project, delete_revision_segment,
-    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
-    import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
-    preview_source_plan, profile_catalog, publish_revision, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
-    run_detail_snapshot, split_revision_segment, transcribe_source, workspace_snapshot,
+    RevisionDiff, RunControl, RunDetailSnapshot, RunExecutionSummary, RunRequest,
+    SourcePlanSummary, WorkspaceSnapshot, add_audio_source, add_revision_review_item,
+    compare_revisions, create_draft_revision, create_normalized_revision, create_project,
+    delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
+    export_history, export_revision, import_python_project, list_projects, list_runs,
+    merge_revision_segments, model_catalog, preview_source_plan, profile_catalog, publish_revision,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
+    revision_snapshot, run_detail_snapshot, split_revision_segment, transcribe_source_with_control,
+    workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -339,6 +340,8 @@ enum CliError {
     RevisionIdentifier,
     #[error(transparent)]
     Export(#[from] ExportError),
+    #[error("could not install Ctrl+C handler: {0}")]
+    SignalHandler(#[from] ctrlc::Error),
     #[error("--start-ms and --end-ms must be supplied together")]
     RangePair,
 }
@@ -413,7 +416,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .and_then(std::ffi::OsStr::to_str)
                 .ok_or(CliError::ModelIdentifier)?;
             let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
-            Output::Run(transcribe_source(RunRequest {
+            Output::Run(transcribe_with_interrupt(RunRequest {
                 project_path: &project,
                 source_id: source_id.as_deref(),
                 model_path: &model,
@@ -443,7 +446,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .and_then(std::ffi::OsStr::to_str)
                 .ok_or(CliError::ModelIdentifier)?;
             let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
-            Output::Run(transcribe_source(RunRequest {
+            Output::Run(transcribe_with_interrupt(RunRequest {
                 project_path: &project,
                 source_id: None,
                 model_path: &model,
@@ -678,6 +681,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
         print_text(output);
     }
     Ok(())
+}
+
+fn transcribe_with_interrupt(request: RunRequest<'_>) -> Result<RunExecutionSummary, CliError> {
+    let control = RunControl::default();
+    ctrlc::set_handler(cancel_handler(control.clone()))?;
+    eprintln!("Press Ctrl+C to cancel after the active chunk is saved.");
+    Ok(transcribe_source_with_control(request, &control)?)
+}
+
+fn cancel_handler(control: RunControl) -> impl Fn() + Send + 'static {
+    move || control.cancel()
 }
 
 fn print_text(output: Output) {
@@ -1069,6 +1083,16 @@ mod tests {
 
         assert!(cli.json);
         assert!(matches!(cli.command, Command::Profiles));
+    }
+
+    #[test]
+    fn interrupt_handler_requests_cooperative_cancellation() {
+        let control = RunControl::default();
+        let handler = cancel_handler(control.clone());
+
+        handler();
+
+        assert!(control.is_cancelled());
     }
 
     #[test]

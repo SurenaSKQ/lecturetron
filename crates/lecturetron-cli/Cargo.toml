@@ -17,6 +17,7 @@ whisper-vulkan = ["lecturetron-ops/whisper-vulkan"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.5.4"
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-ops = { path = "../lecturetron-ops" }
