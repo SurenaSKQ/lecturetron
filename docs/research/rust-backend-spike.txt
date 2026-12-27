@@ -1,0 +1,63 @@
++==========================================================================+
+| RUST BACKEND SPIKE                                                       |
++==========================================================================+
+
+Status: implementation evidence, not a backend selection decision.
+Date: 27 December 2026
+
+MACHINE AND TOOLCHAIN
+====================
+
+  Operating system: Windows
+  Rust: 1.100.0, x86_64-pc-windows-msvc
+  Cargo: 1.100.0
+  Physical graphics adapter: AMD Radeon RX 5700 XT
+  AMD driver: 26.12.1
+  Vulkan loader: 1.4.309
+
+Wavo device enumeration reports the physical adapter through Vulkan and DX12.
+The implementation selects its Vulkan entry by API and adapter name. It does
+not use the DX12 entry for a Vulkan request.
+
+IMPLEMENTED PATH
+================
+
+The Rust workspace contains a backend-neutral domain crate, an inference
+contract, and an optional wavo adapter. The adapter pins wavo 0.10.0, supports
+CPU and explicit Vulkan selection, records the resolved API after model load,
+and returns an error for CUDA requests. Automatic selection chooses Vulkan
+when wavo reports a Vulkan adapter and CPU otherwise.
+
+The optional hub feature downloads the pinned Whisper tiny Q8_0 GGUF artifact
+into the ignored models directory. The upstream hub metadata pins the artifact
+revision and verifies its digest before the runtime loads it.
+
+LOCAL SMOKE RESULT
+==================
+
+The model loaded on AMD Radeon RX 5700 XT through Vulkan. The adapter
+transcribed one second of generated silence without using a recording. It
+returned the text "you". This demonstrates a working GPU load and inference
+call, and exposes a silence hallucination that later filtering must test.
+
+This result does not qualify transcription quality, long-form behavior, speed,
+or memory use. The silence output is not a Persian benchmark. The run did not
+measure peak VRAM, and it does not establish compatibility with 4 GB or 8 GB
+cards as a class.
+
+OPEN GATES
+==========
+
+  1. Compare CPU and Vulkan on the same licensed or user-consented Persian,
+     mixed-script, noisy, and long-form fixtures.
+  2. Measure load time, peak VRAM, realtime factor, transcript timing, and
+     quality on the physical AMD adapter.
+  3. Run the CUDA path on physical NVIDIA hardware. This wavo adapter does not
+     provide CUDA.
+  4. Build and evaluate whisper.cpp and transcribe.cpp candidates against the
+     same fixtures before selecting the release adapter matrix.
+  5. Review source, runtime, and model-artifact licenses for every selected
+     combination.
+
+The Phase 0 gate remains open. This implementation is an AMD Vulkan candidate,
+not a final decision for the Rust rewrite.

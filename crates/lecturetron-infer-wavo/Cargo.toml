@@ -5,7 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+hub = ["wavo/hub"]
+
 [dependencies]
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 wavo = { version = "=0.10.0", default-features = false }
+
+[[example]]
+name = "vulkan_silence_smoke"
+required-features = ["hub"]
