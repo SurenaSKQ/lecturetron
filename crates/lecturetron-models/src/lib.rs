@@ -1,0 +1,295 @@
+//! Model artifact inspection and adapter/backend compatibility checks.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use lecturetron_domain::DevicePreference;
+use serde::Serialize;
+use thiserror::Error;
+
+/// Inference adapter that can consume a model artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAdapter {
+    Wavo,
+    WhisperCpp,
+}
+
+impl ModelAdapter {
+    /// Stable adapter key used in reports and configuration.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wavo => "wavo",
+            Self::WhisperCpp => "whisper_cpp",
+        }
+    }
+}
+
+/// Container/header family recognized without loading model weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelArtifactFormat {
+    Gguf,
+    Ggml,
+    Unknown,
+}
+
+/// Small local-file metadata snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ModelArtifactInfo {
+    pub format: ModelArtifactFormat,
+    pub size_bytes: u64,
+}
+
+/// Build and backend support for an adapter. Qualification is tracked separately
+/// from build availability so an unbenchmarked path is never presented as vetted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RuntimeCapability {
+    pub adapter: ModelAdapter,
+    pub accepted_formats: Vec<ModelArtifactFormat>,
+    pub compute_apis: Vec<String>,
+    pub build_enabled: bool,
+    pub hardware_qualified: bool,
+}
+
+/// Compatibility or artifact error found before inference begins.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ModelError {
+    #[error("model artifact does not exist: {0}")]
+    MissingArtifact(String),
+    #[error("model artifact has an unrecognized header: {0}")]
+    UnknownFormat(String),
+    #[error("{adapter} cannot load {format:?} model artifacts")]
+    UnsupportedFormat {
+        adapter: &'static str,
+        format: ModelArtifactFormat,
+    },
+    #[error("{adapter} runtime is not enabled in this build")]
+    RuntimeDisabled { adapter: &'static str },
+    #[error("{adapter} does not support the requested {device} device")]
+    UnsupportedDevice {
+        adapter: &'static str,
+        device: &'static str,
+    },
+}
+
+/// Describes runtimes compiled into this build and their currently qualified status.
+pub fn runtime_capabilities(
+    whisper_cpp_enabled: bool,
+    whisper_cuda_enabled: bool,
+) -> Vec<RuntimeCapability> {
+    let mut whisper_compute = vec!["cpu".to_owned()];
+    if whisper_cuda_enabled {
+        whisper_compute.push("cuda".to_owned());
+    }
+    vec![
+        RuntimeCapability {
+            adapter: ModelAdapter::Wavo,
+            accepted_formats: vec![ModelArtifactFormat::Gguf],
+            compute_apis: vec!["cpu".to_owned(), "vulkan".to_owned()],
+            build_enabled: true,
+            hardware_qualified: false,
+        },
+        RuntimeCapability {
+            adapter: ModelAdapter::WhisperCpp,
+            accepted_formats: vec![ModelArtifactFormat::Ggml],
+            compute_apis: whisper_compute,
+            build_enabled: whisper_cpp_enabled,
+            hardware_qualified: false,
+        },
+    ]
+}
+
+/// Reads the artifact header and size without loading model weights.
+pub fn inspect_artifact(path: impl AsRef<Path>) -> Result<ModelArtifactInfo, ModelError> {
+    let path = path.as_ref();
+    let mut file = File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ModelError::MissingArtifact(path.display().to_string())
+        } else {
+            ModelError::MissingArtifact(format!("{} ({error})", path.display()))
+        }
+    })?;
+    let size_bytes = file
+        .metadata()
+        .map_err(|error| ModelError::MissingArtifact(format!("{} ({error})", path.display())))?
+        .len();
+    let mut magic = [0_u8; 4];
+    let count = file
+        .read(&mut magic)
+        .map_err(|error| ModelError::UnknownFormat(format!("{} ({error})", path.display())))?;
+    let format = match &magic[..count] {
+        b"GGUF" => ModelArtifactFormat::Gguf,
+        // whisper.cpp's legacy ggml model header uses the little-endian "ggml" magic.
+        b"ggml" => ModelArtifactFormat::Ggml,
+        _ => ModelArtifactFormat::Unknown,
+    };
+    if format == ModelArtifactFormat::Unknown {
+        return Err(ModelError::UnknownFormat(path.display().to_string()));
+    }
+    Ok(ModelArtifactInfo { format, size_bytes })
+}
+
+/// Checks artifact and selected adapter/device compatibility before model loading.
+pub fn validate_selection(
+    path: impl AsRef<Path>,
+    adapter: ModelAdapter,
+    device: &DevicePreference,
+    whisper_cpp_enabled: bool,
+    whisper_cuda_enabled: bool,
+) -> Result<ModelArtifactInfo, ModelError> {
+    let artifact = inspect_artifact(path)?;
+    let expected = match adapter {
+        ModelAdapter::Wavo => ModelArtifactFormat::Gguf,
+        ModelAdapter::WhisperCpp => ModelArtifactFormat::Ggml,
+    };
+    if artifact.format != expected {
+        return Err(ModelError::UnsupportedFormat {
+            adapter: adapter.as_str(),
+            format: artifact.format,
+        });
+    }
+    if adapter == ModelAdapter::WhisperCpp && !whisper_cpp_enabled {
+        return Err(ModelError::RuntimeDisabled {
+            adapter: adapter.as_str(),
+        });
+    }
+    match (adapter, device) {
+        (ModelAdapter::Wavo, DevicePreference::Cuda { .. }) => {
+            return Err(ModelError::UnsupportedDevice {
+                adapter: "wavo",
+                device: "CUDA",
+            });
+        }
+        (ModelAdapter::WhisperCpp, DevicePreference::Vulkan { .. }) => {
+            return Err(ModelError::UnsupportedDevice {
+                adapter: "whisper.cpp",
+                device: "Vulkan",
+            });
+        }
+        (ModelAdapter::WhisperCpp, DevicePreference::Cuda { .. }) if !whisper_cuda_enabled => {
+            return Err(ModelError::UnsupportedDevice {
+                adapter: "whisper.cpp",
+                device: "CUDA (not enabled in this build)",
+            });
+        }
+        _ => {}
+    }
+    Ok(artifact)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn recognizes_headers_and_reports_size() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let gguf = directory.path().join("candidate.bin");
+        fs::write(&gguf, b"GGUFweights").expect("write GGUF fixture");
+        assert_eq!(
+            inspect_artifact(&gguf).expect("inspect GGUF"),
+            ModelArtifactInfo {
+                format: ModelArtifactFormat::Gguf,
+                size_bytes: 11,
+            }
+        );
+        let ggml = directory.path().join("legacy.bin");
+        fs::write(&ggml, b"ggmlweights").expect("write GGML fixture");
+        assert_eq!(
+            inspect_artifact(ggml).expect("inspect GGML").format,
+            ModelArtifactFormat::Ggml
+        );
+    }
+
+    #[test]
+    fn selection_rejects_wrong_artifact_runtime_and_backend() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let gguf = directory.path().join("model");
+        fs::write(&gguf, b"GGUF").expect("write fixture");
+        assert!(matches!(
+            validate_selection(
+                &gguf,
+                ModelAdapter::WhisperCpp,
+                &DevicePreference::Cpu,
+                true,
+                false
+            ),
+            Err(ModelError::UnsupportedFormat { .. })
+        ));
+        assert!(matches!(
+            validate_selection(
+                &gguf,
+                ModelAdapter::Wavo,
+                &DevicePreference::Cuda { device_index: 0 },
+                true,
+                false
+            ),
+            Err(ModelError::UnsupportedDevice { .. })
+        ));
+        assert!(
+            validate_selection(
+                &gguf,
+                ModelAdapter::Wavo,
+                &DevicePreference::Vulkan { adapter_id: None },
+                false,
+                false
+            )
+            .is_ok()
+        );
+
+        let ggml = directory.path().join("whisper");
+        fs::write(&ggml, b"ggml").expect("write fixture");
+        assert!(matches!(
+            validate_selection(
+                &ggml,
+                ModelAdapter::WhisperCpp,
+                &DevicePreference::Vulkan { adapter_id: None },
+                true,
+                false
+            ),
+            Err(ModelError::UnsupportedDevice { .. })
+        ));
+        assert!(matches!(
+            validate_selection(
+                &ggml,
+                ModelAdapter::WhisperCpp,
+                &DevicePreference::Cpu,
+                false,
+                false
+            ),
+            Err(ModelError::RuntimeDisabled { .. })
+        ));
+        assert!(matches!(
+            validate_selection(
+                &ggml,
+                ModelAdapter::WhisperCpp,
+                &DevicePreference::Cuda { device_index: 0 },
+                true,
+                false
+            ),
+            Err(ModelError::UnsupportedDevice { .. })
+        ));
+        assert!(
+            validate_selection(
+                &ggml,
+                ModelAdapter::WhisperCpp,
+                &DevicePreference::Cuda { device_index: 0 },
+                true,
+                true
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn capability_matrix_keeps_qualification_distinct_from_build_availability() {
+        let capabilities = runtime_capabilities(false, false);
+        assert!(capabilities[0].build_enabled);
+        assert!(capabilities[0].compute_apis.contains(&"vulkan".to_owned()));
+        assert!(!capabilities[0].hardware_qualified);
+        assert!(!capabilities[1].build_enabled);
+    }
+}

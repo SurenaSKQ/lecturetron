@@ -689,6 +689,25 @@ fn print_doctor(report: DoctorReport) {
 
 fn print_models(report: ModelCatalogReport) {
     println!("Engine: {}", report.engine);
+    println!("Runtimes:");
+    for runtime in &report.runtimes {
+        println!(
+            "  {} | formats: {:?} | devices: {} | build: {} | hardware qualified: {}",
+            runtime.adapter.as_str(),
+            runtime.accepted_formats,
+            runtime.compute_apis.join(", "),
+            if runtime.build_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            if runtime.hardware_qualified {
+                "yes"
+            } else {
+                "no"
+            },
+        );
+    }
     for model in report.models {
         println!(
             "{:<24} {:<14} {:<22} {:>8} bytes  Persian: {}  Word timing: {}  Candidate",

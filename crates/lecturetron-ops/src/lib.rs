@@ -23,6 +23,9 @@ use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_mode
 use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_language::PersianNormalizer;
+use lecturetron_models::{
+    ModelAdapter, ModelError, RuntimeCapability, runtime_capabilities, validate_selection,
+};
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
     RunResume, RunStart, RunSummary, SourceSummary,
@@ -59,6 +62,7 @@ pub struct ModelCatalogReport {
     pub schema_version: u32,
     pub engine: String,
     pub models: Vec<WavoModelSummary>,
+    pub runtimes: Vec<RuntimeCapability>,
 }
 
 /// Errors from shared settings operations.
@@ -72,6 +76,8 @@ pub enum OpsError {
     Audio(#[from] AudioError),
     #[error(transparent)]
     Inference(#[from] InferenceError),
+    #[error(transparent)]
+    Model(#[from] ModelError),
     #[error("run failed: {0}")]
     Run(String),
     #[error("an identifier cannot be empty")]
@@ -159,9 +165,13 @@ pub fn effective_config(profile_name: Option<&str>) -> Result<EffectiveConfig, O
 /// Returns model metadata without downloading any model files.
 pub fn model_catalog() -> ModelCatalogReport {
     ModelCatalogReport {
-        schema_version: 1,
+        schema_version: 2,
         engine: "wavo".to_owned(),
         models: available_models(),
+        runtimes: runtime_capabilities(
+            cfg!(feature = "whisper-cpp"),
+            cfg!(feature = "whisper-cuda"),
+        ),
     }
 }
 
@@ -218,6 +228,17 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
 
     let model_id = ModelId::new(request.model_id)
         .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
+    let adapter = match request.backend {
+        AsrBackend::Wavo => ModelAdapter::Wavo,
+        AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
+    };
+    validate_selection(
+        request.model_path,
+        adapter,
+        &request.device,
+        cfg!(feature = "whisper-cpp"),
+        cfg!(feature = "whisper-cuda"),
+    )?;
     let mut engine = build_engine(request.backend, model_id, request.device);
     engine.load(request.model_path)?;
     let mut project = ProjectStore::open(request.project_path)?;
@@ -766,8 +787,42 @@ mod tests {
     fn model_catalog_includes_whisper_tiny_without_network_access() {
         let report = model_catalog();
 
+        assert_eq!(report.schema_version, 2);
         assert_eq!(report.engine, "wavo");
         assert!(report.models.iter().any(|model| model.id == "whisper-tiny"));
+        assert!(report.runtimes.iter().any(|runtime| {
+            runtime.adapter == ModelAdapter::Wavo
+                && runtime.compute_apis.contains(&"vulkan".to_owned())
+        }));
+    }
+
+    #[test]
+    fn rejects_incompatible_model_before_creating_a_run() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "preflight").expect("project creation");
+        let model_path = root.path().join("wrong-format.gguf");
+        std::fs::write(&model_path, b"GGUFfixture").expect("write model fixture");
+
+        let result = transcribe_source(RunRequest {
+            project_path: Path::new(&project.path),
+            source_id: None,
+            model_path: &model_path,
+            model_id: "whisper-small",
+            backend: AsrBackend::WhisperCpp,
+            profile: None,
+            device: DevicePreference::Cpu,
+            resume_run_id: None,
+        });
+
+        assert!(matches!(
+            result,
+            Err(OpsError::Model(ModelError::UnsupportedFormat { .. }))
+        ));
+        assert!(
+            list_runs(&project.path)
+                .expect("read run history")
+                .is_empty()
+        );
     }
 
     #[test]

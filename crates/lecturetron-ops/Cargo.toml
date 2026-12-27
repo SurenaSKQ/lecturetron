@@ -18,6 +18,7 @@ lecturetron-inference = { path = "../lecturetron-inference" }
 lecturetron-infer-wavo = { path = "../lecturetron-infer-wavo", features = ["hub"] }
 lecturetron-infer-whisper = { path = "../lecturetron-infer-whisper" }
 lecturetron-language = { path = "../lecturetron-language" }
+lecturetron-models = { path = "../lecturetron-models" }
 lecturetron-project = { path = "../lecturetron-project" }
 rusqlite.workspace = true
 serde.workspace = true

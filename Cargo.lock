@@ -849,6 +849,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lecturetron-models"
+version = "0.1.0"
+dependencies = [
+ "lecturetron-domain",
+ "serde",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "lecturetron-ops"
 version = "0.1.0"
 dependencies = [
@@ -860,6 +870,7 @@ dependencies = [
  "lecturetron-infer-whisper",
  "lecturetron-inference",
  "lecturetron-language",
+ "lecturetron-models",
  "lecturetron-project",
  "rusqlite",
  "serde",
