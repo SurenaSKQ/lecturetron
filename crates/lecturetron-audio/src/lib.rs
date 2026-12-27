@@ -13,6 +13,8 @@ mod denoise;
 pub use denoise::{AudioDenoiser, DenoiseError};
 mod decode;
 pub use decode::stream_audio;
+mod waveform;
+pub use waveform::{WaveformBucket, stream_waveform};
 
 /// Default audio block size used by local ingestion.
 pub const DEFAULT_BLOCK_SECONDS: u32 = 30;
@@ -29,6 +31,8 @@ pub enum AudioError {
     UnsupportedBitDepth(u16),
     #[error("audio block duration must be greater than zero")]
     InvalidBlockDuration,
+    #[error("waveform bucket duration must be greater than zero")]
+    InvalidWaveformBucket,
     #[error("could not decode audio source: {0}")]
     Decode(String),
     #[error("decoded sample is outside the supported finite range")]
