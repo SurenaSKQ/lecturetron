@@ -708,15 +708,17 @@ fn print_models(report: ModelCatalogReport) {
             },
         );
     }
-    for model in report.models {
+    for model in report.variants {
         println!(
-            "{:<24} {:<14} {:<22} {:>8} bytes  Persian: {}  Word timing: {}  Candidate",
+            "{:<24} {:<14} {:<22} {:>8} bytes  {} {:?}  Word timing: {}  {:?}",
             model.id,
             model.family,
-            model.languages,
+            model.language_tags.join(", "),
             model.artifact_bytes,
-            if model.supports_persian { "yes" } else { "no" },
+            model.adapter.as_str(),
+            model.artifact_format,
             if model.word_timing { "yes" } else { "no" },
+            model.qualification,
         );
     }
 }

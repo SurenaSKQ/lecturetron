@@ -53,6 +53,32 @@ pub struct RuntimeCapability {
     pub hardware_qualified: bool,
 }
 
+/// Evidence level attached to one model/backend artifact pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelQualification {
+    Candidate,
+    BackendSmoke,
+    QualityQualified,
+}
+
+/// Adapter-specific artifact for one model variant in the shared catalog.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ModelVariant {
+    pub id: String,
+    pub family: String,
+    pub maker: String,
+    pub adapter: ModelAdapter,
+    pub artifact_format: ModelArtifactFormat,
+    pub file_name: String,
+    pub repository: String,
+    pub language_tags: Vec<String>,
+    pub artifact_bytes: u64,
+    pub word_timing: bool,
+    pub hotwords: bool,
+    pub qualification: ModelQualification,
+}
+
 /// Compatibility or artifact error found before inference begins.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ModelError {
@@ -103,6 +129,33 @@ pub fn runtime_capabilities(
             hardware_qualified: false,
         },
     ]
+}
+
+/// Filters variants to adapters and artifact formats available in this build.
+/// `Auto` includes every build-enabled candidate; explicit device preferences
+/// require the corresponding compute API on that adapter.
+pub fn compatible_variants<'a>(
+    variants: &'a [ModelVariant],
+    runtimes: &[RuntimeCapability],
+    device: &DevicePreference,
+) -> Vec<&'a ModelVariant> {
+    let requested_api = match device {
+        DevicePreference::Auto => None,
+        DevicePreference::Cpu => Some("cpu"),
+        DevicePreference::Cuda { .. } => Some("cuda"),
+        DevicePreference::Vulkan { .. } => Some("vulkan"),
+    };
+    variants
+        .iter()
+        .filter(|variant| {
+            runtimes.iter().any(|runtime| {
+                runtime.adapter == variant.adapter
+                    && runtime.build_enabled
+                    && runtime.accepted_formats.contains(&variant.artifact_format)
+                    && requested_api.is_none_or(|api| runtime.compute_apis.iter().any(|v| v == api))
+            })
+        })
+        .collect()
 }
 
 /// Reads the artifact header and size without loading model weights.
@@ -188,6 +241,23 @@ pub fn validate_selection(
 mod tests {
     use super::*;
     use std::fs;
+
+    fn variant(adapter: ModelAdapter, format: ModelArtifactFormat, id: &str) -> ModelVariant {
+        ModelVariant {
+            id: id.to_owned(),
+            family: "whisper".to_owned(),
+            maker: "community".to_owned(),
+            adapter,
+            artifact_format: format,
+            file_name: format!("{id}.bin"),
+            repository: "local".to_owned(),
+            language_tags: vec!["fa".to_owned(), "en".to_owned()],
+            artifact_bytes: 1024,
+            word_timing: true,
+            hotwords: true,
+            qualification: ModelQualification::Candidate,
+        }
+    }
 
     #[test]
     fn recognizes_headers_and_reports_size() {
@@ -320,5 +390,46 @@ mod tests {
         assert!(gpu_build[1].build_enabled);
         assert_eq!(gpu_build[1].compute_apis, ["cpu", "cuda", "vulkan"]);
         assert!(!gpu_build[1].hardware_qualified);
+    }
+
+    #[test]
+    fn shared_catalog_filters_by_build_adapter_format_and_device() {
+        let variants = vec![
+            variant(
+                ModelAdapter::Wavo,
+                ModelArtifactFormat::Gguf,
+                "wavo-whisper",
+            ),
+            variant(
+                ModelAdapter::WhisperCpp,
+                ModelArtifactFormat::Ggml,
+                "whisper-cpp-small",
+            ),
+            variant(
+                ModelAdapter::WhisperCpp,
+                ModelArtifactFormat::Gguf,
+                "invalid-whisper-format",
+            ),
+        ];
+        let runtimes = runtime_capabilities(true, true, false);
+
+        let automatic = compatible_variants(&variants, &runtimes, &DevicePreference::Auto);
+        assert_eq!(automatic.len(), 2);
+        let cpu = compatible_variants(&variants, &runtimes, &DevicePreference::Cpu);
+        assert_eq!(cpu.len(), 2);
+        let cuda = compatible_variants(
+            &variants,
+            &runtimes,
+            &DevicePreference::Cuda { device_index: 0 },
+        );
+        assert_eq!(cuda.len(), 1);
+        assert_eq!(cuda[0].adapter, ModelAdapter::WhisperCpp);
+        let vulkan = compatible_variants(
+            &variants,
+            &runtimes,
+            &DevicePreference::Vulkan { adapter_id: None },
+        );
+        assert_eq!(vulkan.len(), 1);
+        assert_eq!(vulkan[0].adapter, ModelAdapter::Wavo);
     }
 }

@@ -24,7 +24,8 @@ use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_language::PersianNormalizer;
 use lecturetron_models::{
-    ModelAdapter, ModelError, RuntimeCapability, runtime_capabilities, validate_selection,
+    ModelAdapter, ModelError, ModelQualification, ModelVariant, RuntimeCapability,
+    compatible_variants, runtime_capabilities, validate_selection,
 };
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
@@ -63,6 +64,7 @@ pub struct ModelCatalogReport {
     pub engine: String,
     pub models: Vec<WavoModelSummary>,
     pub runtimes: Vec<RuntimeCapability>,
+    pub variants: Vec<ModelVariant>,
 }
 
 /// Errors from shared settings operations.
@@ -164,16 +166,45 @@ pub fn effective_config(profile_name: Option<&str>) -> Result<EffectiveConfig, O
 
 /// Returns model metadata without downloading any model files.
 pub fn model_catalog() -> ModelCatalogReport {
+    let models = available_models();
+    let variants = models
+        .iter()
+        .map(|model| ModelVariant {
+            id: model.id.clone(),
+            family: model.family.clone(),
+            maker: model.maker.clone(),
+            adapter: ModelAdapter::Wavo,
+            artifact_format: lecturetron_models::ModelArtifactFormat::Gguf,
+            file_name: model.file_name.clone(),
+            repository: model.repository.clone(),
+            language_tags: model.language_tags.clone(),
+            artifact_bytes: model.artifact_bytes,
+            word_timing: model.word_timing,
+            hotwords: model.hotwords,
+            qualification: ModelQualification::Candidate,
+        })
+        .collect();
     ModelCatalogReport {
-        schema_version: 2,
+        schema_version: 3,
         engine: "wavo".to_owned(),
-        models: available_models(),
+        models,
         runtimes: runtime_capabilities(
             cfg!(feature = "whisper-cpp"),
             cfg!(feature = "whisper-cuda"),
             cfg!(feature = "whisper-vulkan"),
         ),
+        variants,
     }
+}
+
+/// Returns model variants that the current build can use with a device choice.
+/// Both CLI and GUI model pickers use this query to avoid duplicating runtime rules.
+pub fn model_variants_for_device(device: &DevicePreference) -> Vec<ModelVariant> {
+    let report = model_catalog();
+    compatible_variants(&report.variants, &report.runtimes, device)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 /// Builds a bounded timeline snapshot through the shared audio workflow.
@@ -789,13 +820,23 @@ mod tests {
     fn model_catalog_includes_whisper_tiny_without_network_access() {
         let report = model_catalog();
 
-        assert_eq!(report.schema_version, 2);
+        assert_eq!(report.schema_version, 3);
         assert_eq!(report.engine, "wavo");
-        assert!(report.models.iter().any(|model| model.id == "whisper-tiny"));
+        assert!(report.variants.iter().any(|model| {
+            model.id == "whisper-tiny"
+                && model.adapter == ModelAdapter::Wavo
+                && model.artifact_format == lecturetron_models::ModelArtifactFormat::Gguf
+                && model.qualification == ModelQualification::Candidate
+        }));
         assert!(report.runtimes.iter().any(|runtime| {
             runtime.adapter == ModelAdapter::Wavo
                 && runtime.compute_apis.contains(&"vulkan".to_owned())
         }));
+        assert_eq!(
+            model_variants_for_device(&DevicePreference::Vulkan { adapter_id: None }),
+            report.variants
+        );
+        assert!(model_variants_for_device(&DevicePreference::Cuda { device_index: 0 }).is_empty());
     }
 
     #[test]
