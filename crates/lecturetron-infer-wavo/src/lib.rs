@@ -1,6 +1,10 @@
 //! wavo adapter for CPU and explicitly selected Vulkan devices.
 
+#[cfg(feature = "hub")]
+use std::ops::ControlFlow;
 use std::path::Path;
+#[cfg(feature = "hub")]
+use std::path::PathBuf;
 
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DeviceKind, DevicePreference, EngineCapabilities, EngineDescriptor,
@@ -89,6 +93,18 @@ pub fn available_models() -> Vec<WavoModelSummary> {
             source_card: model.card.to_owned(),
         })
         .collect()
+}
+
+/// Pulls one pinned catalog model into wavo's Hugging Face-compatible cache.
+#[cfg(feature = "hub")]
+pub fn fetch_model_artifact(
+    model_id: &str,
+    cache_dir: impl AsRef<Path>,
+) -> Result<PathBuf, InferenceError> {
+    wavo::hub::Hub::at(cache_dir.as_ref().to_path_buf())
+        .prepare(false)
+        .pull(model_id, |_| ControlFlow::Continue(()))
+        .map_err(adapter_error)
 }
 
 /// Runs GGUF speech models through wavo's CPU or wgpu-backed GPU implementation.

@@ -2,12 +2,14 @@
 
 mod exports;
 mod legacy_import;
+mod model_fetch;
 pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
     export_revision, reexport,
 };
 pub use lecturetron_project::ReviewItemSummary;
 pub use legacy_import::{LegacyImportSummary, import_python_project};
+pub use model_fetch::{ModelFetchError, ModelFetchSummary, fetch_model_variant};
 
 use lecturetron_audio::{
     AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, SpeechRegion,

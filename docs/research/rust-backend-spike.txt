@@ -75,6 +75,9 @@ Each entry carries a pinned upstream revision and SHA-256. The workflow checks
 that digest for a cataloged local artifact before loading it. All remain
 candidate quality status with no measured VRAM-fit claims; the variants are
 filtered from device-specific choices when their adapter is not enabled.
+`lecturetron models fetch <variant-id> --models-dir models` resolves Whisper
+artifacts from the pinned revision and uses wavo's pinned Hub cache for Wavo
+variants; both return a local path only after the runtime's content checks.
 
 OPEN GATES
 ==========

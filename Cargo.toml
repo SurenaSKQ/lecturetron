@@ -47,4 +47,5 @@ symphonia = {
     ],
 }
 uuid = { version = "1.17", features = ["v4", "serde"] }
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.38", features = ["bundled"] }

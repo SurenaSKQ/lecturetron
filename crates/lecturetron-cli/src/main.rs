@@ -5,16 +5,16 @@ use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
-    LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, ReviewItemSummary,
-    RevisionDiff, RunControl, RunDetailSnapshot, RunExecutionSummary, RunRequest,
-    SourcePlanSummary, WorkspaceSnapshot, add_audio_source, add_revision_review_item,
-    compare_revisions, create_draft_revision, create_normalized_revision, create_project,
-    delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revision, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, preview_source_plan, profile_catalog,
-    project_effective_config, publish_revision, reexport, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
-    run_detail_snapshot, set_project_config, split_revision_segment,
+    LegacyImportSummary, ModelCatalogReport, ModelFetchError, ModelFetchSummary, OpsError,
+    ProfileSummary, ReviewItemSummary, RevisionDiff, RunControl, RunDetailSnapshot,
+    RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot, add_audio_source,
+    add_revision_review_item, compare_revisions, create_draft_revision, create_normalized_revision,
+    create_project, delete_revision_segment, doctor_report, edit_revision_segment,
+    effective_config, export_history, export_revision, fetch_model_variant, import_python_project,
+    list_projects, list_runs, merge_revision_segments, model_catalog, preview_source_plan,
+    profile_catalog, project_effective_config, publish_revision, reexport,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
     transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
@@ -39,7 +39,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Doctor,
-    Models,
+    Models {
+        #[command(subcommand)]
+        command: Option<ModelsCommand>,
+    },
     Profiles,
     Project {
         #[command(subcommand)]
@@ -48,6 +51,15 @@ enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelsCommand {
+    Fetch {
+        variant_id: String,
+        #[arg(long, default_value = "models")]
+        models_dir: std::path::PathBuf,
     },
 }
 
@@ -314,6 +326,7 @@ enum ConfigCommand {
 enum Output {
     Doctor(DoctorReport),
     Models(ModelCatalogReport),
+    ModelArtifact(ModelFetchSummary),
     Profiles(Vec<ProfileSummary>),
     Project(ProjectSummary),
     Projects(Vec<ProjectSummary>),
@@ -356,6 +369,8 @@ enum CliError {
     RevisionIdentifier,
     #[error(transparent)]
     Export(#[from] ExportError),
+    #[error(transparent)]
+    ModelFetch(#[from] ModelFetchError),
     #[error("could not install Ctrl+C handler: {0}")]
     SignalHandler(#[from] ctrlc::Error),
     #[error("--start-ms and --end-ms must be supplied together")]
@@ -375,7 +390,14 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), CliError> {
     let output = match cli.command {
         Command::Doctor => Output::Doctor(doctor_report()),
-        Command::Models => Output::Models(model_catalog()),
+        Command::Models { command: None } => Output::Models(model_catalog()),
+        Command::Models {
+            command:
+                Some(ModelsCommand::Fetch {
+                    variant_id,
+                    models_dir,
+                }),
+        } => Output::ModelArtifact(fetch_model_variant(&variant_id, models_dir)?),
         Command::Profiles => Output::Profiles(profile_catalog()),
         Command::Project {
             command: ProjectCommand::New { name, projects_dir },
@@ -732,6 +754,17 @@ fn print_text(output: Output) {
     match output {
         Output::Doctor(report) => print_doctor(report),
         Output::Models(report) => print_models(report),
+        Output::ModelArtifact(artifact) => {
+            println!("Model variant: {}", artifact.variant_id);
+            println!("Path: {}", artifact.path.display());
+            println!("Bytes: {}", artifact.artifact_bytes);
+            println!("SHA-256: {}", artifact.sha256);
+            match artifact.reused_existing {
+                Some(true) => println!("Reused verified existing artifact."),
+                Some(false) => println!("Downloaded and verified artifact."),
+                None => println!("Resolved and verified through the model hub cache."),
+            }
+        }
         Output::Project(project) => {
             println!("Created project: {}", project.name);
             println!("ID: {}", project.id.as_str());
@@ -1092,17 +1125,19 @@ fn print_models(report: ModelCatalogReport) {
     }
     for model in report.variants {
         println!(
-            "{:<24} {:<14} {:<22} {:>8} bytes  {} {:?}  Word timing: {}  {:?}  VRAM measurements: {}",
+            "{:<38} {:<14} quant: {:<8} {:>12} bytes  {} {:?}  languages: {}  word timing: {}  {:?}  VRAM measurements: {}",
             model.id,
             model.family,
-            model.language_tags.join(", "),
+            model.quantization.as_deref().unwrap_or("default"),
             model.artifact_bytes,
             model.adapter.as_str(),
             model.artifact_format,
+            model.language_tags.join(", "),
             if model.word_timing { "yes" } else { "no" },
             model.qualification,
             model.memory_measurements.len(),
         );
+        println!("  Fetch: lecturetron models fetch {}", model.id);
     }
 }
 
@@ -1636,6 +1671,30 @@ mod tests {
                 command: ProjectCommand::ReExport { project, export_id }
             } if project == std::path::Path::new("projects/project-1")
                 && export_id == "export-1"
+        ));
+    }
+
+    #[test]
+    fn keeps_model_listing_and_parses_pinned_model_fetch() {
+        let listing =
+            Cli::try_parse_from(["lecturetron", "models"]).expect("model listing command is valid");
+        assert!(matches!(listing.command, Command::Models { command: None }));
+
+        let fetch = Cli::try_parse_from([
+            "lecturetron",
+            "models",
+            "fetch",
+            "whisper-cpp-small-q5_1",
+            "--models-dir",
+            "local-models",
+        ])
+        .expect("model fetch command is valid");
+        assert!(matches!(
+            fetch.command,
+            Command::Models {
+                command: Some(ModelsCommand::Fetch { variant_id, models_dir })
+            } if variant_id == "whisper-cpp-small-q5_1"
+                && models_dir == std::path::Path::new("local-models")
         ));
     }
 }
