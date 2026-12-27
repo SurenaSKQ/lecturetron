@@ -6,6 +6,7 @@ pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
     export_revision,
 };
+pub use lecturetron_project::ReviewItemSummary;
 pub use legacy_import::{LegacyImportSummary, import_python_project};
 
 use lecturetron_audio::{
@@ -801,6 +802,98 @@ pub fn edit_revision_segment(
     Ok(project.edit_segment_text(&revision_id, &segment_id, text)?)
 }
 
+/// Deletes one segment from a draft revision.
+pub fn delete_revision_segment(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+    segment_id: &str,
+) -> Result<(), OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.delete_segment(&revision_id, &segment_id)?)
+}
+
+/// Restores a draft segment from its immutable engine revision.
+pub fn restore_engine_segment(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+    segment_id: &str,
+) -> Result<(), OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.restore_engine_segment(&revision_id, &segment_id)?)
+}
+
+/// Splits one draft segment and returns the stable ID assigned to its right side.
+pub fn split_revision_segment(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+    segment_id: &str,
+    split_seconds: f64,
+    left_text: &str,
+    right_text: &str,
+) -> Result<SegmentId, OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.split_segment(
+        &revision_id,
+        &segment_id,
+        split_seconds,
+        left_text,
+        right_text,
+    )?)
+}
+
+/// Merges two adjacent draft segments while retaining the left segment ID.
+pub fn merge_revision_segments(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+    left_segment_id: &str,
+    right_segment_id: &str,
+) -> Result<(), OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let left_segment_id = SegmentId::new(left_segment_id).ok_or(OpsError::EmptyIdentifier)?;
+    let right_segment_id = SegmentId::new(right_segment_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.merge_segments(&revision_id, &left_segment_id, &right_segment_id)?)
+}
+
+/// Adds a flag or note to a draft segment and returns its review item ID.
+pub fn add_revision_review_item(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+    segment_id: &str,
+    kind: &str,
+    body: &str,
+) -> Result<String, OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.add_review_item(&revision_id, &segment_id, kind, body)?)
+}
+
+/// Marks one persisted review note or flag resolved or unresolved.
+pub fn resolve_revision_review_item(
+    project_path: impl AsRef<Path>,
+    item_id: &str,
+    resolved: bool,
+) -> Result<(), OpsError> {
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.resolve_review_item(item_id, resolved)?)
+}
+
+/// Lists notes and flags attached to one revision.
+pub fn revision_review_items(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+) -> Result<Vec<ReviewItemSummary>, OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    Ok(ProjectStore::open(project_path)?.review_items(&revision_id)?)
+}
+
 /// Publishes one finished transcript draft.
 pub fn publish_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Result<(), OpsError> {
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
@@ -1302,6 +1395,76 @@ mod tests {
         assert!(diff.changes[0].word_alignment_changed);
         assert_eq!(diff.changes[0].before_text.as_deref(), Some("كتابها"));
         assert_eq!(diff.changes[0].after_text.as_deref(), Some("کتاب‌ها"));
+
+        let right_id = split_revision_segment(
+            &project.path,
+            normalized_revision.as_str(),
+            raw.segments[0].id.as_str(),
+            1.0,
+            "کتاب",
+            "ها",
+        )
+        .expect("draft segment splits");
+        assert_eq!(
+            revision_snapshot(&project.path, normalized_revision.as_str())
+                .expect("split revision loads")
+                .segments
+                .len(),
+            2
+        );
+        merge_revision_segments(
+            &project.path,
+            normalized_revision.as_str(),
+            raw.segments[0].id.as_str(),
+            right_id.as_str(),
+        )
+        .expect("adjacent segments merge");
+        let review_item_id = add_revision_review_item(
+            &project.path,
+            normalized_revision.as_str(),
+            raw.segments[0].id.as_str(),
+            "flag",
+            "Verify this word against audio",
+        )
+        .expect("review flag is added");
+        assert_eq!(
+            revision_review_items(&project.path, normalized_revision.as_str())
+                .expect("review items list")
+                .len(),
+            1
+        );
+        resolve_revision_review_item(&project.path, &review_item_id, true)
+            .expect("review flag resolves");
+        assert!(
+            revision_review_items(&project.path, normalized_revision.as_str())
+                .expect("resolved review items list")[0]
+                .resolved
+        );
+        restore_engine_segment(
+            &project.path,
+            normalized_revision.as_str(),
+            raw.segments[0].id.as_str(),
+        )
+        .expect("engine text restores");
+        assert_eq!(
+            revision_snapshot(&project.path, normalized_revision.as_str())
+                .expect("restored revision loads")
+                .segments[0]
+                .text,
+            "كتابها"
+        );
+        delete_revision_segment(
+            &project.path,
+            normalized_revision.as_str(),
+            raw.segments[0].id.as_str(),
+        )
+        .expect("draft segment deletes");
+        assert!(
+            revision_snapshot(&project.path, normalized_revision.as_str())
+                .expect("deleted revision loads")
+                .segments
+                .is_empty()
+        );
     }
 
     #[test]

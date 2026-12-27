@@ -5,12 +5,14 @@ use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
-    LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, RevisionDiff,
-    RunExecutionSummary, RunRequest, SourcePlanSummary, add_audio_source, compare_revisions,
-    create_draft_revision, create_normalized_revision, create_project, doctor_report,
-    edit_revision_segment, effective_config, export_history, export_revision,
-    import_python_project, list_projects, list_runs, model_catalog, preview_source_plan,
-    profile_catalog, publish_revision, revision_catalog, revision_snapshot, transcribe_source,
+    LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, ReviewItemSummary,
+    RevisionDiff, RunExecutionSummary, RunRequest, SourcePlanSummary, add_audio_source,
+    add_revision_review_item, compare_revisions, create_draft_revision, create_normalized_revision,
+    create_project, delete_revision_segment, doctor_report, edit_revision_segment,
+    effective_config, export_history, export_revision, import_python_project, list_projects,
+    list_runs, merge_revision_segments, model_catalog, preview_source_plan, profile_catalog,
+    publish_revision, resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    revision_review_items, revision_snapshot, split_revision_segment, transcribe_source,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -154,6 +156,47 @@ enum ProjectCommand {
         segment_id: String,
         text: String,
     },
+    SplitSegment {
+        project: std::path::PathBuf,
+        revision_id: String,
+        segment_id: String,
+        at_seconds: f64,
+        left_text: String,
+        right_text: String,
+    },
+    MergeSegments {
+        project: std::path::PathBuf,
+        revision_id: String,
+        left_segment_id: String,
+        right_segment_id: String,
+    },
+    DeleteSegment {
+        project: std::path::PathBuf,
+        revision_id: String,
+        segment_id: String,
+    },
+    RestoreSegment {
+        project: std::path::PathBuf,
+        revision_id: String,
+        segment_id: String,
+    },
+    AddReviewItem {
+        project: std::path::PathBuf,
+        revision_id: String,
+        segment_id: String,
+        kind: String,
+        body: String,
+    },
+    ResolveReviewItem {
+        project: std::path::PathBuf,
+        item_id: String,
+        #[arg(long, action = clap::ArgAction::Set, default_value_t = true)]
+        resolved: bool,
+    },
+    ReviewItems {
+        project: std::path::PathBuf,
+        revision_id: String,
+    },
     PublishRevision {
         project: std::path::PathBuf,
         revision_id: String,
@@ -260,6 +303,9 @@ enum Output {
     Transcript(RevisionSnapshot),
     RevisionDiff(RevisionDiff),
     Revision(lecturetron_domain::RevisionId),
+    Segment(lecturetron_domain::SegmentId),
+    ReviewItemId(String),
+    ReviewItems(Vec<ReviewItemSummary>),
     Export(ExportExecutionSummary),
     Exports(Vec<ExportSummary>),
     EffectiveConfig(EffectiveConfig),
@@ -463,6 +509,101 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     .ok_or(CliError::RevisionIdentifier)?,
             )
         }
+        Command::Project {
+            command:
+                ProjectCommand::SplitSegment {
+                    project,
+                    revision_id,
+                    segment_id,
+                    at_seconds,
+                    left_text,
+                    right_text,
+                },
+        } => Output::Segment(split_revision_segment(
+            project,
+            &revision_id,
+            &segment_id,
+            at_seconds,
+            &left_text,
+            &right_text,
+        )?),
+        Command::Project {
+            command:
+                ProjectCommand::MergeSegments {
+                    project,
+                    revision_id,
+                    left_segment_id,
+                    right_segment_id,
+                },
+        } => {
+            merge_revision_segments(&project, &revision_id, &left_segment_id, &right_segment_id)?;
+            Output::Revision(
+                lecturetron_domain::RevisionId::new(revision_id)
+                    .ok_or(CliError::RevisionIdentifier)?,
+            )
+        }
+        Command::Project {
+            command:
+                ProjectCommand::DeleteSegment {
+                    project,
+                    revision_id,
+                    segment_id,
+                },
+        } => {
+            delete_revision_segment(&project, &revision_id, &segment_id)?;
+            Output::Revision(
+                lecturetron_domain::RevisionId::new(revision_id)
+                    .ok_or(CliError::RevisionIdentifier)?,
+            )
+        }
+        Command::Project {
+            command:
+                ProjectCommand::RestoreSegment {
+                    project,
+                    revision_id,
+                    segment_id,
+                },
+        } => {
+            restore_engine_segment(&project, &revision_id, &segment_id)?;
+            Output::Revision(
+                lecturetron_domain::RevisionId::new(revision_id)
+                    .ok_or(CliError::RevisionIdentifier)?,
+            )
+        }
+        Command::Project {
+            command:
+                ProjectCommand::AddReviewItem {
+                    project,
+                    revision_id,
+                    segment_id,
+                    kind,
+                    body,
+                },
+        } => Output::ReviewItemId(add_revision_review_item(
+            project,
+            &revision_id,
+            &segment_id,
+            &kind,
+            &body,
+        )?),
+        Command::Project {
+            command:
+                ProjectCommand::ResolveReviewItem {
+                    project,
+                    item_id,
+                    resolved,
+                },
+        } => {
+            resolve_revision_review_item(&project, &item_id, resolved)?;
+            Output::ReviewItemId(item_id)
+        }
+        Command::Project {
+            command:
+                ProjectCommand::ReviewItems {
+                    project,
+                    revision_id,
+                },
+        } => Output::ReviewItems(revision_review_items(project, &revision_id)?),
         Command::Project {
             command:
                 ProjectCommand::PublishRevision {
@@ -705,6 +846,27 @@ fn print_text(output: Output) {
         }
         Output::Revision(revision_id) => {
             println!("Revision: {}", revision_id.as_str());
+        }
+        Output::Segment(segment_id) => {
+            println!("Segment: {}", segment_id.as_str());
+        }
+        Output::ReviewItemId(item_id) => {
+            println!("Review item: {item_id}");
+        }
+        Output::ReviewItems(items) => {
+            if items.is_empty() {
+                println!("No review notes or flags for this revision.");
+            }
+            for item in items {
+                println!(
+                    "{} | {} | segment {} | {} | {}",
+                    item.id,
+                    if item.resolved { "resolved" } else { "open" },
+                    item.segment_id.as_str(),
+                    item.kind,
+                    item.body,
+                );
+            }
         }
         Output::Export(summary) => {
             println!("Export: {}", summary.export.id.as_str());
@@ -968,6 +1130,53 @@ mod tests {
             } if project == std::path::Path::new("projects/project-1")
                 && base_revision_id == "engine-revision"
                 && target_revision_id == "draft-revision"
+        ));
+    }
+
+    #[test]
+    fn parses_revision_segment_split_and_review_commands() {
+        let split = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "split-segment",
+            "projects/project-1",
+            "draft-1",
+            "segment-1",
+            "12.5",
+            "left words",
+            "right words",
+        ])
+        .expect("split command is valid");
+        assert!(matches!(
+            split.command,
+            Command::Project {
+                command: ProjectCommand::SplitSegment {
+                    segment_id,
+                    at_seconds,
+                    ..
+                }
+            } if segment_id == "segment-1" && (at_seconds - 12.5).abs() < f64::EPSILON
+        ));
+
+        let resolve = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "resolve-review-item",
+            "projects/project-1",
+            "review-1",
+            "--resolved",
+            "false",
+        ])
+        .expect("review resolution command is valid");
+        assert!(matches!(
+            resolve.command,
+            Command::Project {
+                command: ProjectCommand::ResolveReviewItem {
+                    item_id,
+                    resolved: false,
+                    ..
+                }
+            } if item_id == "review-1"
         ));
     }
 
