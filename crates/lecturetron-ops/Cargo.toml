@@ -14,6 +14,7 @@ lecturetron-infer-wavo = { path = "../lecturetron-infer-wavo", features = ["hub"
 lecturetron-project = { path = "../lecturetron-project" }
 serde.workspace = true
 serde_json = "1.0"
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -160,8 +160,10 @@ The Rust workspace has an early local transcription path in addition to device
 diagnostics, model metadata, profile listing, and effective configuration
 validation. It streams WAV audio into bounded mono 16 kHz blocks, runs a
 selected local GGUF model through the wavo adapter, and persists run, chunk,
-and engine-segment records. The run path does not yet include VAD alignment,
-pause/resume, or model-quality qualification. The AMD Vulkan smoke test uses
+and engine-segment records. Interrupted runs resume only when the source,
+model artifact, profile settings, and resolved device still match; completed
+chunks reuse their saved output. The run path does not yet include VAD
+alignment or model-quality qualification. The AMD Vulkan smoke test uses
 generated silence and does not establish transcription quality, long-form
 behavior, or VRAM fit.
 
@@ -175,6 +177,7 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project runs projects/project-id
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
+  cargo run -p lecturetron-cli -- project resume projects/project-id run-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
   cargo run -p lecturetron-cli -- project revisions projects/project-id
   cargo run -p lecturetron-cli -- project transcript projects/project-id engine-revision-id
   cargo run -p lecturetron-cli -- project draft projects/project-id engine-revision-id "Reviewed lecture"

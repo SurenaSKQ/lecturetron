@@ -257,7 +257,7 @@ fn timestamp(seconds: f64, decimal_separator: char) -> String {
 mod tests {
     use super::*;
     use lecturetron_domain::{Segment, SegmentId};
-    use lecturetron_project::{ChunkSave, ProjectStore, RevisionSummary};
+    use lecturetron_project::{ChunkSave, ProjectStore, RevisionSummary, RunStart};
 
     fn snapshot() -> RevisionSnapshot {
         RevisionSnapshot {
@@ -314,7 +314,15 @@ mod tests {
             .expect("project creation");
         let mut project = ProjectStore::open(&project_summary.path).expect("project opens");
         let run_id = project
-            .start_run(None, Some("fixture"), Some("fake"), None, "{}")
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("fixture"),
+                engine_id: Some("fake"),
+                actual_device_json: None,
+                effective_config_json: "{}",
+                source_digest: "source",
+                plan_fingerprint: "plan",
+            })
             .expect("run starts");
         let segments = [
             segment("early", 0.0, 1.0, "earlier"),
@@ -330,6 +338,7 @@ mod tests {
                     segments: &segments,
                     elapsed_ms: 10,
                     error: None,
+                    cache_key: "key-0",
                 },
             )
             .expect("chunk persists");

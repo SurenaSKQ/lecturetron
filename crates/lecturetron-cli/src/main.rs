@@ -77,6 +77,15 @@ enum ProjectCommand {
         )]
         cpu: bool,
     },
+    Resume {
+        project: std::path::PathBuf,
+        run_id: String,
+        model: std::path::PathBuf,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long, help = "Force CPU inference; the saved device must match")]
+        cpu: bool,
+    },
     Runs {
         project: std::path::PathBuf,
     },
@@ -250,6 +259,36 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 model_id,
                 profile: profile.as_deref(),
                 device,
+                resume_run_id: None,
+            })?)
+        }
+        Command::Project {
+            command:
+                ProjectCommand::Resume {
+                    project,
+                    run_id,
+                    model,
+                    profile,
+                    cpu,
+                },
+        } => {
+            let model_id = model
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or(CliError::ModelIdentifier)?;
+            let device = if cpu {
+                DevicePreference::Cpu
+            } else {
+                DevicePreference::Auto
+            };
+            Output::Run(transcribe_source(RunRequest {
+                project_path: &project,
+                source_id: None,
+                model_path: &model,
+                model_id,
+                profile: profile.as_deref(),
+                device,
+                resume_run_id: Some(&run_id),
             })?)
         }
         Command::Project {
@@ -389,6 +428,7 @@ fn print_text(output: Output) {
             println!("State: {}", summary.run.state);
             println!("Chunks: {}", summary.run.chunks_done);
             println!("Segments: {}", summary.segment_count);
+            println!("Cache reused: {}", summary.run.cache_reused);
             if let Some(revision_id) = summary.run.output_revision_id {
                 println!("Engine revision: {}", revision_id.as_str());
             }
@@ -403,12 +443,13 @@ fn print_text(output: Output) {
             }
             for run in runs {
                 println!(
-                    "{} | {} | model {} | {}/{} chunks | {} ms",
+                    "{} | {} | model {} | {}/{} chunks | reused {} | {} ms",
                     run.id.as_str(),
                     run.state,
                     run.model_id.as_deref().unwrap_or("unknown"),
                     run.chunks_done,
                     run.chunks_total,
+                    run.cache_reused,
                     run.elapsed_ms.unwrap_or_default()
                 );
             }
@@ -628,6 +669,31 @@ mod tests {
                     ..
                 }
             } if source == "source-1" && profile == "lecture"
+        ));
+    }
+
+    #[test]
+    fn parses_run_resume_command() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "resume",
+            "projects/project-1",
+            "run-1",
+            "models/whisper-tiny.gguf",
+            "--cpu",
+        ])
+        .expect("resume command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Resume {
+                    run_id,
+                    cpu: true,
+                    ..
+                }
+            } if run_id == "run-1"
         ));
     }
 

@@ -178,13 +178,47 @@ pub struct RunSummary {
     pub engine_id: Option<String>,
     pub actual_device_json: Option<String>,
     pub output_revision_id: Option<RevisionId>,
+    pub source_digest: String,
+    pub plan_fingerprint: String,
     pub chunks_total: i64,
     pub chunks_done: i64,
     pub chunks_failed: i64,
+    pub cache_reused: i64,
     pub elapsed_ms: Option<i64>,
     pub error: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+}
+
+/// Immutable inputs captured when a run begins.
+pub struct RunStart<'a> {
+    pub profile: Option<&'a str>,
+    pub model_id: Option<&'a str>,
+    pub engine_id: Option<&'a str>,
+    pub actual_device_json: Option<&'a str>,
+    pub effective_config_json: &'a str,
+    pub source_digest: &'a str,
+    pub plan_fingerprint: &'a str,
+}
+
+/// Identity fields that must still match before a run can resume.
+pub struct RunResume<'a> {
+    pub model_id: &'a str,
+    pub engine_id: &'a str,
+    pub actual_device_json: &'a str,
+    pub effective_config_json: &'a str,
+    pub source_digest: &'a str,
+    pub plan_fingerprint: &'a str,
+}
+
+struct StoredResumeIdentity {
+    state: String,
+    model_id: Option<String>,
+    engine_id: Option<String>,
+    actual_device_json: Option<String>,
+    effective_config_json: String,
+    source_digest: String,
+    plan_fingerprint: String,
 }
 
 /// Immutable revision metadata from the project store.
@@ -244,6 +278,7 @@ pub struct ChunkSave<'a> {
     pub segments: &'a [Segment],
     pub elapsed_ms: u64,
     pub error: Option<&'a str>,
+    pub cache_key: &'a str,
 }
 
 /// Errors from project creation, discovery, and schema migration.
@@ -477,39 +512,123 @@ impl ProjectStore {
     }
 
     /// Creates a durable running record with the exact effective configuration.
-    pub fn start_run(
-        &mut self,
-        profile: Option<&str>,
-        model_id: Option<&str>,
-        engine_id: Option<&str>,
-        actual_device_json: Option<&str>,
-        effective_config_json: &str,
-    ) -> Result<RunId, ProjectError> {
-        if let Some(device) = actual_device_json {
+    pub fn start_run(&mut self, input: RunStart<'_>) -> Result<RunId, ProjectError> {
+        if let Some(device) = input.actual_device_json {
             let _: serde_json::Value = serde_json::from_str(device)
                 .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
         }
-        let _: serde_json::Value = serde_json::from_str(effective_config_json)
+        let _: serde_json::Value = serde_json::from_str(input.effective_config_json)
             .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
         let id = RunId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
         let now = unix_time()?;
         let project_id = self.summary()?.id;
         self.connection.execute(
             "INSERT INTO runs(id, project_id, state, profile, model_id, engine_id, \
-             actual_device_json, effective_config_json, started_at) \
-             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8)",
+             actual_device_json, effective_config_json, plan_fingerprint, source_digest, started_at) \
+             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id.as_str(),
                 project_id.as_str(),
-                profile,
-                model_id,
-                engine_id,
-                actual_device_json,
-                effective_config_json,
+                input.profile,
+                input.model_id,
+                input.engine_id,
+                input.actual_device_json,
+                input.effective_config_json,
+                input.plan_fingerprint,
+                input.source_digest,
                 now
             ],
         )?;
         Ok(id)
+    }
+
+    /// Reopens an interrupted or failed run only when every input fingerprint matches.
+    pub fn resume_run(&mut self, run_id: &RunId, input: RunResume<'_>) -> Result<(), ProjectError> {
+        let stored = self
+            .connection
+            .query_row(
+                "SELECT state, model_id, engine_id, actual_device_json, effective_config_json, \
+                 source_digest, plan_fingerprint FROM runs WHERE id=?1 AND \
+                 project_id=(SELECT id FROM projects LIMIT 1)",
+                [run_id.as_str()],
+                |row| {
+                    Ok(StoredResumeIdentity {
+                        state: row.get(0)?,
+                        model_id: row.get(1)?,
+                        engine_id: row.get(2)?,
+                        actual_device_json: row.get(3)?,
+                        effective_config_json: row.get(4)?,
+                        source_digest: row.get(5)?,
+                        plan_fingerprint: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Err(ProjectError::InvalidRunData(
+                "run was not found in this project".to_owned(),
+            ));
+        };
+        if !matches!(
+            stored.state.as_str(),
+            "running" | "failed" | "paused" | "cancelled"
+        ) || stored.model_id.as_deref() != Some(input.model_id)
+            || stored.engine_id.as_deref() != Some(input.engine_id)
+            || stored.actual_device_json.as_deref() != Some(input.actual_device_json)
+            || stored.effective_config_json != input.effective_config_json
+            || stored.source_digest != input.source_digest
+            || stored.plan_fingerprint != input.plan_fingerprint
+        {
+            return Err(ProjectError::InvalidRunData(
+                "run inputs changed or the run is already complete".to_owned(),
+            ));
+        }
+        self.connection.execute(
+            "UPDATE runs SET state='running', error=NULL, finished_at=NULL WHERE id=?1",
+            [run_id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a matching completed chunk as reused and increments run diagnostics.
+    pub fn reuse_chunk_if_match(
+        &mut self,
+        run_id: &RunId,
+        ordinal: u32,
+        cache_key: &str,
+    ) -> Result<bool, ProjectError> {
+        let transaction = self.connection.transaction()?;
+        let matches: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chunks WHERE run_id=?1 AND ordinal=?2 \
+             AND state='complete' AND cache_key=?3)",
+            params![run_id.as_str(), i64::from(ordinal), cache_key],
+            |row| row.get(0),
+        )?;
+        if matches {
+            let changed = transaction.execute(
+                "UPDATE runs SET cache_reused=cache_reused+1 WHERE id=?1 AND state='running'",
+                [run_id.as_str()],
+            )?;
+            if changed != 1 {
+                return Err(ProjectError::InvalidRunData(
+                    "only a running job can reuse a chunk".to_owned(),
+                ));
+            }
+        }
+        transaction.commit()?;
+        Ok(matches)
+    }
+
+    /// Counts immutable engine segments stored for one run.
+    pub fn engine_segment_count(&self, run_id: &RunId) -> Result<usize, ProjectError> {
+        let count: i64 = self.connection.query_row(
+            "SELECT COUNT(*) FROM engine_segments WHERE run_id=?1",
+            [run_id.as_str()],
+            |row| row.get(0),
+        )?;
+        usize::try_from(count).map_err(|_| {
+            ProjectError::InvalidRunData("segment count is outside the supported range".to_owned())
+        })
     }
 
     /// Atomically saves one completed or failed chunk and its engine segments.
@@ -573,10 +692,10 @@ impl ProjectStore {
         transaction.execute(
             "INSERT INTO chunks(id, run_id, ordinal, start_ms, end_ms, state, cache_key, \
              output_json, diagnostics_json, error, attempts) \
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9, 1) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1) \
              ON CONFLICT(run_id, ordinal) DO UPDATE SET start_ms=excluded.start_ms, \
              end_ms=excluded.end_ms, state=excluded.state, output_json=excluded.output_json, \
-             diagnostics_json=excluded.diagnostics_json, error=excluded.error, \
+             cache_key=excluded.cache_key, diagnostics_json=excluded.diagnostics_json, error=excluded.error, \
              attempts=chunks.attempts+1",
             params![
                 chunk_id,
@@ -589,6 +708,7 @@ impl ProjectStore {
                 } else {
                     "complete"
                 },
+                chunk.cache_key,
                 output_json,
                 diagnostics_json,
                 chunk.error
@@ -637,7 +757,7 @@ impl ProjectStore {
         let elapsed_ms = i64::try_from(elapsed_ms).map_err(|_| ProjectError::SourceTooLarge)?;
         let transaction = self.connection.transaction()?;
         let changed = transaction.execute(
-            "UPDATE runs SET state=?1, elapsed_ms=?2, error=?3, finished_at=?4 \
+            "UPDATE runs SET state=?1, elapsed_ms=COALESCE(elapsed_ms, 0)+?2, error=?3, finished_at=?4 \
              WHERE id=?5 AND state='running'",
             params![state, elapsed_ms, error, unix_time()?, run_id.as_str()],
         )?;
@@ -658,8 +778,8 @@ impl ProjectStore {
         let mut statement = self.connection.prepare(
             "SELECT id, state, profile, model_id, engine_id, actual_device_json, \
              (SELECT id FROM revisions r WHERE r.source_run_id=runs.id AND r.status='engine' LIMIT 1), \
-             chunks_total, chunks_done, \
-             chunks_failed, elapsed_ms, error, started_at, finished_at \
+             source_digest, plan_fingerprint, chunks_total, chunks_done, chunks_failed, \
+             cache_reused, elapsed_ms, error, started_at, finished_at \
              FROM runs WHERE project_id=(SELECT id FROM projects LIMIT 1) \
              ORDER BY started_at DESC, id DESC",
         )?;
@@ -672,13 +792,16 @@ impl ProjectStore {
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, i64>(8)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
                 row.get::<_, i64>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, Option<String>>(11)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, i64>(11)?,
                 row.get::<_, i64>(12)?,
                 row.get::<_, Option<i64>>(13)?,
+                row.get::<_, Option<String>>(14)?,
+                row.get::<_, i64>(15)?,
+                row.get::<_, Option<i64>>(16)?,
             ))
         })?;
         rows.map(|row| {
@@ -690,9 +813,12 @@ impl ProjectStore {
                 engine_id,
                 actual_device_json,
                 output_revision_id,
+                source_digest,
+                plan_fingerprint,
                 chunks_total,
                 chunks_done,
                 chunks_failed,
+                cache_reused,
                 elapsed_ms,
                 error,
                 started_at,
@@ -709,9 +835,12 @@ impl ProjectStore {
                     Some(id) => Some(RevisionId::new(id).ok_or(ProjectError::InvalidIdentifier)?),
                     None => None,
                 },
+                source_digest,
+                plan_fingerprint,
                 chunks_total,
                 chunks_done,
                 chunks_failed,
+                cache_reused,
                 elapsed_ms,
                 error,
                 started_at,
@@ -1733,13 +1862,15 @@ mod tests {
             ProjectStore::create(root.path(), "Run persistence").expect("project creation");
         let mut store = ProjectStore::open(&project.path).expect("project opens");
         let run_id = store
-            .start_run(
-                Some("lecture"),
-                Some("whisper-tiny"),
-                Some("wavo"),
-                Some("{\"kind\":\"cpu\"}"),
-                "{}",
-            )
+            .start_run(RunStart {
+                profile: Some("lecture"),
+                model_id: Some("whisper-tiny"),
+                engine_id: Some("wavo"),
+                actual_device_json: Some("{\"kind\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "plan-fingerprint",
+            })
             .expect("run starts");
         let output_segments = [Segment {
             id: SegmentId::new("engine-segment-1").expect("segment identifier"),
@@ -1766,6 +1897,7 @@ mod tests {
                     segments: &output_segments,
                     elapsed_ms: 1200,
                     error: None,
+                    cache_key: "chunk-key-0",
                 },
             )
             .expect("chunk persists");
@@ -1888,7 +2020,15 @@ mod tests {
         let mut store = ProjectStore::open(project.path).expect("project opens");
 
         assert!(matches!(
-            store.start_run(None, None, None, None, "not-json"),
+            store.start_run(RunStart {
+                profile: None,
+                model_id: None,
+                engine_id: None,
+                actual_device_json: None,
+                effective_config_json: "not-json",
+                source_digest: "source-digest",
+                plan_fingerprint: "plan-fingerprint",
+            }),
             Err(ProjectError::InvalidRunData(_))
         ));
     }
@@ -1899,7 +2039,15 @@ mod tests {
         let project = ProjectStore::create(root.path(), "Chunk retry").expect("project");
         let mut store = ProjectStore::open(project.path).expect("project opens");
         let run_id = store
-            .start_run(None, Some("whisper-tiny"), Some("wavo"), None, "{}")
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("whisper-tiny"),
+                engine_id: Some("wavo"),
+                actual_device_json: None,
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "plan-fingerprint",
+            })
             .expect("run starts");
         let first_output = [Segment {
             id: SegmentId::new("segment-before-retry").expect("segment identifier"),
@@ -1921,6 +2069,7 @@ mod tests {
                     segments: &first_output,
                     elapsed_ms: 1000,
                     error: None,
+                    cache_key: "chunk-key-0",
                 },
             )
             .expect("first attempt");
@@ -1934,6 +2083,7 @@ mod tests {
                     segments: &[],
                     elapsed_ms: 800,
                     error: None,
+                    cache_key: "chunk-key-0",
                 },
             )
             .expect("retry attempt");
@@ -1956,5 +2106,99 @@ mod tests {
             .expect("attempt count");
         assert_eq!(segment_count, 0);
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn resume_requires_matching_inputs_and_reuses_only_matching_chunks() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Resume run").expect("project");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("lecture"),
+                model_id: Some("whisper-tiny"),
+                engine_id: Some("wavo"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{\"language\":\"fa\"}",
+                source_digest: "source-digest",
+                plan_fingerprint: "plan-fingerprint",
+            })
+            .expect("run starts");
+        let first_output = [Segment {
+            id: SegmentId::new("resumed-segment").expect("segment identifier"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "durable output".to_owned(),
+            language_tag: Some("fa".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }];
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 30.0,
+                    segments: &first_output,
+                    elapsed_ms: 900,
+                    error: None,
+                    cache_key: "cache-key-0",
+                },
+            )
+            .expect("first chunk persists");
+        store
+            .finish_run(&run_id, "failed", 1200, Some("interrupted"))
+            .expect("run records interruption");
+        assert!(matches!(
+            store.resume_run(
+                &run_id,
+                RunResume {
+                    model_id: "whisper-tiny",
+                    engine_id: "wavo",
+                    actual_device_json: "{\"api\":\"cpu\"}",
+                    effective_config_json: "{\"language\":\"fa\"}",
+                    source_digest: "changed-source",
+                    plan_fingerprint: "plan-fingerprint",
+                }
+            ),
+            Err(ProjectError::InvalidRunData(_))
+        ));
+        store
+            .resume_run(
+                &run_id,
+                RunResume {
+                    model_id: "whisper-tiny",
+                    engine_id: "wavo",
+                    actual_device_json: "{\"api\":\"cpu\"}",
+                    effective_config_json: "{\"language\":\"fa\"}",
+                    source_digest: "source-digest",
+                    plan_fingerprint: "plan-fingerprint",
+                },
+            )
+            .expect("matching run resumes");
+        assert!(
+            store
+                .reuse_chunk_if_match(&run_id, 0, "cache-key-0")
+                .expect("cache lookup")
+        );
+        assert!(
+            !store
+                .reuse_chunk_if_match(&run_id, 1, "missing-key")
+                .expect("cache miss")
+        );
+        store
+            .finish_run(&run_id, "complete", 300, None)
+            .expect("resumed run completes");
+
+        let run = &store.runs().expect("run history")[0];
+        assert_eq!(run.state, "complete");
+        assert_eq!(run.cache_reused, 1);
+        assert_eq!(run.elapsed_ms, Some(1500));
+        assert_eq!(
+            store.engine_segment_count(&run_id).expect("segment count"),
+            1
+        );
     }
 }
