@@ -176,6 +176,7 @@ pub struct RunSummary {
     pub profile: Option<String>,
     pub model_id: Option<String>,
     pub engine_id: Option<String>,
+    pub actual_device_json: Option<String>,
     pub chunks_total: i64,
     pub chunks_done: i64,
     pub chunks_failed: i64,
@@ -431,8 +432,13 @@ impl ProjectStore {
         profile: Option<&str>,
         model_id: Option<&str>,
         engine_id: Option<&str>,
+        actual_device_json: Option<&str>,
         effective_config_json: &str,
     ) -> Result<RunId, ProjectError> {
+        if let Some(device) = actual_device_json {
+            let _: serde_json::Value = serde_json::from_str(device)
+                .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+        }
         let _: serde_json::Value = serde_json::from_str(effective_config_json)
             .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
         let id = RunId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
@@ -440,13 +446,15 @@ impl ProjectStore {
         let project_id = self.summary()?.id;
         self.connection.execute(
             "INSERT INTO runs(id, project_id, state, profile, model_id, engine_id, \
-             effective_config_json, started_at) VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7)",
+             actual_device_json, effective_config_json, started_at) \
+             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id.as_str(),
                 project_id.as_str(),
                 profile,
                 model_id,
                 engine_id,
+                actual_device_json,
                 effective_config_json,
                 now
             ],
@@ -593,7 +601,7 @@ impl ProjectStore {
     /// Lists persisted runs with newest activity first.
     pub fn runs(&self) -> Result<Vec<RunSummary>, ProjectError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, state, profile, model_id, engine_id, chunks_total, chunks_done, \
+            "SELECT id, state, profile, model_id, engine_id, actual_device_json, chunks_total, chunks_done, \
              chunks_failed, elapsed_ms, error, started_at, finished_at \
              FROM runs WHERE project_id=(SELECT id FROM projects LIMIT 1) \
              ORDER BY started_at DESC, id DESC",
@@ -605,13 +613,14 @@ impl ProjectStore {
                 row.get::<_, Option<String>>(2)?,
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
-                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(5)?,
                 row.get::<_, i64>(6)?,
                 row.get::<_, i64>(7)?,
-                row.get::<_, Option<i64>>(8)?,
-                row.get::<_, Option<String>>(9)?,
-                row.get::<_, i64>(10)?,
-                row.get::<_, Option<i64>>(11)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<i64>>(12)?,
             ))
         })?;
         rows.map(|row| {
@@ -621,6 +630,7 @@ impl ProjectStore {
                 profile,
                 model_id,
                 engine_id,
+                actual_device_json,
                 chunks_total,
                 chunks_done,
                 chunks_failed,
@@ -635,6 +645,7 @@ impl ProjectStore {
                 profile,
                 model_id,
                 engine_id,
+                actual_device_json,
                 chunks_total,
                 chunks_done,
                 chunks_failed,
@@ -948,7 +959,13 @@ mod tests {
             ProjectStore::create(root.path(), "Run persistence").expect("project creation");
         let mut store = ProjectStore::open(&project.path).expect("project opens");
         let run_id = store
-            .start_run(Some("lecture"), Some("whisper-tiny"), Some("wavo"), "{}")
+            .start_run(
+                Some("lecture"),
+                Some("whisper-tiny"),
+                Some("wavo"),
+                Some("{\"kind\":\"cpu\"}"),
+                "{}",
+            )
             .expect("run starts");
         store
             .save_chunk(
@@ -973,6 +990,10 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].id, run_id);
         assert_eq!(runs[0].state, "complete");
+        assert_eq!(
+            runs[0].actual_device_json.as_deref(),
+            Some("{\"kind\":\"cpu\"}")
+        );
         assert_eq!(runs[0].chunks_total, 1);
         assert_eq!(runs[0].chunks_done, 1);
         assert_eq!(runs[0].elapsed_ms, Some(1500));
@@ -985,7 +1006,7 @@ mod tests {
         let mut store = ProjectStore::open(project.path).expect("project opens");
 
         assert!(matches!(
-            store.start_run(None, None, None, "not-json"),
+            store.start_run(None, None, None, None, "not-json"),
             Err(ProjectError::InvalidRunData(_))
         ));
     }
@@ -996,7 +1017,7 @@ mod tests {
         let project = ProjectStore::create(root.path(), "Chunk retry").expect("project");
         let mut store = ProjectStore::open(project.path).expect("project opens");
         let run_id = store
-            .start_run(None, Some("whisper-tiny"), Some("wavo"), "{}")
+            .start_run(None, Some("whisper-tiny"), Some("wavo"), None, "{}")
             .expect("run starts");
         let first_output = [Segment {
             id: SegmentId::new("segment-before-retry").expect("segment identifier"),

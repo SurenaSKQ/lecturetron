@@ -2,9 +2,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use lecturetron_config::EffectiveConfig;
+use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
-    DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, add_audio_source, create_project,
-    doctor_report, effective_config, list_projects, model_catalog, profile_catalog,
+    DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
+    add_audio_source, create_project, doctor_report, effective_config, list_projects,
+    model_catalog, profile_catalog, transcribe_source,
 };
 use lecturetron_project::{ProjectSummary, SourceSummary};
 use serde::Serialize;
@@ -55,6 +57,22 @@ enum ProjectCommand {
         #[arg(long, help = "Reference the source file without copying it")]
         reference: bool,
     },
+    Transcribe {
+        project: std::path::PathBuf,
+        model: std::path::PathBuf,
+        #[arg(
+            long,
+            help = "Select a source ID; defaults to the first project source"
+        )]
+        source_id: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(
+            long,
+            help = "Force CPU inference; otherwise the adapter selects a device"
+        )]
+        cpu: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -74,6 +92,7 @@ enum Output {
     Project(ProjectSummary),
     Projects(Vec<ProjectSummary>),
     Source(SourceSummary),
+    Run(RunExecutionSummary),
     EffectiveConfig(EffectiveConfig),
 }
 
@@ -89,6 +108,8 @@ enum CliError {
     Ops(#[from] OpsError),
     #[error("could not serialize JSON output: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("model path must have a UTF-8 file name")]
+    ModelIdentifier,
 }
 
 fn main() -> ExitCode {
@@ -120,6 +141,34 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     reference,
                 },
         } => Output::Source(add_audio_source(project, audio, !reference)?),
+        Command::Project {
+            command:
+                ProjectCommand::Transcribe {
+                    project,
+                    model,
+                    source_id,
+                    profile,
+                    cpu,
+                },
+        } => {
+            let model_id = model
+                .file_stem()
+                .and_then(std::ffi::OsStr::to_str)
+                .ok_or(CliError::ModelIdentifier)?;
+            let device = if cpu {
+                DevicePreference::Cpu
+            } else {
+                DevicePreference::Auto
+            };
+            Output::Run(transcribe_source(RunRequest {
+                project_path: &project,
+                source_id: source_id.as_deref(),
+                model_path: &model,
+                model_id,
+                profile: profile.as_deref(),
+                device,
+            })?)
+        }
         Command::Config {
             command: ConfigCommand::Validate { profile },
         } => Output::EffectiveConfig(effective_config(profile.as_deref())?),
@@ -168,6 +217,16 @@ fn print_text(output: Output) {
             println!("SHA-256: {}", source.digest);
             println!("Size: {} bytes", source.size_bytes);
             println!("Copied into project: {}", source.copied);
+        }
+        Output::Run(summary) => {
+            println!("Run: {}", summary.run.id.as_str());
+            println!("State: {}", summary.run.state);
+            println!("Chunks: {}", summary.run.chunks_done);
+            println!("Segments: {}", summary.segment_count);
+            if let Some(device) = summary.run.actual_device_json {
+                println!("Device: {device}");
+            }
+            println!("Elapsed: {} ms", summary.run.elapsed_ms.unwrap_or_default());
         }
         Output::Profiles(profiles) => {
             for profile in profiles {
@@ -300,6 +359,35 @@ mod tests {
                     ..
                 }
             }
+        ));
+    }
+
+    #[test]
+    fn parses_wav_transcription_with_source_and_profile_selection() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "transcribe",
+            "projects/project-1",
+            "models/whisper-tiny.gguf",
+            "--source-id",
+            "source-1",
+            "--profile",
+            "lecture",
+            "--cpu",
+        ])
+        .expect("transcription command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Transcribe {
+                    source_id: Some(source),
+                    profile: Some(profile),
+                    cpu: true,
+                    ..
+                }
+            } if source == "source-1" && profile == "lecture"
         ));
     }
 }

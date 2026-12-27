@@ -156,11 +156,14 @@ line to hear it, and the transcript follows the playhead.
 RUST REWRITE STATUS
 ===================
 
-The Rust workspace has an early CLI for local device diagnostics, model
-metadata, profile listing, and effective configuration validation. Its current
-inference candidate runs a pinned Whisper tiny GGUF model on CPU or Vulkan.
-The AMD Vulkan smoke test uses generated silence and does not establish
-transcription quality, long-form behavior, or VRAM fit.
+The Rust workspace has an early local transcription path in addition to device
+diagnostics, model metadata, profile listing, and effective configuration
+validation. It streams WAV audio into bounded mono 16 kHz blocks, runs a
+selected local GGUF model through the wavo adapter, and persists run, chunk,
+and engine-segment records. The run path does not yet include VAD alignment,
+pause/resume, or model-quality qualification. The AMD Vulkan smoke test uses
+generated silence and does not establish transcription quality, long-form
+behavior, or VRAM fit.
 
   cargo run -p lecturetron-cli -- doctor
   cargo run -p lecturetron-cli -- models
@@ -169,6 +172,8 @@ transcription quality, long-form behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project new "CS101 week 3"
   cargo run -p lecturetron-cli -- project list
   cargo run -p lecturetron-cli -- project add-audio projects/project-id lecture.wav
+  cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf
+  cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

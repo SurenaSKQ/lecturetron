@@ -580,6 +580,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "lecturetron-config",
+ "lecturetron-domain",
  "lecturetron-ops",
  "lecturetron-project",
  "serde",
@@ -626,11 +627,14 @@ dependencies = [
 name = "lecturetron-ops"
 version = "0.1.0"
 dependencies = [
+ "lecturetron-audio",
  "lecturetron-config",
  "lecturetron-domain",
  "lecturetron-infer-wavo",
+ "lecturetron-inference",
  "lecturetron-project",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

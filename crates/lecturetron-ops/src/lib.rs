@@ -1,11 +1,18 @@
 //! Shared workflow operations used by all LectureTron surfaces.
 
+use lecturetron_audio::{AudioError, DEFAULT_BLOCK_SECONDS, stream_wav};
 use lecturetron_config::{ConfigError, EffectiveConfig, apply_profile, profiles, validate};
-use lecturetron_domain::ComputeDevice;
+use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId};
+use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
-use lecturetron_project::{ProjectError, ProjectStore, ProjectSummary, SourceSummary};
+use lecturetron_inference::{AsrEngine, DecodeOptions, InferenceError};
+use lecturetron_project::{
+    ChunkSave, ProjectError, ProjectStore, ProjectSummary, RunSummary, SourceSummary,
+};
 use serde::Serialize;
-use std::path::Path;
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 use thiserror::Error;
 
 /// A versioned report of the local inference and platform environment.
@@ -41,6 +48,29 @@ pub enum OpsError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Project(#[from] ProjectError),
+    #[error(transparent)]
+    Audio(#[from] AudioError),
+    #[error(transparent)]
+    Inference(#[from] InferenceError),
+    #[error("run failed: {0}")]
+    Run(String),
+}
+
+/// Inputs for one local wavo transcription run.
+pub struct RunRequest<'a> {
+    pub project_path: &'a Path,
+    pub source_id: Option<&'a str>,
+    pub model_path: &'a Path,
+    pub model_id: &'a str,
+    pub profile: Option<&'a str>,
+    pub device: DevicePreference,
+}
+
+/// Result of one persisted transcription run.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RunExecutionSummary {
+    pub run: RunSummary,
+    pub segment_count: usize,
 }
 
 /// Returns the machine and available runtime device snapshot.
@@ -111,6 +141,130 @@ pub fn add_audio_source(
 ) -> Result<SourceSummary, OpsError> {
     let mut project = ProjectStore::open(project_path)?;
     Ok(project.add_source(audio_path, copy_into_project)?)
+}
+
+/// Transcribes a stored WAV source in bounded blocks and persists each result.
+pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary, OpsError> {
+    let mut config = effective_config(request.profile)?;
+    config.model.model_id = Some(request.model_id.to_owned());
+    config.model.device = request.device.clone();
+    validate(&config)?;
+    let effective_config_json =
+        serde_json::to_string(&config).map_err(|error| OpsError::Run(error.to_string()))?;
+
+    let model_id = ModelId::new(request.model_id)
+        .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
+    let mut engine = WavoEngine::new(model_id, request.device);
+    engine.load(request.model_path)?;
+    let mut project = ProjectStore::open(request.project_path)?;
+    let sources = project.sources()?;
+    let source = match request.source_id {
+        Some(source_id) => sources
+            .iter()
+            .find(|source| source.id.as_str() == source_id),
+        None => sources.first(),
+    }
+    .ok_or_else(|| OpsError::Run("requested audio source was not found".to_owned()))?;
+    let source_path = PathBuf::from(&source.path);
+    let source_path = if source_path.is_absolute() {
+        source_path
+    } else {
+        project.path().join(source_path)
+    };
+    let actual_device_json = serde_json::to_string(
+        &engine
+            .descriptor()
+            .ok_or_else(|| OpsError::Run("engine loaded without a descriptor".to_owned()))?
+            .actual_compute_api,
+    )
+    .map_err(|error| OpsError::Run(error.to_string()))?;
+    let run_id = project.start_run(
+        request.profile,
+        Some(request.model_id),
+        Some("wavo"),
+        Some(&actual_device_json),
+        &effective_config_json,
+    )?;
+    let run_started = Instant::now();
+    let decode_options = DecodeOptions {
+        language_hint: config.model.language,
+        translate_to_english: false,
+        hotwords: config.model.hotwords,
+    };
+    let block_seconds = config
+        .chunking
+        .target_seconds
+        .round()
+        .clamp(1.0, f64::from(DEFAULT_BLOCK_SECONDS)) as u32;
+    let segment_count = Cell::new(0_usize);
+    let streamed = stream_wav(&source_path, block_seconds, |block| {
+        let started = Instant::now();
+        let start_seconds = block.start_seconds;
+        let end_seconds = start_seconds + block.duration_seconds();
+        let result = engine.transcribe(&block, &decode_options);
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match result {
+            Ok(segments) => {
+                segment_count.set(segment_count.get() + segments.len());
+                project
+                    .save_chunk(
+                        &run_id,
+                        ChunkSave {
+                            ordinal: parse_block_ordinal(&block.block_id)?,
+                            start_seconds,
+                            end_seconds,
+                            segments: &segments,
+                            elapsed_ms,
+                            error: None,
+                        },
+                    )
+                    .map_err(|error| error.to_string())
+            }
+            Err(error) => {
+                let detail = error.to_string();
+                project
+                    .save_chunk(
+                        &run_id,
+                        ChunkSave {
+                            ordinal: parse_block_ordinal(&block.block_id)?,
+                            start_seconds,
+                            end_seconds,
+                            segments: &[],
+                            elapsed_ms,
+                            error: Some(&detail),
+                        },
+                    )
+                    .map_err(|save_error| save_error.to_string())?;
+                Err(detail)
+            }
+        }
+    });
+    let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let (state, error) = match streamed {
+        Ok(_) => ("complete", None),
+        Err(error) => ("failed", Some(error.to_string())),
+    };
+    project.finish_run(&run_id, state, elapsed_ms, error.as_deref())?;
+    engine.unload()?;
+    if let Some(error) = error {
+        return Err(OpsError::Run(error));
+    }
+    let run = project
+        .runs()?
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .ok_or_else(|| OpsError::Run("completed run was not found in history".to_owned()))?;
+    Ok(RunExecutionSummary {
+        run,
+        segment_count: segment_count.get(),
+    })
+}
+
+fn parse_block_ordinal(block_id: &str) -> Result<u32, String> {
+    block_id
+        .strip_prefix("wav-")
+        .and_then(|ordinal| ordinal.parse().ok())
+        .ok_or_else(|| format!("invalid audio block identifier: {block_id}"))
 }
 
 #[cfg(test)]
