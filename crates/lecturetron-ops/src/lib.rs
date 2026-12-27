@@ -9,8 +9,8 @@ pub use exports::{
 pub use legacy_import::{LegacyImportSummary, import_python_project};
 
 use lecturetron_audio::{
-    AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, WaveformBucket,
-    plan_chunks, stream_audio, stream_waveform,
+    AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, SpeechRegion,
+    WaveformBucket, plan_chunks, stream_audio, stream_waveform,
 };
 use lecturetron_config::{
     ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Task, VadBackend,
@@ -173,6 +173,30 @@ pub struct WaveformSnapshot {
     pub buckets: Vec<WaveformBucket>,
 }
 
+/// One chunk in the no-model planning preview.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PlannedChunkSummary {
+    pub ordinal: u32,
+    pub core_start_seconds: f64,
+    pub core_end_seconds: f64,
+    pub audio_start_seconds: f64,
+    pub audio_end_seconds: f64,
+}
+
+/// Shared ops preview of the effective long-form chunk plan.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SourcePlanSummary {
+    pub schema_version: u32,
+    pub source_id: String,
+    pub source_name: String,
+    pub profile: Option<String>,
+    pub duration_seconds: f64,
+    /// `None` means speech detection was disabled for this plan.
+    pub speech_ratio: Option<f64>,
+    pub effective_config: EffectiveConfig,
+    pub chunks: Vec<PlannedChunkSummary>,
+}
+
 /// Returns the machine and available runtime device snapshot.
 pub fn doctor_report() -> DoctorReport {
     let (wavo_devices, device_probe_error) = match wavo_available_devices() {
@@ -277,6 +301,72 @@ pub fn waveform_snapshot(
         bucket_ms,
         duration_seconds,
         buckets,
+    })
+}
+
+/// Analyzes a project source and previews the same VAD/chunking logic used by
+/// transcription, without loading a model or creating a run.
+pub fn preview_source_plan(
+    project_path: impl AsRef<Path>,
+    source_id: Option<&str>,
+    profile: Option<&str>,
+) -> Result<SourcePlanSummary, OpsError> {
+    let project = ProjectStore::open(project_path)?;
+    let sources = project.sources()?;
+    let source = match source_id {
+        Some(id) => sources.iter().find(|source| source.id.as_str() == id),
+        None => sources.first(),
+    }
+    .ok_or_else(|| OpsError::Run("requested audio source was not found".to_owned()))?;
+    let source_path = PathBuf::from(&source.path);
+    let source_path = if source_path.is_absolute() {
+        source_path
+    } else {
+        project.path().join(source_path)
+    };
+    let config = effective_config(profile)?;
+    validate_vad_backend(&config)?;
+    let block_seconds = config
+        .chunking
+        .target_seconds
+        .round()
+        .clamp(1.0, f64::from(DEFAULT_BLOCK_SECONDS)) as u32;
+    let (duration_seconds, regions) = analyze_audio_source(
+        &source_path,
+        block_seconds,
+        config.model.vad_filter,
+        &config.denoise,
+        &config.chunking,
+        &RunControl::default(),
+    )?;
+    let plan = plan_chunks(
+        &regions,
+        duration_seconds,
+        &config.chunking,
+        f64::from(DEFAULT_BLOCK_SECONDS),
+    )
+    .map_err(|error| OpsError::Run(error.to_string()))?;
+    Ok(SourcePlanSummary {
+        schema_version: 1,
+        source_id: source.id.as_str().to_owned(),
+        source_name: source.original_name.clone(),
+        profile: profile.map(str::to_owned),
+        duration_seconds,
+        speech_ratio: (config.model.vad_filter
+            && config.chunking.vad_backend == VadBackend::Energy)
+            .then_some(plan.speech_ratio),
+        effective_config: config,
+        chunks: plan
+            .chunks
+            .into_iter()
+            .map(|chunk| PlannedChunkSummary {
+                ordinal: chunk.ordinal,
+                core_start_seconds: chunk.core_start_seconds,
+                core_end_seconds: chunk.core_end_seconds,
+                audio_start_seconds: chunk.audio_start_seconds,
+                audio_end_seconds: chunk.audio_end_seconds,
+            })
+            .collect(),
     })
 }
 
@@ -611,48 +701,14 @@ fn transcribe_speech_regions(
     project: &mut ProjectStore,
     control: &RunControl,
 ) -> Result<(), AudioError> {
-    let vad_config = EnergyVadConfig {
-        energy_floor_db: chunking.vad_energy_floor_db,
-        energy_relative_db: chunking.vad_energy_relative_db,
-        min_speech_ms: chunking.vad_min_speech_ms,
-        min_silence_ms: chunking.vad_min_silence_ms,
-        speech_pad_ms: chunking.vad_speech_pad_ms,
-        max_speech_seconds: (f64::from(block_seconds) - 0.4).max(0.1),
-        ..EnergyVadConfig::default()
-    };
-    let mut vad = if vad_filter && chunking.vad_backend == VadBackend::Energy {
-        Some(EnergyVad::new(vad_config).map_err(|error| AudioError::Consumer(error.to_string()))?)
-    } else {
-        None
-    };
-    let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
-        .map_err(|error| AudioError::Consumer(error.to_string()))?;
-    let sample_count = stream_audio(source_path, block_seconds, |block| {
-        if let Some(marker) = control.stop_marker() {
-            return Err(marker.to_owned());
-        }
-        let mut block = block;
-        if denoiser.is_active() && !denoiser.is_primed() {
-            denoiser
-                .prime(&block.samples)
-                .map_err(|error| error.to_string())?;
-        }
-        if let Some(vad) = &mut vad {
-            if denoiser.is_active() {
-                block.samples = denoiser
-                    .process(&block.samples)
-                    .map_err(|error| error.to_string())?;
-            }
-            vad.push(&block).map_err(|error| error.to_string())?;
-        }
-        Ok(())
-    })?;
-    let regions = vad
-        .map(EnergyVad::finish)
-        .transpose()
-        .map_err(|error| AudioError::Consumer(error.to_string()))?;
-    let regions = regions.unwrap_or_default();
-    let duration = sample_count as f64 / 16_000.0;
+    let (duration, regions) = analyze_audio_source(
+        source_path,
+        block_seconds,
+        vad_filter,
+        denoise_settings,
+        chunking,
+        control,
+    )?;
     if duration <= 0.0 {
         return Ok(());
     }
@@ -664,11 +720,20 @@ fn transcribe_speech_regions(
     )
     .map_err(|error| AudioError::Consumer(error.to_string()))?;
 
+    let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
+        .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    // Denoising state must be primed exactly as in the analysis pass before
+    // chunk audio is streamed a second time.
     let mut next_region = 0usize;
     let mut region_audio = Vec::new();
     stream_audio(source_path, block_seconds, |block| {
         if let Some(marker) = control.stop_marker() {
             return Err(marker.to_owned());
+        }
+        if denoiser.is_active() && !denoiser.is_primed() {
+            denoiser
+                .prime(&block.samples)
+                .map_err(|error| error.to_string())?;
         }
         let block_start = block.start_seconds;
         let block_end = block_start + block.duration_seconds();
@@ -725,6 +790,58 @@ fn transcribe_speech_regions(
         ));
     }
     Ok(())
+}
+
+fn analyze_audio_source(
+    source_path: &Path,
+    block_seconds: u32,
+    vad_filter: bool,
+    denoise_settings: &DenoiseSettings,
+    chunking: &ChunkingSettings,
+    control: &RunControl,
+) -> Result<(f64, Vec<SpeechRegion>), AudioError> {
+    let vad_config = EnergyVadConfig {
+        energy_floor_db: chunking.vad_energy_floor_db,
+        energy_relative_db: chunking.vad_energy_relative_db,
+        min_speech_ms: chunking.vad_min_speech_ms,
+        min_silence_ms: chunking.vad_min_silence_ms,
+        speech_pad_ms: chunking.vad_speech_pad_ms,
+        max_speech_seconds: (f64::from(block_seconds) - 0.4).max(0.1),
+        ..EnergyVadConfig::default()
+    };
+    let mut vad = if vad_filter && chunking.vad_backend == VadBackend::Energy {
+        Some(EnergyVad::new(vad_config).map_err(|error| AudioError::Consumer(error.to_string()))?)
+    } else {
+        None
+    };
+    let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
+        .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    let sample_count = stream_audio(source_path, block_seconds, |block| {
+        if let Some(marker) = control.stop_marker() {
+            return Err(marker.to_owned());
+        }
+        let mut block = block;
+        if denoiser.is_active() && !denoiser.is_primed() {
+            denoiser
+                .prime(&block.samples)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(vad) = &mut vad {
+            if denoiser.is_active() {
+                block.samples = denoiser
+                    .process(&block.samples)
+                    .map_err(|error| error.to_string())?;
+            }
+            vad.push(&block).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })?;
+    let regions = vad
+        .map(EnergyVad::finish)
+        .transpose()
+        .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    let regions = regions.unwrap_or_default();
+    Ok((sample_count as f64 / 16_000.0, regions))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1148,6 +1265,54 @@ mod tests {
             .find(|run| run.id == run_id)
             .expect("run exists");
         assert_eq!(run.chunks_done, 1);
+    }
+
+    #[test]
+    fn source_plan_preview_uses_audio_analysis_without_starting_a_run() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = root.path().join("lecture.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&audio_path, spec).expect("WAV writer");
+        for _ in 0..16_000 {
+            writer.write_sample(0.0_f32).expect("leading silence");
+        }
+        for index in 0..9_600 {
+            let angle = std::f32::consts::TAU * 220.0 * index as f32 / 16_000.0;
+            writer.write_sample(0.4 * angle.sin()).expect("speech tone");
+        }
+        for _ in 0..16_000 {
+            writer.write_sample(0.0_f32).expect("trailing silence");
+        }
+        writer.finalize().expect("WAV finalized");
+
+        let project =
+            create_project(root.path().join("projects"), "Plan preview").expect("project creation");
+        let source = add_audio_source(&project.path, &audio_path, true).expect("source added");
+        let plan = preview_source_plan(&project.path, Some(source.id.as_str()), Some("balanced"))
+            .expect("plan preview succeeds");
+
+        assert_eq!(plan.source_id, source.id.as_str());
+        assert_eq!(plan.profile.as_deref(), Some("balanced"));
+        assert!((plan.duration_seconds - 2.6).abs() < 0.01);
+        assert!(
+            plan.speech_ratio
+                .is_some_and(|ratio| ratio > 0.0 && ratio < 1.0)
+        );
+        assert!(!plan.chunks.is_empty());
+        assert!(plan.chunks.windows(2).all(|pair| {
+            pair[0].ordinal < pair[1].ordinal
+                && pair[0].core_end_seconds <= pair[1].core_start_seconds + 1e-9
+        }));
+        assert!(
+            list_runs(&project.path)
+                .expect("read run history")
+                .is_empty()
+        );
     }
 
     #[test]

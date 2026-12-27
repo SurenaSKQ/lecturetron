@@ -6,10 +6,11 @@ use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
     LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary,
-    RunRequest, add_audio_source, create_draft_revision, create_normalized_revision,
-    create_project, doctor_report, edit_revision_segment, effective_config, export_history,
-    export_revision, import_python_project, list_projects, list_runs, model_catalog,
-    profile_catalog, publish_revision, revision_catalog, revision_snapshot, transcribe_source,
+    RunRequest, SourcePlanSummary, add_audio_source, create_draft_revision,
+    create_normalized_revision, create_project, doctor_report, edit_revision_segment,
+    effective_config, export_history, export_revision, import_python_project, list_projects,
+    list_runs, model_catalog, preview_source_plan, profile_catalog, publish_revision,
+    revision_catalog, revision_snapshot, transcribe_source,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -66,6 +67,16 @@ enum ProjectCommand {
         audio: std::path::PathBuf,
         #[arg(long, help = "Reference the source file without copying it")]
         reference: bool,
+    },
+    Plan {
+        project: std::path::PathBuf,
+        #[arg(
+            long,
+            help = "Select a source ID; defaults to the first project source"
+        )]
+        source_id: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
     },
     Transcribe {
         project: std::path::PathBuf,
@@ -237,6 +248,7 @@ enum Output {
     Projects(Vec<ProjectSummary>),
     LegacyImport(LegacyImportSummary),
     Source(SourceSummary),
+    Plan(SourcePlanSummary),
     Run(RunExecutionSummary),
     Runs(Vec<lecturetron_project::RunSummary>),
     Revisions(Vec<RevisionSummary>),
@@ -305,6 +317,18 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     reference,
                 },
         } => Output::Source(add_audio_source(project, audio, !reference)?),
+        Command::Project {
+            command:
+                ProjectCommand::Plan {
+                    project,
+                    source_id,
+                    profile,
+                },
+        } => Output::Plan(preview_source_plan(
+            project,
+            source_id.as_deref(),
+            profile.as_deref(),
+        )?),
         Command::Project {
             command:
                 ProjectCommand::Transcribe {
@@ -557,6 +581,26 @@ fn print_text(output: Output) {
             println!("SHA-256: {}", source.digest);
             println!("Size: {} bytes", source.size_bytes);
             println!("Copied into project: {}", source.copied);
+        }
+        Output::Plan(plan) => {
+            println!("Source: {} ({})", plan.source_name, plan.source_id);
+            println!("Duration: {:.2} seconds", plan.duration_seconds);
+            if let Some(ratio) = plan.speech_ratio {
+                println!("Speech coverage: {:.1}%", ratio * 100.0);
+            } else {
+                println!("Speech coverage: not analyzed");
+            }
+            println!("Chunks: {}", plan.chunks.len());
+            for chunk in plan.chunks {
+                println!(
+                    "{:>3} | core {:.2}-{:.2}s | audio {:.2}-{:.2}s",
+                    chunk.ordinal,
+                    chunk.core_start_seconds,
+                    chunk.core_end_seconds,
+                    chunk.audio_start_seconds,
+                    chunk.audio_end_seconds,
+                );
+            }
         }
         Output::Run(summary) => {
             println!("Run: {}", summary.run.id.as_str());
@@ -830,6 +874,34 @@ mod tests {
                     ..
                 }
             }
+        ));
+    }
+
+    #[test]
+    fn parses_source_plan_with_optional_source_and_profile() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "plan",
+            "projects/project-1",
+            "--source-id",
+            "source-1",
+            "--profile",
+            "noisy",
+        ])
+        .expect("plan command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Plan {
+                    project,
+                    source_id: Some(source),
+                    profile: Some(profile),
+                }
+            } if project == std::path::Path::new("projects/project-1")
+                && source == "source-1"
+                && profile == "noisy"
         ));
     }
 
