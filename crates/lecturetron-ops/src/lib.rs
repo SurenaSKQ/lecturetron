@@ -28,7 +28,8 @@ use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError
 use lecturetron_language::PersianNormalizer;
 use lecturetron_models::{
     ModelAdapter, ModelError, ModelQualification, ModelVariant, RuntimeCapability,
-    compatible_variants, runtime_capabilities, validate_selection,
+    compatible_variants, runtime_capabilities, validate_selection, verify_variant_artifact,
+    whisper_cpp_variants,
 };
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
@@ -364,7 +365,7 @@ pub fn set_project_config(
 /// Returns model metadata without downloading any model files.
 pub fn model_catalog() -> ModelCatalogReport {
     let models = available_models();
-    let variants = models
+    let mut variants: Vec<_> = models
         .iter()
         .map(|model| ModelVariant {
             id: model.id.clone(),
@@ -374,6 +375,9 @@ pub fn model_catalog() -> ModelCatalogReport {
             artifact_format: lecturetron_models::ModelArtifactFormat::Gguf,
             file_name: model.file_name.clone(),
             repository: model.repository.clone(),
+            quantization: None,
+            source_revision: None,
+            source_sha256: None,
             language_tags: model.language_tags.clone(),
             artifact_bytes: model.artifact_bytes,
             word_timing: model.word_timing,
@@ -382,9 +386,10 @@ pub fn model_catalog() -> ModelCatalogReport {
             memory_measurements: Vec::new(),
         })
         .collect();
+    variants.extend(whisper_cpp_variants());
     ModelCatalogReport {
-        schema_version: 3,
-        engine: "wavo".to_owned(),
+        schema_version: 4,
+        engine: "shared".to_owned(),
         models,
         runtimes: runtime_capabilities(
             cfg!(feature = "whisper-cpp"),
@@ -678,6 +683,13 @@ pub fn transcribe_source_with_control(
         cfg!(feature = "whisper-cuda"),
         cfg!(feature = "whisper-vulkan"),
     )?;
+    if let Some(variant) = model_catalog()
+        .variants
+        .into_iter()
+        .find(|variant| variant.adapter == adapter && variant.id == request.model_id)
+    {
+        verify_variant_artifact(request.model_path, &variant)?;
+    }
     let mut engine = build_engine(request.backend, model_id, request.device);
     engine.load(request.model_path)?;
     let mut project = ProjectStore::open(request.project_path)?;
@@ -1497,8 +1509,8 @@ mod tests {
     fn model_catalog_includes_whisper_tiny_without_network_access() {
         let report = model_catalog();
 
-        assert_eq!(report.schema_version, 3);
-        assert_eq!(report.engine, "wavo");
+        assert_eq!(report.schema_version, 4);
+        assert_eq!(report.engine, "shared");
         assert!(report.variants.iter().any(|model| {
             model.id == "whisper-tiny"
                 && model.adapter == ModelAdapter::Wavo
@@ -1509,9 +1521,17 @@ mod tests {
             runtime.adapter == ModelAdapter::Wavo
                 && runtime.compute_apis.contains(&"vulkan".to_owned())
         }));
-        assert_eq!(
-            model_variants_for_device(&DevicePreference::Vulkan { adapter_id: None }),
-            report.variants
+        assert!(report.variants.iter().any(|variant| {
+            variant.id == "whisper-cpp-large-v3-turbo-q5_0"
+                && variant.adapter == ModelAdapter::WhisperCpp
+                && variant.source_sha256.is_some()
+        }));
+        let vulkan_variants =
+            model_variants_for_device(&DevicePreference::Vulkan { adapter_id: None });
+        assert!(
+            vulkan_variants
+                .iter()
+                .all(|variant| variant.adapter == ModelAdapter::Wavo)
         );
         assert!(model_variants_for_device(&DevicePreference::Cuda { device_index: 0 }).is_empty());
     }

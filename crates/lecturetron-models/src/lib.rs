@@ -6,6 +6,7 @@ use std::path::Path;
 
 use lecturetron_domain::DevicePreference;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Inference adapter that can consume a model artifact.
@@ -92,12 +93,106 @@ pub struct ModelVariant {
     pub artifact_format: ModelArtifactFormat,
     pub file_name: String,
     pub repository: String,
+    /// Upstream artifact quantization, when the catalog can identify it.
+    pub quantization: Option<String>,
+    /// Upstream revision containing these exact artifact bytes, when pinned.
+    pub source_revision: Option<String>,
+    /// Upstream SHA-256 for verifying downloaded artifact bytes, when available.
+    pub source_sha256: Option<String>,
     pub language_tags: Vec<String>,
     pub artifact_bytes: u64,
     pub word_timing: bool,
     pub hotwords: bool,
     pub qualification: ModelQualification,
     pub memory_measurements: Vec<ModelMemoryMeasurement>,
+}
+
+/// Returns pinned upstream Whisper GGML variants used by whisper.cpp.
+/// Disk size is not used as a VRAM-fit estimate.
+pub fn whisper_cpp_variants() -> Vec<ModelVariant> {
+    const REVISION: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
+    const VARIANTS: &[(&str, &str, u64, &str, &str)] = &[
+        (
+            "whisper-cpp-tiny-q8_0",
+            "ggml-tiny-q8_0.bin",
+            43_537_433,
+            "q8_0",
+            "c2085835d3f50733e2ff6e4b41ae8a2b8d8110461e18821b09a15c40c42d1cca",
+        ),
+        (
+            "whisper-cpp-base-q8_0",
+            "ggml-base-q8_0.bin",
+            81_768_585,
+            "q8_0",
+            "c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9",
+        ),
+        (
+            "whisper-cpp-small-q5_1",
+            "ggml-small-q5_1.bin",
+            190_085_487,
+            "q5_1",
+            "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        ),
+        (
+            "whisper-cpp-small-q8_0",
+            "ggml-small-q8_0.bin",
+            264_464_607,
+            "q8_0",
+            "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f",
+        ),
+        (
+            "whisper-cpp-medium-q5_0",
+            "ggml-medium-q5_0.bin",
+            539_212_467,
+            "q5_0",
+            "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+        ),
+        (
+            "whisper-cpp-large-v3-q5_0",
+            "ggml-large-v3-q5_0.bin",
+            1_081_140_203,
+            "q5_0",
+            "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1",
+        ),
+        (
+            "whisper-cpp-large-v3-turbo-q5_0",
+            "ggml-large-v3-turbo-q5_0.bin",
+            574_041_195,
+            "q5_0",
+            "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        ),
+        (
+            "whisper-cpp-large-v3-turbo-q8_0",
+            "ggml-large-v3-turbo-q8_0.bin",
+            874_188_075,
+            "q8_0",
+            "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
+        ),
+    ];
+
+    VARIANTS
+        .iter()
+        .map(
+            |(id, file_name, artifact_bytes, quantization, sha256)| ModelVariant {
+                id: (*id).to_owned(),
+                family: "whisper".to_owned(),
+                maker: "OpenAI / ggml-org".to_owned(),
+                adapter: ModelAdapter::WhisperCpp,
+                artifact_format: ModelArtifactFormat::Ggml,
+                file_name: (*file_name).to_owned(),
+                repository: "ggerganov/whisper.cpp".to_owned(),
+                quantization: Some((*quantization).to_owned()),
+                source_revision: Some(REVISION.to_owned()),
+                source_sha256: Some((*sha256).to_owned()),
+                language_tags: vec!["multilingual".to_owned(), "fa".to_owned()],
+                artifact_bytes: *artifact_bytes,
+                word_timing: false,
+                hotwords: true,
+                qualification: ModelQualification::Candidate,
+                memory_measurements: Vec::new(),
+            },
+        )
+        .collect()
 }
 
 /// Compares measured model peak and current free VRAM without inferring usage
@@ -152,6 +247,8 @@ pub enum ModelError {
     MissingArtifact(String),
     #[error("model artifact has an unrecognized header: {0}")]
     UnknownFormat(String),
+    #[error("model artifact checksum mismatch: expected {expected}, got {actual}")]
+    DigestMismatch { expected: String, actual: String },
     #[error("{adapter} cannot load {format:?} model artifacts")]
     UnsupportedFormat {
         adapter: &'static str,
@@ -164,6 +261,40 @@ pub enum ModelError {
         adapter: &'static str,
         device: &'static str,
     },
+}
+
+/// Verifies a local artifact against the checksum pinned by its catalog variant.
+/// Custom and runtime-managed artifacts without an upstream checksum pass through.
+pub fn verify_variant_artifact(
+    path: impl AsRef<Path>,
+    variant: &ModelVariant,
+) -> Result<(), ModelError> {
+    let Some(expected) = variant.source_sha256.as_deref() else {
+        return Ok(());
+    };
+    let path = path.as_ref();
+    let mut file = File::open(path)
+        .map_err(|error| ModelError::MissingArtifact(format!("{} ({error})", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|error| {
+            ModelError::MissingArtifact(format!("{} ({error})", path.display()))
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ModelError::DigestMismatch {
+            expected: expected.to_owned(),
+            actual,
+        })
+    }
 }
 
 /// Describes runtimes compiled into this build and their currently qualified status.
@@ -317,6 +448,9 @@ mod tests {
             artifact_format: format,
             file_name: format!("{id}.bin"),
             repository: "local".to_owned(),
+            quantization: None,
+            source_revision: None,
+            source_sha256: None,
             language_tags: vec!["fa".to_owned(), "en".to_owned()],
             artifact_bytes: 1024,
             word_timing: true,
@@ -498,6 +632,54 @@ mod tests {
         );
         assert_eq!(vulkan.len(), 1);
         assert_eq!(vulkan[0].adapter, ModelAdapter::Wavo);
+    }
+
+    #[test]
+    fn whisper_cpp_catalog_has_pinned_quantized_persian_capable_variants() {
+        let variants = whisper_cpp_variants();
+
+        assert_eq!(variants.len(), 8);
+        assert!(variants.iter().all(|variant| {
+            variant.adapter == ModelAdapter::WhisperCpp
+                && variant.artifact_format == ModelArtifactFormat::Ggml
+                && variant.language_tags.contains(&"fa".to_owned())
+                && variant.quantization.is_some()
+                && variant
+                    .source_sha256
+                    .as_ref()
+                    .is_some_and(|digest| digest.len() == 64)
+                && variant
+                    .source_revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.len() == 40)
+                && variant.qualification == ModelQualification::Candidate
+                && variant.memory_measurements.is_empty()
+        }));
+        assert!(variants.iter().any(|variant| {
+            variant.id == "whisper-cpp-large-v3-turbo-q5_0"
+                && variant.file_name == "ggml-large-v3-turbo-q5_0.bin"
+        }));
+    }
+
+    #[test]
+    fn verifies_catalog_artifact_sha256_without_loading_weights() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let artifact = directory.path().join("whisper.bin");
+        let bytes = b"GGUF deterministic fixture";
+        fs::write(&artifact, bytes).expect("write artifact");
+        let mut model = variant(
+            ModelAdapter::WhisperCpp,
+            ModelArtifactFormat::Ggml,
+            "fixture",
+        );
+        model.source_sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
+
+        assert!(verify_variant_artifact(&artifact, &model).is_ok());
+        fs::write(&artifact, b"different artifact").expect("replace artifact");
+        assert!(matches!(
+            verify_variant_artifact(&artifact, &model),
+            Err(ModelError::DigestMismatch { .. })
+        ));
     }
 
     #[test]

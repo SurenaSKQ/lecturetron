@@ -871,6 +871,7 @@ version = "0.1.0"
 dependencies = [
  "lecturetron-domain",
  "serde",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

@@ -69,6 +69,13 @@ present, and wavo's independent wgpu Vulkan path runs on the AMD adapter. That
 does not establish ggml `VkCompute` support through whisper.cpp. CUDA has not
 been built or qualified on this AMD-only machine.
 
+The shared model catalog now includes eight quantized Whisper GGML variants
+for whisper.cpp, including tiny/base/small/medium and large-v3/turbo options.
+Each entry carries a pinned upstream revision and SHA-256. The workflow checks
+that digest for a cataloged local artifact before loading it. All remain
+candidate quality status with no measured VRAM-fit claims; the variants are
+filtered from device-specific choices when their adapter is not enabled.
+
 OPEN GATES
 ==========
 
