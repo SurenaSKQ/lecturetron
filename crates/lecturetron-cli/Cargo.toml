@@ -9,6 +9,11 @@ license.workspace = true
 name = "lecturetron"
 path = "src/main.rs"
 
+[features]
+default = []
+whisper-cpp = ["lecturetron-ops/whisper-cpp"]
+whisper-cuda = ["lecturetron-ops/whisper-cuda"]
+
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 lecturetron-config = { path = "../lecturetron-config" }

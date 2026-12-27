@@ -4,6 +4,7 @@ members = [
     "crates/lecturetron-domain",
     "crates/lecturetron-inference",
     "crates/lecturetron-infer-wavo",
+    "crates/lecturetron-infer-whisper",
     "crates/lecturetron-config",
     "crates/lecturetron-ops",
     "crates/lecturetron-cli",
@@ -24,4 +25,5 @@ thiserror = "2.0"
 regex = "1.11"
 unicode-normalization = "0.1"
 rustfft = "6.4"
+transcribe-rs = { version = "=0.3.12", default-features = false }
 uuid = { version = "1.17", features = ["v4", "serde"] }

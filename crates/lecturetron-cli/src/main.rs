@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
-    DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
+    AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
     ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
     add_audio_source, create_draft_revision, create_normalized_revision, create_project,
     doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
@@ -65,6 +65,8 @@ enum ProjectCommand {
     Transcribe {
         project: std::path::PathBuf,
         model: std::path::PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendArg::Wavo)]
+        backend: BackendArg,
         #[arg(
             long,
             help = "Select a source ID; defaults to the first project source"
@@ -77,15 +79,29 @@ enum ProjectCommand {
             help = "Force CPU inference; otherwise the adapter selects a device"
         )]
         cpu: bool,
+        #[arg(long, conflicts_with_all = ["cpu", "vulkan"], value_name = "INDEX")]
+        cuda_device: Option<u32>,
+        #[arg(long, conflicts_with_all = ["cpu", "cuda_device"])]
+        vulkan: bool,
+        #[arg(long, requires = "vulkan", value_name = "NAME")]
+        vulkan_adapter: Option<String>,
     },
     Resume {
         project: std::path::PathBuf,
         run_id: String,
         model: std::path::PathBuf,
+        #[arg(long, value_enum, default_value_t = BackendArg::Wavo)]
+        backend: BackendArg,
         #[arg(long)]
         profile: Option<String>,
         #[arg(long, help = "Force CPU inference; the saved device must match")]
         cpu: bool,
+        #[arg(long, conflicts_with_all = ["cpu", "vulkan"], value_name = "INDEX")]
+        cuda_device: Option<u32>,
+        #[arg(long, conflicts_with_all = ["cpu", "cuda_device"])]
+        vulkan: bool,
+        #[arg(long, requires = "vulkan", value_name = "NAME")]
+        vulkan_adapter: Option<String>,
     },
     Runs {
         project: std::path::PathBuf,
@@ -150,6 +166,41 @@ enum ExportFormatArg {
     Srt,
     Vtt,
     Json,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum BackendArg {
+    #[default]
+    Wavo,
+    WhisperCpp,
+}
+
+impl From<BackendArg> for AsrBackend {
+    fn from(value: BackendArg) -> Self {
+        match value {
+            BackendArg::Wavo => Self::Wavo,
+            BackendArg::WhisperCpp => Self::WhisperCpp,
+        }
+    }
+}
+
+fn device_preference(
+    cpu: bool,
+    cuda_device: Option<u32>,
+    vulkan: bool,
+    vulkan_adapter: Option<String>,
+) -> DevicePreference {
+    if cpu {
+        DevicePreference::Cpu
+    } else if let Some(device_index) = cuda_device {
+        DevicePreference::Cuda { device_index }
+    } else if vulkan {
+        DevicePreference::Vulkan {
+            adapter_id: vulkan_adapter,
+        }
+    } else {
+        DevicePreference::Auto
+    }
 }
 
 impl From<ExportFormatArg> for ExportFormat {
@@ -246,25 +297,26 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 ProjectCommand::Transcribe {
                     project,
                     model,
+                    backend,
                     source_id,
                     profile,
                     cpu,
+                    cuda_device,
+                    vulkan,
+                    vulkan_adapter,
                 },
         } => {
             let model_id = model
                 .file_stem()
                 .and_then(std::ffi::OsStr::to_str)
                 .ok_or(CliError::ModelIdentifier)?;
-            let device = if cpu {
-                DevicePreference::Cpu
-            } else {
-                DevicePreference::Auto
-            };
+            let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
             Output::Run(transcribe_source(RunRequest {
                 project_path: &project,
                 source_id: source_id.as_deref(),
                 model_path: &model,
                 model_id,
+                backend: backend.into(),
                 profile: profile.as_deref(),
                 device,
                 resume_run_id: None,
@@ -276,24 +328,25 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     project,
                     run_id,
                     model,
+                    backend,
                     profile,
                     cpu,
+                    cuda_device,
+                    vulkan,
+                    vulkan_adapter,
                 },
         } => {
             let model_id = model
                 .file_stem()
                 .and_then(std::ffi::OsStr::to_str)
                 .ok_or(CliError::ModelIdentifier)?;
-            let device = if cpu {
-                DevicePreference::Cpu
-            } else {
-                DevicePreference::Auto
-            };
+            let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
             Output::Run(transcribe_source(RunRequest {
                 project_path: &project,
                 source_id: None,
                 model_path: &model,
                 model_id,
+                backend: backend.into(),
                 profile: profile.as_deref(),
                 device,
                 resume_run_id: Some(&run_id),
@@ -675,6 +728,8 @@ mod tests {
             "models/whisper-tiny.gguf",
             "--source-id",
             "source-1",
+            "--backend",
+            "whisper-cpp",
             "--profile",
             "lecture",
             "--cpu",
@@ -686,6 +741,7 @@ mod tests {
             Command::Project {
                 command: ProjectCommand::Transcribe {
                     source_id: Some(source),
+                    backend: BackendArg::WhisperCpp,
                     profile: Some(profile),
                     cpu: true,
                     ..
@@ -717,6 +773,69 @@ mod tests {
                 }
             } if run_id == "run-1"
         ));
+    }
+
+    #[test]
+    fn parses_explicit_cuda_backend_and_device() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "transcribe",
+            "projects/project-1",
+            "models/whisper-small.bin",
+            "--backend",
+            "whisper-cpp",
+            "--cuda-device",
+            "1",
+        ])
+        .expect("explicit CUDA command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Transcribe {
+                    backend: BackendArg::WhisperCpp,
+                    cuda_device: Some(1),
+                    ..
+                }
+            }
+        ));
+        assert_eq!(
+            device_preference(false, Some(1), false, None),
+            DevicePreference::Cuda { device_index: 1 }
+        );
+    }
+
+    #[test]
+    fn parses_explicit_vulkan_adapter() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "transcribe",
+            "projects/project-1",
+            "models/whisper-small.gguf",
+            "--vulkan",
+            "--vulkan-adapter",
+            "AMD Radeon",
+        ])
+        .expect("explicit Vulkan command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Transcribe {
+                    vulkan: true,
+                    vulkan_adapter: Some(name),
+                    ..
+                }
+            } if name == "AMD Radeon"
+        ));
+        assert_eq!(
+            device_preference(false, None, true, Some("AMD Radeon".to_owned())),
+            DevicePreference::Vulkan {
+                adapter_id: Some("AMD Radeon".to_owned())
+            }
+        );
     }
 
     #[test]

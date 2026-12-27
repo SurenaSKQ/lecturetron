@@ -18,6 +18,7 @@ use lecturetron_domain::RunId;
 use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
 use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
+use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_language::PersianNormalizer;
 use lecturetron_project::{
@@ -83,9 +84,18 @@ pub struct RunRequest<'a> {
     pub source_id: Option<&'a str>,
     pub model_path: &'a Path,
     pub model_id: &'a str,
+    pub backend: AsrBackend,
     pub profile: Option<&'a str>,
     pub device: DevicePreference,
     pub resume_run_id: Option<&'a str>,
+}
+
+/// Concrete inference adapter selected for a transcription run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AsrBackend {
+    #[default]
+    Wavo,
+    WhisperCpp,
 }
 
 /// Result of one persisted transcription run.
@@ -177,7 +187,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
 
     let model_id = ModelId::new(request.model_id)
         .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
-    let mut engine = WavoEngine::new(model_id, request.device);
+    let mut engine = build_engine(request.backend, model_id, request.device);
     engine.load(request.model_path)?;
     let mut project = ProjectStore::open(request.project_path)?;
     let sources = project.sources()?;
@@ -213,6 +223,8 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
     let descriptor = engine
         .descriptor()
         .ok_or_else(|| OpsError::Run("engine loaded without a descriptor".to_owned()))?;
+    let engine_id = descriptor.engine_id.as_str().to_owned();
+    let engine_version = descriptor.engine_version.clone();
     let actual_device_json = serde_json::to_string(&descriptor.actual_compute_api)
         .map_err(|error| OpsError::Run(error.to_string()))?;
     let model_artifact_digest = digest_file(request.model_path)?;
@@ -221,7 +233,8 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &model_artifact_digest,
         &effective_config_json,
         &actual_device_json,
-        descriptor.engine_version.as_str(),
+        engine_id.as_str(),
+        engine_version.as_str(),
         "energy-vad-chunk-planner-denoise-v1",
     ]);
     let run_id = match request.resume_run_id {
@@ -231,7 +244,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
                 &run_id,
                 RunResume {
                     model_id: request.model_id,
-                    engine_id: "wavo",
+                    engine_id: &engine_id,
                     actual_device_json: &actual_device_json,
                     effective_config_json: &effective_config_json,
                     source_digest: &source.digest,
@@ -243,7 +256,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         None => project.start_run(RunStart {
             profile: request.profile,
             model_id: Some(request.model_id),
-            engine_id: Some("wavo"),
+            engine_id: Some(&engine_id),
             actual_device_json: Some(&actual_device_json),
             effective_config_json: &effective_config_json,
             source_digest: &source.digest,
@@ -266,7 +279,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         config.model.vad_filter,
         &config.denoise,
         &config.chunking,
-        &mut engine,
+        engine.as_mut(),
         &mut project,
     );
     let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -306,6 +319,17 @@ fn validate_vad_backend(config: &EffectiveConfig) -> Result<(), OpsError> {
         ));
     }
     Ok(())
+}
+
+fn build_engine(
+    backend: AsrBackend,
+    model_id: ModelId,
+    device: DevicePreference,
+) -> Box<dyn AsrEngine> {
+    match backend {
+        AsrBackend::Wavo => Box::new(WavoEngine::new(model_id, device)),
+        AsrBackend::WhisperCpp => Box::new(WhisperCppEngine::new(model_id, device)),
+    }
 }
 
 fn digest_file(path: &Path) -> Result<String, OpsError> {
@@ -423,7 +447,7 @@ fn transcribe_speech_regions(
     vad_filter: bool,
     denoise_settings: &DenoiseSettings,
     chunking: &ChunkingSettings,
-    engine: &mut impl AsrEngine,
+    engine: &mut dyn AsrEngine,
     project: &mut ProjectStore,
 ) -> Result<(), AudioError> {
     let vad_config = EnergyVadConfig {
@@ -535,7 +559,7 @@ fn transcribe_speech_regions(
 
 #[allow(clippy::too_many_arguments)]
 fn transcribe_chunk(
-    engine: &mut impl AsrEngine,
+    engine: &mut dyn AsrEngine,
     project: &mut ProjectStore,
     run_id: &RunId,
     plan_fingerprint: &str,
@@ -682,6 +706,21 @@ mod tests {
         ));
         config.model.vad_filter = false;
         assert!(validate_vad_backend(&config).is_ok());
+    }
+
+    #[cfg(not(feature = "whisper-cpp"))]
+    #[test]
+    fn explicit_whisper_backend_does_not_fall_back_when_not_compiled() {
+        let mut engine = build_engine(
+            AsrBackend::WhisperCpp,
+            ModelId::new("whisper-small").expect("model ID"),
+            DevicePreference::Cpu,
+        );
+
+        assert!(matches!(
+            engine.load(Path::new("models/whisper-small.bin")),
+            Err(InferenceError::UnsupportedDevice(_))
+        ));
     }
 
     #[test]

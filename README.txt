@@ -159,8 +159,10 @@ RUST REWRITE STATUS
 The Rust workspace has an early local transcription path in addition to device
 diagnostics, model metadata, profile listing, and effective configuration
 validation. It streams WAV audio into bounded mono 16 kHz blocks, runs a
-selected local GGUF model through the wavo adapter, and persists run, chunk,
-and engine-segment records. Persian cleanup is available as an explicit
+selected local model through the chosen inference adapter, and persists run,
+chunk, and engine-segment records. The default wavo adapter accepts GGUF and
+provides the Vulkan path; the optional whisper.cpp adapter accepts GGML files
+and provides CPU or CUDA execution. Persian cleanup is available as an explicit
 revision command: it applies the text-level letter, digit, punctuation,
 half-space, filler and repetition rules into a new draft while preserving the
 raw engine revision. Segment and word timing reflow is not ported yet.
@@ -187,6 +189,9 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project normalize-revision projects/project-id engine-revision-id "Persian cleanup"
   cargo run -p lecturetron-cli -- project transcript projects/project-id normalized-revision-id
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf
+  cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-small.gguf --backend wavo --vulkan
+  cargo run -p lecturetron-cli --features whisper-cpp -- project transcribe projects/project-id models/whisper-small.bin --backend whisper-cpp
+  cargo run -p lecturetron-cli --features whisper-cuda -- project transcribe projects/project-id models/whisper-small.bin --backend whisper-cpp --cuda-device 0
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
   cargo run -p lecturetron-cli -- project resume projects/project-id run-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
   cargo run -p lecturetron-cli -- project revisions projects/project-id
@@ -196,6 +201,10 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project publish-revision projects/project-id draft-revision-id
   cargo run -p lecturetron-cli -- project export projects/project-id published-revision-id --format txt,srt,vtt,json
   cargo run -p lecturetron-cli -- project exports projects/project-id
+
+The whisper-cpp feature compiles the CPU adapter. The whisper-cuda feature also
+requires the CUDA toolkit and CUDA_PATH to be set while building. A CUDA build
+does not change the wavo Vulkan route; use --backend wavo for Vulkan inference.
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

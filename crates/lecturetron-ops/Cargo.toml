@@ -5,12 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+whisper-cpp = ["lecturetron-infer-whisper/whisper-cpp"]
+whisper-cuda = ["lecturetron-infer-whisper/whisper-cuda"]
+
 [dependencies]
 lecturetron-audio = { path = "../lecturetron-audio" }
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 lecturetron-infer-wavo = { path = "../lecturetron-infer-wavo", features = ["hub"] }
+lecturetron-infer-whisper = { path = "../lecturetron-infer-whisper" }
 lecturetron-language = { path = "../lecturetron-language" }
 lecturetron-project = { path = "../lecturetron-project" }
 serde.workspace = true
