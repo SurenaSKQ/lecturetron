@@ -404,6 +404,21 @@ impl ProjectStore {
         &self.path
     }
 
+    /// Updates the transcript language for an imported or edited project.
+    pub fn set_project_language(&mut self, language: &str) -> Result<(), ProjectError> {
+        let language = language.trim();
+        if language.is_empty() {
+            return Err(ProjectError::InvalidRunData(
+                "project language cannot be empty".to_owned(),
+            ));
+        }
+        self.connection.execute(
+            "UPDATE projects SET language=?1, updated_at=?2 WHERE id=(SELECT id FROM projects LIMIT 1)",
+            params![language, unix_time()?],
+        )?;
+        Ok(())
+    }
+
     /// Adds a source by copying it into the project or recording its canonical path.
     pub fn add_source(
         &mut self,

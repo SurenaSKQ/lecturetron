@@ -1,10 +1,12 @@
 //! Shared workflow operations used by all LectureTron surfaces.
 
 mod exports;
+mod legacy_import;
 pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
     export_revision,
 };
+pub use legacy_import::{LegacyImportSummary, import_python_project};
 
 use lecturetron_audio::{
     AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, WaveformBucket,
@@ -997,8 +999,7 @@ mod tests {
         assert!((0.9..=1.1).contains(&snapshot.duration_seconds));
         assert_eq!(
             snapshot.buckets.len(),
-            (snapshot.duration_seconds / (f64::from(snapshot.bucket_ms) / 1000.0)).ceil()
-                as usize
+            (snapshot.duration_seconds / (f64::from(snapshot.bucket_ms) / 1000.0)).ceil() as usize
         );
         assert!(snapshot.buckets.iter().all(|bucket| bucket.rms.is_finite()));
         assert!(serde_json::to_value(snapshot).is_ok());

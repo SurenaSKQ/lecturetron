@@ -186,6 +186,7 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- config validate --profile tiny-vram
   cargo run -p lecturetron-cli -- project new "CS101 week 3"
   cargo run -p lecturetron-cli -- project list
+  cargo run -p lecturetron-cli -- project import-python path/to/python-project --projects-dir projects
   cargo run -p lecturetron-cli -- project add-audio projects/project-id lecture.wav
   cargo run -p lecturetron-cli -- project runs projects/project-id
   cargo run -p lecturetron-cli -- project normalize-revision projects/project-id engine-revision-id "Persian cleanup"
@@ -207,6 +208,12 @@ behavior, or VRAM fit.
 The whisper-cpp feature compiles the CPU adapter. The whisper-cuda feature also
 requires the CUDA toolkit and CUDA_PATH to be set while building. A CUDA build
 does not change the wavo Vulkan route; use --backend wavo for Vulkan inference.
+
+Python projects can be copied into a new Rust project with `project
+import-python`. Audio sources are copied, and the original manifest, transcript
+revisions, exports, and legacy state database are retained under
+`legacy-python/` in the imported project. The original Python project is left
+unchanged.
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

@@ -91,7 +91,11 @@ mod tests {
         };
         let mut writer = WavWriter::create(&path, spec).expect("WAV writer");
         for index in 0..24_000 {
-            let sample = if index % 2 == 0 { 16_384_i16 } else { -8_192_i16 };
+            let sample = if index % 2 == 0 {
+                16_384_i16
+            } else {
+                -8_192_i16
+            };
             writer.write_sample(sample).expect("sample written");
         }
         writer.finalize().expect("WAV finalized");

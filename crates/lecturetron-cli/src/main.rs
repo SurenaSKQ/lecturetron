@@ -5,11 +5,11 @@ use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
-    ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
-    add_audio_source, create_draft_revision, create_normalized_revision, create_project,
-    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
-    list_projects, list_runs, model_catalog, profile_catalog, publish_revision, revision_catalog,
-    revision_snapshot, transcribe_source,
+    LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary,
+    RunRequest, add_audio_source, create_draft_revision, create_normalized_revision,
+    create_project, doctor_report, edit_revision_segment, effective_config, export_history,
+    export_revision, import_python_project, list_projects, list_runs, model_catalog,
+    profile_catalog, publish_revision, revision_catalog, revision_snapshot, transcribe_source,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -53,6 +53,11 @@ enum ProjectCommand {
         projects_dir: std::path::PathBuf,
     },
     List {
+        #[arg(long, default_value = "projects")]
+        projects_dir: std::path::PathBuf,
+    },
+    ImportPython {
+        source: std::path::PathBuf,
         #[arg(long, default_value = "projects")]
         projects_dir: std::path::PathBuf,
     },
@@ -230,6 +235,7 @@ enum Output {
     Profiles(Vec<ProfileSummary>),
     Project(ProjectSummary),
     Projects(Vec<ProjectSummary>),
+    LegacyImport(LegacyImportSummary),
     Source(SourceSummary),
     Run(RunExecutionSummary),
     Runs(Vec<lecturetron_project::RunSummary>),
@@ -284,6 +290,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Project {
             command: ProjectCommand::List { projects_dir },
         } => Output::Projects(list_projects(projects_dir)?),
+        Command::Project {
+            command:
+                ProjectCommand::ImportPython {
+                    source,
+                    projects_dir,
+                },
+        } => Output::LegacyImport(import_python_project(source, projects_dir)?),
         Command::Project {
             command:
                 ProjectCommand::AddAudio {
@@ -491,6 +504,19 @@ fn print_text(output: Output) {
                 );
             }
         }
+        Output::LegacyImport(summary) => {
+            println!("Imported project: {}", summary.project.name);
+            println!("Path: {}", summary.project.path.display());
+            println!("Audio sources copied: {}", summary.imported_sources);
+            println!(
+                "Engine transcript segments imported: {}",
+                summary.imported_engine_segments
+            );
+            println!("Legacy files archived: {}", summary.archived_legacy_files);
+            if !summary.missing_sources.is_empty() {
+                println!("Missing source files: {}", summary.missing_sources.len());
+            }
+        }
         Output::Source(source) => {
             println!("Added source: {}", source.original_name);
             println!("Stored path: {}", source.path);
@@ -692,6 +718,27 @@ mod tests {
                 command: ProjectCommand::New { name, projects_dir }
             } if name == "Lecture week 3"
                 && projects_dir == std::path::Path::new("test-projects")
+        ));
+    }
+
+    #[test]
+    fn parses_python_project_import() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "import-python",
+            "legacy-project",
+            "--projects-dir",
+            "rust-projects",
+        ])
+        .expect("legacy import command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::ImportPython { source, projects_dir }
+            } if source == std::path::Path::new("legacy-project")
+                && projects_dir == std::path::Path::new("rust-projects")
         ));
     }
 
