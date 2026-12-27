@@ -6,9 +6,10 @@ use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
     ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
-    add_audio_source, create_draft_revision, create_project, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, list_projects, list_runs, model_catalog,
-    profile_catalog, publish_revision, revision_catalog, revision_snapshot, transcribe_source,
+    add_audio_source, create_draft_revision, create_normalized_revision, create_project,
+    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
+    list_projects, list_runs, model_catalog, profile_catalog, publish_revision, revision_catalog,
+    revision_snapshot, transcribe_source,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -97,6 +98,13 @@ enum ProjectCommand {
         revision_id: String,
     },
     Draft {
+        project: std::path::PathBuf,
+        source_revision_id: String,
+        name: String,
+        #[arg(long, default_value = "local user")]
+        author: String,
+    },
+    NormalizeRevision {
         project: std::path::PathBuf,
         source_revision_id: String,
         name: String,
@@ -313,6 +321,20 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     author,
                 },
         } => Output::Revision(create_draft_revision(
+            project,
+            &source_revision_id,
+            &name,
+            &author,
+        )?),
+        Command::Project {
+            command:
+                ProjectCommand::NormalizeRevision {
+                    project,
+                    source_revision_id,
+                    name,
+                    author,
+                },
+        } => Output::Revision(create_normalized_revision(
             project,
             &source_revision_id,
             &name,
@@ -736,6 +758,30 @@ mod tests {
             } if source_revision_id == "engine-revision-1"
                 && name == "Reviewed lecture"
                 && author == "local user"
+        ));
+    }
+
+    #[test]
+    fn parses_persian_normalization_as_a_new_revision_command() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "normalize-revision",
+            "projects/project-1",
+            "engine-revision-1",
+            "Persian cleanup",
+        ])
+        .expect("normalization command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::NormalizeRevision {
+                    source_revision_id,
+                    name,
+                    ..
+                }
+            } if source_revision_id == "engine-revision-1" && name == "Persian cleanup"
         ));
     }
 
