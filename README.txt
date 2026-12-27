@@ -168,6 +168,7 @@ transcription quality, long-form behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- config validate --profile tiny-vram
   cargo run -p lecturetron-cli -- project new "CS101 week 3"
   cargo run -p lecturetron-cli -- project list
+  cargo run -p lecturetron-cli -- project add-audio projects/project-id lecture.wav
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

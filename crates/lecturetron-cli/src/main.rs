@@ -3,10 +3,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use lecturetron_config::EffectiveConfig;
 use lecturetron_ops::{
-    DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, create_project, doctor_report,
-    effective_config, list_projects, model_catalog, profile_catalog,
+    DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, add_audio_source, create_project,
+    doctor_report, effective_config, list_projects, model_catalog, profile_catalog,
 };
-use lecturetron_project::ProjectSummary;
+use lecturetron_project::{ProjectSummary, SourceSummary};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -49,6 +49,12 @@ enum ProjectCommand {
         #[arg(long, default_value = "projects")]
         projects_dir: std::path::PathBuf,
     },
+    AddAudio {
+        project: std::path::PathBuf,
+        audio: std::path::PathBuf,
+        #[arg(long, help = "Reference the source file without copying it")]
+        reference: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -67,6 +73,7 @@ enum Output {
     Profiles(Vec<ProfileSummary>),
     Project(ProjectSummary),
     Projects(Vec<ProjectSummary>),
+    Source(SourceSummary),
     EffectiveConfig(EffectiveConfig),
 }
 
@@ -105,6 +112,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Project {
             command: ProjectCommand::List { projects_dir },
         } => Output::Projects(list_projects(projects_dir)?),
+        Command::Project {
+            command:
+                ProjectCommand::AddAudio {
+                    project,
+                    audio,
+                    reference,
+                },
+        } => Output::Source(add_audio_source(project, audio, !reference)?),
         Command::Config {
             command: ConfigCommand::Validate { profile },
         } => Output::EffectiveConfig(effective_config(profile.as_deref())?),
@@ -146,6 +161,13 @@ fn print_text(output: Output) {
                     project.path.display()
                 );
             }
+        }
+        Output::Source(source) => {
+            println!("Added source: {}", source.original_name);
+            println!("Stored path: {}", source.path);
+            println!("SHA-256: {}", source.digest);
+            println!("Size: {} bytes", source.size_bytes);
+            println!("Copied into project: {}", source.copied);
         }
         Output::Profiles(profiles) => {
             for profile in profiles {
@@ -255,6 +277,29 @@ mod tests {
                 command: ProjectCommand::New { name, projects_dir }
             } if name == "Lecture week 3"
                 && projects_dir == std::path::Path::new("test-projects")
+        ));
+    }
+
+    #[test]
+    fn parses_audio_import_as_a_project_command() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "add-audio",
+            "projects/project-1",
+            "lecture.wav",
+            "--reference",
+        ])
+        .expect("audio import command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::AddAudio {
+                    reference: true,
+                    ..
+                }
+            }
         ));
     }
 }

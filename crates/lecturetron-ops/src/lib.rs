@@ -3,7 +3,7 @@
 use lecturetron_config::{ConfigError, EffectiveConfig, apply_profile, profiles, validate};
 use lecturetron_domain::ComputeDevice;
 use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
-use lecturetron_project::{ProjectError, ProjectStore, ProjectSummary};
+use lecturetron_project::{ProjectError, ProjectStore, ProjectSummary, SourceSummary};
 use serde::Serialize;
 use std::path::Path;
 use thiserror::Error;
@@ -101,6 +101,16 @@ pub fn create_project(
 /// Lists local Rust projects through the versioned project store.
 pub fn list_projects(projects_dir: impl AsRef<Path>) -> Result<Vec<ProjectSummary>, OpsError> {
     Ok(ProjectStore::list(projects_dir)?)
+}
+
+/// Adds one audio source with either a project copy or a path reference.
+pub fn add_audio_source(
+    project_path: impl AsRef<Path>,
+    audio_path: impl AsRef<Path>,
+    copy_into_project: bool,
+) -> Result<SourceSummary, OpsError> {
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.add_source(audio_path, copy_into_project)?)
 }
 
 #[cfg(test)]

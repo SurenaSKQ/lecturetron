@@ -1,12 +1,14 @@
 //! Versioned local project persistence and atomic project creation.
 
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lecturetron_domain::ProjectId;
+use lecturetron_domain::{ProjectId, SourceId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -153,6 +155,19 @@ pub struct ProjectSummary {
     pub path: PathBuf,
 }
 
+/// A project source and its verified content metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SourceSummary {
+    pub id: SourceId,
+    pub path: String,
+    pub original_name: String,
+    pub digest: String,
+    pub size_bytes: i64,
+    pub duration_ms: Option<i64>,
+    pub copied: bool,
+    pub added_at: i64,
+}
+
 /// Errors from project creation, discovery, and schema migration.
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -166,6 +181,10 @@ pub enum ProjectError {
     NewerSchema { found: u32, supported: u32 },
     #[error("project database contains an invalid identifier")]
     InvalidIdentifier,
+    #[error("source file does not exist or is not a file: {0}")]
+    InvalidSource(PathBuf),
+    #[error("source file size exceeds the project store limit")]
+    SourceTooLarge,
     #[error("system clock returned a time before the Unix epoch")]
     InvalidClock,
     #[error(transparent)]
@@ -210,7 +229,10 @@ impl ProjectStore {
         connection
             .close()
             .map_err(|(_, error)| ProjectError::Database(error))?;
-        fs::rename(&staging, &destination)?;
+        if let Err(error) = fs::rename(&staging, &destination) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(ProjectError::Io(error));
+        }
 
         Self::open(&destination)?.summary()
     }
@@ -267,6 +289,113 @@ impl ProjectStore {
         &self.path
     }
 
+    /// Adds a source by copying it into the project or recording its canonical path.
+    pub fn add_source(
+        &mut self,
+        source_path: impl AsRef<Path>,
+        copy_into_project: bool,
+    ) -> Result<SourceSummary, ProjectError> {
+        let source_path = source_path.as_ref();
+        if !source_path.is_file() {
+            return Err(ProjectError::InvalidSource(source_path.to_path_buf()));
+        }
+        let canonical = source_path.canonicalize()?;
+        let original_name = source_path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let source_id =
+            SourceId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
+        let added_at = unix_time()?;
+        let project_id = self.summary()?.id;
+
+        let (stored_path, digest, size) = if copy_into_project {
+            self.copy_source_into_project(&canonical, &source_id)?
+        } else {
+            let (digest, size) = digest_file(&canonical)?;
+            (canonical.to_string_lossy().into_owned(), digest, size)
+        };
+        let size_bytes = i64::try_from(size).map_err(|_| ProjectError::SourceTooLarge)?;
+
+        let insert = (|| -> Result<(), ProjectError> {
+            let transaction = self.connection.transaction()?;
+            transaction.execute(
+                "INSERT INTO sources(id, project_id, path, original_name, digest, size_bytes, \
+                 duration_ms, copied, added_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)",
+                params![
+                    source_id.as_str(),
+                    project_id.as_str(),
+                    stored_path,
+                    original_name,
+                    digest,
+                    size_bytes,
+                    copy_into_project,
+                    added_at
+                ],
+            )?;
+            transaction.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+                params![added_at, project_id.as_str()],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = insert {
+            if copy_into_project {
+                let copied_path = self.path.join(&stored_path);
+                let _ = fs::remove_file(copied_path);
+            }
+            return Err(error);
+        }
+
+        Ok(SourceSummary {
+            id: source_id,
+            path: stored_path,
+            original_name,
+            digest,
+            size_bytes,
+            duration_ms: None,
+            copied: copy_into_project,
+            added_at,
+        })
+    }
+
+    /// Returns every source attached to this project in insertion order.
+    pub fn sources(&self) -> Result<Vec<SourceSummary>, ProjectError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, path, original_name, digest, size_bytes, duration_ms, copied, added_at \
+             FROM sources WHERE project_id = (SELECT id FROM projects LIMIT 1) \
+             ORDER BY added_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, bool>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut sources = Vec::new();
+        for row in rows {
+            let (id, path, original_name, digest, size_bytes, duration_ms, copied, added_at) = row?;
+            sources.push(SourceSummary {
+                id: SourceId::new(id).ok_or(ProjectError::InvalidIdentifier)?,
+                path,
+                original_name,
+                digest,
+                size_bytes,
+                duration_ms,
+                copied,
+                added_at,
+            });
+        }
+        Ok(sources)
+    }
+
     /// Reads the project list record and its source count.
     pub fn summary(&self) -> Result<ProjectSummary, ProjectError> {
         self.connection
@@ -307,6 +436,36 @@ impl ProjectStore {
             .transpose()?
             .ok_or_else(|| ProjectError::MissingProject(self.path.clone()))
     }
+
+    fn copy_source_into_project(
+        &self,
+        source_path: &Path,
+        source_id: &SourceId,
+    ) -> Result<(String, String, u64), ProjectError> {
+        let audio_dir = self.path.join("audio");
+        fs::create_dir_all(&audio_dir)?;
+        let file_name = match safe_extension(source_path) {
+            Some(extension) => format!("{}.{}", source_id.as_str(), extension),
+            None => source_id.as_str().to_owned(),
+        };
+        let relative_path = Path::new("audio").join(file_name);
+        let destination = self.path.join(&relative_path);
+        let staging = audio_dir.join(format!(".{}.copying", source_id.as_str()));
+        let copy_result = copy_and_digest(source_path, &staging);
+        let (digest, size) = match copy_result {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = fs::remove_file(staging);
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::rename(&staging, &destination) {
+            let _ = fs::remove_file(&staging);
+            return Err(ProjectError::Io(error));
+        }
+        let stored_path = relative_path.to_string_lossy().replace('\\', "/");
+        Ok((stored_path, digest, size))
+    }
 }
 
 fn open_connection(path: &Path) -> Result<Connection, ProjectError> {
@@ -340,6 +499,62 @@ fn unix_time() -> Result<i64, ProjectError> {
         .map_err(|_| ProjectError::InvalidClock)?
         .as_secs();
     i64::try_from(seconds).map_err(|_| ProjectError::InvalidClock)
+}
+
+fn safe_extension(path: &Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?;
+    let cleaned: String = extension
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned.to_ascii_lowercase())
+}
+
+fn digest_file(path: &Path) -> Result<(String, u64), ProjectError> {
+    let mut file = File::open(path)?;
+    hash_reader(&mut file)
+}
+
+fn copy_and_digest(source: &Path, destination: &Path) -> Result<(String, u64), ProjectError> {
+    let mut input = File::open(source)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+        size = size
+            .checked_add(u64::try_from(count).map_err(|_| ProjectError::SourceTooLarge)?)
+            .ok_or(ProjectError::SourceTooLarge)?;
+    }
+    output.sync_all()?;
+    Ok((format!("{:x}", hasher.finalize()), size))
+}
+
+fn hash_reader(reader: &mut impl Read) -> Result<(String, u64), ProjectError> {
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    let mut buffer = vec![0_u8; 1024 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        size = size
+            .checked_add(u64::try_from(count).map_err(|_| ProjectError::SourceTooLarge)?)
+            .ok_or(ProjectError::SourceTooLarge)?;
+    }
+    Ok((format!("{:x}", hasher.finalize()), size))
 }
 
 #[cfg(test)]
@@ -399,6 +614,68 @@ mod tests {
         assert_eq!(
             ProjectStore::list(root.path()).expect("project list").len(),
             2
+        );
+    }
+
+    #[test]
+    fn source_copy_records_a_digest_and_keeps_the_original_name() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio = root.path().join("lecture.wav");
+        fs::write(&audio, b"generated test audio bytes").expect("audio fixture");
+        let project = ProjectStore::create(root.path().join("projects"), "Audio test")
+            .expect("project creation");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+
+        let source = store.add_source(&audio, true).expect("source copy");
+        let saved = store.path().join(&source.path);
+
+        assert!(source.copied);
+        assert_eq!(source.original_name, "lecture.wav");
+        assert_eq!(source.size_bytes, 26);
+        assert!(saved.is_file());
+        assert_eq!(store.sources().expect("source list"), [source]);
+        assert_eq!(store.summary().expect("project summary").source_count, 1);
+    }
+
+    #[test]
+    fn source_reference_keeps_the_canonical_path() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio = root.path().join("reference.wav");
+        fs::write(&audio, b"reference audio").expect("audio fixture");
+        let project = ProjectStore::create(root.path().join("projects"), "Reference test")
+            .expect("project creation");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+
+        let source = store.add_source(&audio, false).expect("source reference");
+
+        assert!(!source.copied);
+        assert_eq!(
+            PathBuf::from(source.path),
+            audio.canonicalize().expect("canonical path")
+        );
+    }
+
+    #[test]
+    fn source_copy_streams_across_multiple_buffer_blocks() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio = root.path().join("large-audio.wav");
+        let bytes = vec![0x5a; 2 * 1024 * 1024 + 17];
+        fs::write(&audio, &bytes).expect("audio fixture");
+        let project = ProjectStore::create(root.path().join("projects"), "Large audio")
+            .expect("project creation");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+
+        let source = store.add_source(&audio, true).expect("source copy");
+
+        assert_eq!(
+            source.size_bytes,
+            i64::try_from(bytes.len()).expect("size fits")
+        );
+        assert_eq!(
+            fs::metadata(store.path().join(source.path))
+                .expect("copied file")
+                .len(),
+            bytes.len() as u64
         );
     }
 }
