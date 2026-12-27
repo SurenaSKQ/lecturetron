@@ -219,7 +219,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &effective_config_json,
         &actual_device_json,
         descriptor.engine_version.as_str(),
-        "energy-vad-v1",
+        "energy-vad-chunk-planner-v1",
     ]);
     let run_id = match request.resume_run_id {
         Some(value) => {
