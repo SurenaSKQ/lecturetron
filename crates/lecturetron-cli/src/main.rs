@@ -516,6 +516,7 @@ fn print_text(output: Output) {
                 "Transcript revisions imported: {}",
                 summary.imported_revisions
             );
+            println!("Export records imported: {}", summary.imported_exports);
             println!("Legacy files archived: {}", summary.archived_legacy_files);
             if !summary.missing_sources.is_empty() {
                 println!("Missing source files: {}", summary.missing_sources.len());
@@ -524,6 +525,12 @@ fn print_text(output: Output) {
                 println!(
                     "Revisions retained only in the legacy archive: {}",
                     summary.unimported_revisions.len()
+                );
+            }
+            if !summary.unimported_exports.is_empty() {
+                println!(
+                    "Exports retained only in the legacy archive: {}",
+                    summary.unimported_exports.len()
                 );
             }
         }

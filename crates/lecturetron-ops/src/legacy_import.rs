@@ -22,6 +22,8 @@ pub struct LegacyImportSummary {
     pub imported_engine_segments: usize,
     pub imported_revisions: usize,
     pub unimported_revisions: Vec<String>,
+    pub imported_exports: usize,
+    pub unimported_exports: Vec<String>,
     pub archived_legacy_files: usize,
 }
 
@@ -36,6 +38,8 @@ struct LegacyManifest {
     runs: Vec<LegacyRun>,
     #[serde(default)]
     revisions: Vec<LegacyRevision>,
+    #[serde(default)]
+    exports: Vec<LegacyExport>,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +50,18 @@ struct LegacySource {
 #[derive(Deserialize)]
 struct LegacyRun {
     model_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyExport {
+    id: Option<String>,
+    revision_id: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    formats: Vec<String>,
+    start: Option<f64>,
+    end: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -232,6 +248,13 @@ pub fn import_python_project(
         };
 
         let archived_legacy_files = archive_legacy_files(source_project, &project_path)?;
+        let (imported_exports, unimported_exports) = import_exports(
+            source_project,
+            &project_path,
+            &manifest.exports,
+            engine_revision_id.as_ref(),
+            &mut store,
+        )?;
         let mut summary = store.summary()?;
         if let Some(language) = manifest
             .language
@@ -247,6 +270,8 @@ pub fn import_python_project(
             imported_engine_segments,
             imported_revisions,
             unimported_revisions,
+            imported_exports,
+            unimported_exports,
             archived_legacy_files,
         })
     })();
@@ -440,6 +465,117 @@ fn safe_revision_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+fn import_exports(
+    source_project: &Path,
+    destination: &Path,
+    exports: &[LegacyExport],
+    engine_revision_id: Option<&RevisionId>,
+    store: &mut ProjectStore,
+) -> Result<(usize, Vec<String>), OpsError> {
+    let native_revisions = store.revisions()?;
+    let mut imported = 0;
+    let mut unimported = Vec::new();
+    for export in exports {
+        let export_label = export.id.as_deref().unwrap_or("unnamed export");
+        let revision_key = export.revision_id.as_deref().unwrap_or("engine");
+        let revision_id = if revision_key == "engine" {
+            engine_revision_id.cloned()
+        } else {
+            native_revisions
+                .iter()
+                .find(|revision| revision.id.as_str() == revision_key)
+                .map(|revision| revision.id.clone())
+        };
+        let Some(revision_id) = revision_id else {
+            unimported.push(format!("{export_label} (revision unavailable)"));
+            continue;
+        };
+        if export.paths.is_empty() {
+            unimported.push(format!("{export_label} (no output files)"));
+            continue;
+        }
+        let files: Vec<String> = export
+            .paths
+            .iter()
+            .map(|path| imported_export_path(source_project, destination, path))
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let mut formats = export.formats.clone();
+        if formats.is_empty() {
+            formats = files
+                .iter()
+                .filter_map(|file| Path::new(file).extension()?.to_str())
+                .map(|extension| extension.trim_start_matches('.').to_owned())
+                .collect();
+        }
+        if formats.is_empty() {
+            unimported.push(format!("{export_label} (formats unavailable)"));
+            continue;
+        }
+        let range_ms = match (export.start, export.end) {
+            (Some(start), Some(end)) => match (seconds_to_millis(start), seconds_to_millis(end)) {
+                (Some(start), Some(end)) if end >= start => Some((start, end)),
+                _ => {
+                    unimported.push(format!("{export_label} (invalid time range)"));
+                    continue;
+                }
+            },
+            (None, None) => None,
+            _ => {
+                unimported.push(format!("{export_label} (incomplete time range)"));
+                continue;
+            }
+        };
+        let output_dir = files
+            .first()
+            .map(|path| {
+                Path::new(path)
+                    .parent()
+                    .unwrap_or(destination)
+                    .to_path_buf()
+            })
+            .unwrap_or_else(|| destination.join("legacy-python/exports"));
+        let export_id = store.start_export(&revision_id, range_ms, &formats, &output_dir, "{}")?;
+        let missing: Vec<&str> = files
+            .iter()
+            .filter(|path| !Path::new(path).is_file())
+            .map(String::as_str)
+            .collect();
+        let error =
+            (!missing.is_empty()).then_some("one or more imported export files are missing");
+        store.finish_export(&export_id, &files, error)?;
+        imported += 1;
+    }
+    Ok((imported, unimported))
+}
+
+fn imported_export_path(source_project: &Path, destination: &Path, value: &str) -> PathBuf {
+    let path = Path::new(value);
+    let original = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        source_project.join(path)
+    };
+    let source_root = source_project
+        .canonicalize()
+        .unwrap_or_else(|_| source_project.to_path_buf());
+    let canonical_original = original.canonicalize().unwrap_or(original);
+    if let Ok(relative) = canonical_original.strip_prefix(&source_root) {
+        let archived = destination.join("legacy-python").join(relative);
+        if archived.is_file() {
+            return archived;
+        }
+    }
+    canonical_original
+}
+
+fn seconds_to_millis(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() || seconds < 0.0 || seconds * 1000.0 > i64::MAX as f64 {
+        return None;
+    }
+    Some((seconds * 1000.0).round() as i64)
+}
+
 fn archive_legacy_files(source: &Path, destination: &Path) -> Result<usize, OpsError> {
     let archive = destination.join("legacy-python");
     fs::create_dir_all(&archive)?;
@@ -516,7 +652,15 @@ mod tests {
                     "resolved": ["legacy-s1"],
                     "stale_segments": ["legacy-s1"]
                 }],
-                "exports": [{"path": "exports/lecture.srt"}],
+                "exports": [{
+                    "id": "export-old-1",
+                    "revision_id": "review-1",
+                    "paths": ["exports/lecture.srt"],
+                    "formats": ["srt"],
+                    "start": 0.0,
+                    "end": 1.2,
+                    "segment_count": 1
+                }],
             }))
             .expect("manifest JSON"),
         )
@@ -567,6 +711,8 @@ mod tests {
         assert_eq!(summary.imported_engine_segments, 1);
         assert_eq!(summary.imported_revisions, 1);
         assert!(summary.unimported_revisions.is_empty());
+        assert_eq!(summary.imported_exports, 1);
+        assert!(summary.unimported_exports.is_empty());
         assert_eq!(summary.project.source_count, 1);
         assert!(summary.archived_legacy_files >= 4);
         let imported = ProjectStore::open(&summary.project.path).expect("Rust project opens");
@@ -595,6 +741,11 @@ mod tests {
                 .any(|item| item.kind == "alignment_stale")
         );
         assert!(review_items.iter().all(|item| item.resolved));
+        let exports = imported.exports().expect("export history imports");
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].state, "complete");
+        assert_eq!(exports[0].revision_id, review_id);
+        assert!(Path::new(&exports[0].files[0]).is_file());
         assert_eq!(
             fs::read(legacy.join("transcripts/raw.json")).expect("original transcript remains"),
             serde_json::to_vec(&raw).expect("same source serialization")
