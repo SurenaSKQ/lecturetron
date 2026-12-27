@@ -7,8 +7,8 @@ pub use exports::{
 };
 
 use lecturetron_audio::{
-    AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, plan_chunks,
-    stream_audio,
+    AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, WaveformBucket,
+    plan_chunks, stream_audio, stream_waveform,
 };
 use lecturetron_config::{
     ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Task, VadBackend,
@@ -105,6 +105,15 @@ pub struct RunExecutionSummary {
     pub segment_count: usize,
 }
 
+/// Bounded waveform data for an audio timeline, ready for GUI or CLI rendering.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WaveformSnapshot {
+    pub schema_version: u32,
+    pub bucket_ms: u32,
+    pub duration_seconds: f64,
+    pub buckets: Vec<WaveformBucket>,
+}
+
 /// Returns the machine and available runtime device snapshot.
 pub fn doctor_report() -> DoctorReport {
     let (devices, device_probe_error) = match available_devices() {
@@ -150,6 +159,24 @@ pub fn model_catalog() -> ModelCatalogReport {
         engine: "wavo".to_owned(),
         models: available_models(),
     }
+}
+
+/// Builds a bounded timeline snapshot through the shared audio workflow.
+pub fn waveform_snapshot(
+    source_path: impl AsRef<Path>,
+    bucket_ms: u32,
+) -> Result<WaveformSnapshot, OpsError> {
+    let buckets = stream_waveform(source_path, bucket_ms)?;
+    let duration_seconds = buckets
+        .last()
+        .map(|bucket| bucket.start_seconds + bucket.duration_seconds)
+        .unwrap_or(0.0);
+    Ok(WaveformSnapshot {
+        schema_version: 1,
+        bucket_ms,
+        duration_seconds,
+        buckets,
+    })
 }
 
 /// Creates a local project through the versioned project store.
@@ -956,5 +983,24 @@ mod tests {
         assert_eq!(engine.blocks.len(), 1);
         assert_eq!(engine.blocks[0].sample_rate_hz, 16_000);
         assert!((engine.blocks[0].duration_seconds() - 1.0).abs() < 0.03);
+    }
+
+    #[test]
+    fn waveform_snapshot_streams_compressed_audio_for_timeline_views() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lecturetron-audio/tests/fixtures/tone.m4a");
+
+        let snapshot = waveform_snapshot(source, 250).expect("timeline waveform");
+
+        assert_eq!(snapshot.schema_version, 1);
+        assert_eq!(snapshot.bucket_ms, 250);
+        assert!((0.9..=1.1).contains(&snapshot.duration_seconds));
+        assert_eq!(
+            snapshot.buckets.len(),
+            (snapshot.duration_seconds / (f64::from(snapshot.bucket_ms) / 1000.0)).ceil()
+                as usize
+        );
+        assert!(snapshot.buckets.iter().all(|bucket| bucket.rms.is_finite()));
+        assert!(serde_json::to_value(snapshot).is_ok());
     }
 }

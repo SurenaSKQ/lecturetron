@@ -2,10 +2,12 @@
 
 use std::path::Path;
 
+use serde::Serialize;
+
 use crate::{AudioError, stream_audio};
 
 /// Min, max, and RMS amplitude for one fixed-width canonical audio interval.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct WaveformBucket {
     pub start_seconds: f64,
     pub duration_seconds: f64,

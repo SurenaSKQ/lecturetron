@@ -774,6 +774,7 @@ dependencies = [
  "lecturetron-config",
  "lecturetron-inference",
  "rustfft",
+ "serde",
  "symphonia",
  "tempfile",
  "thiserror",

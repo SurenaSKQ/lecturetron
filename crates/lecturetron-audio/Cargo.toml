@@ -10,6 +10,7 @@ hound.workspace = true
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 rustfft.workspace = true
+serde.workspace = true
 symphonia.workspace = true
 thiserror.workspace = true
 

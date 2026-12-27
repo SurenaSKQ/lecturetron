@@ -159,7 +159,8 @@ RUST REWRITE STATUS
 The Rust workspace has an early local transcription path in addition to device
 diagnostics, model metadata, profile listing, and effective configuration
 validation. It streams WAV, FLAC, MP3, AAC/M4A, Ogg/Vorbis, AIFF, and CAF audio
-into bounded mono 16 kHz blocks, runs a
+into bounded mono 16 kHz blocks and exposes streamed min/max/RMS waveform
+summaries for timeline views, runs a
 selected local model through the chosen inference adapter, and persists run,
 chunk, and engine-segment records. The default wavo adapter accepts GGUF and
 provides the Vulkan path; the optional whisper.cpp adapter accepts GGML files
