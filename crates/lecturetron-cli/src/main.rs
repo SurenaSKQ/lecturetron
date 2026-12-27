@@ -10,9 +10,9 @@ use lecturetron_ops::{
     RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot, add_audio_source,
     add_revision_review_item, compare_revisions, create_draft_revision, create_normalized_revision,
     create_project, delete_revision_segment, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, fetch_model_variant, import_python_project,
-    list_projects, list_runs, merge_revision_segments, model_catalog, preview_source_plan,
-    profile_catalog, project_effective_config, publish_revision, reexport,
+    effective_config, export_history, export_revision, fetch_model_variant_with_progress,
+    import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
+    preview_source_plan, profile_catalog, project_effective_config, publish_revision, reexport,
     resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
     revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
     transcribe_source_with_control, workspace_snapshot,
@@ -21,6 +21,7 @@ use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
 };
 use serde::Serialize;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Parser)]
@@ -397,7 +398,36 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     variant_id,
                     models_dir,
                 }),
-        } => Output::ModelArtifact(fetch_model_variant(&variant_id, models_dir)?),
+        } => {
+            let mut last_update = Instant::now();
+            let artifact =
+                fetch_model_variant_with_progress(&variant_id, models_dir, |progress| {
+                    if progress.phase == lecturetron_ops::ModelFetchPhase::Complete
+                        || last_update.elapsed() >= Duration::from_millis(250)
+                    {
+                        let percent = progress
+                            .total_bytes
+                            .filter(|total| *total > 0)
+                            .map(|total| progress.received_bytes.saturating_mul(100) / total);
+                        match percent {
+                            Some(percent) => eprint!(
+                                "\r{}: {:?} {percent}% ({}/{})",
+                                progress.variant_id,
+                                progress.phase,
+                                progress.received_bytes,
+                                progress.total_bytes.unwrap_or_default(),
+                            ),
+                            None => eprint!(
+                                "\r{}: {:?} {} bytes",
+                                progress.variant_id, progress.phase, progress.received_bytes
+                            ),
+                        }
+                        last_update = Instant::now();
+                    }
+                })?;
+            eprintln!();
+            Output::ModelArtifact(artifact)
+        }
         Command::Profiles => Output::Profiles(profile_catalog()),
         Command::Project {
             command: ProjectCommand::New { name, projects_dir },

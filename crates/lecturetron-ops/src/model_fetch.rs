@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use lecturetron_models::{ModelAdapter, ModelError, ModelVariant, verify_variant_artifact};
@@ -17,6 +17,26 @@ pub struct ModelFetchSummary {
     pub artifact_bytes: u64,
     pub sha256: String,
     pub reused_existing: Option<bool>,
+}
+
+/// Stable phase labels emitted while a model is being fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFetchPhase {
+    Resolving,
+    Downloading,
+    Verifying,
+    Complete,
+}
+
+/// Immutable progress snapshot suitable for CLI output or GUI state updates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ModelFetchProgress {
+    pub schema_version: u32,
+    pub variant_id: String,
+    pub phase: ModelFetchPhase,
+    pub received_bytes: u64,
+    pub total_bytes: Option<u64>,
 }
 
 /// Errors while resolving, fetching, or verifying a model artifact.
@@ -40,26 +60,67 @@ pub fn fetch_model_variant(
     variant_id: &str,
     models_dir: impl AsRef<Path>,
 ) -> Result<ModelFetchSummary, ModelFetchError> {
+    fetch_model_variant_with_progress(variant_id, models_dir, |_| {})
+}
+
+/// Fetches a model and emits byte-level snapshots during transfer and verify.
+pub fn fetch_model_variant_with_progress(
+    variant_id: &str,
+    models_dir: impl AsRef<Path>,
+    mut progress: impl FnMut(ModelFetchProgress),
+) -> Result<ModelFetchSummary, ModelFetchError> {
     let variant = super::model_catalog()
         .variants
         .into_iter()
         .find(|variant| variant.id == variant_id)
         .ok_or_else(|| ModelFetchError::UnknownVariant(variant_id.to_owned()))?;
-    match variant.adapter {
-        ModelAdapter::WhisperCpp => fetch_variant(&variant, models_dir.as_ref()),
+    progress(progress_snapshot(
+        &variant,
+        ModelFetchPhase::Resolving,
+        0,
+        Some(variant.artifact_bytes),
+    ));
+    let artifact = match variant.adapter {
+        ModelAdapter::WhisperCpp => fetch_variant(&variant, models_dir.as_ref(), &mut progress)?,
         ModelAdapter::Wavo => {
             let cache_dir = models_dir.as_ref().join("wavo-hub");
-            let path = lecturetron_infer_wavo::fetch_model_artifact(&variant.id, cache_dir)
-                .map_err(|error| ModelFetchError::Runtime(error.to_string()))?;
+            let path = lecturetron_infer_wavo::fetch_model_artifact_with_progress(
+                &variant.id,
+                cache_dir,
+                |done, total| {
+                    progress(progress_snapshot(
+                        &variant,
+                        ModelFetchPhase::Downloading,
+                        done,
+                        Some(total),
+                    ));
+                },
+            )
+            .map_err(|error| ModelFetchError::Runtime(error.to_string()))?;
+            let total = fs::metadata(&path)?.len();
+            progress(progress_snapshot(
+                &variant,
+                ModelFetchPhase::Verifying,
+                total,
+                Some(total),
+            ));
             let sha256 = file_sha256(&path)?;
-            summary(&variant, path, None, sha256)
+            summary(&variant, path, None, sha256)?
         }
-    }
+    };
+    progress(progress_snapshot(
+        &variant,
+        ModelFetchPhase::Complete,
+        artifact.artifact_bytes,
+        Some(artifact.artifact_bytes),
+    ));
+    Ok(artifact)
 }
 
 fn fetch_variant(
     variant: &ModelVariant,
     models_dir: &Path,
+    progress: &mut impl FnMut(ModelFetchProgress),
 ) -> Result<ModelFetchSummary, ModelFetchError> {
     let revision = variant
         .source_revision
@@ -73,6 +134,12 @@ fn fetch_variant(
     let target = variant_dir.join(&variant.file_name);
 
     if target.exists() {
+        progress(progress_snapshot(
+            variant,
+            ModelFetchPhase::Verifying,
+            0,
+            Some(variant.artifact_bytes),
+        ));
         verify_variant_artifact(&target, variant)?;
         let sha256 = variant
             .source_sha256
@@ -94,11 +161,34 @@ fn fetch_variant(
         let response = ureq::get(&url)
             .call()
             .map_err(|error| ModelFetchError::Network(error.to_string()))?;
+        let response_bytes = response.body().content_length();
+        let total_bytes = response_bytes.or(Some(variant.artifact_bytes));
+        let mut received_bytes = 0_u64;
         let mut reader = response.into_body().into_reader();
-        io::copy(&mut reader, &mut output)?;
+        let mut buffer = [0_u8; 256 * 1024];
+        loop {
+            let count = reader.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+            received_bytes = received_bytes.saturating_add(count as u64);
+            progress(progress_snapshot(
+                variant,
+                ModelFetchPhase::Downloading,
+                received_bytes,
+                total_bytes,
+            ));
+        }
         output.sync_all()?;
         drop(output);
 
+        progress(progress_snapshot(
+            variant,
+            ModelFetchPhase::Verifying,
+            received_bytes,
+            total_bytes,
+        ));
         publish_verified(variant, &partial, &target)
     })();
 
@@ -106,6 +196,21 @@ fn fetch_variant(
         let _ = fs::remove_file(partial);
     }
     result
+}
+
+fn progress_snapshot(
+    variant: &ModelVariant,
+    phase: ModelFetchPhase,
+    received_bytes: u64,
+    total_bytes: Option<u64>,
+) -> ModelFetchProgress {
+    ModelFetchProgress {
+        schema_version: 1,
+        variant_id: variant.id.clone(),
+        phase,
+        received_bytes,
+        total_bytes,
+    }
 }
 
 fn publish_verified(
@@ -190,15 +295,41 @@ mod tests {
         fs::create_dir_all(&variant_dir).expect("variant directory");
         let path = variant_dir.join(&variant.file_name);
         fs::write(&path, b"not the catalog artifact").expect("write invalid artifact");
+        let mut ignored_progress = |_| {};
 
         assert!(matches!(
-            fetch_variant(&variant, directory.path()),
+            fetch_variant(&variant, directory.path(), &mut ignored_progress),
             Err(ModelFetchError::Model(ModelError::DigestMismatch { .. }))
         ));
         assert_eq!(
             fs::read(&path).expect("read existing file"),
             b"not the catalog artifact"
         );
+    }
+
+    #[test]
+    fn existing_verified_artifact_emits_verifying_progress() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let variant_dir = directory.path().join("fixture");
+        fs::create_dir_all(&variant_dir).expect("variant directory");
+        let bytes = b"already cached model";
+        let mut variant = whisper_cpp_variants()
+            .into_iter()
+            .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
+            .expect("tiny variant");
+        variant.id = "fixture".to_owned();
+        variant.file_name = "model.ggml".to_owned();
+        variant.source_sha256 = Some(format!("{:x}", sha2::Sha256::digest(bytes)));
+        fs::write(variant_dir.join(&variant.file_name), bytes).expect("write cached model");
+        let mut phases = Vec::new();
+
+        let fetched = fetch_variant(&variant, directory.path(), &mut |event| {
+            phases.push(event.phase)
+        })
+        .expect("cached model is reused");
+
+        assert_eq!(fetched.reused_existing, Some(true));
+        assert_eq!(phases, vec![ModelFetchPhase::Verifying]);
     }
 
     #[test]

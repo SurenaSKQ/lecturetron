@@ -101,9 +101,22 @@ pub fn fetch_model_artifact(
     model_id: &str,
     cache_dir: impl AsRef<Path>,
 ) -> Result<PathBuf, InferenceError> {
+    fetch_model_artifact_with_progress(model_id, cache_dir, |_, _| {})
+}
+
+/// Pulls one pinned catalog model and reports its transfer progress in bytes.
+#[cfg(feature = "hub")]
+pub fn fetch_model_artifact_with_progress(
+    model_id: &str,
+    cache_dir: impl AsRef<Path>,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, InferenceError> {
     wavo::hub::Hub::at(cache_dir.as_ref().to_path_buf())
         .prepare(false)
-        .pull(model_id, |_| ControlFlow::Continue(()))
+        .pull(model_id, |state| {
+            progress(state.done, state.total);
+            ControlFlow::Continue(())
+        })
         .map_err(adapter_error)
 }
 

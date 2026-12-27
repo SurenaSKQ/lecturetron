@@ -78,6 +78,8 @@ filtered from device-specific choices when their adapter is not enabled.
 `lecturetron models fetch <variant-id> --models-dir models` resolves Whisper
 artifacts from the pinned revision and uses wavo's pinned Hub cache for Wavo
 variants; both return a local path only after the runtime's content checks.
+Typed byte progress is emitted from ops and shown by the CLI on stderr, leaving
+JSON result output clean for scripts and future GUI job views.
 
 OPEN GATES
 ==========
