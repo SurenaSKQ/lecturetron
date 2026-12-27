@@ -5,6 +5,9 @@ use std::path::Path;
 use lecturetron_inference::AudioBlock;
 use thiserror::Error;
 
+mod vad;
+pub use vad::{EnergyVad, EnergyVadConfig, SpeechRegion};
+
 /// Audio block size used by the initial local WAV ingestion path.
 pub const DEFAULT_BLOCK_SECONDS: u32 = 30;
 const OUTPUT_RATE: u32 = 16_000;
