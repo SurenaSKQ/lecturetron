@@ -145,8 +145,8 @@ struct WhisperGpuDevice {
 fn whisper_gpu_devices() -> Vec<WhisperGpuDevice> {
     use whisper_rs::whisper_rs_sys as sys;
 
-    let gpu_type = sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU as i32;
-    let igpu_type = sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU as i32;
+    let gpu_type = sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU;
+    let igpu_type = sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU;
     let mut gpu_id = 0_i32;
     let mut devices = Vec::new();
     // SAFETY: the ggml API owns the device registry and returns borrowed pointers
