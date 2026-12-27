@@ -304,4 +304,24 @@ mod tests {
 
         assert!(matches!(result, Err(InferenceError::ModelNotFound(_))));
     }
+
+    #[test]
+    fn rejects_translation_requests_explicitly() {
+        let mut engine = WavoEngine::new(model_id(), DevicePreference::Cpu);
+        let audio = AudioBlock {
+            block_id: "translation-check".to_owned(),
+            start_seconds: 0.0,
+            sample_rate_hz: 16_000,
+            samples: vec![0.0; 160],
+        };
+        let result = engine.transcribe(
+            &audio,
+            &DecodeOptions {
+                translate_to_english: true,
+                ..DecodeOptions::default()
+            },
+        );
+
+        assert!(matches!(result, Err(InferenceError::UnsupportedTask(_))));
+    }
 }

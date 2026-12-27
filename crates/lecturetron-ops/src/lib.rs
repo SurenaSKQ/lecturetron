@@ -11,7 +11,7 @@ use lecturetron_audio::{
     stream_wav,
 };
 use lecturetron_config::{
-    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, apply_profile, profiles,
+    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Task, apply_profile, profiles,
     validate,
 };
 use lecturetron_domain::RunId;
@@ -250,11 +250,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         })?,
     };
     let run_started = Instant::now();
-    let decode_options = DecodeOptions {
-        language_hint: config.model.language,
-        translate_to_english: false,
-        hotwords: config.model.hotwords,
-    };
+    let decode_options = decode_options(&config);
     let block_seconds = config
         .chunking
         .target_seconds
@@ -290,6 +286,14 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         run,
         segment_count: project.engine_segment_count(&run_id)?,
     })
+}
+
+fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
+    DecodeOptions {
+        language_hint: config.model.language.clone(),
+        translate_to_english: config.model.task == Task::TranslateToEnglish,
+        hotwords: config.model.hotwords.clone(),
+    }
 }
 
 fn digest_file(path: &Path) -> Result<String, OpsError> {
@@ -625,6 +629,20 @@ mod tests {
             config.model.device,
             lecturetron_domain::DevicePreference::Auto
         );
+    }
+
+    #[test]
+    fn maps_configured_translation_task_to_engine_options() {
+        let mut config = EffectiveConfig::default();
+        config.model.task = Task::TranslateToEnglish;
+        config.model.language = Some("fa".to_owned());
+        config.model.hotwords = vec!["lecturetron".to_owned()];
+
+        let options = decode_options(&config);
+
+        assert!(options.translate_to_english);
+        assert_eq!(options.language_hint.as_deref(), Some("fa"));
+        assert_eq!(options.hotwords, ["lecturetron"]);
     }
 
     #[test]
