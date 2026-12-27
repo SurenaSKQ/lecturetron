@@ -1,15 +1,18 @@
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
-    DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
+    DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
+    ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
     add_audio_source, create_draft_revision, create_project, doctor_report, edit_revision_segment,
-    effective_config, list_projects, list_runs, model_catalog, profile_catalog, publish_revision,
-    revision_catalog, revision_snapshot, transcribe_source,
+    effective_config, export_history, export_revision, list_projects, list_runs, model_catalog,
+    profile_catalog, publish_revision, revision_catalog, revision_snapshot, transcribe_source,
 };
-use lecturetron_project::{ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary};
+use lecturetron_project::{
+    ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
+};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -101,6 +104,46 @@ enum ProjectCommand {
         project: std::path::PathBuf,
         revision_id: String,
     },
+    Export {
+        project: std::path::PathBuf,
+        revision_id: String,
+        #[arg(long, default_value = "exports")]
+        output_dir: std::path::PathBuf,
+        #[arg(
+            long = "format",
+            value_enum,
+            value_delimiter = ',',
+            default_value = "text"
+        )]
+        formats: Vec<ExportFormatArg>,
+        #[arg(long)]
+        start_ms: Option<i64>,
+        #[arg(long)]
+        end_ms: Option<i64>,
+    },
+    Exports {
+        project: std::path::PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ExportFormatArg {
+    #[value(alias = "txt")]
+    Text,
+    Srt,
+    Vtt,
+    Json,
+}
+
+impl From<ExportFormatArg> for ExportFormat {
+    fn from(format: ExportFormatArg) -> Self {
+        match format {
+            ExportFormatArg::Text => Self::Text,
+            ExportFormatArg::Srt => Self::Srt,
+            ExportFormatArg::Vtt => Self::Vtt,
+            ExportFormatArg::Json => Self::Json,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -125,6 +168,8 @@ enum Output {
     Revisions(Vec<RevisionSummary>),
     Transcript(RevisionSnapshot),
     Revision(lecturetron_domain::RevisionId),
+    Export(ExportExecutionSummary),
+    Exports(Vec<ExportSummary>),
     EffectiveConfig(EffectiveConfig),
 }
 
@@ -144,6 +189,10 @@ enum CliError {
     ModelIdentifier,
     #[error("revision identifier cannot be empty")]
     RevisionIdentifier,
+    #[error(transparent)]
+    Export(#[from] ExportError),
+    #[error("--start-ms and --end-ms must be supplied together")]
+    RangePair,
 }
 
 fn main() -> ExitCode {
@@ -258,6 +307,34 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     .ok_or(CliError::RevisionIdentifier)?,
             )
         }
+        Command::Project {
+            command:
+                ProjectCommand::Export {
+                    project,
+                    revision_id,
+                    output_dir,
+                    formats,
+                    start_ms,
+                    end_ms,
+                },
+        } => {
+            let range_ms = match (start_ms, end_ms) {
+                (None, None) => None,
+                (Some(start), Some(end)) => Some((start, end)),
+                _ => return Err(CliError::RangePair),
+            };
+            let formats: Vec<ExportFormat> = formats.into_iter().map(Into::into).collect();
+            Output::Export(export_revision(ExportRequest {
+                project_path: &project,
+                revision_id: &revision_id,
+                output_dir: &output_dir,
+                formats: &formats,
+                range_ms,
+            })?)
+        }
+        Command::Project {
+            command: ProjectCommand::Exports { project },
+        } => Output::Exports(export_history(project)?),
         Command::Config {
             command: ConfigCommand::Validate { profile },
         } => Output::EffectiveConfig(effective_config(profile.as_deref())?),
@@ -368,6 +445,28 @@ fn print_text(output: Output) {
         }
         Output::Revision(revision_id) => {
             println!("Revision: {}", revision_id.as_str());
+        }
+        Output::Export(summary) => {
+            println!("Export: {}", summary.export.id.as_str());
+            println!("Revision: {}", summary.export.revision_id.as_str());
+            println!("Segments: {}", summary.segment_count);
+            for path in summary.files {
+                println!("File: {}", path.display());
+            }
+        }
+        Output::Exports(exports) => {
+            if exports.is_empty() {
+                println!("No exports recorded for this project.");
+            }
+            for export in exports {
+                println!(
+                    "{} | {} | revision {} | {} files",
+                    export.id.as_str(),
+                    export.state,
+                    export.revision_id.as_str(),
+                    export.files.len()
+                );
+            }
         }
         Output::Profiles(profiles) => {
             for profile in profiles {
@@ -572,5 +671,50 @@ mod tests {
                 && name == "Reviewed lecture"
                 && author == "local user"
         ));
+    }
+
+    #[test]
+    fn parses_revision_range_export_formats() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "export",
+            "projects/project-1",
+            "revision-1",
+            "--output-dir",
+            "out",
+            "--format",
+            "srt,vtt",
+            "--start-ms",
+            "1000",
+            "--end-ms",
+            "5000",
+        ])
+        .expect("export command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Export {
+                    revision_id,
+                    start_ms: Some(1000),
+                    end_ms: Some(5000),
+                    formats,
+                    ..
+                }
+            } if revision_id == "revision-1" && formats.len() == 2
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "lecturetron",
+                "project",
+                "export",
+                "projects/project-1",
+                "revision-1",
+                "--format",
+                "txt",
+            ])
+            .is_ok()
+        );
     }
 }

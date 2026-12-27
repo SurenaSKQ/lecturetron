@@ -1,5 +1,11 @@
 //! Shared workflow operations used by all LectureTron surfaces.
 
+mod exports;
+pub use exports::{
+    ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
+    export_revision,
+};
+
 use lecturetron_audio::{AudioError, DEFAULT_BLOCK_SECONDS, stream_wav};
 use lecturetron_config::{ConfigError, EffectiveConfig, apply_profile, profiles, validate};
 use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};

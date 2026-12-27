@@ -180,6 +180,8 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project draft projects/project-id engine-revision-id "Reviewed lecture"
   cargo run -p lecturetron-cli -- project edit-segment projects/project-id draft-revision-id segment-id "Corrected text"
   cargo run -p lecturetron-cli -- project publish-revision projects/project-id draft-revision-id
+  cargo run -p lecturetron-cli -- project export projects/project-id published-revision-id --format txt,srt,vtt,json
+  cargo run -p lecturetron-cli -- project exports projects/project-id
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

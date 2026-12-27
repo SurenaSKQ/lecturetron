@@ -5,9 +5,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lecturetron_domain::{ProjectId, RevisionId, RunId, Segment, SegmentId, SourceId};
+use lecturetron_domain::{ExportId, ProjectId, RevisionId, RunId, Segment, SegmentId, SourceId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
@@ -188,7 +188,7 @@ pub struct RunSummary {
 }
 
 /// Immutable revision metadata from the project store.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionSummary {
     pub id: RevisionId,
     pub parent_revision_id: Option<RevisionId>,
@@ -202,7 +202,7 @@ pub struct RevisionSummary {
 }
 
 /// A revision and its ordered segment snapshot.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RevisionSnapshot {
     pub revision: RevisionSummary,
     pub segments: Vec<Segment>,
@@ -218,6 +218,22 @@ pub struct ReviewItemSummary {
     pub resolved: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+/// Export job state and generated paths persisted in project history.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ExportSummary {
+    pub id: ExportId,
+    pub revision_id: RevisionId,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+    pub formats: Vec<String>,
+    pub output_dir: String,
+    pub files: Vec<String>,
+    pub state: String,
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
 }
 
 /// One durable chunk result supplied by the run orchestrator.
@@ -1114,6 +1130,153 @@ impl ProjectStore {
                 resolved,
                 created_at,
                 updated_at,
+            })
+        })
+        .collect()
+    }
+
+    /// Records an export before output files are written.
+    pub fn start_export(
+        &mut self,
+        revision_id: &RevisionId,
+        range_ms: Option<(i64, i64)>,
+        formats: &[String],
+        output_dir: &Path,
+        settings_json: &str,
+    ) -> Result<ExportId, ProjectError> {
+        if formats.is_empty() {
+            return Err(ProjectError::InvalidRunData(
+                "export needs at least one format".to_owned(),
+            ));
+        }
+        if range_ms.is_some_and(|(start, end)| start < 0 || end < start) {
+            return Err(ProjectError::InvalidRunData(
+                "export time range is invalid".to_owned(),
+            ));
+        }
+        let _: serde_json::Value = serde_json::from_str(settings_json)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        let project_id = self.summary()?.id;
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1 AND project_id=?2)",
+            params![revision_id.as_str(), project_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(ProjectError::InvalidRunData(
+                "revision does not belong to this project".to_owned(),
+            ));
+        }
+        let export_id =
+            ExportId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
+        let now = unix_time()?;
+        let formats_json = serde_json::to_string(formats)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        let (start_ms, end_ms) =
+            range_ms.map_or((None, None), |(start, end)| (Some(start), Some(end)));
+        self.connection.execute(
+            "INSERT INTO exports(id, project_id, revision_id, start_ms, end_ms, formats_json, \
+             output_dir, settings_json, state, created_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9)",
+            params![
+                export_id.as_str(),
+                project_id.as_str(),
+                revision_id.as_str(),
+                start_ms,
+                end_ms,
+                formats_json,
+                output_dir.to_string_lossy(),
+                settings_json,
+                now
+            ],
+        )?;
+        Ok(export_id)
+    }
+
+    /// Finishes an export after recording all generated files or its failure.
+    pub fn finish_export(
+        &mut self,
+        export_id: &ExportId,
+        files: &[String],
+        error: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        let files_json = serde_json::to_string(files)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        let changed = self.connection.execute(
+            "UPDATE exports SET files_json=?1, state=?2, error=?3, finished_at=?4 \
+             WHERE id=?5 AND state='pending' AND project_id=(SELECT id FROM projects LIMIT 1)",
+            params![
+                files_json,
+                if error.is_some() {
+                    "failed"
+                } else {
+                    "complete"
+                },
+                error,
+                unix_time()?,
+                export_id.as_str()
+            ],
+        )?;
+        if changed != 1 {
+            return Err(ProjectError::InvalidRunData(
+                "pending export was not found in this project".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lists completed, pending, and failed exports with newest first.
+    pub fn exports(&self) -> Result<Vec<ExportSummary>, ProjectError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, revision_id, start_ms, end_ms, formats_json, output_dir, files_json, \
+             state, error, created_at, finished_at FROM exports \
+             WHERE project_id=(SELECT id FROM projects LIMIT 1) ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (
+                id,
+                revision_id,
+                start_ms,
+                end_ms,
+                formats_json,
+                output_dir,
+                files_json,
+                state,
+                error,
+                created_at,
+                finished_at,
+            ) = row?;
+            let formats = serde_json::from_str(&formats_json)
+                .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+            let files = serde_json::from_str(&files_json)
+                .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+            Ok(ExportSummary {
+                id: ExportId::new(id).ok_or(ProjectError::InvalidIdentifier)?,
+                revision_id: RevisionId::new(revision_id).ok_or(ProjectError::InvalidIdentifier)?,
+                start_ms,
+                end_ms,
+                formats,
+                output_dir,
+                files,
+                state,
+                error,
+                created_at,
+                finished_at,
             })
         })
         .collect()
