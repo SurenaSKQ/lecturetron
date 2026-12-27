@@ -6,14 +6,14 @@ use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
     LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, ReviewItemSummary,
-    RevisionDiff, RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot,
-    add_audio_source, add_revision_review_item, compare_revisions, create_draft_revision,
-    create_normalized_revision, create_project, delete_revision_segment, doctor_report,
-    edit_revision_segment, effective_config, export_history, export_revision,
+    RevisionDiff, RunDetailSnapshot, RunExecutionSummary, RunRequest, SourcePlanSummary,
+    WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
+    create_draft_revision, create_normalized_revision, create_project, delete_revision_segment,
+    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
     preview_source_plan, profile_catalog, publish_revision, resolve_revision_review_item,
     restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
-    split_revision_segment, transcribe_source, workspace_snapshot,
+    run_detail_snapshot, split_revision_segment, transcribe_source, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -127,6 +127,10 @@ enum ProjectCommand {
     },
     Runs {
         project: std::path::PathBuf,
+    },
+    RunDetail {
+        project: std::path::PathBuf,
+        run_id: String,
     },
     Revisions {
         project: std::path::PathBuf,
@@ -304,6 +308,7 @@ enum Output {
     Plan(SourcePlanSummary),
     Run(RunExecutionSummary),
     Runs(Vec<lecturetron_project::RunSummary>),
+    RunDetail(Box<RunDetailSnapshot>),
     Revisions(Vec<RevisionSummary>),
     Transcript(RevisionSnapshot),
     RevisionDiff(RevisionDiff),
@@ -452,6 +457,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Project {
             command: ProjectCommand::Runs { project },
         } => Output::Runs(list_runs(project)?),
+        Command::Project {
+            command: ProjectCommand::RunDetail { project, run_id },
+        } => Output::RunDetail(Box::new(run_detail_snapshot(project, &run_id)?)),
         Command::Project {
             command: ProjectCommand::Revisions { project },
         } => Output::Revisions(revision_catalog(project)?),
@@ -820,6 +828,43 @@ fn print_text(output: Output) {
                     run.chunks_total,
                     run.cache_reused,
                     run.elapsed_ms.unwrap_or_default()
+                );
+            }
+        }
+        Output::RunDetail(detail) => {
+            println!("Run: {} | {}", detail.run.id.as_str(), detail.run.state);
+            println!(
+                "Model: {} | profile: {} | chunks: {}/{} | failed: {} | cache reused: {}",
+                detail.run.model_id.as_deref().unwrap_or("unknown"),
+                detail.run.profile.as_deref().unwrap_or("default"),
+                detail.run.chunks_done,
+                detail.run.chunks_total,
+                detail.run.chunks_failed,
+                detail.run.cache_reused,
+            );
+            for chunk in detail.chunks {
+                println!(
+                    "chunk {:>3} | {} | {:.2}-{:.2}s | {} ms | RTF {} | {} segments / {} words | retries {}{}",
+                    chunk.ordinal,
+                    chunk.state,
+                    chunk.start_ms as f64 / 1000.0,
+                    chunk.end_ms as f64 / 1000.0,
+                    chunk
+                        .elapsed_ms
+                        .map_or_else(|| "?".to_owned(), |value| value.to_string()),
+                    chunk
+                        .realtime_factor
+                        .map_or_else(|| "?".to_owned(), |value| format!("{value:.2}")),
+                    chunk
+                        .segment_count
+                        .map_or_else(|| "?".to_owned(), |value| value.to_string()),
+                    chunk
+                        .word_count
+                        .map_or_else(|| "?".to_owned(), |value| value.to_string()),
+                    chunk.retry_count,
+                    chunk
+                        .error
+                        .map_or_else(String::new, |error| format!(" | {error}")),
                 );
             }
         }
@@ -1355,6 +1400,25 @@ mod tests {
             Command::Project {
                 command: ProjectCommand::Runs { project }
             } if project == std::path::Path::new("projects/project-1")
+        ));
+    }
+
+    #[test]
+    fn parses_run_detail_command() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "run-detail",
+            "projects/project-1",
+            "run-1",
+        ])
+        .expect("run detail command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::RunDetail { project, run_id }
+            } if project == std::path::Path::new("projects/project-1") && run_id == "run-1"
         ));
     }
 
