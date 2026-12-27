@@ -830,9 +830,11 @@ dependencies = [
 name = "lecturetron-infer-wavo"
 version = "0.1.0"
 dependencies = [
+ "lecturetron-audio",
  "lecturetron-domain",
  "lecturetron-inference",
  "serde",
+ "serde_json",
  "wavo",
 ]
 

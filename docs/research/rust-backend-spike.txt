@@ -40,6 +40,20 @@ transcribed one second of generated silence without using a recording. It
 returned the text "you". This demonstrates a working GPU load and inference
 call, and exposes a silence hallucination that later filtering must test.
 
+The `backend_benchmark` example runs the same local audio file and model
+through explicitly requested CPU and Vulkan devices and emits JSON with load
+time, inference time, realtime factor, resolved device, segment count, and
+transcript. On the repository's one-second synthetic `tone.mp3` fixture, CPU
+loaded in 542 ms and took 18,512 ms for inference (18.512 RTF); Vulkan loaded
+in 3,519 ms and took 279 ms (0.279 RTF) on the RX 5700 XT. Both produced no
+segments. These are runtime-path smoke measurements on a non-speech fixture,
+not model-quality or representative performance results.
+
+Example command (run the same command with `cpu` and `vulkan`):
+
+  cargo run -p lecturetron-infer-wavo --example backend_benchmark -- \
+    models/path/to/model.gguf path/to/audio.wav vulkan
+
 This result does not qualify transcription quality, long-form behavior, speed,
 or memory use. The silence output is not a Persian benchmark. The run did not
 measure peak VRAM, and it does not establish compatibility with 4 GB or 8 GB
@@ -49,7 +63,7 @@ OPEN GATES
 ==========
 
   1. Compare CPU and Vulkan on the same licensed or user-consented Persian,
-     mixed-script, noisy, and long-form fixtures.
+     mixed-script, noisy, and long-form fixtures using `backend_benchmark`.
   2. Measure load time, peak VRAM, realtime factor, transcript timing, and
      quality on the physical AMD adapter.
   3. Run the CUDA path on physical NVIDIA hardware. This wavo adapter does not
