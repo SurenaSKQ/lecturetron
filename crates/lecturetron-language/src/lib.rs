@@ -4,6 +4,7 @@
 
 use lecturetron_config::PostprocessSettings;
 use regex::Regex;
+use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 const ZWNJ: char = '\u{200c}';
@@ -192,31 +193,39 @@ pub fn fix_half_space_text(text: &str) -> String {
         }
     }
     out = fixed.join(" ");
-    for (parts, replacement) in [
-        (&["گفت", "و", "گو"][..], "گفت‌و‌گو"),
-        (&["رفت", "و", "آمد"][..], "رفت‌و‌آمد"),
-        (&["باز", "و", "خرد"][..], "باز‌و‌خرد"),
-        (&["داد", "و", "ستان"][..], "داد‌و‌ستان"),
-        (&["گیر", "و", "دار"][..], "گیر‌و‌دار"),
-        (&["شست", "و", "شکن"][..], "شست‌و‌شکن"),
-    ] {
-        out = join_compound(&out, parts, replacement);
+    for (pattern, replacement) in compound_patterns().iter() {
+        out = pattern
+            .replace_all(&out, |captures: &regex::Captures<'_>| {
+                let boundary = captures.get(1).map_or("", |matched| matched.as_str());
+                format!("{boundary}{replacement}")
+            })
+            .into_owned();
     }
     out
 }
 
-fn join_compound(text: &str, parts: &[&str], replacement: &str) -> String {
-    let pattern = format!(
-        r"(?<![\w]){}",
-        parts
-            .iter()
-            .map(|part| regex::escape(part))
-            .collect::<Vec<_>>()
-            .join(r"[\x{{200c}}\s]*")
-    );
-    Regex::new(&pattern)
-        .map(|re| re.replace_all(text, replacement).into_owned())
-        .unwrap_or_else(|_| text.to_owned())
+fn compound_patterns() -> &'static [(Regex, &'static str)] {
+    static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+        [
+            ("گفت", "و", "گو", "گفت‌و‌گو"),
+            ("رفت", "و", "آمد", "رفت‌و‌آمد"),
+            ("باز", "و", "خرد", "باز‌و‌خرد"),
+            ("داد", "و", "ستان", "داد‌و‌ستان"),
+            ("گیر", "و", "دار", "گیر‌و‌دار"),
+            ("شست", "و", "شکن", "شست‌و‌شکن"),
+        ]
+        .into_iter()
+        .map(|(first, conjunction, last, replacement)| {
+            let phrase = [first, conjunction, last].join(r"[\x{200c}\s]*");
+            let pattern = format!(r"(^|[^\w])({phrase})");
+            (
+                Regex::new(&pattern).expect("compound regex is a valid static pattern"),
+                replacement,
+            )
+        })
+        .collect()
+    });
+    PATTERNS.as_slice()
 }
 
 fn edge_core(token: &str) -> &str {
@@ -414,6 +423,70 @@ mod tests {
                 actual,
                 "not idempotent: {input:?}"
             );
+        }
+    }
+
+    #[test]
+    fn matches_python_zwnj_and_mixed_script_regressions() {
+        let normalizer = PersianNormalizer::default();
+        let zwnj = ZWNJ;
+        for (input, expected) in [
+            ("میگردد", format!("می{zwnj}گردد")),
+            ("نمیگویم", format!("نمی{zwnj}گویم")),
+            ("میرود می‌رود", format!("می{zwnj}رود")),
+            ("کتابها کتاب‌ها", format!("کتاب{zwnj}ها")),
+            ("نمیکنیم نمی‌کنیم", format!("نمی{zwnj}کنیم")),
+            ("میهای", format!("می{zwnj}های")),
+            ("بیهای", format!("بی{zwnj}های")),
+            ("میABC", "میABC".to_owned()),
+            ("کووید‌۱۹", "کووید ۱۹".to_owned()),
+            ("۲۰۲۴‌سال", "۲۰۲۴ سال".to_owned()),
+            ("یه‌کتاب را خواندم", "کتاب را خواندم".to_owned()),
+            ("یه‌ کتاب را خواندم", "کتاب را خواندم".to_owned()),
+            ("می‌‌رود", format!("می{zwnj}رود")),
+            ("‌کتاب", "کتاب".to_owned()),
+            ("کتاب‌،", "کتاب،".to_owned()),
+            ("گفت و گو", format!("گفت{zwnj}و{zwnj}گو")),
+            ("رفت و آمد", format!("رفت{zwnj}و{zwnj}آمد")),
+            ("من و تو", "من و تو".to_owned()),
+            ("بله！ راستی。", "بله! راستی.".to_owned()),
+            ("wait... what", "wait… what".to_owned()),
+        ] {
+            let actual = normalizer.normalize(input);
+            assert_eq!(actual, expected, "input {input:?}");
+            assert_eq!(normalizer.normalize(&actual), actual, "input {input:?}");
+        }
+        assert_eq!(fix_half_space_text("می2024"), "می2024");
+    }
+
+    #[test]
+    fn normalization_is_idempotent_for_generated_zwnj_shapes() {
+        let normalizer = PersianNormalizer::default();
+        let stems = [
+            "می‌رود",
+            "میرود",
+            "کتاب‌ها",
+            "کتابها",
+            "نمی‌کنیم",
+            "همی",
+            "بیهای",
+            "می‌‌رود",
+            "کووید‌۱۹",
+            "میABC",
+        ];
+        let tails = ["", "،", ".", "!", "؟"];
+        for length in 1..=4 {
+            for seed in 0..400 {
+                let mut words = Vec::with_capacity(length);
+                for index in 0..length {
+                    let stem = stems[(seed * 7 + index * 3) % stems.len()];
+                    let punctuation = tails[(seed + index * 2) % tails.len()];
+                    words.push(format!("{stem}{punctuation}"));
+                }
+                let input = words.join(" ");
+                let once = normalizer.normalize(&input);
+                assert_eq!(normalizer.normalize(&once), once, "input {input:?}");
+            }
         }
     }
 
