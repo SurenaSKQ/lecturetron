@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lecturetron_domain::{ProjectId, SourceId};
+use lecturetron_domain::{ProjectId, RunId, Segment, SourceId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -168,6 +168,33 @@ pub struct SourceSummary {
     pub added_at: i64,
 }
 
+/// Persisted run state suitable for a run-center snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RunSummary {
+    pub id: RunId,
+    pub state: String,
+    pub profile: Option<String>,
+    pub model_id: Option<String>,
+    pub engine_id: Option<String>,
+    pub chunks_total: i64,
+    pub chunks_done: i64,
+    pub chunks_failed: i64,
+    pub elapsed_ms: Option<i64>,
+    pub error: Option<String>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
+/// One durable chunk result supplied by the run orchestrator.
+pub struct ChunkSave<'a> {
+    pub ordinal: u32,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub segments: &'a [Segment],
+    pub elapsed_ms: u64,
+    pub error: Option<&'a str>,
+}
+
 /// Errors from project creation, discovery, and schema migration.
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -185,6 +212,8 @@ pub enum ProjectError {
     InvalidSource(PathBuf),
     #[error("source file size exceeds the project store limit")]
     SourceTooLarge,
+    #[error("run record contains invalid transcript data: {0}")]
+    InvalidRunData(String),
     #[error("system clock returned a time before the Unix epoch")]
     InvalidClock,
     #[error(transparent)]
@@ -396,6 +425,228 @@ impl ProjectStore {
         Ok(sources)
     }
 
+    /// Creates a durable running record with the exact effective configuration.
+    pub fn start_run(
+        &mut self,
+        profile: Option<&str>,
+        model_id: Option<&str>,
+        engine_id: Option<&str>,
+        effective_config_json: &str,
+    ) -> Result<RunId, ProjectError> {
+        let _: serde_json::Value = serde_json::from_str(effective_config_json)
+            .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+        let id = RunId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
+        let now = unix_time()?;
+        let project_id = self.summary()?.id;
+        self.connection.execute(
+            "INSERT INTO runs(id, project_id, state, profile, model_id, engine_id, \
+             effective_config_json, started_at) VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id.as_str(),
+                project_id.as_str(),
+                profile,
+                model_id,
+                engine_id,
+                effective_config_json,
+                now
+            ],
+        )?;
+        Ok(id)
+    }
+
+    /// Atomically saves one completed or failed chunk and its engine segments.
+    pub fn save_chunk(&mut self, run_id: &RunId, chunk: ChunkSave<'_>) -> Result<(), ProjectError> {
+        if !chunk.start_seconds.is_finite()
+            || !chunk.end_seconds.is_finite()
+            || chunk.start_seconds < 0.0
+            || chunk.end_seconds < chunk.start_seconds
+        {
+            return Err(ProjectError::InvalidRunData(
+                "chunk time interval is invalid".to_owned(),
+            ));
+        }
+        for segment in chunk.segments {
+            segment
+                .validate()
+                .map_err(|validation| ProjectError::InvalidRunData(validation.to_string()))?;
+        }
+        let output_json = serde_json::to_string(chunk.segments)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        let diagnostics_json = serde_json::to_string(&serde_json::json!({
+            "elapsed_ms": chunk.elapsed_ms,
+            "segment_count": chunk.segments.len(),
+            "word_count": chunk.segments.iter().map(|segment| segment.words.len()).sum::<usize>(),
+        }))
+        .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        let chunk_id = format!("{}:{}", run_id.as_str(), chunk.ordinal);
+        let start_ms = seconds_to_millis(chunk.start_seconds)?;
+        let end_ms = seconds_to_millis(chunk.end_seconds)?;
+        let transaction = self.connection.transaction()?;
+        let run_state = transaction
+            .query_row(
+                "SELECT state FROM runs WHERE id=?1",
+                [run_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if run_state.as_deref() != Some("running") {
+            return Err(ProjectError::InvalidRunData(
+                "chunk can only be saved to a running job".to_owned(),
+            ));
+        }
+        let prior_output = transaction
+            .query_row(
+                "SELECT output_json FROM chunks WHERE run_id=?1 AND ordinal=?2",
+                params![run_id.as_str(), i64::from(chunk.ordinal)],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(prior_output) = prior_output {
+            let prior_segments: Vec<Segment> = serde_json::from_str(&prior_output)
+                .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+            for segment in prior_segments {
+                transaction.execute(
+                    "DELETE FROM engine_segments WHERE run_id=?1 AND segment_id=?2",
+                    params![run_id.as_str(), segment.id.as_str()],
+                )?;
+            }
+        }
+        transaction.execute(
+            "INSERT INTO chunks(id, run_id, ordinal, start_ms, end_ms, state, cache_key, \
+             output_json, diagnostics_json, error, attempts) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, '', ?7, ?8, ?9, 1) \
+             ON CONFLICT(run_id, ordinal) DO UPDATE SET start_ms=excluded.start_ms, \
+             end_ms=excluded.end_ms, state=excluded.state, output_json=excluded.output_json, \
+             diagnostics_json=excluded.diagnostics_json, error=excluded.error, \
+             attempts=chunks.attempts+1",
+            params![
+                chunk_id,
+                run_id.as_str(),
+                i64::from(chunk.ordinal),
+                start_ms,
+                end_ms,
+                if chunk.error.is_some() {
+                    "failed"
+                } else {
+                    "complete"
+                },
+                output_json,
+                diagnostics_json,
+                chunk.error
+            ],
+        )?;
+        for segment in chunk.segments {
+            let payload = serde_json::to_string(segment)
+                .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+            transaction.execute(
+                "INSERT INTO engine_segments(run_id, segment_id, start_ms, end_ms, payload_json) \
+                 VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(run_id, segment_id) DO UPDATE SET \
+                 start_ms=excluded.start_ms, end_ms=excluded.end_ms, payload_json=excluded.payload_json",
+                params![
+                    run_id.as_str(),
+                    segment.id.as_str(),
+                    seconds_to_millis(segment.start_seconds)?,
+                    seconds_to_millis(segment.end_seconds)?,
+                    payload
+                ],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE runs SET chunks_total = MAX(chunks_total, ?1), \
+             chunks_done = (SELECT COUNT(*) FROM chunks WHERE run_id=?2 AND state='complete'), \
+             chunks_failed = (SELECT COUNT(*) FROM chunks WHERE run_id=?2 AND state='failed') \
+             WHERE id=?2",
+            params![i64::from(chunk.ordinal) + 1, run_id.as_str()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Finishes a run and records its final status and elapsed time.
+    pub fn finish_run(
+        &mut self,
+        run_id: &RunId,
+        state: &str,
+        elapsed_ms: u64,
+        error: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        if !matches!(state, "complete" | "failed" | "cancelled" | "paused") {
+            return Err(ProjectError::InvalidRunData(format!(
+                "unsupported terminal run state: {state}"
+            )));
+        }
+        let elapsed_ms = i64::try_from(elapsed_ms).map_err(|_| ProjectError::SourceTooLarge)?;
+        let changed = self.connection.execute(
+            "UPDATE runs SET state=?1, elapsed_ms=?2, error=?3, finished_at=?4 \
+             WHERE id=?5 AND state='running'",
+            params![state, elapsed_ms, error, unix_time()?, run_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(ProjectError::InvalidRunData(
+                "run does not exist or is already finished".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lists persisted runs with newest activity first.
+    pub fn runs(&self) -> Result<Vec<RunSummary>, ProjectError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, state, profile, model_id, engine_id, chunks_total, chunks_done, \
+             chunks_failed, elapsed_ms, error, started_at, finished_at \
+             FROM runs WHERE project_id=(SELECT id FROM projects LIMIT 1) \
+             ORDER BY started_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, Option<i64>>(11)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (
+                id,
+                state,
+                profile,
+                model_id,
+                engine_id,
+                chunks_total,
+                chunks_done,
+                chunks_failed,
+                elapsed_ms,
+                error,
+                started_at,
+                finished_at,
+            ) = row?;
+            Ok(RunSummary {
+                id: RunId::new(id).ok_or(ProjectError::InvalidIdentifier)?,
+                state,
+                profile,
+                model_id,
+                engine_id,
+                chunks_total,
+                chunks_done,
+                chunks_failed,
+                elapsed_ms,
+                error,
+                started_at,
+                finished_at,
+            })
+        })
+        .collect()
+    }
+
     /// Reads the project list record and its source count.
     pub fn summary(&self) -> Result<ProjectSummary, ProjectError> {
         self.connection
@@ -501,6 +752,16 @@ fn unix_time() -> Result<i64, ProjectError> {
     i64::try_from(seconds).map_err(|_| ProjectError::InvalidClock)
 }
 
+fn seconds_to_millis(seconds: f64) -> Result<i64, ProjectError> {
+    let milliseconds = (seconds * 1000.0).round();
+    if !milliseconds.is_finite() || milliseconds < 0.0 || milliseconds > i64::MAX as f64 {
+        return Err(ProjectError::InvalidRunData(
+            "time value is outside the supported range".to_owned(),
+        ));
+    }
+    Ok(milliseconds as i64)
+}
+
 fn safe_extension(path: &Path) -> Option<String> {
     let extension = path.extension()?.to_str()?;
     let cleaned: String = extension
@@ -560,6 +821,7 @@ fn hash_reader(reader: &mut impl Read) -> Result<(String, u64), ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lecturetron_domain::SegmentId;
 
     #[test]
     fn creation_publishes_a_complete_versioned_project() {
@@ -677,5 +939,119 @@ mod tests {
                 .len(),
             bytes.len() as u64
         );
+    }
+
+    #[test]
+    fn run_chunks_and_terminal_status_survive_reopening() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project =
+            ProjectStore::create(root.path(), "Run persistence").expect("project creation");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(Some("lecture"), Some("whisper-tiny"), Some("wavo"), "{}")
+            .expect("run starts");
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 30.0,
+                    segments: &[],
+                    elapsed_ms: 1200,
+                    error: None,
+                },
+            )
+            .expect("chunk persists");
+        store
+            .finish_run(&run_id, "complete", 1500, None)
+            .expect("run completes");
+        drop(store);
+
+        let store = ProjectStore::open(project.path).expect("project reopens");
+        let runs = store.runs().expect("run history");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run_id);
+        assert_eq!(runs[0].state, "complete");
+        assert_eq!(runs[0].chunks_total, 1);
+        assert_eq!(runs[0].chunks_done, 1);
+        assert_eq!(runs[0].elapsed_ms, Some(1500));
+    }
+
+    #[test]
+    fn rejects_non_json_effective_run_configuration() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Invalid run").expect("project creation");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+
+        assert!(matches!(
+            store.start_run(None, None, None, "not-json"),
+            Err(ProjectError::InvalidRunData(_))
+        ));
+    }
+
+    #[test]
+    fn retrying_a_chunk_replaces_its_previous_engine_segments() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Chunk retry").expect("project");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+        let run_id = store
+            .start_run(None, Some("whisper-tiny"), Some("wavo"), "{}")
+            .expect("run starts");
+        let first_output = [Segment {
+            id: SegmentId::new("segment-before-retry").expect("segment identifier"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "old output".to_owned(),
+            language_tag: Some("fa".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }];
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 30.0,
+                    segments: &first_output,
+                    elapsed_ms: 1000,
+                    error: None,
+                },
+            )
+            .expect("first attempt");
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 30.0,
+                    segments: &[],
+                    elapsed_ms: 800,
+                    error: None,
+                },
+            )
+            .expect("retry attempt");
+
+        let segment_count: i64 = store
+            .connection
+            .query_row(
+                "SELECT COUNT(*) FROM engine_segments WHERE run_id=?1",
+                [run_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("segment count");
+        let attempts: i64 = store
+            .connection
+            .query_row(
+                "SELECT attempts FROM chunks WHERE run_id=?1 AND ordinal=0",
+                [run_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("attempt count");
+        assert_eq!(segment_count, 0);
+        assert_eq!(attempts, 2);
     }
 }
