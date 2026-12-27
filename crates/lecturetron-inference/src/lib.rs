@@ -1,0 +1,142 @@
+//! Stable inference boundary for local and remote ASR adapters.
+
+use std::path::Path;
+
+use lecturetron_domain::{EngineDescriptor, Segment};
+use thiserror::Error;
+
+/// A bounded mono audio block after conversion to LectureTron's canonical format.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioBlock {
+    pub block_id: String,
+    pub start_seconds: f64,
+    pub sample_rate_hz: u32,
+    pub samples: Vec<f32>,
+}
+
+impl AudioBlock {
+    /// Checks identity, sample rate, origin, and sample values.
+    pub fn validate(&self) -> Result<(), InferenceError> {
+        if self.block_id.trim().is_empty() {
+            return Err(InferenceError::InvalidAudioBlock(
+                "block identifier is empty".to_owned(),
+            ));
+        }
+        if !self.start_seconds.is_finite() || self.start_seconds < 0.0 {
+            return Err(InferenceError::InvalidAudioBlock(
+                "block start time must be finite and non-negative".to_owned(),
+            ));
+        }
+        if self.sample_rate_hz != 16_000 {
+            return Err(InferenceError::UnsupportedSampleRate(self.sample_rate_hz));
+        }
+        if self.samples.iter().any(|sample| !sample.is_finite()) {
+            return Err(InferenceError::InvalidAudioBlock(
+                "audio contains a non-finite sample".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the block duration in seconds.
+    pub fn duration_seconds(&self) -> f64 {
+        self.samples.len() as f64 / f64::from(self.sample_rate_hz)
+    }
+}
+
+/// Shared decode controls that adapters can map to their native options.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DecodeOptions {
+    pub language_hint: Option<String>,
+    pub translate_to_english: bool,
+    pub hotwords: Vec<String>,
+}
+
+/// Health information from an adapter after loading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineHealth {
+    pub ready: bool,
+    pub detail: Option<String>,
+}
+
+/// Adapter interface used by workflow orchestration.
+pub trait AsrEngine: Send {
+    /// Returns the resolved engine and model identity.
+    fn descriptor(&self) -> &EngineDescriptor;
+
+    /// Loads model resources from the selected artifact path.
+    fn load(&mut self, model_path: &Path) -> Result<(), InferenceError>;
+
+    /// Transcribes one canonical block and returns absolute-time segments.
+    fn transcribe(
+        &mut self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+    ) -> Result<Vec<Segment>, InferenceError>;
+
+    /// Releases runtime resources held by the adapter.
+    fn unload(&mut self) -> Result<(), InferenceError>;
+
+    /// Reports whether this adapter can accept a transcription request.
+    fn health(&self) -> EngineHealth;
+}
+
+/// Errors returned at the adapter boundary.
+#[derive(Debug, Error)]
+pub enum InferenceError {
+    #[error("invalid audio block: {0}")]
+    InvalidAudioBlock(String),
+    #[error("unsupported sample rate: {0} Hz; expected 16000 Hz")]
+    UnsupportedSampleRate(u32),
+    #[error("model artifact was not found: {0}")]
+    ModelNotFound(String),
+    #[error("requested language is not supported: {0}")]
+    UnsupportedLanguage(String),
+    #[error("engine is not loaded")]
+    NotLoaded,
+    #[error("inference adapter failed: {0}")]
+    Adapter(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio(samples: Vec<f32>) -> AudioBlock {
+        AudioBlock {
+            block_id: "chunk-0001".to_owned(),
+            start_seconds: 15.0,
+            sample_rate_hz: 16_000,
+            samples,
+        }
+    }
+
+    #[test]
+    fn accepts_finite_canonical_audio_and_reports_duration() {
+        let value = audio(vec![0.0; 32_000]);
+
+        assert!(value.validate().is_ok());
+        assert_eq!(value.duration_seconds(), 2.0);
+    }
+
+    #[test]
+    fn rejects_non_finite_audio_samples() {
+        let value = audio(vec![0.0, f32::INFINITY]);
+
+        assert!(matches!(
+            value.validate(),
+            Err(InferenceError::InvalidAudioBlock(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_noncanonical_sample_rates() {
+        let mut value = audio(vec![0.0]);
+        value.sample_rate_hz = 48_000;
+
+        assert_eq!(
+            value.validate().err().map(|error| error.to_string()),
+            Some("unsupported sample rate: 48000 Hz; expected 16000 Hz".to_owned())
+        );
+    }
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/lecturetron-domain"]
+members = ["crates/lecturetron-domain", "crates/lecturetron-inference"]
 default-members = ["crates/lecturetron-domain"]
 
 [workspace.package]
