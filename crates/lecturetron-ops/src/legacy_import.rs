@@ -3,10 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lecturetron_domain::{RevisionId, Segment, SegmentId, Word};
 use lecturetron_project::{
-    ChunkSave, ImportedReviewItem, ImportedRevision, ProjectStore, ProjectSummary, RunStart,
+    ChunkSave, ImportedReviewItem, ImportedRevision, ImportedRun, ProjectStore, ProjectSummary,
+    RunStart,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,6 +21,8 @@ pub struct LegacyImportSummary {
     pub project: ProjectSummary,
     pub imported_sources: usize,
     pub missing_sources: Vec<PathBuf>,
+    pub imported_runs: usize,
+    pub unimported_runs: Vec<String>,
     pub imported_engine_segments: usize,
     pub imported_revisions: usize,
     pub unimported_revisions: Vec<String>,
@@ -49,7 +53,20 @@ struct LegacySource {
 
 #[derive(Deserialize)]
 struct LegacyRun {
+    id: Option<String>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    state: Option<String>,
     model_id: Option<String>,
+    device: Option<String>,
+    #[serde(default)]
+    chunks_total: i64,
+    #[serde(default)]
+    chunks_done: i64,
+    plan_fingerprint: Option<String>,
+    audio_digest: Option<String>,
+    realtime_factor: Option<f64>,
+    notes: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +264,8 @@ pub fn import_python_project(
             ),
         };
 
+        let (imported_runs, unimported_runs) = import_runs(&manifest.runs, &mut store)?;
+
         let archived_legacy_files = archive_legacy_files(source_project, &project_path)?;
         let (imported_exports, unimported_exports) = import_exports(
             source_project,
@@ -267,6 +286,8 @@ pub fn import_python_project(
             project: summary,
             imported_sources,
             missing_sources,
+            imported_runs,
+            unimported_runs,
             imported_engine_segments,
             imported_revisions,
             unimported_revisions,
@@ -576,6 +597,135 @@ fn seconds_to_millis(seconds: f64) -> Option<i64> {
     Some((seconds * 1000.0).round() as i64)
 }
 
+fn import_runs(
+    runs: &[LegacyRun],
+    store: &mut ProjectStore,
+) -> Result<(usize, Vec<String>), OpsError> {
+    let mut imported = HashSet::new();
+    let mut unimported = Vec::new();
+    let mut imported_count = 0;
+    for run in runs {
+        let Some(legacy_id) = run.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            unimported.push("unnamed run (identifier missing)".to_owned());
+            continue;
+        };
+        let id = format!("legacy-python:{legacy_id}");
+        if !imported.insert(id.clone()) {
+            unimported.push(format!("{legacy_id} (duplicate identifier)"));
+            continue;
+        }
+        let original_state = run.state.as_deref().unwrap_or("pending");
+        let state = match original_state {
+            "done" => "complete",
+            "running" => "interrupted",
+            "pending" | "paused" | "interrupted" | "failed" => original_state,
+            _ => {
+                unimported.push(format!("{legacy_id} (unsupported state)"));
+                continue;
+            }
+        };
+        let started_at = run
+            .started_at
+            .as_deref()
+            .and_then(parse_legacy_timestamp)
+            .unwrap_or_else(current_timestamp);
+        let finished_at = run.finished_at.as_deref().and_then(parse_legacy_timestamp);
+        let elapsed_ms = finished_at.map(|finished| {
+            finished
+                .saturating_sub(started_at)
+                .max(0)
+                .saturating_mul(1000)
+        });
+        let actual_device_json = run
+            .device
+            .as_deref()
+            .map(|device| serde_json::json!({"legacy_device": device}).to_string());
+        let error = (state == "failed")
+            .then_some(run.notes.as_deref())
+            .flatten();
+        store.import_run_summary(ImportedRun {
+            id: &id,
+            state,
+            model_id: run.model_id.as_deref(),
+            actual_device_json: actual_device_json.as_deref(),
+            source_digest: run.audio_digest.as_deref().unwrap_or(""),
+            plan_fingerprint: run.plan_fingerprint.as_deref().unwrap_or(""),
+            chunks_total: run.chunks_total.max(0),
+            chunks_done: run.chunks_done.max(0),
+            chunks_failed: if state == "failed" {
+                (run.chunks_total - run.chunks_done).max(0)
+            } else {
+                0
+            },
+            cache_reused: 0,
+            elapsed_ms,
+            realtime_factor: run.realtime_factor,
+            error,
+            started_at,
+            finished_at,
+        })?;
+        imported_count += 1;
+    }
+    Ok((imported_count, unimported))
+}
+
+fn current_timestamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+fn parse_legacy_timestamp(value: &str) -> Option<i64> {
+    let year = value.get(0..4)?.parse::<i64>().ok()?;
+    let month = value.get(5..7)?.parse::<i64>().ok()?;
+    let day = value.get(8..10)?.parse::<i64>().ok()?;
+    let hour = value.get(11..13)?.parse::<i64>().ok()?;
+    let minute = value.get(14..16)?.parse::<i64>().ok()?;
+    let second = value.get(17..19)?.parse::<i64>().ok()?;
+    if !matches!(value.as_bytes().get(4), Some(b'-'))
+        || !matches!(value.as_bytes().get(7), Some(b'-'))
+        || !matches!(value.as_bytes().get(10), Some(b'T' | b't' | b' '))
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+    let adjusted_year = year - i64::from(month <= 2);
+    let era = adjusted_year.div_euclid(400);
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch = era * 146_097 + day_of_era - 719_468;
+    let local_seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
+    let suffix = value.get(19..).unwrap_or_default();
+    let offset_position = suffix.find(['+', '-']);
+    let timezone = offset_position.map_or("", |position| &suffix[position..]);
+    let offset_sign = if timezone.starts_with('+') {
+        1
+    } else if timezone.starts_with('-') {
+        -1
+    } else {
+        0
+    };
+    let offset_seconds = if offset_sign == 0 {
+        0
+    } else {
+        let hours = timezone.get(1..3)?.parse::<i64>().ok()?;
+        let minutes = timezone.get(4..6)?.parse::<i64>().ok()?;
+        if hours > 23 || minutes > 59 || timezone.as_bytes().get(3) != Some(&b':') {
+            return None;
+        }
+        offset_sign * (hours * 3_600 + minutes * 60)
+    };
+    Some(local_seconds - offset_seconds)
+}
+
 fn archive_legacy_files(source: &Path, destination: &Path) -> Result<usize, OpsError> {
     let archive = destination.join("legacy-python");
     fs::create_dir_all(&archive)?;
@@ -640,7 +790,19 @@ mod tests {
                 "title": "Persian lecture",
                 "language": "fa",
                 "sources": [{"path": audio_path.to_string_lossy()}],
-                "runs": [{"model_id": "whisper-small"}],
+                "runs": [{
+                    "id": "run-old-1",
+                    "started_at": "2025-02-01T10:00:00+00:00",
+                    "finished_at": "2025-02-01T10:05:00+00:00",
+                    "state": "done",
+                    "model_id": "whisper-small",
+                    "device": "cuda:0",
+                    "chunks_total": 4,
+                    "chunks_done": 4,
+                    "plan_fingerprint": "old-plan",
+                    "audio_digest": "old-audio",
+                    "realtime_factor": 0.5
+                }],
                 "revisions": [{
                     "id": "review-1",
                     "name": "Reviewed transcript",
@@ -708,6 +870,8 @@ mod tests {
         assert_eq!(summary.project.language, "fa");
         assert_eq!(summary.imported_sources, 1);
         assert!(summary.missing_sources.is_empty());
+        assert_eq!(summary.imported_runs, 1);
+        assert!(summary.unimported_runs.is_empty());
         assert_eq!(summary.imported_engine_segments, 1);
         assert_eq!(summary.imported_revisions, 1);
         assert!(summary.unimported_revisions.is_empty());
@@ -716,7 +880,18 @@ mod tests {
         assert_eq!(summary.project.source_count, 1);
         assert!(summary.archived_legacy_files >= 4);
         let imported = ProjectStore::open(&summary.project.path).expect("Rust project opens");
-        let run = imported.runs().expect("imported run history").remove(0);
+        let runs = imported.runs().expect("imported run history");
+        let imported_run = runs
+            .iter()
+            .find(|run| run.id.as_str() == "legacy-python:run-old-1")
+            .expect("legacy run is natively available");
+        assert_eq!(imported_run.state, "complete");
+        assert_eq!(imported_run.model_id.as_deref(), Some("whisper-small"));
+        assert_eq!(imported_run.chunks_total, 4);
+        let run = runs
+            .into_iter()
+            .find(|run| run.engine_id.as_deref() == Some("python-import"))
+            .expect("imported transcript run exists");
         let revision_id = run.output_revision_id.expect("engine revision exists");
         let transcript = imported
             .revision_snapshot(&revision_id)
@@ -782,5 +957,13 @@ mod tests {
                 .expect("projects list")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn parses_legacy_timestamp_offsets() {
+        let utc = parse_legacy_timestamp("2026-12-28T00:00:00Z").expect("UTC timestamp");
+        let tehran = parse_legacy_timestamp("2026-12-28T03:30:00+03:30").expect("offset timestamp");
+
+        assert_eq!(utc, tehran);
     }
 }

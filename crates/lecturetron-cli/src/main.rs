@@ -508,6 +508,7 @@ fn print_text(output: Output) {
             println!("Imported project: {}", summary.project.name);
             println!("Path: {}", summary.project.path.display());
             println!("Audio sources copied: {}", summary.imported_sources);
+            println!("Run summaries imported: {}", summary.imported_runs);
             println!(
                 "Engine transcript segments imported: {}",
                 summary.imported_engine_segments
@@ -531,6 +532,12 @@ fn print_text(output: Output) {
                 println!(
                     "Exports retained only in the legacy archive: {}",
                     summary.unimported_exports.len()
+                );
+            }
+            if !summary.unimported_runs.is_empty() {
+                println!(
+                    "Runs retained only in the legacy archive: {}",
+                    summary.unimported_runs.len()
                 );
             }
         }

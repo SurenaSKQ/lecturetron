@@ -213,8 +213,10 @@ Python projects can be copied into a new Rust project with `project
 import-python`. Audio sources are copied, and the original manifest, transcript
 revisions, exports, and legacy state database are retained under
 `legacy-python/` in the imported project. The engine transcript, readable user
-revisions, their notes/flags, and export history are also imported into the
-native Rust store. The original Python project is left unchanged.
+revisions, their notes/flags, export history, and manifest run summaries are
+also imported into the native Rust store. Detailed Python chunk diagnostics
+remain in the archived legacy state database. The original Python project is
+left unchanged.
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

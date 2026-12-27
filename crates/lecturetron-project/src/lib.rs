@@ -301,6 +301,25 @@ pub struct ImportedRevision<'a> {
     pub review_items: &'a [ImportedReviewItem<'a>],
 }
 
+/// Summary fields from a historical run that is being migrated.
+pub struct ImportedRun<'a> {
+    pub id: &'a str,
+    pub state: &'a str,
+    pub model_id: Option<&'a str>,
+    pub actual_device_json: Option<&'a str>,
+    pub source_digest: &'a str,
+    pub plan_fingerprint: &'a str,
+    pub chunks_total: i64,
+    pub chunks_done: i64,
+    pub chunks_failed: i64,
+    pub cache_reused: i64,
+    pub elapsed_ms: Option<i64>,
+    pub realtime_factor: Option<f64>,
+    pub error: Option<&'a str>,
+    pub started_at: i64,
+    pub finished_at: Option<i64>,
+}
+
 /// Errors from project creation, discovery, and schema migration.
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -435,6 +454,51 @@ impl ProjectStore {
         self.connection.execute(
             "UPDATE projects SET language=?1, updated_at=?2 WHERE id=(SELECT id FROM projects LIMIT 1)",
             params![language, unix_time()?],
+        )?;
+        Ok(())
+    }
+
+    /// Imports one historical run summary while preserving its stable ID.
+    pub fn import_run_summary(&mut self, run: ImportedRun<'_>) -> Result<(), ProjectError> {
+        if run.id.trim().is_empty()
+            || run.state.trim().is_empty()
+            || run.chunks_total < 0
+            || run.chunks_done < 0
+            || run.chunks_failed < 0
+            || run.cache_reused < 0
+            || run.elapsed_ms.is_some_and(|elapsed| elapsed < 0)
+            || run
+                .realtime_factor
+                .is_some_and(|factor| !factor.is_finite() || factor < 0.0)
+        {
+            return Err(ProjectError::InvalidRunData(
+                "imported run summary contains invalid values".to_owned(),
+            ));
+        }
+        let project_id = self.summary()?.id;
+        self.connection.execute(
+            "INSERT INTO runs(id, project_id, state, model_id, engine_id, actual_device_json, \
+             effective_config_json, plan_fingerprint, source_digest, chunks_total, chunks_done, \
+             chunks_failed, cache_reused, elapsed_ms, realtime_factor, error, started_at, finished_at) \
+             VALUES(?1, ?2, ?3, ?4, 'python-import', ?5, '{}', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                run.id,
+                project_id.as_str(),
+                run.state,
+                run.model_id,
+                run.actual_device_json,
+                run.plan_fingerprint,
+                run.source_digest,
+                run.chunks_total,
+                run.chunks_done,
+                run.chunks_failed,
+                run.cache_reused,
+                run.elapsed_ms,
+                run.realtime_factor,
+                run.error,
+                run.started_at,
+                run.finished_at
+            ],
         )?;
         Ok(())
     }
