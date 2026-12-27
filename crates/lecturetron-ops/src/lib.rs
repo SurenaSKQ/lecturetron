@@ -78,6 +78,8 @@ pub enum OpsError {
     EmptyIdentifier,
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("legacy state database could not be read: {0}")]
+    LegacyStateDatabase(#[from] rusqlite::Error),
 }
 
 /// Inputs for one local wavo transcription run.

@@ -46,3 +46,4 @@ symphonia = {
     ],
 }
 uuid = { version = "1.17", features = ["v4", "serde"] }
+rusqlite = { version = "0.38", features = ["bundled"] }

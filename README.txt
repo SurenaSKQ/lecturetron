@@ -215,8 +215,9 @@ revisions, exports, and legacy state database are retained under
 `legacy-python/` in the imported project. The engine transcript, readable user
 revisions, their notes/flags, export history, and manifest run summaries are
 also imported into the native Rust store. Detailed Python chunk diagnostics
-remain in the archived legacy state database. The original Python project is
-left unchanged.
+are imported when their plan/model/time identify a matching manifest run; any
+unmatched rows remain in the archived legacy state database. The original
+Python project is left unchanged.
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

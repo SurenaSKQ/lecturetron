@@ -5,11 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lecturetron_domain::{RevisionId, Segment, SegmentId, Word};
+use lecturetron_domain::{RevisionId, RunId, Segment, SegmentId, Word};
 use lecturetron_project::{
-    ChunkSave, ImportedReviewItem, ImportedRevision, ImportedRun, ProjectStore, ProjectSummary,
-    RunStart,
+    ChunkSave, ImportedChunk, ImportedReviewItem, ImportedRevision, ImportedRun, ProjectStore,
+    ProjectSummary, RunStart,
 };
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -23,6 +24,8 @@ pub struct LegacyImportSummary {
     pub missing_sources: Vec<PathBuf>,
     pub imported_runs: usize,
     pub unimported_runs: Vec<String>,
+    pub imported_chunk_diagnostics: usize,
+    pub unimported_chunk_diagnostics: Vec<String>,
     pub imported_engine_segments: usize,
     pub imported_revisions: usize,
     pub unimported_revisions: Vec<String>,
@@ -67,6 +70,12 @@ struct LegacyRun {
     audio_digest: Option<String>,
     realtime_factor: Option<f64>,
     notes: Option<String>,
+}
+
+struct ImportedRunHistory {
+    count: usize,
+    unimported: Vec<String>,
+    by_legacy_id: HashMap<String, RunId>,
 }
 
 #[derive(Deserialize)]
@@ -264,7 +273,13 @@ pub fn import_python_project(
             ),
         };
 
-        let (imported_runs, unimported_runs) = import_runs(&manifest.runs, &mut store)?;
+        let imported_run_history = import_runs(&manifest.runs, &mut store)?;
+        let (imported_chunk_diagnostics, unimported_chunk_diagnostics) = import_chunk_diagnostics(
+            &source_project.join("state.sqlite3"),
+            &manifest.runs,
+            &imported_run_history.by_legacy_id,
+            &mut store,
+        )?;
 
         let archived_legacy_files = archive_legacy_files(source_project, &project_path)?;
         let (imported_exports, unimported_exports) = import_exports(
@@ -286,8 +301,10 @@ pub fn import_python_project(
             project: summary,
             imported_sources,
             missing_sources,
-            imported_runs,
-            unimported_runs,
+            imported_runs: imported_run_history.count,
+            unimported_runs: imported_run_history.unimported,
+            imported_chunk_diagnostics,
+            unimported_chunk_diagnostics,
             imported_engine_segments,
             imported_revisions,
             unimported_revisions,
@@ -600,8 +617,9 @@ fn seconds_to_millis(seconds: f64) -> Option<i64> {
 fn import_runs(
     runs: &[LegacyRun],
     store: &mut ProjectStore,
-) -> Result<(usize, Vec<String>), OpsError> {
+) -> Result<ImportedRunHistory, OpsError> {
     let mut imported = HashSet::new();
+    let mut imported_ids = HashMap::new();
     let mut unimported = Vec::new();
     let mut imported_count = 0;
     for run in runs {
@@ -664,9 +682,206 @@ fn import_runs(
             started_at,
             finished_at,
         })?;
+        imported_ids.insert(
+            legacy_id.to_owned(),
+            RunId::new(id).ok_or(OpsError::EmptyIdentifier)?,
+        );
         imported_count += 1;
     }
-    Ok((imported_count, unimported))
+    Ok(ImportedRunHistory {
+        count: imported_count,
+        unimported,
+        by_legacy_id: imported_ids,
+    })
+}
+
+fn import_chunk_diagnostics(
+    database_path: &Path,
+    manifest_runs: &[LegacyRun],
+    imported_run_ids: &HashMap<String, RunId>,
+    store: &mut ProjectStore,
+) -> Result<(usize, Vec<String>), OpsError> {
+    if !database_path.is_file() {
+        return Ok((0, Vec::new()));
+    }
+    let connection = match Connection::open_with_flags(
+        database_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return Ok((
+                0,
+                vec![format!("legacy state database could not be read: {error}")],
+            ));
+        }
+    };
+    let has_run_chunks: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_chunks')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_run_chunks {
+        return Ok((0, Vec::new()));
+    }
+
+    let mut legacy_to_native = HashMap::new();
+    let mut unimported = Vec::new();
+    let mut runs_statement = connection.prepare(
+        "SELECT id, COALESCE(plan_fingerprint, ''), COALESCE(model_id, ''), started_at \
+         FROM runs ORDER BY id",
+    )?;
+    let old_runs = runs_statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, f64>(3)?,
+        ))
+    })?;
+    let old_runs = old_runs.collect::<Result<Vec<_>, _>>()?;
+    for (legacy_id, plan_fingerprint, model_id, started_at) in old_runs {
+        let candidates: Vec<&LegacyRun> = manifest_runs
+            .iter()
+            .filter(|run| {
+                if run
+                    .id
+                    .as_deref()
+                    .is_none_or(|id| !imported_run_ids.contains_key(id))
+                {
+                    return false;
+                }
+                let model_matches = run.model_id.as_deref().unwrap_or("") == model_id;
+                let plan_matches = !plan_fingerprint.is_empty()
+                    && run.plan_fingerprint.as_deref() == Some(plan_fingerprint.as_str());
+                model_matches && plan_matches
+            })
+            .collect();
+        let selected = if candidates.len() == 1 {
+            candidates.first().copied()
+        } else if candidates.is_empty() {
+            let by_model: Vec<(&LegacyRun, i64)> = manifest_runs
+                .iter()
+                .filter(|run| {
+                    run.id
+                        .as_deref()
+                        .is_some_and(|id| imported_run_ids.contains_key(id))
+                        && run.model_id.as_deref().unwrap_or("") == model_id
+                })
+                .filter_map(|run| {
+                    let timestamp = run.started_at.as_deref().and_then(parse_legacy_timestamp)?;
+                    Some((run, (started_at - timestamp as f64).abs() as i64))
+                })
+                .collect();
+            let mut sorted = by_model;
+            sorted.sort_by_key(|(_, distance)| *distance);
+            match sorted.as_slice() {
+                [(run, distance), ..]
+                    if *distance <= 10 && sorted.get(1).is_none_or(|(_, next)| next > distance) =>
+                {
+                    Some(*run)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(run) = selected
+            && let Some(id) = run.id.as_deref()
+            && let Some(native_id) = imported_run_ids.get(id)
+        {
+            legacy_to_native.insert(legacy_id, native_id.clone());
+        } else {
+            unimported.push(format!(
+                "legacy state run {legacy_id} (no unambiguous manifest match)"
+            ));
+        }
+    }
+
+    let mut statement = connection.prepare(
+        "SELECT run_id, chunk_id, start_s, end_s, state, model_id, device, segments, words, \
+         audio_seconds, elapsed_s, realtime_factor, attempts, cached, error \
+         FROM run_chunks ORDER BY run_id, start_s, end_s, chunk_id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, f64>(2)?,
+            row.get::<_, f64>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, i64>(8)?,
+            row.get::<_, f64>(9)?,
+            row.get::<_, f64>(10)?,
+            row.get::<_, Option<f64>>(11)?,
+            row.get::<_, i64>(12)?,
+            row.get::<_, bool>(13)?,
+            row.get::<_, String>(14)?,
+        ))
+    })?;
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let mut ordinals = HashMap::<i64, u32>::new();
+    let mut imported = 0;
+    for (
+        legacy_run_id,
+        chunk_id,
+        start_seconds,
+        end_seconds,
+        state,
+        model_id,
+        device,
+        segments,
+        words,
+        audio_seconds,
+        elapsed_seconds,
+        realtime_factor,
+        attempts,
+        cached,
+        error,
+    ) in rows
+    {
+        let Some(run_id) = legacy_to_native.get(&legacy_run_id) else {
+            continue;
+        };
+        let ordinal = ordinals.entry(legacy_run_id).or_default();
+        let chunk_ordinal = *ordinal;
+        *ordinal = ordinal.saturating_add(1);
+        let state = match state.as_str() {
+            "done" | "cached" => "complete",
+            "failed" => "failed",
+            "pending" | "running" => "pending",
+            other => other,
+        };
+        let diagnostics_json = serde_json::json!({
+            "legacy_model_id": model_id,
+            "legacy_device": device,
+            "segments": segments,
+            "words": words,
+            "audio_seconds": audio_seconds,
+            "elapsed_seconds": elapsed_seconds,
+            "realtime_factor": realtime_factor,
+            "cached": cached,
+        })
+        .to_string();
+        let cache_key = format!("legacy-python:{legacy_run_id}:{chunk_id}");
+        store.import_chunk_diagnostic(ImportedChunk {
+            run_id,
+            chunk_id: &chunk_id,
+            ordinal: chunk_ordinal,
+            start_seconds,
+            end_seconds,
+            state,
+            cache_key: &cache_key,
+            diagnostics_json: &diagnostics_json,
+            error: (!error.is_empty()).then_some(error.as_str()),
+            attempts: attempts.max(0),
+        })?;
+        imported += 1;
+    }
+    Ok((imported, unimported))
 }
 
 fn current_timestamp() -> i64 {
@@ -863,6 +1078,33 @@ mod tests {
             b"1\n00:00:00,000 --> 00:00:01,200\n",
         )
         .expect("export archived source");
+        let state_db = Connection::open(legacy.join("state.sqlite3")).expect("legacy state DB");
+        state_db
+            .execute_batch(
+                "CREATE TABLE runs (id INTEGER PRIMARY KEY, plan_fingerprint TEXT, model_id TEXT, started_at REAL);
+                 CREATE TABLE run_chunks (
+                    run_id INTEGER, chunk_id TEXT, start_s REAL, end_s REAL, state TEXT,
+                    model_id TEXT, device TEXT, segments INTEGER, words INTEGER,
+                    audio_seconds REAL, elapsed_s REAL, realtime_factor REAL,
+                    attempts INTEGER, cached INTEGER, error TEXT
+                 );",
+            )
+            .expect("legacy diagnostics tables");
+        let old_started_at =
+            parse_legacy_timestamp("2025-02-01T10:00:00+00:00").expect("legacy run timestamp");
+        state_db
+            .execute(
+                "INSERT INTO runs(id, plan_fingerprint, model_id, started_at) VALUES(1, ?1, ?2, ?3)",
+                rusqlite::params!["old-plan", "whisper-small", old_started_at as f64],
+            )
+            .expect("legacy run row");
+        state_db
+            .execute(
+                "INSERT INTO run_chunks VALUES(1, 'chunk-0001', 0.0, 1.2, 'done', 'whisper-small', 'cpu', 1, 2, 1.2, 0.6, 0.5, 2, 0, '')",
+                [],
+            )
+            .expect("legacy chunk row");
+        drop(state_db);
 
         let summary = import_python_project(&legacy, root.path().join("rust-projects"))
             .expect("legacy project imports");
@@ -872,6 +1114,8 @@ mod tests {
         assert!(summary.missing_sources.is_empty());
         assert_eq!(summary.imported_runs, 1);
         assert!(summary.unimported_runs.is_empty());
+        assert_eq!(summary.imported_chunk_diagnostics, 1);
+        assert!(summary.unimported_chunk_diagnostics.is_empty());
         assert_eq!(summary.imported_engine_segments, 1);
         assert_eq!(summary.imported_revisions, 1);
         assert!(summary.unimported_revisions.is_empty());
@@ -888,6 +1132,14 @@ mod tests {
         assert_eq!(imported_run.state, "complete");
         assert_eq!(imported_run.model_id.as_deref(), Some("whisper-small"));
         assert_eq!(imported_run.chunks_total, 4);
+        let chunks = imported
+            .chunks(&imported_run.id)
+            .expect("chunk diagnostics");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].start_ms, 0);
+        assert_eq!(chunks[0].end_ms, 1_200);
+        assert_eq!(chunks[0].attempts, 2);
+        assert_eq!(chunks[0].diagnostics.as_ref().unwrap()["words"], 2);
         let run = runs
             .into_iter()
             .find(|run| run.engine_id.as_deref() == Some("python-import"))

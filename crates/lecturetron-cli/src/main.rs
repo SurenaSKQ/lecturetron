@@ -510,6 +510,10 @@ fn print_text(output: Output) {
             println!("Audio sources copied: {}", summary.imported_sources);
             println!("Run summaries imported: {}", summary.imported_runs);
             println!(
+                "Chunk diagnostics imported: {}",
+                summary.imported_chunk_diagnostics
+            );
+            println!(
                 "Engine transcript segments imported: {}",
                 summary.imported_engine_segments
             );
@@ -538,6 +542,12 @@ fn print_text(output: Output) {
                 println!(
                     "Runs retained only in the legacy archive: {}",
                     summary.unimported_runs.len()
+                );
+            }
+            if !summary.unimported_chunk_diagnostics.is_empty() {
+                println!(
+                    "Chunk diagnostics retained only in the legacy archive: {}",
+                    summary.unimported_chunk_diagnostics.len()
                 );
             }
         }

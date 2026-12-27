@@ -320,6 +320,33 @@ pub struct ImportedRun<'a> {
     pub finished_at: Option<i64>,
 }
 
+/// One imported run chunk with its original diagnostics payload.
+pub struct ImportedChunk<'a> {
+    pub run_id: &'a RunId,
+    pub chunk_id: &'a str,
+    pub ordinal: u32,
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+    pub state: &'a str,
+    pub cache_key: &'a str,
+    pub diagnostics_json: &'a str,
+    pub error: Option<&'a str>,
+    pub attempts: i64,
+}
+
+/// Persisted chunk timing and diagnostics for a run-center view.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ChunkSummary {
+    pub id: String,
+    pub ordinal: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub state: String,
+    pub diagnostics: Option<serde_json::Value>,
+    pub error: Option<String>,
+    pub attempts: i64,
+}
+
 /// Errors from project creation, discovery, and schema migration.
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -501,6 +528,97 @@ impl ProjectStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Imports one legacy chunk diagnostic without making it eligible for cache reuse.
+    pub fn import_chunk_diagnostic(
+        &mut self,
+        chunk: ImportedChunk<'_>,
+    ) -> Result<(), ProjectError> {
+        if !chunk.start_seconds.is_finite()
+            || !chunk.end_seconds.is_finite()
+            || chunk.start_seconds < 0.0
+            || chunk.end_seconds < chunk.start_seconds
+            || chunk.attempts < 0
+            || chunk.chunk_id.trim().is_empty()
+            || chunk.state.trim().is_empty()
+        {
+            return Err(ProjectError::InvalidRunData(
+                "imported chunk diagnostic contains invalid values".to_owned(),
+            ));
+        }
+        let _: serde_json::Value = serde_json::from_str(chunk.diagnostics_json)
+            .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+        let project_id = self.summary()?.id;
+        let exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND project_id=?2)",
+            params![chunk.run_id.as_str(), project_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(ProjectError::InvalidRunData(
+                "imported chunk run does not belong to this project".to_owned(),
+            ));
+        }
+        let id = format!("{}:legacy:{}", chunk.run_id.as_str(), chunk.chunk_id);
+        self.connection.execute(
+            "INSERT INTO chunks(id, run_id, ordinal, start_ms, end_ms, state, cache_key, \
+             output_json, diagnostics_json, error, attempts) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10)",
+            params![
+                id,
+                chunk.run_id.as_str(),
+                i64::from(chunk.ordinal),
+                seconds_to_millis(chunk.start_seconds)?,
+                seconds_to_millis(chunk.end_seconds)?,
+                chunk.state,
+                chunk.cache_key,
+                chunk.diagnostics_json,
+                chunk.error,
+                chunk.attempts
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Loads persisted chunk diagnostics in audio order.
+    pub fn chunks(&self, run_id: &RunId) -> Result<Vec<ChunkSummary>, ProjectError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, ordinal, start_ms, end_ms, state, diagnostics_json, error, attempts \
+             FROM chunks WHERE run_id=?1 ORDER BY ordinal",
+        )?;
+        let rows = statement.query_map([run_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, ordinal, start_ms, end_ms, state, diagnostics_json, error, attempts) = row?;
+            let diagnostics = diagnostics_json
+                .map(|payload| {
+                    serde_json::from_str(&payload)
+                        .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))
+                })
+                .transpose()?;
+            Ok(ChunkSummary {
+                id,
+                ordinal,
+                start_ms,
+                end_ms,
+                state,
+                diagnostics,
+                error,
+                attempts,
+            })
+        })
+        .collect()
     }
 
     /// Adds a source by copying it into the project or recording its canonical path.

@@ -19,6 +19,7 @@ lecturetron-infer-wavo = { path = "../lecturetron-infer-wavo", features = ["hub"
 lecturetron-infer-whisper = { path = "../lecturetron-infer-whisper" }
 lecturetron-language = { path = "../lecturetron-language" }
 lecturetron-project = { path = "../lecturetron-project" }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json = "1.0"
 sha2.workspace = true

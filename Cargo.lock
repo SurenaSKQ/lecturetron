@@ -861,6 +861,7 @@ dependencies = [
  "lecturetron-inference",
  "lecturetron-language",
  "lecturetron-project",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
