@@ -328,6 +328,39 @@ pub fn effective_config(profile_name: Option<&str>) -> Result<EffectiveConfig, O
     Ok(config)
 }
 
+/// Loads and validates the effective project configuration after applying a profile.
+pub fn project_effective_config(
+    project_path: impl AsRef<Path>,
+    profile_name: Option<&str>,
+) -> Result<EffectiveConfig, OpsError> {
+    let project = ProjectStore::open(project_path)?;
+    let stored = project.project_config_json()?;
+    let mut config = if stored.trim() == "{}" {
+        EffectiveConfig::default()
+    } else {
+        serde_json::from_str(&stored).map_err(|error| {
+            OpsError::Run(format!("saved project configuration is invalid: {error}"))
+        })?
+    };
+    if let Some(name) = profile_name {
+        apply_profile(&mut config, name)?;
+    }
+    validate(&config)?;
+    Ok(config)
+}
+
+/// Validates and saves complete project-level configuration overrides.
+pub fn set_project_config(
+    project_path: impl AsRef<Path>,
+    config: &EffectiveConfig,
+) -> Result<(), OpsError> {
+    validate(config)?;
+    let serialized = serde_json::to_string(config)
+        .map_err(|error| OpsError::Run(format!("could not serialize project config: {error}")))?;
+    ProjectStore::open(project_path)?.set_project_config_json(&serialized)?;
+    Ok(())
+}
+
 /// Returns model metadata without downloading any model files.
 pub fn model_catalog() -> ModelCatalogReport {
     let models = available_models();
@@ -410,7 +443,7 @@ pub fn preview_source_plan(
     } else {
         project.path().join(source_path)
     };
-    let config = effective_config(profile)?;
+    let config = project_effective_config(project.path(), profile)?;
     validate_vad_backend(&config)?;
     let block_seconds = config
         .chunking
@@ -623,7 +656,7 @@ pub fn transcribe_source_with_control(
             "run was stopped before model loading began".to_owned(),
         ));
     }
-    let mut config = effective_config(request.profile)?;
+    let mut config = project_effective_config(request.project_path, request.profile)?;
     config.model.model_id = Some(request.model_id.to_owned());
     config.model.device = request.device.clone();
     validate(&config)?;
@@ -958,7 +991,8 @@ pub fn create_normalized_revision(
         RevisionId::new(source_revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
     let revision_id = project.create_draft_revision(&source_revision_id, name, author_label)?;
-    let normalizer = PersianNormalizer::default();
+    let config = project_effective_config(project.path(), None)?;
+    let normalizer = PersianNormalizer::with_settings(config.postprocess);
     let snapshot = project.revision_snapshot(&revision_id)?;
     for segment in snapshot.segments {
         let normalized = normalizer.normalize(&segment.text);
@@ -1353,6 +1387,29 @@ mod tests {
 
         assert_eq!(catalog.len(), 11);
         assert!(catalog.iter().any(|profile| profile.name == "tiny-vram"));
+    }
+
+    #[test]
+    fn project_config_persists_and_profiles_overlay_project_values() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = create_project(root.path(), "Config overrides").expect("project creation");
+        let mut config = EffectiveConfig::default();
+        config.model.language = Some("en".to_owned());
+        config.model.vad_filter = false;
+        config.chunking.target_seconds = 24.0;
+        set_project_config(&project.path, &config).expect("project config saves");
+
+        let effective = project_effective_config(&project.path, Some("noisy"))
+            .expect("profile overlays saved project config");
+        assert_eq!(effective.model.language.as_deref(), Some("en"));
+        assert_eq!(effective.chunking.target_seconds, 24.0);
+        assert!(effective.denoise.enabled);
+
+        let reopened =
+            project_effective_config(&project.path, None).expect("saved project config reloads");
+        assert_eq!(reopened.model.language.as_deref(), Some("en"));
+        assert!(!reopened.model.vad_filter);
+        assert_eq!(reopened.chunking.target_seconds, 24.0);
     }
 
     #[test]

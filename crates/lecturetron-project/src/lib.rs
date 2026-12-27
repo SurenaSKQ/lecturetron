@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const DATABASE_NAME: &str = "project.sqlite3";
-const CURRENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE projects (
@@ -481,6 +481,32 @@ impl ProjectStore {
         self.connection.execute(
             "UPDATE projects SET language=?1, updated_at=?2 WHERE id=(SELECT id FROM projects LIMIT 1)",
             params![language, unix_time()?],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the project's complete effective-configuration override JSON.
+    pub fn project_config_json(&self) -> Result<String, ProjectError> {
+        self.connection
+            .query_row("SELECT config_json FROM projects LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .ok_or_else(|| ProjectError::MissingProject(self.path.clone()))
+    }
+
+    /// Saves validated JSON for the project's effective-configuration override.
+    pub fn set_project_config_json(&mut self, config_json: &str) -> Result<(), ProjectError> {
+        let value: serde_json::Value = serde_json::from_str(config_json)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        if !value.is_object() {
+            return Err(ProjectError::InvalidRunData(
+                "project configuration must be a JSON object".to_owned(),
+            ));
+        }
+        self.connection.execute(
+            "UPDATE projects SET config_json=?1, updated_at=?2",
+            params![config_json, unix_time()?],
         )?;
         Ok(())
     }
@@ -1809,7 +1835,7 @@ fn open_connection(path: &Path) -> Result<Connection, ProjectError> {
 }
 
 fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
-    let version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let mut version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > CURRENT_SCHEMA_VERSION {
         return Err(ProjectError::NewerSchema {
             found: version,
@@ -1819,7 +1845,16 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
     if version == 0 {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(SCHEMA_V1)?;
-        transaction.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        transaction.pragma_update(None, "user_version", 1)?;
+        transaction.commit()?;
+        version = 1;
+    }
+    if version == 1 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(
+            "ALTER TABLE projects ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}';",
+        )?;
+        transaction.pragma_update(None, "user_version", 2)?;
         transaction.commit()?;
     }
     Ok(())
@@ -2060,7 +2095,7 @@ mod tests {
         let project = ProjectStore::create(root.path(), "هفته سوم").expect("project creation");
         let store = ProjectStore::open(&project.path).expect("published project opens");
 
-        assert_eq!(store.schema_version().expect("schema version"), 1);
+        assert_eq!(store.schema_version().expect("schema version"), 2);
         assert_eq!(project.name, "هفته سوم");
         assert!(project.path.join("audio").is_dir());
         assert!(project.path.join("transcripts").is_dir());
@@ -2083,6 +2118,58 @@ mod tests {
         assert_eq!(
             fs::read_dir(root.path()).expect("root is readable").count(),
             0
+        );
+    }
+
+    #[test]
+    fn schema_one_projects_migrate_without_losing_project_records() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let path = root.path().join("legacy-rust-project");
+        fs::create_dir_all(&path).expect("project directory");
+        let db_path = path.join(DATABASE_NAME);
+        let connection = Connection::open(&db_path).expect("schema-one database opens");
+        connection
+            .execute_batch(SCHEMA_V1)
+            .expect("schema-one schema is created");
+        connection
+            .pragma_update(None, "user_version", 1)
+            .expect("schema-one version is recorded");
+        connection
+            .execute(
+                "INSERT INTO projects(id, name, title, language, state, created_at, updated_at) \
+                 VALUES('project-v1', 'Existing project', 'Existing title', 'fa', 'ready', 10, 10)",
+                [],
+            )
+            .expect("existing project row is inserted");
+        drop(connection);
+
+        let store = ProjectStore::open(&path).expect("schema-one project migrates");
+        let summary = store.summary().expect("project remains readable");
+        assert_eq!(store.schema_version().expect("schema version"), 2);
+        assert_eq!(summary.name, "Existing project");
+        assert_eq!(summary.title, "Existing title");
+        assert_eq!(store.project_config_json().expect("default config"), "{}");
+    }
+
+    #[test]
+    fn project_config_json_must_be_an_object_and_survives_reopening() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let summary =
+            ProjectStore::create(root.path(), "Project config").expect("project creation");
+        let mut store = ProjectStore::open(&summary.path).expect("project opens");
+
+        assert!(store.set_project_config_json("[]").is_err());
+        store
+            .set_project_config_json("{\"model\":{\"language\":\"en\"}}")
+            .expect("object config saves");
+        drop(store);
+
+        assert_eq!(
+            ProjectStore::open(&summary.path)
+                .expect("project reopens")
+                .project_config_json()
+                .expect("saved config loads"),
+            "{\"model\":{\"language\":\"en\"}}"
         );
     }
 

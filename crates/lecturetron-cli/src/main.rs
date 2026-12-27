@@ -11,10 +11,11 @@ use lecturetron_ops::{
     compare_revisions, create_draft_revision, create_normalized_revision, create_project,
     delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
     export_history, export_revision, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, preview_source_plan, profile_catalog, publish_revision,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
-    revision_snapshot, run_detail_snapshot, split_revision_segment, transcribe_source_with_control,
-    workspace_snapshot,
+    merge_revision_segments, model_catalog, preview_source_plan, profile_catalog,
+    project_effective_config, publish_revision, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
+    run_detail_snapshot, set_project_config, split_revision_segment,
+    transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -63,6 +64,15 @@ enum ProjectCommand {
     },
     Workspace {
         project: std::path::PathBuf,
+    },
+    Config {
+        project: std::path::PathBuf,
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    SetConfig {
+        project: std::path::PathBuf,
+        config_file: std::path::PathBuf,
     },
     ImportPython {
         source: std::path::PathBuf,
@@ -334,6 +344,8 @@ enum CliError {
     Ops(#[from] OpsError),
     #[error("could not serialize JSON output: {0}")]
     Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
     #[error("model path must have a UTF-8 file name")]
     ModelIdentifier,
     #[error("revision identifier cannot be empty")]
@@ -370,6 +382,21 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Project {
             command: ProjectCommand::Workspace { project },
         } => Output::Workspace(Box::new(workspace_snapshot(project)?)),
+        Command::Project {
+            command: ProjectCommand::Config { project, profile },
+        } => Output::EffectiveConfig(project_effective_config(project, profile.as_deref())?),
+        Command::Project {
+            command:
+                ProjectCommand::SetConfig {
+                    project,
+                    config_file,
+                },
+        } => {
+            let serialized = std::fs::read_to_string(config_file)?;
+            let config: EffectiveConfig = serde_json::from_str(&serialized)?;
+            set_project_config(&project, &config)?;
+            Output::EffectiveConfig(project_effective_config(&project, None)?)
+        }
         Command::Project {
             command:
                 ProjectCommand::ImportPython {
@@ -1146,6 +1173,47 @@ mod tests {
             Command::Project {
                 command: ProjectCommand::Workspace { project }
             } if project == std::path::Path::new("projects/project-1")
+        ));
+    }
+
+    #[test]
+    fn parses_project_config_resolution_and_save_commands() {
+        let resolved = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "config",
+            "projects/project-1",
+            "--profile",
+            "noisy",
+        ])
+        .expect("project config command is valid");
+        assert!(matches!(
+            resolved.command,
+            Command::Project {
+                command: ProjectCommand::Config {
+                    project,
+                    profile: Some(profile),
+                }
+            } if project == std::path::Path::new("projects/project-1") && profile == "noisy"
+        ));
+
+        let saved = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "set-config",
+            "projects/project-1",
+            "settings.json",
+        ])
+        .expect("project config save command is valid");
+        assert!(matches!(
+            saved.command,
+            Command::Project {
+                command: ProjectCommand::SetConfig {
+                    project,
+                    config_file,
+                }
+            } if project == std::path::Path::new("projects/project-1")
+                && config_file == std::path::Path::new("settings.json")
         ));
     }
 
