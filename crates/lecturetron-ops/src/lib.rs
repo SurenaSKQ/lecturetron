@@ -2,12 +2,13 @@
 
 use lecturetron_audio::{AudioError, DEFAULT_BLOCK_SECONDS, stream_wav};
 use lecturetron_config::{ConfigError, EffectiveConfig, apply_profile, profiles, validate};
-use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId};
+use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
 use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
 use lecturetron_inference::{AsrEngine, DecodeOptions, InferenceError};
 use lecturetron_project::{
-    ChunkSave, ProjectError, ProjectStore, ProjectSummary, RunSummary, SourceSummary,
+    ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
+    RunSummary, SourceSummary,
 };
 use serde::Serialize;
 use std::cell::Cell;
@@ -54,6 +55,8 @@ pub enum OpsError {
     Inference(#[from] InferenceError),
     #[error("run failed: {0}")]
     Run(String),
+    #[error("an identifier cannot be empty")]
+    EmptyIdentifier,
 }
 
 /// Inputs for one local wavo transcription run.
@@ -263,6 +266,53 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
 /// Reads persisted run history for a project through the shared ops boundary.
 pub fn list_runs(project_path: impl AsRef<Path>) -> Result<Vec<RunSummary>, OpsError> {
     Ok(ProjectStore::open(project_path)?.runs()?)
+}
+
+/// Lists transcript revisions through the shared workflow boundary.
+pub fn revision_catalog(project_path: impl AsRef<Path>) -> Result<Vec<RevisionSummary>, OpsError> {
+    Ok(ProjectStore::open(project_path)?.revisions()?)
+}
+
+/// Loads the complete immutable segment snapshot for a revision.
+pub fn revision_snapshot(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+) -> Result<RevisionSnapshot, OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    Ok(ProjectStore::open(project_path)?.revision_snapshot(&revision_id)?)
+}
+
+/// Creates a named editable revision from an existing engine or published revision.
+pub fn create_draft_revision(
+    project_path: impl AsRef<Path>,
+    source_revision_id: &str,
+    name: &str,
+    author_label: &str,
+) -> Result<RevisionId, OpsError> {
+    let source_revision_id =
+        RevisionId::new(source_revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.create_draft_revision(&source_revision_id, name, author_label)?)
+}
+
+/// Applies a timing-preserving text edit to a draft revision.
+pub fn edit_revision_segment(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+    segment_id: &str,
+    text: &str,
+) -> Result<(), OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.edit_segment_text(&revision_id, &segment_id, text)?)
+}
+
+/// Publishes one finished transcript draft.
+pub fn publish_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Result<(), OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.publish_revision(&revision_id)?)
 }
 
 fn parse_block_ordinal(block_id: &str) -> Result<u32, String> {

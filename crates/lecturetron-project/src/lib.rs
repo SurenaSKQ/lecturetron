@@ -5,8 +5,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lecturetron_domain::{ProjectId, RunId, Segment, SourceId};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use lecturetron_domain::{ProjectId, RevisionId, RunId, Segment, SegmentId, SourceId};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -177,6 +177,7 @@ pub struct RunSummary {
     pub model_id: Option<String>,
     pub engine_id: Option<String>,
     pub actual_device_json: Option<String>,
+    pub output_revision_id: Option<RevisionId>,
     pub chunks_total: i64,
     pub chunks_done: i64,
     pub chunks_failed: i64,
@@ -184,6 +185,39 @@ pub struct RunSummary {
     pub error: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+}
+
+/// Immutable revision metadata from the project store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RevisionSummary {
+    pub id: RevisionId,
+    pub parent_revision_id: Option<RevisionId>,
+    pub source_revision_id: Option<RevisionId>,
+    pub source_run_id: Option<RunId>,
+    pub name: String,
+    pub author_label: String,
+    pub status: String,
+    pub created_at: i64,
+    pub published_at: Option<i64>,
+}
+
+/// A revision and its ordered segment snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RevisionSnapshot {
+    pub revision: RevisionSummary,
+    pub segments: Vec<Segment>,
+}
+
+/// Review flag or note attached to a draft segment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReviewItemSummary {
+    pub id: String,
+    pub segment_id: SegmentId,
+    pub kind: String,
+    pub body: String,
+    pub resolved: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// One durable chunk result supplied by the run orchestrator.
@@ -585,7 +619,8 @@ impl ProjectStore {
             )));
         }
         let elapsed_ms = i64::try_from(elapsed_ms).map_err(|_| ProjectError::SourceTooLarge)?;
-        let changed = self.connection.execute(
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute(
             "UPDATE runs SET state=?1, elapsed_ms=?2, error=?3, finished_at=?4 \
              WHERE id=?5 AND state='running'",
             params![state, elapsed_ms, error, unix_time()?, run_id.as_str()],
@@ -595,13 +630,19 @@ impl ProjectStore {
                 "run does not exist or is already finished".to_owned(),
             ));
         }
+        if state == "complete" {
+            materialize_engine_revision(&transaction, run_id)?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
     /// Lists persisted runs with newest activity first.
     pub fn runs(&self) -> Result<Vec<RunSummary>, ProjectError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, state, profile, model_id, engine_id, actual_device_json, chunks_total, chunks_done, \
+            "SELECT id, state, profile, model_id, engine_id, actual_device_json, \
+             (SELECT id FROM revisions r WHERE r.source_run_id=runs.id AND r.status='engine' LIMIT 1), \
+             chunks_total, chunks_done, \
              chunks_failed, elapsed_ms, error, started_at, finished_at \
              FROM runs WHERE project_id=(SELECT id FROM projects LIMIT 1) \
              ORDER BY started_at DESC, id DESC",
@@ -614,13 +655,14 @@ impl ProjectStore {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
-                row.get::<_, i64>(6)?,
+                row.get::<_, Option<String>>(6)?,
                 row.get::<_, i64>(7)?,
                 row.get::<_, i64>(8)?,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<String>>(10)?,
-                row.get::<_, i64>(11)?,
-                row.get::<_, Option<i64>>(12)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, i64>(12)?,
+                row.get::<_, Option<i64>>(13)?,
             ))
         })?;
         rows.map(|row| {
@@ -631,6 +673,7 @@ impl ProjectStore {
                 model_id,
                 engine_id,
                 actual_device_json,
+                output_revision_id,
                 chunks_total,
                 chunks_done,
                 chunks_failed,
@@ -646,6 +689,10 @@ impl ProjectStore {
                 model_id,
                 engine_id,
                 actual_device_json,
+                output_revision_id: match output_revision_id {
+                    Some(id) => Some(RevisionId::new(id).ok_or(ProjectError::InvalidIdentifier)?),
+                    None => None,
+                },
                 chunks_total,
                 chunks_done,
                 chunks_failed,
@@ -653,6 +700,420 @@ impl ProjectStore {
                 error,
                 started_at,
                 finished_at,
+            })
+        })
+        .collect()
+    }
+
+    /// Lists all immutable engine and user revisions for this project.
+    pub fn revisions(&self) -> Result<Vec<RevisionSummary>, ProjectError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, parent_revision_id, source_revision_id, source_run_id, name, \
+             author_label, status, created_at, published_at FROM revisions \
+             WHERE project_id=(SELECT id FROM projects LIMIT 1) ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([], read_revision_fields)?;
+        rows.map(|row| revision_summary(row?)).collect()
+    }
+
+    /// Loads one revision and its segment snapshot in timeline order.
+    pub fn revision_snapshot(
+        &self,
+        revision_id: &RevisionId,
+    ) -> Result<RevisionSnapshot, ProjectError> {
+        let revision_fields = self.connection.query_row(
+            "SELECT id, parent_revision_id, source_revision_id, source_run_id, name, \
+             author_label, status, created_at, published_at FROM revisions \
+             WHERE id=?1 AND project_id=(SELECT id FROM projects LIMIT 1)",
+            [revision_id.as_str()],
+            read_revision_fields,
+        )?;
+        let revision = revision_summary(revision_fields)?;
+        let mut statement = self.connection.prepare(
+            "SELECT payload_json FROM revision_segments WHERE revision_id=?1 ORDER BY ordinal",
+        )?;
+        let rows = statement.query_map([revision_id.as_str()], |row| row.get::<_, String>(0))?;
+        let segments = rows
+            .map(|row| {
+                let payload = row?;
+                serde_json::from_str(&payload)
+                    .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))
+            })
+            .collect::<Result<Vec<Segment>, _>>()?;
+        Ok(RevisionSnapshot { revision, segments })
+    }
+
+    /// Creates an editable draft as a complete copy of an existing revision.
+    pub fn create_draft_revision(
+        &mut self,
+        source_revision_id: &RevisionId,
+        name: &str,
+        author_label: &str,
+    ) -> Result<RevisionId, ProjectError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ProjectError::InvalidRunData(
+                "revision name cannot be empty".to_owned(),
+            ));
+        }
+        let project_id = self.summary()?.id;
+        let id =
+            RevisionId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
+        let now = unix_time()?;
+        let transaction = self.connection.transaction()?;
+        let source_revision_root: Option<String> = transaction
+            .query_row(
+                "SELECT COALESCE(source_revision_id, id) FROM revisions \
+                 WHERE id=?1 AND project_id=?2",
+                params![source_revision_id.as_str(), project_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(source_revision_root) = source_revision_root else {
+            return Err(ProjectError::InvalidRunData(
+                "source revision does not belong to this project".to_owned(),
+            ));
+        };
+        transaction.execute(
+            "INSERT INTO revisions(id, project_id, parent_revision_id, source_revision_id, \
+             name, author_label, status, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'draft', ?7)",
+            params![
+                id.as_str(),
+                project_id.as_str(),
+                source_revision_id.as_str(),
+                source_revision_root,
+                name,
+                author_label,
+                now
+            ],
+        )?;
+        transaction.execute(
+            "INSERT INTO revision_segments(revision_id, segment_id, ordinal, payload_json) \
+             SELECT ?1, segment_id, ordinal, payload_json FROM revision_segments WHERE revision_id=?2",
+            params![id.as_str(), source_revision_id.as_str()],
+        )?;
+        let review_items = {
+            let mut statement = transaction.prepare(
+                "SELECT segment_id, kind, body, resolved FROM review_items WHERE revision_id=?1",
+            )?;
+            let rows = statement.query_map([source_revision_id.as_str()], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (segment_id, kind, body, resolved) in review_items {
+            transaction.execute(
+                "INSERT INTO review_items(id, revision_id, segment_id, kind, body, resolved, created_at, updated_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![Uuid::new_v4().to_string(), id.as_str(), segment_id, kind, body, resolved, now],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    /// Edits draft text while preserving segment timing and marking word alignment stale.
+    pub fn edit_segment_text(
+        &mut self,
+        revision_id: &RevisionId,
+        segment_id: &SegmentId,
+        text: &str,
+    ) -> Result<(), ProjectError> {
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let payload: String = transaction
+            .query_row(
+                "SELECT payload_json FROM revision_segments WHERE revision_id=?1 AND segment_id=?2",
+                params![revision_id.as_str(), segment_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ProjectError::InvalidRunData("segment was not found in revision".to_owned())
+            })?;
+        let mut segment: Segment = serde_json::from_str(&payload)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        if segment.text != text {
+            segment.text = text.to_owned();
+            segment.words.clear();
+            segment.confidence = None;
+        }
+        let payload = serde_json::to_string(&segment)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        transaction.execute(
+            "UPDATE revision_segments SET payload_json=?1 WHERE revision_id=?2 AND segment_id=?3",
+            params![payload, revision_id.as_str(), segment_id.as_str()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Removes a segment from a draft and compacts the segment order.
+    pub fn delete_segment(
+        &mut self,
+        revision_id: &RevisionId,
+        segment_id: &SegmentId,
+    ) -> Result<(), ProjectError> {
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let mut segments = load_revision_segments(&transaction, revision_id)?;
+        let original_len = segments.len();
+        segments.retain(|segment| segment.id != *segment_id);
+        if segments.len() == original_len {
+            return Err(ProjectError::InvalidRunData(
+                "segment was not found in revision".to_owned(),
+            ));
+        }
+        transaction.execute(
+            "DELETE FROM review_items WHERE revision_id=?1 AND segment_id=?2",
+            params![revision_id.as_str(), segment_id.as_str()],
+        )?;
+        replace_revision_segments(&transaction, revision_id, &segments)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Restores one segment from the immutable engine source of a draft.
+    pub fn restore_engine_segment(
+        &mut self,
+        revision_id: &RevisionId,
+        segment_id: &SegmentId,
+    ) -> Result<(), ProjectError> {
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let source_revision_id: String = transaction
+            .query_row(
+                "SELECT source_revision_id FROM revisions WHERE id=?1",
+                [revision_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ProjectError::InvalidRunData("revision was not found".to_owned()))?;
+        let source_revision_id =
+            RevisionId::new(source_revision_id).ok_or(ProjectError::InvalidIdentifier)?;
+        let ordinal: i64 = transaction
+            .query_row(
+                "SELECT ordinal FROM revision_segments WHERE revision_id=?1 AND segment_id=?2",
+                params![source_revision_id.as_str(), segment_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                ProjectError::InvalidRunData("segment was not found in engine output".to_owned())
+            })?;
+        let payload: String = transaction.query_row(
+            "SELECT payload_json FROM revision_segments WHERE revision_id=?1 AND segment_id=?2",
+            params![source_revision_id.as_str(), segment_id.as_str()],
+            |row| row.get(0),
+        )?;
+        let original: Segment = serde_json::from_str(&payload)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        let mut segments = load_revision_segments(&transaction, revision_id)?;
+        segments.retain(|segment| segment.id != *segment_id);
+        let insert_at = usize::try_from(ordinal)
+            .unwrap_or(segments.len())
+            .min(segments.len());
+        segments.insert(insert_at, original);
+        replace_revision_segments(&transaction, revision_id, &segments)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Splits a draft segment at an explicit time and creates a stable new right ID.
+    pub fn split_segment(
+        &mut self,
+        revision_id: &RevisionId,
+        segment_id: &SegmentId,
+        split_seconds: f64,
+        left_text: &str,
+        right_text: &str,
+    ) -> Result<SegmentId, ProjectError> {
+        if !split_seconds.is_finite() || left_text.trim().is_empty() || right_text.trim().is_empty()
+        {
+            return Err(ProjectError::InvalidRunData(
+                "split needs a finite time and non-empty text on both sides".to_owned(),
+            ));
+        }
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let mut segments = load_revision_segments(&transaction, revision_id)?;
+        let index = segments
+            .iter()
+            .position(|segment| segment.id == *segment_id)
+            .ok_or_else(|| {
+                ProjectError::InvalidRunData("segment was not found in revision".to_owned())
+            })?;
+        let segment = &mut segments[index];
+        if split_seconds <= segment.start_seconds || split_seconds >= segment.end_seconds {
+            return Err(ProjectError::InvalidRunData(
+                "split time must be inside the segment interval".to_owned(),
+            ));
+        }
+        let mut right = segment.clone();
+        right.id =
+            SegmentId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
+        right.start_seconds = split_seconds;
+        right.text = right_text.trim().to_owned();
+        right.words.clear();
+        right.confidence = None;
+        segment.end_seconds = split_seconds;
+        segment.text = left_text.trim().to_owned();
+        segment.words.clear();
+        segment.confidence = None;
+        let right_id = right.id.clone();
+        segments.insert(index + 1, right);
+        replace_revision_segments(&transaction, revision_id, &segments)?;
+        transaction.commit()?;
+        Ok(right_id)
+    }
+
+    /// Merges adjacent draft segments while retaining the left segment identifier.
+    pub fn merge_segments(
+        &mut self,
+        revision_id: &RevisionId,
+        left_id: &SegmentId,
+        right_id: &SegmentId,
+    ) -> Result<(), ProjectError> {
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let mut segments = load_revision_segments(&transaction, revision_id)?;
+        let left_index = segments
+            .iter()
+            .position(|segment| segment.id == *left_id)
+            .ok_or_else(|| ProjectError::InvalidRunData("left segment was not found".to_owned()))?;
+        if segments.get(left_index + 1).map(|segment| &segment.id) != Some(right_id) {
+            return Err(ProjectError::InvalidRunData(
+                "segments must be adjacent and ordered in the revision".to_owned(),
+            ));
+        }
+        let right = segments.remove(left_index + 1);
+        transaction.execute(
+            "UPDATE review_items SET segment_id=?1, updated_at=?2 \
+             WHERE revision_id=?3 AND segment_id=?4",
+            params![
+                left_id.as_str(),
+                unix_time()?,
+                revision_id.as_str(),
+                right_id.as_str()
+            ],
+        )?;
+        let left = &mut segments[left_index];
+        left.end_seconds = right.end_seconds;
+        left.text = format!("{} {}", left.text.trim_end(), right.text.trim_start())
+            .trim()
+            .to_owned();
+        left.words.clear();
+        left.confidence = None;
+        replace_revision_segments(&transaction, revision_id, &segments)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Adds a note or flag to a segment in a draft revision.
+    pub fn add_review_item(
+        &mut self,
+        revision_id: &RevisionId,
+        segment_id: &SegmentId,
+        kind: &str,
+        body: &str,
+    ) -> Result<String, ProjectError> {
+        if kind.trim().is_empty() {
+            return Err(ProjectError::InvalidRunData(
+                "review item kind cannot be empty".to_owned(),
+            ));
+        }
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let found: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision_segments WHERE revision_id=?1 AND segment_id=?2)",
+            params![revision_id.as_str(), segment_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !found {
+            return Err(ProjectError::InvalidRunData(
+                "review item segment was not found in revision".to_owned(),
+            ));
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = unix_time()?;
+        transaction.execute(
+            "INSERT INTO review_items(id, revision_id, segment_id, kind, body, created_at, updated_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![id, revision_id.as_str(), segment_id.as_str(), kind.trim(), body, now],
+        )?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    /// Changes whether a review note or flag is resolved.
+    pub fn resolve_review_item(
+        &mut self,
+        item_id: &str,
+        resolved: bool,
+    ) -> Result<(), ProjectError> {
+        let changed = self.connection.execute(
+            "UPDATE review_items SET resolved=?1, updated_at=?2 WHERE id=?3 AND revision_id IN \
+             (SELECT id FROM revisions WHERE project_id=(SELECT id FROM projects LIMIT 1))",
+            params![resolved, unix_time()?, item_id],
+        )?;
+        if changed != 1 {
+            return Err(ProjectError::InvalidRunData(
+                "review item was not found in this project".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Publishes one draft as an immutable selected transcript revision.
+    pub fn publish_revision(&mut self, revision_id: &RevisionId) -> Result<(), ProjectError> {
+        let changed = self.connection.execute(
+            "UPDATE revisions SET status='published', published_at=?1 WHERE id=?2 AND \
+             project_id=(SELECT id FROM projects LIMIT 1) AND status='draft'",
+            params![unix_time()?, revision_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(ProjectError::InvalidRunData(
+                "only a draft revision from this project can be published".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lists review notes and flags for one revision in creation order.
+    pub fn review_items(
+        &self,
+        revision_id: &RevisionId,
+    ) -> Result<Vec<ReviewItemSummary>, ProjectError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, segment_id, kind, body, resolved, created_at, updated_at FROM review_items \
+             WHERE revision_id=?1 ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([revision_id.as_str()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, segment_id, kind, body, resolved, created_at, updated_at) = row?;
+            Ok(ReviewItemSummary {
+                id,
+                segment_id: SegmentId::new(segment_id).ok_or(ProjectError::InvalidIdentifier)?,
+                kind,
+                body,
+                resolved,
+                created_at,
+                updated_at,
             })
         })
         .collect()
@@ -773,6 +1234,156 @@ fn seconds_to_millis(seconds: f64) -> Result<i64, ProjectError> {
     Ok(milliseconds as i64)
 }
 
+fn materialize_engine_revision(
+    transaction: &Transaction<'_>,
+    run_id: &RunId,
+) -> Result<RevisionId, ProjectError> {
+    let (project_id, model_id): (String, Option<String>) = transaction.query_row(
+        "SELECT project_id, model_id FROM runs WHERE id=?1 AND state='complete'",
+        [run_id.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let revision_id =
+        RevisionId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
+    let name = model_id.map_or_else(
+        || "Engine output".to_owned(),
+        |model| format!("Engine output: {model}"),
+    );
+    let now = unix_time()?;
+    transaction.execute(
+        "INSERT INTO revisions(id, project_id, source_run_id, name, author_label, status, created_at) \
+         VALUES(?1, ?2, ?3, ?4, 'LectureTron engine', 'engine', ?5)",
+        params![revision_id.as_str(), project_id, run_id.as_str(), name, now],
+    )?;
+    let payloads = {
+        let mut statement = transaction.prepare(
+            "SELECT payload_json FROM engine_segments WHERE run_id=?1 ORDER BY start_ms, segment_id",
+        )?;
+        let rows = statement.query_map([run_id.as_str()], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (ordinal, payload) in payloads.into_iter().enumerate() {
+        let segment: Segment = serde_json::from_str(&payload)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        transaction.execute(
+            "INSERT INTO revision_segments(revision_id, segment_id, ordinal, payload_json) \
+             VALUES(?1, ?2, ?3, ?4)",
+            params![
+                revision_id.as_str(),
+                segment.id.as_str(),
+                i64::try_from(ordinal).map_err(|_| ProjectError::SourceTooLarge)?,
+                payload
+            ],
+        )?;
+    }
+    Ok(revision_id)
+}
+
+type RevisionFields = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    String,
+    i64,
+    Option<i64>,
+);
+
+fn read_revision_fields(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionFields> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
+fn revision_summary(fields: RevisionFields) -> Result<RevisionSummary, ProjectError> {
+    let (id, parent, source, source_run, name, author_label, status, created_at, published_at) =
+        fields;
+    Ok(RevisionSummary {
+        id: RevisionId::new(id).ok_or(ProjectError::InvalidIdentifier)?,
+        parent_revision_id: parent
+            .map(|id| RevisionId::new(id).ok_or(ProjectError::InvalidIdentifier))
+            .transpose()?,
+        source_revision_id: source
+            .map(|id| RevisionId::new(id).ok_or(ProjectError::InvalidIdentifier))
+            .transpose()?,
+        source_run_id: source_run
+            .map(|id| RunId::new(id).ok_or(ProjectError::InvalidIdentifier))
+            .transpose()?,
+        name,
+        author_label,
+        status,
+        created_at,
+        published_at,
+    })
+}
+
+fn ensure_draft(transaction: &Transaction<'_>, id: &RevisionId) -> Result<(), ProjectError> {
+    let status = transaction
+        .query_row(
+            "SELECT status FROM revisions WHERE id=?1 AND project_id=(SELECT id FROM projects LIMIT 1)",
+            [id.as_str()],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if status.as_deref() != Some("draft") {
+        return Err(ProjectError::InvalidRunData(
+            "only a draft revision from this project can be edited".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn load_revision_segments(
+    transaction: &Transaction<'_>,
+    revision_id: &RevisionId,
+) -> Result<Vec<Segment>, ProjectError> {
+    let mut statement = transaction.prepare(
+        "SELECT payload_json FROM revision_segments WHERE revision_id=?1 ORDER BY ordinal",
+    )?;
+    let rows = statement.query_map([revision_id.as_str()], |row| row.get::<_, String>(0))?;
+    rows.map(|row| {
+        let payload = row?;
+        serde_json::from_str(&payload)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))
+    })
+    .collect()
+}
+
+fn replace_revision_segments(
+    transaction: &Transaction<'_>,
+    revision_id: &RevisionId,
+    segments: &[Segment],
+) -> Result<(), ProjectError> {
+    transaction.execute(
+        "DELETE FROM revision_segments WHERE revision_id=?1",
+        [revision_id.as_str()],
+    )?;
+    for (ordinal, segment) in segments.iter().enumerate() {
+        segment
+            .validate()
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        let ordinal = i64::try_from(ordinal).map_err(|_| ProjectError::SourceTooLarge)?;
+        let payload = serde_json::to_string(segment)
+            .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        transaction.execute(
+            "INSERT INTO revision_segments(revision_id, segment_id, ordinal, payload_json) \
+             VALUES(?1, ?2, ?3, ?4)",
+            params![revision_id.as_str(), segment.id.as_str(), ordinal, payload],
+        )?;
+    }
+    Ok(())
+}
+
 fn safe_extension(path: &Path) -> Option<String> {
     let extension = path.extension()?.to_str()?;
     let cleaned: String = extension
@@ -832,7 +1443,7 @@ fn hash_reader(reader: &mut impl Read) -> Result<(String, u64), ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lecturetron_domain::SegmentId;
+    use lecturetron_domain::{SegmentId, Word};
 
     #[test]
     fn creation_publishes_a_complete_versioned_project() {
@@ -967,6 +1578,21 @@ mod tests {
                 "{}",
             )
             .expect("run starts");
+        let output_segments = [Segment {
+            id: SegmentId::new("engine-segment-1").expect("segment identifier"),
+            start_seconds: 1.0,
+            end_seconds: 2.0,
+            text: "سلام lecture".to_owned(),
+            language_tag: Some("fa".to_owned()),
+            speaker: None,
+            confidence: Some(0.9),
+            words: vec![Word {
+                text: "سلام".to_owned(),
+                start_seconds: 1.0,
+                end_seconds: 1.4,
+                confidence: Some(0.9),
+            }],
+        }];
         store
             .save_chunk(
                 &run_id,
@@ -974,7 +1600,7 @@ mod tests {
                     ordinal: 0,
                     start_seconds: 0.0,
                     end_seconds: 30.0,
-                    segments: &[],
+                    segments: &output_segments,
                     elapsed_ms: 1200,
                     error: None,
                 },
@@ -985,7 +1611,7 @@ mod tests {
             .expect("run completes");
         drop(store);
 
-        let store = ProjectStore::open(project.path).expect("project reopens");
+        let mut store = ProjectStore::open(project.path).expect("project reopens");
         let runs = store.runs().expect("run history");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].id, run_id);
@@ -997,6 +1623,99 @@ mod tests {
         assert_eq!(runs[0].chunks_total, 1);
         assert_eq!(runs[0].chunks_done, 1);
         assert_eq!(runs[0].elapsed_ms, Some(1500));
+        let engine_revision = runs[0]
+            .output_revision_id
+            .as_ref()
+            .expect("completed run has immutable engine revision");
+        let engine_snapshot = store
+            .revision_snapshot(engine_revision)
+            .expect("engine revision snapshot");
+        assert_eq!(engine_snapshot.revision.status, "engine");
+        assert_eq!(engine_snapshot.segments, output_segments);
+
+        let draft_id = store
+            .create_draft_revision(engine_revision, "Reviewed lecture", "Suren")
+            .expect("draft is created from engine output");
+        store
+            .edit_segment_text(&draft_id, &output_segments[0].id, &output_segments[0].text)
+            .expect("no-op text save");
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("unchanged draft")
+                .segments[0]
+                .words,
+            output_segments[0].words
+        );
+        store
+            .edit_segment_text(&draft_id, &output_segments[0].id, "سلام lecture reviewed")
+            .expect("draft text edit");
+        let draft = store
+            .revision_snapshot(&draft_id)
+            .expect("edited draft snapshot");
+        assert_eq!(draft.segments[0].text, "سلام lecture reviewed");
+        assert_eq!(draft.segments[0].start_seconds, 1.0);
+        assert_eq!(draft.segments[0].end_seconds, 2.0);
+        assert!(draft.segments[0].words.is_empty());
+        assert_eq!(draft.segments[0].confidence, None);
+        let right_id = store
+            .split_segment(&draft_id, &output_segments[0].id, 1.5, "سلام", "lecture")
+            .expect("segment split");
+        let split = store.revision_snapshot(&draft_id).expect("split snapshot");
+        assert_eq!(split.segments.len(), 2);
+        assert_eq!(split.segments[1].id, right_id);
+        assert_eq!(split.segments[1].start_seconds, 1.5);
+        store
+            .merge_segments(&draft_id, &output_segments[0].id, &right_id)
+            .expect("adjacent segments merge");
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("merged snapshot")
+                .segments[0]
+                .text,
+            "سلام lecture"
+        );
+        store
+            .delete_segment(&draft_id, &output_segments[0].id)
+            .expect("draft segment deletion");
+        store
+            .restore_engine_segment(&draft_id, &output_segments[0].id)
+            .expect("engine segment restore");
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("restored snapshot")
+                .segments,
+            output_segments
+        );
+        let review_item_id = store
+            .add_review_item(
+                &draft_id,
+                &output_segments[0].id,
+                "flag",
+                "check proper noun",
+            )
+            .expect("review flag");
+        assert_eq!(store.review_items(&draft_id).expect("review list").len(), 1);
+        store
+            .resolve_review_item(&review_item_id, true)
+            .expect("review item resolves");
+        assert!(store.review_items(&draft_id).expect("updated review list")[0].resolved);
+        assert_eq!(
+            store
+                .revision_snapshot(engine_revision)
+                .expect("raw engine output remains unchanged")
+                .segments,
+            output_segments
+        );
+        store
+            .publish_revision(&draft_id)
+            .expect("edited revision publishes");
+        assert!(matches!(
+            store.edit_segment_text(&draft_id, &output_segments[0].id, "late edit"),
+            Err(ProjectError::InvalidRunData(_))
+        ));
     }
 
     #[test]

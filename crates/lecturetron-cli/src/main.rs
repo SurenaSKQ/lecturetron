@@ -5,10 +5,11 @@ use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
-    add_audio_source, create_project, doctor_report, effective_config, list_projects, list_runs,
-    model_catalog, profile_catalog, transcribe_source,
+    add_audio_source, create_draft_revision, create_project, doctor_report, edit_revision_segment,
+    effective_config, list_projects, list_runs, model_catalog, profile_catalog, publish_revision,
+    revision_catalog, revision_snapshot, transcribe_source,
 };
-use lecturetron_project::{ProjectSummary, SourceSummary};
+use lecturetron_project::{ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -76,6 +77,30 @@ enum ProjectCommand {
     Runs {
         project: std::path::PathBuf,
     },
+    Revisions {
+        project: std::path::PathBuf,
+    },
+    Transcript {
+        project: std::path::PathBuf,
+        revision_id: String,
+    },
+    Draft {
+        project: std::path::PathBuf,
+        source_revision_id: String,
+        name: String,
+        #[arg(long, default_value = "local user")]
+        author: String,
+    },
+    EditSegment {
+        project: std::path::PathBuf,
+        revision_id: String,
+        segment_id: String,
+        text: String,
+    },
+    PublishRevision {
+        project: std::path::PathBuf,
+        revision_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -97,6 +122,9 @@ enum Output {
     Source(SourceSummary),
     Run(RunExecutionSummary),
     Runs(Vec<lecturetron_project::RunSummary>),
+    Revisions(Vec<RevisionSummary>),
+    Transcript(RevisionSnapshot),
+    Revision(lecturetron_domain::RevisionId),
     EffectiveConfig(EffectiveConfig),
 }
 
@@ -114,6 +142,8 @@ enum CliError {
     Json(#[from] serde_json::Error),
     #[error("model path must have a UTF-8 file name")]
     ModelIdentifier,
+    #[error("revision identifier cannot be empty")]
+    RevisionIdentifier,
 }
 
 fn main() -> ExitCode {
@@ -176,6 +206,58 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Project {
             command: ProjectCommand::Runs { project },
         } => Output::Runs(list_runs(project)?),
+        Command::Project {
+            command: ProjectCommand::Revisions { project },
+        } => Output::Revisions(revision_catalog(project)?),
+        Command::Project {
+            command:
+                ProjectCommand::Transcript {
+                    project,
+                    revision_id,
+                },
+        } => Output::Transcript(revision_snapshot(project, &revision_id)?),
+        Command::Project {
+            command:
+                ProjectCommand::Draft {
+                    project,
+                    source_revision_id,
+                    name,
+                    author,
+                },
+        } => Output::Revision(create_draft_revision(
+            project,
+            &source_revision_id,
+            &name,
+            &author,
+        )?),
+        Command::Project {
+            command:
+                ProjectCommand::EditSegment {
+                    project,
+                    revision_id,
+                    segment_id,
+                    text,
+                },
+        } => {
+            edit_revision_segment(&project, &revision_id, &segment_id, &text)?;
+            Output::Revision(
+                lecturetron_domain::RevisionId::new(revision_id)
+                    .ok_or(CliError::RevisionIdentifier)?,
+            )
+        }
+        Command::Project {
+            command:
+                ProjectCommand::PublishRevision {
+                    project,
+                    revision_id,
+                },
+        } => {
+            publish_revision(&project, &revision_id)?;
+            Output::Revision(
+                lecturetron_domain::RevisionId::new(revision_id)
+                    .ok_or(CliError::RevisionIdentifier)?,
+            )
+        }
         Command::Config {
             command: ConfigCommand::Validate { profile },
         } => Output::EffectiveConfig(effective_config(profile.as_deref())?),
@@ -230,6 +312,9 @@ fn print_text(output: Output) {
             println!("State: {}", summary.run.state);
             println!("Chunks: {}", summary.run.chunks_done);
             println!("Segments: {}", summary.segment_count);
+            if let Some(revision_id) = summary.run.output_revision_id {
+                println!("Engine revision: {}", revision_id.as_str());
+            }
             if let Some(device) = summary.run.actual_device_json {
                 println!("Device: {device}");
             }
@@ -250,6 +335,39 @@ fn print_text(output: Output) {
                     run.elapsed_ms.unwrap_or_default()
                 );
             }
+        }
+        Output::Revisions(revisions) => {
+            if revisions.is_empty() {
+                println!("No transcript revisions recorded for this project.");
+            }
+            for revision in revisions {
+                println!(
+                    "{} | {} | {}",
+                    revision.id.as_str(),
+                    revision.status,
+                    revision.name
+                );
+            }
+        }
+        Output::Transcript(snapshot) => {
+            println!(
+                "Revision: {} | {} | {}",
+                snapshot.revision.id.as_str(),
+                snapshot.revision.status,
+                snapshot.revision.name
+            );
+            for segment in snapshot.segments {
+                println!(
+                    "{} [{:.3}-{:.3}] {}",
+                    segment.id.as_str(),
+                    segment.start_seconds,
+                    segment.end_seconds,
+                    segment.text
+                );
+            }
+        }
+        Output::Revision(revision_id) => {
+            println!("Revision: {}", revision_id.as_str());
         }
         Output::Profiles(profiles) => {
             for profile in profiles {
@@ -424,6 +542,35 @@ mod tests {
             Command::Project {
                 command: ProjectCommand::Runs { project }
             } if project == std::path::Path::new("projects/project-1")
+        ));
+    }
+
+    #[test]
+    fn parses_revision_draft_command() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "draft",
+            "projects/project-1",
+            "engine-revision-1",
+            "Reviewed lecture",
+            "--author",
+            "local user",
+        ])
+        .expect("revision draft command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Draft {
+                    source_revision_id,
+                    name,
+                    author,
+                    ..
+                }
+            } if source_revision_id == "engine-revision-1"
+                && name == "Reviewed lecture"
+                && author == "local user"
         ));
     }
 }

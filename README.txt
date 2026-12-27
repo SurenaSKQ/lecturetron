@@ -175,6 +175,11 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project runs projects/project-id
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
+  cargo run -p lecturetron-cli -- project revisions projects/project-id
+  cargo run -p lecturetron-cli -- project transcript projects/project-id engine-revision-id
+  cargo run -p lecturetron-cli -- project draft projects/project-id engine-revision-id "Reviewed lecture"
+  cargo run -p lecturetron-cli -- project edit-segment projects/project-id draft-revision-id segment-id "Corrected text"
+  cargo run -p lecturetron-cli -- project publish-revision projects/project-id draft-revision-id
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests
