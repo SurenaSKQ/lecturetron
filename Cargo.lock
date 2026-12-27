@@ -645,6 +645,7 @@ dependencies = [
 name = "lecturetron-ops"
 version = "0.1.0"
 dependencies = [
+ "hound",
  "lecturetron-audio",
  "lecturetron-config",
  "lecturetron-domain",

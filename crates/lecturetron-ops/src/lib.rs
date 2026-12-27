@@ -6,13 +6,15 @@ pub use exports::{
     export_revision,
 };
 
-use lecturetron_audio::{AudioError, DEFAULT_BLOCK_SECONDS, stream_wav};
+use lecturetron_audio::{
+    AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, SpeechRegion, stream_wav,
+};
 use lecturetron_config::{ConfigError, EffectiveConfig, apply_profile, profiles, validate};
 use lecturetron_domain::RunId;
 use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
 use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
-use lecturetron_inference::{AsrEngine, DecodeOptions, InferenceError};
+use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_language::PersianNormalizer;
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
@@ -215,6 +217,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &effective_config_json,
         &actual_device_json,
         descriptor.engine_version.as_str(),
+        "energy-vad-v1",
     ]);
     let run_id = match request.resume_run_id {
         Some(value) => {
@@ -253,55 +256,15 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         .target_seconds
         .round()
         .clamp(1.0, f64::from(DEFAULT_BLOCK_SECONDS)) as u32;
-    let streamed = stream_wav(&source_path, block_seconds, |block| {
-        let started = Instant::now();
-        let ordinal = parse_block_ordinal(&block.block_id)?;
-        let start_seconds = block.start_seconds;
-        let end_seconds = start_seconds + block.duration_seconds();
-        let cache_key = chunk_cache_key(&plan_fingerprint, ordinal, start_seconds, end_seconds);
-        if project
-            .reuse_chunk_if_match(&run_id, ordinal, &cache_key)
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(());
-        }
-        let result = engine.transcribe(&block, &decode_options);
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match result {
-            Ok(segments) => project
-                .save_chunk(
-                    &run_id,
-                    ChunkSave {
-                        ordinal,
-                        start_seconds,
-                        end_seconds,
-                        segments: &segments,
-                        elapsed_ms,
-                        error: None,
-                        cache_key: &cache_key,
-                    },
-                )
-                .map_err(|error| error.to_string()),
-            Err(error) => {
-                let detail = error.to_string();
-                project
-                    .save_chunk(
-                        &run_id,
-                        ChunkSave {
-                            ordinal,
-                            start_seconds,
-                            end_seconds,
-                            segments: &[],
-                            elapsed_ms,
-                            error: Some(&detail),
-                            cache_key: &cache_key,
-                        },
-                    )
-                    .map_err(|save_error| save_error.to_string())?;
-                Err(detail)
-            }
-        }
-    });
+    let streamed = transcribe_speech_regions(
+        &source_path,
+        block_seconds,
+        &plan_fingerprint,
+        &run_id,
+        &decode_options,
+        &mut engine,
+        &mut project,
+    );
     let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (state, error) = match streamed {
         Ok(_) => ("complete", None),
@@ -428,17 +391,198 @@ pub fn publish_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Re
     Ok(project.publish_revision(&revision_id)?)
 }
 
-fn parse_block_ordinal(block_id: &str) -> Result<u32, String> {
-    block_id
-        .strip_prefix("wav-")
-        .and_then(|ordinal| ordinal.parse().ok())
-        .ok_or_else(|| format!("invalid audio block identifier: {block_id}"))
+fn transcribe_speech_regions(
+    source_path: &Path,
+    block_seconds: u32,
+    plan_fingerprint: &str,
+    run_id: &RunId,
+    decode_options: &DecodeOptions,
+    engine: &mut impl AsrEngine,
+    project: &mut ProjectStore,
+) -> Result<(), AudioError> {
+    let vad_config = EnergyVadConfig {
+        max_speech_seconds: (f64::from(block_seconds) - 0.4).max(0.1),
+        ..EnergyVadConfig::default()
+    };
+    let mut vad =
+        EnergyVad::new(vad_config).map_err(|error| AudioError::Consumer(error.to_string()))?;
+    let sample_count = stream_wav(source_path, block_seconds, |block| {
+        vad.push(&block).map_err(|error| error.to_string())
+    })?;
+    let mut regions = vad
+        .finish()
+        .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    if regions.is_empty() {
+        let duration = sample_count as f64 / 16_000.0;
+        let mut start = 0.0;
+        while start < duration {
+            let end = (start + f64::from(block_seconds)).min(duration);
+            regions.push(SpeechRegion {
+                start_seconds: start,
+                end_seconds: end,
+            });
+            start = end;
+        }
+    }
+
+    let mut next_region = 0usize;
+    let mut region_audio = Vec::new();
+    let mut ordinal = 0u32;
+    stream_wav(source_path, block_seconds, |block| {
+        let block_start = block.start_seconds;
+        let block_end = block_start + block.duration_seconds();
+        while let Some(region) = regions.get(next_region).copied() {
+            if region.start_seconds >= block_end - 1e-9 {
+                break;
+            }
+            if region.end_seconds <= block_start + 1e-9 {
+                next_region += 1;
+                continue;
+            }
+            let rate = f64::from(block.sample_rate_hz);
+            let from = ((region.start_seconds - block_start).max(0.0) * rate).round() as usize;
+            let to = ((region.end_seconds - block_start).min(block.duration_seconds()) * rate)
+                .round()
+                .clamp(0.0, block.samples.len() as f64) as usize;
+            if from < to {
+                region_audio.extend_from_slice(&block.samples[from.min(to)..to]);
+            }
+            if region.end_seconds <= block_end + 1e-9 {
+                let samples = std::mem::take(&mut region_audio);
+                transcribe_chunk(
+                    engine,
+                    project,
+                    run_id,
+                    plan_fingerprint,
+                    ordinal,
+                    region.start_seconds,
+                    region.end_seconds,
+                    samples,
+                    decode_options,
+                )
+                .map_err(|error| error.to_string())?;
+                ordinal = ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| "chunk ordinal overflow".to_owned())?;
+                next_region += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    if next_region != regions.len() || !region_audio.is_empty() {
+        return Err(AudioError::Consumer(
+            "audio stream ended before all speech regions were read".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcribe_chunk(
+    engine: &mut impl AsrEngine,
+    project: &mut ProjectStore,
+    run_id: &RunId,
+    plan_fingerprint: &str,
+    ordinal: u32,
+    start_seconds: f64,
+    end_seconds: f64,
+    samples: Vec<f32>,
+    decode_options: &DecodeOptions,
+) -> Result<(), AudioError> {
+    let cache_key = chunk_cache_key(plan_fingerprint, ordinal, start_seconds, end_seconds);
+    if project
+        .reuse_chunk_if_match(run_id, ordinal, &cache_key)
+        .map_err(|error| AudioError::Consumer(error.to_string()))?
+    {
+        return Ok(());
+    }
+    let block = AudioBlock {
+        block_id: format!("vad-{ordinal:08}"),
+        start_seconds,
+        sample_rate_hz: 16_000,
+        samples,
+    };
+    let started = Instant::now();
+    let result = engine.transcribe(&block, decode_options);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(segments) => project
+            .save_chunk(
+                run_id,
+                ChunkSave {
+                    ordinal,
+                    start_seconds,
+                    end_seconds,
+                    segments: &segments,
+                    elapsed_ms,
+                    error: None,
+                    cache_key: &cache_key,
+                },
+            )
+            .map_err(|error| AudioError::Consumer(error.to_string())),
+        Err(error) => {
+            let detail = error.to_string();
+            project
+                .save_chunk(
+                    run_id,
+                    ChunkSave {
+                        ordinal,
+                        start_seconds,
+                        end_seconds,
+                        segments: &[],
+                        elapsed_ms,
+                        error: Some(&detail),
+                        cache_key: &cache_key,
+                    },
+                )
+                .map_err(|save_error| AudioError::Consumer(save_error.to_string()))?;
+            Err(AudioError::Consumer(detail))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lecturetron_domain::{Segment, SegmentId, Word};
+    use lecturetron_inference::{EngineHealth, InferenceError};
+
+    #[derive(Default)]
+    struct RecordingEngine {
+        blocks: Vec<AudioBlock>,
+    }
+
+    impl AsrEngine for RecordingEngine {
+        fn descriptor(&self) -> Option<&lecturetron_domain::EngineDescriptor> {
+            None
+        }
+
+        fn load(&mut self, _model_path: &Path) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn transcribe(
+            &mut self,
+            audio: &AudioBlock,
+            _options: &DecodeOptions,
+        ) -> Result<Vec<Segment>, InferenceError> {
+            self.blocks.push(audio.clone());
+            Ok(Vec::new())
+        }
+
+        fn unload(&mut self) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn health(&self) -> EngineHealth {
+            EngineHealth {
+                ready: true,
+                detail: None,
+            }
+        }
+    }
 
     #[test]
     fn reports_all_profiles_through_the_shared_operation() {
@@ -548,5 +692,66 @@ mod tests {
         assert_eq!(raw.segments[0].text, "كتابها");
         assert_eq!(draft.segments[0].text, "کتاب‌ها");
         assert!(draft.segments[0].words.is_empty());
+    }
+
+    #[test]
+    fn transcription_sends_only_detected_speech_to_the_engine() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = root.path().join("speech.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&audio_path, spec).expect("WAV writer");
+        for _ in 0..16_000 {
+            writer.write_sample(0.0_f32).expect("leading silence");
+        }
+        for index in 0..9_600 {
+            let angle = std::f32::consts::TAU * 220.0 * index as f32 / 16_000.0;
+            writer.write_sample(0.4 * angle.sin()).expect("speech tone");
+        }
+        for _ in 0..16_000 {
+            writer.write_sample(0.0_f32).expect("trailing silence");
+        }
+        writer.finalize().expect("WAV finalized");
+
+        let project = ProjectStore::create(root.path().join("projects"), "VAD run")
+            .expect("project creation");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fake"),
+                engine_id: Some("fake"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "audio",
+                plan_fingerprint: "vad-plan",
+            })
+            .expect("run starts");
+        let mut engine = RecordingEngine::default();
+        transcribe_speech_regions(
+            &audio_path,
+            2,
+            "vad-plan",
+            &run_id,
+            &DecodeOptions::default(),
+            &mut engine,
+            &mut store,
+        )
+        .expect("speech is transcribed");
+
+        assert_eq!(engine.blocks.len(), 1);
+        assert!(engine.blocks[0].start_seconds > 0.7);
+        assert!(engine.blocks[0].duration_seconds() < 1.2);
+        let run = store
+            .runs()
+            .expect("run history")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("run exists");
+        assert_eq!(run.chunks_done, 1);
     }
 }
