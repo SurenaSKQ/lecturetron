@@ -4,7 +4,8 @@ use std::path::Path;
 
 #[cfg(feature = "whisper-cpp")]
 use lecturetron_domain::{
-    ComputeApi, EngineCapabilities, EngineId, LanguageSupport, SegmentId, TimingSupport,
+    ComputeApi, ComputeDevice, DeviceKind, EngineCapabilities, EngineId, LanguageSupport,
+    SegmentId, TimingSupport,
 };
 use lecturetron_domain::{DevicePreference, EngineDescriptor, ModelId, Segment};
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
@@ -92,13 +93,52 @@ impl WhisperCppEngine {
     }
 }
 
+/// Reports GPU devices visible to the compiled whisper.cpp backends, including
+/// memory values when ggml can query them.
+#[cfg(feature = "whisper-cpp")]
+pub fn available_devices() -> Vec<ComputeDevice> {
+    whisper_gpu_devices()
+        .into_iter()
+        .map(|device| {
+            let device_index = u32::try_from(device.id).ok();
+            let api = if device.api.eq_ignore_ascii_case("CUDA") {
+                if let Some(device_index) = device_index {
+                    ComputeApi::Cuda { device_index }
+                } else {
+                    ComputeApi::Other {
+                        name: "CUDA device index overflow".to_owned(),
+                    }
+                }
+            } else if device.api.eq_ignore_ascii_case("Vulkan") {
+                ComputeApi::Vulkan {
+                    adapter_id: Some(device.name.clone()),
+                }
+            } else {
+                ComputeApi::Other {
+                    name: device.api.clone(),
+                }
+            };
+            ComputeDevice {
+                name: device.name,
+                api,
+                kind: device.kind,
+                driver: String::new(),
+                total_memory_bytes: u64::try_from(device.total_vram).ok().filter(|v| *v > 0),
+                free_memory_bytes: u64::try_from(device.free_vram).ok().filter(|v| *v > 0),
+            }
+        })
+        .collect()
+}
+
 #[cfg(feature = "whisper-cpp")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WhisperGpuDevice {
     id: i32,
     name: String,
     api: String,
+    kind: DeviceKind,
     total_vram: usize,
+    free_vram: usize,
 }
 
 #[cfg(feature = "whisper-cpp")]
@@ -144,7 +184,13 @@ fn whisper_gpu_devices() -> Vec<WhisperGpuDevice> {
                 id: gpu_id,
                 name,
                 api,
+                kind: if device_type == gpu_type {
+                    DeviceKind::DiscreteGpu
+                } else {
+                    DeviceKind::IntegratedGpu
+                },
                 total_vram,
+                free_vram,
             });
             gpu_id += 1;
         }
@@ -375,13 +421,17 @@ mod tests {
                 id: 0,
                 name: "NVIDIA test adapter".to_owned(),
                 api: "CUDA".to_owned(),
+                kind: DeviceKind::DiscreteGpu,
                 total_vram: 8,
+                free_vram: 7,
             },
             WhisperGpuDevice {
                 id: 1,
                 name: "AMD test adapter".to_owned(),
                 api: "Vulkan".to_owned(),
+                kind: DeviceKind::DiscreteGpu,
                 total_vram: 4,
+                free_vram: 3,
             },
         ];
 

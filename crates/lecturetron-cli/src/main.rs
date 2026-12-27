@@ -677,14 +677,26 @@ fn print_doctor(report: DoctorReport) {
     } else {
         for device in report.devices {
             println!(
-                "GPU/device: {} | {:?} | {:?} | {}",
-                device.name, device.api, device.kind, device.driver
+                "GPU/device: {} | {:?} | {:?} | {} | VRAM total/free: {}/{}",
+                device.name,
+                device.api,
+                device.kind,
+                device.driver,
+                format_memory(device.total_memory_bytes),
+                format_memory(device.free_memory_bytes),
             );
         }
     }
     if let Some(error) = report.device_probe_error {
         println!("Device probe: {error}");
     }
+}
+
+fn format_memory(bytes: Option<u64>) -> String {
+    bytes.map_or_else(
+        || "unknown".to_owned(),
+        |bytes| format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+    )
 }
 
 fn print_models(report: ModelCatalogReport) {
@@ -710,7 +722,7 @@ fn print_models(report: ModelCatalogReport) {
     }
     for model in report.variants {
         println!(
-            "{:<24} {:<14} {:<22} {:>8} bytes  {} {:?}  Word timing: {}  {:?}",
+            "{:<24} {:<14} {:<22} {:>8} bytes  {} {:?}  Word timing: {}  {:?}  VRAM measurements: {}",
             model.id,
             model.family,
             model.language_tags.join(", "),
@@ -719,6 +731,7 @@ fn print_models(report: ModelCatalogReport) {
             model.artifact_format,
             if model.word_timing { "yes" } else { "no" },
             model.qualification,
+            model.memory_measurements.len(),
         );
     }
 }

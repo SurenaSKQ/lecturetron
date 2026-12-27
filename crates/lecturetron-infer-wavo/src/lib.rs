@@ -59,6 +59,8 @@ pub fn available_devices() -> Result<Vec<ComputeDevice>, InferenceError> {
                         _ => DeviceKind::Unknown,
                     },
                     driver: device.driver,
+                    total_memory_bytes: None,
+                    free_memory_bytes: None,
                 })
                 .collect()
         })

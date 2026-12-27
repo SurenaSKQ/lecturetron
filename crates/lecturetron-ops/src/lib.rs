@@ -19,7 +19,9 @@ use lecturetron_config::{
 use lecturetron_domain::RunId;
 use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
 use lecturetron_infer_wavo::WavoEngine;
-use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
+use lecturetron_infer_wavo::{
+    WavoModelSummary, available_devices as wavo_available_devices, available_models,
+};
 use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_language::PersianNormalizer;
@@ -128,12 +130,19 @@ pub struct WaveformSnapshot {
 
 /// Returns the machine and available runtime device snapshot.
 pub fn doctor_report() -> DoctorReport {
-    let (devices, device_probe_error) = match available_devices() {
+    let (wavo_devices, device_probe_error) = match wavo_available_devices() {
         Ok(devices) => (devices, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
+    #[cfg(feature = "whisper-cpp")]
+    let devices = wavo_devices
+        .into_iter()
+        .chain(lecturetron_infer_whisper::available_devices())
+        .collect();
+    #[cfg(not(feature = "whisper-cpp"))]
+    let devices = wavo_devices;
     DoctorReport {
-        schema_version: 1,
+        schema_version: 2,
         operating_system: std::env::consts::OS.to_owned(),
         architecture: std::env::consts::ARCH.to_owned(),
         cpu_available: true,
@@ -182,6 +191,7 @@ pub fn model_catalog() -> ModelCatalogReport {
             word_timing: model.word_timing,
             hotwords: model.hotwords,
             qualification: ModelQualification::Candidate,
+            memory_measurements: Vec::new(),
         })
         .collect();
     ModelCatalogReport {
@@ -812,7 +822,7 @@ mod tests {
     fn doctor_report_includes_platform_and_cpu_fields() {
         let report = doctor_report();
 
-        assert_eq!(report.schema_version, 1);
+        assert_eq!(report.schema_version, 2);
         assert!(report.cpu_available);
     }
 

@@ -68,6 +68,12 @@ pub struct ComputeDevice {
     pub api: ComputeApi,
     pub kind: DeviceKind,
     pub driver: String,
+    /// Total memory reported by the runtime, when available.
+    #[serde(default)]
+    pub total_memory_bytes: Option<u64>,
+    /// Free memory reported by the runtime, when available.
+    #[serde(default)]
+    pub free_memory_bytes: Option<u64>,
 }
 
 /// A user's requested device. The resolved device is reported separately.

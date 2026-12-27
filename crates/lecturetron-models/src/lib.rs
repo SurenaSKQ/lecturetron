@@ -62,6 +62,26 @@ pub enum ModelQualification {
     QualityQualified,
 }
 
+/// Result of comparing a measured model peak with current free device memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryFit {
+    Fits,
+    Tight,
+    DoesNotFit,
+    Unknown,
+}
+
+/// Model memory evidence from a concrete model/backend/device benchmark.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ModelMemoryMeasurement {
+    pub adapter: ModelAdapter,
+    pub device_name: String,
+    pub compute_api: String,
+    pub measured_peak_vram_bytes: u64,
+    pub fixture_id: String,
+}
+
 /// Adapter-specific artifact for one model variant in the shared catalog.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ModelVariant {
@@ -77,6 +97,52 @@ pub struct ModelVariant {
     pub word_timing: bool,
     pub hotwords: bool,
     pub qualification: ModelQualification,
+    pub memory_measurements: Vec<ModelMemoryMeasurement>,
+}
+
+/// Compares measured model peak and current free VRAM without inferring usage
+/// from model file size. Callers choose a reserve that accounts for the display
+/// driver, context, and other processes.
+pub fn assess_memory_fit(
+    measured_peak_vram_bytes: Option<u64>,
+    current_free_vram_bytes: Option<u64>,
+    reserve_bytes: u64,
+) -> MemoryFit {
+    let (Some(peak), Some(free)) = (measured_peak_vram_bytes, current_free_vram_bytes) else {
+        return MemoryFit::Unknown;
+    };
+    if peak == 0 {
+        return MemoryFit::Unknown;
+    }
+    let Some(remaining) = free.checked_sub(peak) else {
+        return MemoryFit::DoesNotFit;
+    };
+    if remaining < reserve_bytes {
+        MemoryFit::Tight
+    } else {
+        MemoryFit::Fits
+    }
+}
+
+/// Checks a variant only against measurements collected for the named adapter
+/// and compute API. A different GPU or backend remains unknown until measured.
+pub fn variant_memory_fit(
+    variant: &ModelVariant,
+    device_name: &str,
+    compute_api: &str,
+    current_free_vram_bytes: Option<u64>,
+    reserve_bytes: u64,
+) -> MemoryFit {
+    let measurement = variant.memory_measurements.iter().find(|measurement| {
+        measurement.adapter == variant.adapter
+            && measurement.device_name == device_name
+            && measurement.compute_api.eq_ignore_ascii_case(compute_api)
+    });
+    assess_memory_fit(
+        measurement.map(|measurement| measurement.measured_peak_vram_bytes),
+        current_free_vram_bytes,
+        reserve_bytes,
+    )
 }
 
 /// Compatibility or artifact error found before inference begins.
@@ -256,6 +322,7 @@ mod tests {
             word_timing: true,
             hotwords: true,
             qualification: ModelQualification::Candidate,
+            memory_measurements: Vec::new(),
         }
     }
 
@@ -431,5 +498,51 @@ mod tests {
         );
         assert_eq!(vulkan.len(), 1);
         assert_eq!(vulkan[0].adapter, ModelAdapter::Wavo);
+    }
+
+    #[test]
+    fn memory_fit_requires_a_measured_peak_and_uses_current_free_memory() {
+        let reserve = 512 * 1024 * 1024;
+        assert_eq!(
+            assess_memory_fit(None, Some(4_000_000_000), reserve),
+            MemoryFit::Unknown
+        );
+        assert_eq!(
+            assess_memory_fit(Some(0), Some(4_000_000_000), reserve),
+            MemoryFit::Unknown
+        );
+        assert_eq!(
+            assess_memory_fit(Some(2_500_000_000), Some(3_200_000_000), 500_000_000),
+            MemoryFit::Fits
+        );
+        assert_eq!(
+            assess_memory_fit(Some(2_500_000_000), Some(3_000_000_000), 600_000_000),
+            MemoryFit::Tight
+        );
+        assert_eq!(
+            assess_memory_fit(Some(4_100_000_000), Some(4_000_000_000), reserve),
+            MemoryFit::DoesNotFit
+        );
+
+        let mut model = variant(ModelAdapter::Wavo, ModelArtifactFormat::Gguf, "fixture");
+        assert_eq!(
+            variant_memory_fit(&model, "AMD Radeon", "vulkan", Some(4_000_000_000), reserve),
+            MemoryFit::Unknown
+        );
+        model.memory_measurements.push(ModelMemoryMeasurement {
+            adapter: ModelAdapter::Wavo,
+            device_name: "AMD Radeon".to_owned(),
+            compute_api: "Vulkan".to_owned(),
+            measured_peak_vram_bytes: 2_500_000_000,
+            fixture_id: "fa-noisy-lecture-v1".to_owned(),
+        });
+        assert_eq!(
+            variant_memory_fit(&model, "AMD Radeon", "vulkan", Some(4_000_000_000), reserve),
+            MemoryFit::Fits
+        );
+        assert_eq!(
+            variant_memory_fit(&model, "other GPU", "vulkan", Some(4_000_000_000), reserve),
+            MemoryFit::Unknown
+        );
     }
 }
