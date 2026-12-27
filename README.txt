@@ -172,6 +172,7 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project new "CS101 week 3"
   cargo run -p lecturetron-cli -- project list
   cargo run -p lecturetron-cli -- project add-audio projects/project-id lecture.wav
+  cargo run -p lecturetron-cli -- project runs projects/project-id
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
 

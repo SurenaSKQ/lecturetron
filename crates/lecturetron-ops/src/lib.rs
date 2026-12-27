@@ -260,6 +260,11 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
     })
 }
 
+/// Reads persisted run history for a project through the shared ops boundary.
+pub fn list_runs(project_path: impl AsRef<Path>) -> Result<Vec<RunSummary>, OpsError> {
+    Ok(ProjectStore::open(project_path)?.runs()?)
+}
+
 fn parse_block_ordinal(block_id: &str) -> Result<u32, String> {
     block_id
         .strip_prefix("wav-")

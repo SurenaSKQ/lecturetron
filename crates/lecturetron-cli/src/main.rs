@@ -5,7 +5,7 @@ use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary, RunRequest,
-    add_audio_source, create_project, doctor_report, effective_config, list_projects,
+    add_audio_source, create_project, doctor_report, effective_config, list_projects, list_runs,
     model_catalog, profile_catalog, transcribe_source,
 };
 use lecturetron_project::{ProjectSummary, SourceSummary};
@@ -73,6 +73,9 @@ enum ProjectCommand {
         )]
         cpu: bool,
     },
+    Runs {
+        project: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -93,6 +96,7 @@ enum Output {
     Projects(Vec<ProjectSummary>),
     Source(SourceSummary),
     Run(RunExecutionSummary),
+    Runs(Vec<lecturetron_project::RunSummary>),
     EffectiveConfig(EffectiveConfig),
 }
 
@@ -169,6 +173,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 device,
             })?)
         }
+        Command::Project {
+            command: ProjectCommand::Runs { project },
+        } => Output::Runs(list_runs(project)?),
         Command::Config {
             command: ConfigCommand::Validate { profile },
         } => Output::EffectiveConfig(effective_config(profile.as_deref())?),
@@ -227,6 +234,22 @@ fn print_text(output: Output) {
                 println!("Device: {device}");
             }
             println!("Elapsed: {} ms", summary.run.elapsed_ms.unwrap_or_default());
+        }
+        Output::Runs(runs) => {
+            if runs.is_empty() {
+                println!("No runs recorded for this project.");
+            }
+            for run in runs {
+                println!(
+                    "{} | {} | model {} | {}/{} chunks | {} ms",
+                    run.id.as_str(),
+                    run.state,
+                    run.model_id.as_deref().unwrap_or("unknown"),
+                    run.chunks_done,
+                    run.chunks_total,
+                    run.elapsed_ms.unwrap_or_default()
+                );
+            }
         }
         Output::Profiles(profiles) => {
             for profile in profiles {
@@ -388,6 +411,19 @@ mod tests {
                     ..
                 }
             } if source == "source-1" && profile == "lecture"
+        ));
+    }
+
+    #[test]
+    fn parses_project_run_history_command() {
+        let cli = Cli::try_parse_from(["lecturetron", "project", "runs", "projects/project-1"])
+            .expect("run history command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Runs { project }
+            } if project == std::path::Path::new("projects/project-1")
         ));
     }
 }
