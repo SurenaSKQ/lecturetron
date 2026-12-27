@@ -1,0 +1,10 @@
+//! Backend-neutral records shared by LectureTron workflows and adapters.
+
+mod engine;
+mod transcript;
+
+pub use engine::{
+    ComputeApi, DevicePreference, EngineCapabilities, EngineDescriptor, EngineId, LanguageSupport,
+    ModelId, TimingSupport,
+};
+pub use transcript::{DomainError, Segment, SegmentId, Word};
