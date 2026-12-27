@@ -7,10 +7,12 @@ pub use exports::{
 };
 
 use lecturetron_audio::{
-    AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, plan_chunks, stream_wav,
+    AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, plan_chunks,
+    stream_wav,
 };
 use lecturetron_config::{
-    ChunkingSettings, ConfigError, EffectiveConfig, apply_profile, profiles, validate,
+    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, apply_profile, profiles,
+    validate,
 };
 use lecturetron_domain::RunId;
 use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
@@ -219,7 +221,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &effective_config_json,
         &actual_device_json,
         descriptor.engine_version.as_str(),
-        "energy-vad-chunk-planner-v1",
+        "energy-vad-chunk-planner-denoise-v1",
     ]);
     let run_id = match request.resume_run_id {
         Some(value) => {
@@ -264,6 +266,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &plan_fingerprint,
         &run_id,
         &decode_options,
+        &config.denoise,
         &config.chunking,
         &mut engine,
         &mut project,
@@ -401,6 +404,7 @@ fn transcribe_speech_regions(
     plan_fingerprint: &str,
     run_id: &RunId,
     decode_options: &DecodeOptions,
+    denoise_settings: &DenoiseSettings,
     chunking: &ChunkingSettings,
     engine: &mut impl AsrEngine,
     project: &mut ProjectStore,
@@ -411,7 +415,20 @@ fn transcribe_speech_regions(
     };
     let mut vad =
         EnergyVad::new(vad_config).map_err(|error| AudioError::Consumer(error.to_string()))?;
+    let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
+        .map_err(|error| AudioError::Consumer(error.to_string()))?;
     let sample_count = stream_wav(source_path, block_seconds, |block| {
+        let mut block = block;
+        if denoiser.is_active() {
+            if !denoiser.is_primed() {
+                denoiser
+                    .prime(&block.samples)
+                    .map_err(|error| error.to_string())?;
+            }
+            block.samples = denoiser
+                .process(&block.samples)
+                .map_err(|error| error.to_string())?;
+        }
         vad.push(&block).map_err(|error| error.to_string())
     })?;
     let regions = vad
@@ -452,6 +469,13 @@ fn transcribe_speech_regions(
             }
             if chunk.audio_end_seconds <= block_end + 1e-9 {
                 let samples = std::mem::take(&mut region_audio);
+                let samples = if denoiser.is_active() {
+                    denoiser
+                        .process(&samples)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    samples
+                };
                 transcribe_chunk(
                     engine,
                     project,
@@ -732,7 +756,9 @@ mod tests {
             })
             .expect("run starts");
         let mut engine = RecordingEngine::default();
-        let mut chunking = EffectiveConfig::default().chunking;
+        let effective = EffectiveConfig::default();
+        let denoise = effective.denoise.clone();
+        let mut chunking = effective.chunking;
         chunking.context_before_seconds = 0.1;
         chunking.context_after_seconds = 0.1;
         transcribe_speech_regions(
@@ -741,6 +767,7 @@ mod tests {
             "vad-plan",
             &run_id,
             &DecodeOptions::default(),
+            &denoise,
             &chunking,
             &mut engine,
             &mut store,

@@ -9,6 +9,7 @@ license.workspace = true
 hound.workspace = true
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-inference = { path = "../lecturetron-inference" }
+rustfft.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

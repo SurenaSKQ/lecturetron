@@ -116,9 +116,49 @@ fn default_true() -> bool {
 pub struct DenoiseSettings {
     pub enabled: bool,
     pub method: DenoiseMethod,
+    #[serde(default = "default_highpass_hz")]
+    pub highpass_hz: f32,
+    #[serde(default)]
+    pub lowpass_hz: Option<f32>,
+    #[serde(default = "default_preemphasis")]
+    pub preemphasis: f32,
+    #[serde(default = "default_spectral_floor")]
+    pub spectral_floor: f32,
+    #[serde(default = "default_noise_percentile")]
+    pub noise_percentile: f32,
     pub noise_sample_seconds: f64,
     pub loudness: Loudness,
+    #[serde(default = "default_target_dbfs")]
+    pub target_dbfs: f32,
     pub max_gain_db: f32,
+    #[serde(default = "default_noise_reduction_strength")]
+    pub noise_reduction_strength: f32,
+    #[serde(default = "default_true")]
+    pub denoise_only_speech: bool,
+}
+
+fn default_highpass_hz() -> f32 {
+    65.0
+}
+
+fn default_preemphasis() -> f32 {
+    0.97
+}
+
+fn default_spectral_floor() -> f32 {
+    0.06
+}
+
+fn default_noise_percentile() -> f32 {
+    15.0
+}
+
+fn default_target_dbfs() -> f32 {
+    -20.0
+}
+
+fn default_noise_reduction_strength() -> f32 {
+    0.8
 }
 
 /// Reversible language cleanup policies.
@@ -183,9 +223,17 @@ impl Default for EffectiveConfig {
             denoise: DenoiseSettings {
                 enabled: true,
                 method: DenoiseMethod::SpectralGate,
+                highpass_hz: default_highpass_hz(),
+                lowpass_hz: None,
+                preemphasis: default_preemphasis(),
+                spectral_floor: default_spectral_floor(),
+                noise_percentile: default_noise_percentile(),
                 noise_sample_seconds: 1.5,
                 loudness: Loudness::Rms,
+                target_dbfs: default_target_dbfs(),
                 max_gain_db: 18.0,
+                noise_reduction_strength: default_noise_reduction_strength(),
+                denoise_only_speech: true,
             },
             postprocess: PostprocessSettings {
                 enabled: true,
@@ -591,11 +639,29 @@ pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
     }
     if !config.denoise.noise_sample_seconds.is_finite()
         || config.denoise.noise_sample_seconds <= 0.0
+        || config.denoise.noise_sample_seconds > 30.0
+        || !config.denoise.highpass_hz.is_finite()
+        || config.denoise.highpass_hz < 0.0
+        || config
+            .denoise
+            .lowpass_hz
+            .is_some_and(|cutoff| !cutoff.is_finite() || cutoff <= 0.0)
+        || !config.denoise.preemphasis.is_finite()
+        || !(0.0..=1.0).contains(&config.denoise.preemphasis)
+        || !config.denoise.spectral_floor.is_finite()
+        || !(0.0..=1.0).contains(&config.denoise.spectral_floor)
+        || !config.denoise.noise_percentile.is_finite()
+        || !(0.0..100.0).contains(&config.denoise.noise_percentile)
+        || !config.denoise.target_dbfs.is_finite()
+        || !(-60.0..=0.0).contains(&config.denoise.target_dbfs)
         || !config.denoise.max_gain_db.is_finite()
         || config.denoise.max_gain_db < 0.0
+        || config.denoise.max_gain_db > 60.0
+        || !config.denoise.noise_reduction_strength.is_finite()
+        || !(0.0..=1.0).contains(&config.denoise.noise_reduction_strength)
     {
         return Err(ConfigError::InvalidValue(
-            "denoise duration must be positive and maximum gain non-negative",
+            "denoise controls must stay within their valid ranges",
         ));
     }
     Ok(())
@@ -682,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn old_effective_configuration_defaults_new_chunk_planner_fields() {
+    fn old_effective_configuration_defaults_new_audio_pipeline_fields() {
         let mut value = serde_json::to_value(EffectiveConfig::default()).expect("serialize config");
         let chunking = value
             .get_mut("chunking")
@@ -691,12 +757,32 @@ mod tests {
         chunking.remove("max_gap_seconds");
         chunking.remove("align_to_silence");
         chunking.remove("keep_silence_chunks");
+        let denoise = value
+            .get_mut("denoise")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("denoise object");
+        for field in [
+            "highpass_hz",
+            "lowpass_hz",
+            "preemphasis",
+            "spectral_floor",
+            "noise_percentile",
+            "target_dbfs",
+            "noise_reduction_strength",
+            "denoise_only_speech",
+        ] {
+            denoise.remove(field);
+        }
 
         let decoded: EffectiveConfig = serde_json::from_value(value).expect("legacy config loads");
 
         assert_eq!(decoded.chunking.max_gap_seconds, 6.0);
         assert!(decoded.chunking.align_to_silence);
         assert!(!decoded.chunking.keep_silence_chunks);
+        assert_eq!(decoded.denoise.highpass_hz, 65.0);
+        assert_eq!(decoded.denoise.preemphasis, 0.97);
+        assert_eq!(decoded.denoise.target_dbfs, -20.0);
+        assert!(decoded.denoise.denoise_only_speech);
     }
 
     #[test]
@@ -710,5 +796,16 @@ mod tests {
                 "maximum chunk gap must be finite and positive"
             ))
         );
+    }
+
+    #[test]
+    fn rejects_out_of_range_denoise_controls() {
+        let mut config = EffectiveConfig::default();
+        config.denoise.noise_reduction_strength = 1.1;
+
+        assert!(matches!(
+            validate(&config),
+            Err(ConfigError::InvalidValue(_))
+        ));
     }
 }

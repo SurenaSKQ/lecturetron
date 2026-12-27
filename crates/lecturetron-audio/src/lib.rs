@@ -9,6 +9,8 @@ mod vad;
 pub use vad::{EnergyVad, EnergyVadConfig, SpeechRegion};
 mod plan;
 pub use plan::{ChunkPlan, PlannedChunk, plan_chunks};
+mod denoise;
+pub use denoise::{AudioDenoiser, DenoiseError};
 
 /// Audio block size used by the initial local WAV ingestion path.
 pub const DEFAULT_BLOCK_SECONDS: u32 = 30;

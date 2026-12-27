@@ -169,6 +169,8 @@ model artifact, profile settings, and resolved device still match; completed
 chunks reuse their saved output. The run path uses energy VAD and a
 configuration-driven chunk planner to skip long silences, pack nearby speech,
 optionally retain silence chunks, and bound context to the adapter window.
+Audio preparation applies the configured high-pass, pre-emphasis, spectral gate
+and loudness controls on bounded blocks, using a reusable noise profile.
 Fine-grained acoustic boundary refinement, Silero VAD, and model-quality
 qualification remain future work. The AMD Vulkan smoke test uses
 generated silence and does not establish transcription quality, long-form
