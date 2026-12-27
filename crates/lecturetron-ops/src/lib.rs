@@ -8,7 +8,7 @@ pub use exports::{
 
 use lecturetron_audio::{
     AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, plan_chunks,
-    stream_wav,
+    stream_audio,
 };
 use lecturetron_config::{
     ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Task, VadBackend,
@@ -466,7 +466,7 @@ fn transcribe_speech_regions(
     };
     let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
         .map_err(|error| AudioError::Consumer(error.to_string()))?;
-    let sample_count = stream_wav(source_path, block_seconds, |block| {
+    let sample_count = stream_audio(source_path, block_seconds, |block| {
         let mut block = block;
         if denoiser.is_active() && !denoiser.is_primed() {
             denoiser
@@ -502,7 +502,7 @@ fn transcribe_speech_regions(
 
     let mut next_region = 0usize;
     let mut region_audio = Vec::new();
-    stream_wav(source_path, block_seconds, |block| {
+    stream_audio(source_path, block_seconds, |block| {
         let block_start = block.start_seconds;
         let block_end = block_start + block.duration_seconds();
         while let Some(chunk) = plan.chunks.get(next_region).copied() {
@@ -908,5 +908,53 @@ mod tests {
             .find(|run| run.id == run_id)
             .expect("run exists");
         assert_eq!(run.chunks_done, 1);
+    }
+
+    #[test]
+    fn transcription_run_accepts_a_compressed_audio_source() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lecturetron-audio/tests/fixtures/tone.m4a");
+        let project =
+            ProjectStore::create(root.path(), "Compressed source").expect("project creation");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fake"),
+                engine_id: Some("fake"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "compressed-audio",
+                plan_fingerprint: "compressed-audio-plan",
+            })
+            .expect("run starts");
+        let mut engine = RecordingEngine::default();
+        let mut effective = EffectiveConfig::default();
+        effective.model.vad_filter = false;
+        effective.denoise.enabled = false;
+        effective.chunking.target_seconds = 10.0;
+        effective.chunking.min_seconds = 1.0;
+        effective.chunking.max_seconds = 12.0;
+        effective.chunking.context_before_seconds = 0.0;
+        effective.chunking.context_after_seconds = 0.0;
+
+        transcribe_speech_regions(
+            &audio_path,
+            1,
+            "compressed-audio-plan",
+            &run_id,
+            &DecodeOptions::default(),
+            false,
+            &effective.denoise,
+            &effective.chunking,
+            &mut engine,
+            &mut store,
+        )
+        .expect("M4A source reaches the selected engine");
+
+        assert_eq!(engine.blocks.len(), 1);
+        assert_eq!(engine.blocks[0].sample_rate_hz, 16_000);
+        assert!((engine.blocks[0].duration_seconds() - 1.0).abs() < 0.03);
     }
 }

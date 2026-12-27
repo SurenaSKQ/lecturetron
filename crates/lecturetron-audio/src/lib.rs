@@ -11,12 +11,14 @@ mod plan;
 pub use plan::{ChunkPlan, PlannedChunk, plan_chunks};
 mod denoise;
 pub use denoise::{AudioDenoiser, DenoiseError};
+mod decode;
+pub use decode::stream_audio;
 
-/// Audio block size used by the initial local WAV ingestion path.
+/// Default audio block size used by local ingestion.
 pub const DEFAULT_BLOCK_SECONDS: u32 = 30;
 const OUTPUT_RATE: u32 = 16_000;
 
-/// Errors returned while converting a WAV source into bounded inference blocks.
+/// Errors returned while converting a source into bounded inference blocks.
 #[derive(Debug, Error)]
 pub enum AudioError {
     #[error("could not open WAV source: {0}")]
@@ -27,6 +29,8 @@ pub enum AudioError {
     UnsupportedBitDepth(u16),
     #[error("audio block duration must be greater than zero")]
     InvalidBlockDuration,
+    #[error("could not decode audio source: {0}")]
+    Decode(String),
     #[error("decoded sample is outside the supported finite range")]
     InvalidSample,
     #[error("audio stream consumer failed: {0}")]
@@ -183,7 +187,7 @@ fn flush_block(
     if samples.is_empty() {
         return Ok(());
     }
-    let block_id = format!("wav-{block_index:08}");
+    let block_id = format!("audio-{block_index:08}");
     let start_seconds = block_index as f64 * f64::from(block_seconds);
     let block = AudioBlock {
         block_id,
