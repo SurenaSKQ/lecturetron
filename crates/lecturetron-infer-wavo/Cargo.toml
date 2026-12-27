@@ -12,6 +12,7 @@ hub = ["wavo/hub"]
 [dependencies]
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-inference = { path = "../lecturetron-inference" }
+serde.workspace = true
 wavo = { version = "=0.10.0", default-features = false }
 
 [[example]]

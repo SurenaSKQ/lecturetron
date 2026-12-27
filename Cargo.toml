@@ -5,9 +5,9 @@ members = [
     "crates/lecturetron-inference",
     "crates/lecturetron-infer-wavo",
     "crates/lecturetron-config",
+    "crates/lecturetron-ops",
+    "crates/lecturetron-cli",
 ]
-default-members = ["crates/lecturetron-domain"]
-
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"

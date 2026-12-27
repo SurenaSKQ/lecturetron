@@ -4,7 +4,7 @@ mod engine;
 mod transcript;
 
 pub use engine::{
-    ComputeApi, DevicePreference, EngineCapabilities, EngineDescriptor, EngineId, LanguageSupport,
-    ModelId, TimingSupport,
+    ComputeApi, ComputeDevice, DeviceKind, DevicePreference, EngineCapabilities, EngineDescriptor,
+    EngineId, LanguageSupport, ModelId, TimingSupport,
 };
 pub use transcript::{DomainError, Segment, SegmentId, Word};

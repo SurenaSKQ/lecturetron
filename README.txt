@@ -153,6 +153,26 @@ its progress as a grid of chunks. The audio sits above the transcript: click a
 line to hear it, and the transcript follows the playhead.
 
 
+RUST REWRITE STATUS
+===================
+
+The Rust workspace has an early CLI for local device diagnostics, model
+metadata, profile listing, and effective configuration validation. Its current
+inference candidate runs a pinned Whisper tiny GGUF model on CPU or Vulkan.
+The AMD Vulkan smoke test uses generated silence and does not establish
+transcription quality, long-form behavior, or VRAM fit.
+
+  cargo run -p lecturetron-cli -- doctor
+  cargo run -p lecturetron-cli -- models
+  cargo run -p lecturetron-cli -- profiles
+  cargo run -p lecturetron-cli -- config validate --profile tiny-vram
+
+Add --json after the command name for versioned JSON output. Model entries are
+experimental candidates until language-specific quality and hardware tests
+qualify them. The Python CLI, TUI, and GUI remain the supported complete
+workflow while the Rust implementation grows.
+
+
 HOW A RUN WORKS
 ===============
 

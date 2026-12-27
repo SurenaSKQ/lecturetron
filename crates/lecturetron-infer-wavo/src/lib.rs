@@ -3,11 +3,91 @@
 use std::path::Path;
 
 use lecturetron_domain::{
-    ComputeApi, DevicePreference, EngineCapabilities, EngineDescriptor, EngineId, LanguageSupport,
-    ModelId, Segment, SegmentId, TimingSupport,
+    ComputeApi, ComputeDevice, DeviceKind, DevicePreference, EngineCapabilities, EngineDescriptor,
+    EngineId, LanguageSupport, ModelId, Segment, SegmentId, TimingSupport,
 };
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
+#[cfg(feature = "hub")]
+use serde::Serialize;
 use wavo::{Api, Backend, Model, Options};
+
+/// Model metadata exposed by wavo's pinned local catalog.
+#[cfg(feature = "hub")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "hub", derive(Serialize))]
+pub struct WavoModelSummary {
+    pub id: String,
+    pub family: String,
+    pub maker: String,
+    pub languages: String,
+    pub language_tags: Vec<String>,
+    pub artifact_bytes: u64,
+    pub supports_persian: bool,
+    pub word_timing: bool,
+    pub hotwords: bool,
+    pub qualified: bool,
+    pub repository: String,
+    pub file_name: String,
+    pub source_card: String,
+}
+
+/// Enumerates devices through the same runtime used by this adapter.
+pub fn available_devices() -> Result<Vec<ComputeDevice>, InferenceError> {
+    wavo::devices()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .map(|device| ComputeDevice {
+                    name: device.name,
+                    api: match device.api {
+                        Api::Cpu => ComputeApi::Cpu,
+                        Api::Vulkan => ComputeApi::Vulkan { adapter_id: None },
+                        Api::Dx12 => ComputeApi::Dx12 { adapter_id: None },
+                        Api::Metal => ComputeApi::Metal { adapter_id: None },
+                        Api::CoreMl => ComputeApi::CoreMl,
+                        _ => ComputeApi::Other {
+                            name: format!("{:?}", device.api),
+                        },
+                    },
+                    kind: match device.kind {
+                        wavo::DeviceKind::DiscreteGpu => DeviceKind::DiscreteGpu,
+                        wavo::DeviceKind::IntegratedGpu => DeviceKind::IntegratedGpu,
+                        wavo::DeviceKind::SoftwareGpu => DeviceKind::SoftwareGpu,
+                        wavo::DeviceKind::OtherGpu => DeviceKind::OtherGpu,
+                        wavo::DeviceKind::Cpu => DeviceKind::Cpu,
+                        wavo::DeviceKind::NeuralEngine => DeviceKind::NeuralEngine,
+                        _ => DeviceKind::Unknown,
+                    },
+                    driver: device.driver,
+                })
+                .collect()
+        })
+        .map_err(adapter_error)
+}
+
+/// Lists wavo model entries without downloading their artifacts.
+#[cfg(feature = "hub")]
+pub fn available_models() -> Vec<WavoModelSummary> {
+    wavo::hub::MODELS
+        .iter()
+        .filter(|model| !model.diarization() && !model.vad())
+        .map(|model| WavoModelSummary {
+            id: model.name.to_owned(),
+            family: model.family.to_owned(),
+            maker: model.maker.to_owned(),
+            languages: model.languages.to_owned(),
+            language_tags: model.langs.iter().map(|tag| (*tag).to_owned()).collect(),
+            artifact_bytes: model.size,
+            supports_persian: model.langs.contains(&"fa"),
+            word_timing: model.word_times(),
+            hotwords: model.hotwords(),
+            qualified: false,
+            repository: model.repo(),
+            file_name: model.file(),
+            source_card: model.card.to_owned(),
+        })
+        .collect()
+}
 
 /// Runs GGUF speech models through wavo's CPU or wgpu-backed GPU implementation.
 pub struct WavoEngine {

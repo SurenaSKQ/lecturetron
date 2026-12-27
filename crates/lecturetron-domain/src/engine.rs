@@ -41,8 +41,33 @@ pub enum ComputeApi {
     Cpu,
     Cuda { device_index: u32 },
     Vulkan { adapter_id: Option<String> },
+    Dx12 { adapter_id: Option<String> },
     DirectMl { adapter_id: Option<String> },
     Metal { adapter_id: Option<String> },
+    CoreMl,
+    Other { name: String },
+}
+
+/// Classifies a compute device reported by a runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    DiscreteGpu,
+    IntegratedGpu,
+    SoftwareGpu,
+    OtherGpu,
+    Cpu,
+    NeuralEngine,
+    Unknown,
+}
+
+/// Hardware identity reported by an inference runtime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeDevice {
+    pub name: String,
+    pub api: ComputeApi,
+    pub kind: DeviceKind,
+    pub driver: String,
 }
 
 /// A user's requested device. The resolved device is reported separately.

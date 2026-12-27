@@ -1,0 +1,13 @@
+[package]
+name = "lecturetron-ops"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lecturetron-config = { path = "../lecturetron-config" }
+lecturetron-domain = { path = "../lecturetron-domain" }
+lecturetron-infer-wavo = { path = "../lecturetron-infer-wavo", features = ["hub"] }
+serde.workspace = true
+thiserror.workspace = true
