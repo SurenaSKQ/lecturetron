@@ -5,12 +5,12 @@ use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
-    LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, RunExecutionSummary,
-    RunRequest, SourcePlanSummary, add_audio_source, create_draft_revision,
-    create_normalized_revision, create_project, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, import_python_project, list_projects,
-    list_runs, model_catalog, preview_source_plan, profile_catalog, publish_revision,
-    revision_catalog, revision_snapshot, transcribe_source,
+    LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, RevisionDiff,
+    RunExecutionSummary, RunRequest, SourcePlanSummary, add_audio_source, compare_revisions,
+    create_draft_revision, create_normalized_revision, create_project, doctor_report,
+    edit_revision_segment, effective_config, export_history, export_revision,
+    import_python_project, list_projects, list_runs, model_catalog, preview_source_plan,
+    profile_catalog, publish_revision, revision_catalog, revision_snapshot, transcribe_source,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -128,6 +128,11 @@ enum ProjectCommand {
     Transcript {
         project: std::path::PathBuf,
         revision_id: String,
+    },
+    CompareRevisions {
+        project: std::path::PathBuf,
+        base_revision_id: String,
+        target_revision_id: String,
     },
     Draft {
         project: std::path::PathBuf,
@@ -253,6 +258,7 @@ enum Output {
     Runs(Vec<lecturetron_project::RunSummary>),
     Revisions(Vec<RevisionSummary>),
     Transcript(RevisionSnapshot),
+    RevisionDiff(RevisionDiff),
     Revision(lecturetron_domain::RevisionId),
     Export(ExportExecutionSummary),
     Exports(Vec<ExportSummary>),
@@ -402,6 +408,18 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     revision_id,
                 },
         } => Output::Transcript(revision_snapshot(project, &revision_id)?),
+        Command::Project {
+            command:
+                ProjectCommand::CompareRevisions {
+                    project,
+                    base_revision_id,
+                    target_revision_id,
+                },
+        } => Output::RevisionDiff(compare_revisions(
+            project,
+            &base_revision_id,
+            &target_revision_id,
+        )?),
         Command::Project {
             command:
                 ProjectCommand::Draft {
@@ -663,6 +681,28 @@ fn print_text(output: Output) {
                 );
             }
         }
+        Output::RevisionDiff(diff) => {
+            println!(
+                "Revision diff: {} → {} | +{} -{} edited {}",
+                diff.base_revision_id,
+                diff.target_revision_id,
+                diff.added,
+                diff.removed,
+                diff.edited
+            );
+            for change in diff.changes {
+                println!(
+                    "{:>7} | {} | timing: {} | word alignment: {} | metadata: {} | {} → {}",
+                    format!("{:?}", change.kind).to_lowercase(),
+                    change.segment_id,
+                    change.timing_changed,
+                    change.word_alignment_changed,
+                    change.metadata_changed,
+                    change.before_text.as_deref().unwrap_or("<absent>"),
+                    change.after_text.as_deref().unwrap_or("<absent>"),
+                );
+            }
+        }
         Output::Revision(revision_id) => {
             println!("Revision: {}", revision_id.as_str());
         }
@@ -902,6 +942,32 @@ mod tests {
             } if project == std::path::Path::new("projects/project-1")
                 && source == "source-1"
                 && profile == "noisy"
+        ));
+    }
+
+    #[test]
+    fn parses_revision_comparison() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "compare-revisions",
+            "projects/project-1",
+            "engine-revision",
+            "draft-revision",
+        ])
+        .expect("revision comparison command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::CompareRevisions {
+                    project,
+                    base_revision_id,
+                    target_revision_id,
+                }
+            } if project == std::path::Path::new("projects/project-1")
+                && base_revision_id == "engine-revision"
+                && target_revision_id == "draft-revision"
         ));
     }
 

@@ -35,6 +35,7 @@ use lecturetron_project::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -195,6 +196,39 @@ pub struct SourcePlanSummary {
     pub speech_ratio: Option<f64>,
     pub effective_config: EffectiveConfig,
     pub chunks: Vec<PlannedChunkSummary>,
+}
+
+/// How one stable segment changed between two transcript revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevisionChangeKind {
+    Added,
+    Removed,
+    Edited,
+}
+
+/// Text and timing differences for one segment in a revision comparison.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SegmentRevisionChange {
+    pub segment_id: String,
+    pub kind: RevisionChangeKind,
+    pub before_text: Option<String>,
+    pub after_text: Option<String>,
+    pub timing_changed: bool,
+    pub word_alignment_changed: bool,
+    pub metadata_changed: bool,
+}
+
+/// Stable-ID comparison between a base transcript and a selected revision.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RevisionDiff {
+    pub schema_version: u32,
+    pub base_revision_id: String,
+    pub target_revision_id: String,
+    pub added: usize,
+    pub removed: usize,
+    pub edited: usize,
+    pub changes: Vec<SegmentRevisionChange>,
 }
 
 /// Returns the machine and available runtime device snapshot.
@@ -629,6 +663,93 @@ pub fn revision_snapshot(
 ) -> Result<RevisionSnapshot, OpsError> {
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     Ok(ProjectStore::open(project_path)?.revision_snapshot(&revision_id)?)
+}
+
+/// Compares two revisions by stable segment ID, including timing-only edits.
+pub fn compare_revisions(
+    project_path: impl AsRef<Path>,
+    base_revision_id: &str,
+    target_revision_id: &str,
+) -> Result<RevisionDiff, OpsError> {
+    let base_id = RevisionId::new(base_revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let target_id = RevisionId::new(target_revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let project = ProjectStore::open(project_path)?;
+    let base = project.revision_snapshot(&base_id)?;
+    let target = project.revision_snapshot(&target_id)?;
+    let base_segments: BTreeMap<_, _> = base
+        .segments
+        .iter()
+        .map(|segment| (segment.id.as_str(), segment))
+        .collect();
+    let target_segments: BTreeMap<_, _> = target
+        .segments
+        .iter()
+        .map(|segment| (segment.id.as_str(), segment))
+        .collect();
+    let mut changes = Vec::new();
+    for (segment_id, before) in &base_segments {
+        match target_segments.get(segment_id) {
+            None => changes.push(SegmentRevisionChange {
+                segment_id: (*segment_id).to_owned(),
+                kind: RevisionChangeKind::Removed,
+                before_text: Some(before.text.clone()),
+                after_text: None,
+                timing_changed: false,
+                word_alignment_changed: false,
+                metadata_changed: false,
+            }),
+            Some(after) if *before != *after => {
+                changes.push(SegmentRevisionChange {
+                    segment_id: (*segment_id).to_owned(),
+                    kind: RevisionChangeKind::Edited,
+                    before_text: Some(before.text.clone()),
+                    after_text: Some(after.text.clone()),
+                    timing_changed: before.start_seconds != after.start_seconds
+                        || before.end_seconds != after.end_seconds,
+                    word_alignment_changed: before.words != after.words,
+                    metadata_changed: before.language_tag != after.language_tag
+                        || before.speaker != after.speaker
+                        || before.confidence != after.confidence,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for (segment_id, after) in &target_segments {
+        if !base_segments.contains_key(segment_id) {
+            changes.push(SegmentRevisionChange {
+                segment_id: (*segment_id).to_owned(),
+                kind: RevisionChangeKind::Added,
+                before_text: None,
+                after_text: Some(after.text.clone()),
+                timing_changed: false,
+                word_alignment_changed: false,
+                metadata_changed: false,
+            });
+        }
+    }
+    changes.sort_by(|left, right| left.segment_id.cmp(&right.segment_id));
+    let added = changes
+        .iter()
+        .filter(|change| change.kind == RevisionChangeKind::Added)
+        .count();
+    let removed = changes
+        .iter()
+        .filter(|change| change.kind == RevisionChangeKind::Removed)
+        .count();
+    let edited = changes
+        .iter()
+        .filter(|change| change.kind == RevisionChangeKind::Edited)
+        .count();
+    Ok(RevisionDiff {
+        schema_version: 1,
+        base_revision_id: base_id.as_str().to_owned(),
+        target_revision_id: target_id.as_str().to_owned(),
+        added,
+        removed,
+        edited,
+        changes,
+    })
 }
 
 /// Creates a named editable revision from an existing engine or published revision.
@@ -1167,6 +1288,20 @@ mod tests {
         assert_eq!(raw.segments[0].text, "كتابها");
         assert_eq!(draft.segments[0].text, "کتاب‌ها");
         assert!(draft.segments[0].words.is_empty());
+        let diff = compare_revisions(
+            &project.path,
+            engine_revision.as_str(),
+            normalized_revision.as_str(),
+        )
+        .expect("revision comparison succeeds");
+        assert_eq!(diff.edited, 1);
+        assert_eq!(diff.added, 0);
+        assert_eq!(diff.removed, 0);
+        assert_eq!(diff.changes[0].segment_id, raw.segments[0].id.as_str());
+        assert!(!diff.changes[0].timing_changed);
+        assert!(diff.changes[0].word_alignment_changed);
+        assert_eq!(diff.changes[0].before_text.as_deref(), Some("كتابها"));
+        assert_eq!(diff.changes[0].after_text.as_deref(), Some("کتاب‌ها"));
     }
 
     #[test]
