@@ -6,13 +6,14 @@ use lecturetron_domain::DevicePreference;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
     LegacyImportSummary, ModelCatalogReport, OpsError, ProfileSummary, ReviewItemSummary,
-    RevisionDiff, RunExecutionSummary, RunRequest, SourcePlanSummary, add_audio_source,
-    add_revision_review_item, compare_revisions, create_draft_revision, create_normalized_revision,
-    create_project, delete_revision_segment, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, import_python_project, list_projects,
-    list_runs, merge_revision_segments, model_catalog, preview_source_plan, profile_catalog,
-    publish_revision, resolve_revision_review_item, restore_engine_segment, revision_catalog,
-    revision_review_items, revision_snapshot, split_revision_segment, transcribe_source,
+    RevisionDiff, RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot,
+    add_audio_source, add_revision_review_item, compare_revisions, create_draft_revision,
+    create_normalized_revision, create_project, delete_revision_segment, doctor_report,
+    edit_revision_segment, effective_config, export_history, export_revision,
+    import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
+    preview_source_plan, profile_catalog, publish_revision, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
+    split_revision_segment, transcribe_source, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -58,6 +59,9 @@ enum ProjectCommand {
     List {
         #[arg(long, default_value = "projects")]
         projects_dir: std::path::PathBuf,
+    },
+    Workspace {
+        project: std::path::PathBuf,
     },
     ImportPython {
         source: std::path::PathBuf,
@@ -294,6 +298,7 @@ enum Output {
     Profiles(Vec<ProfileSummary>),
     Project(ProjectSummary),
     Projects(Vec<ProjectSummary>),
+    Workspace(Box<WorkspaceSnapshot>),
     LegacyImport(LegacyImportSummary),
     Source(SourceSummary),
     Plan(SourcePlanSummary),
@@ -354,6 +359,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Project {
             command: ProjectCommand::List { projects_dir },
         } => Output::Projects(list_projects(projects_dir)?),
+        Command::Project {
+            command: ProjectCommand::Workspace { project },
+        } => Output::Workspace(Box::new(workspace_snapshot(project)?)),
         Command::Project {
             command:
                 ProjectCommand::ImportPython {
@@ -686,6 +694,29 @@ fn print_text(output: Output) {
                     project.path.display()
                 );
             }
+        }
+        Output::Workspace(snapshot) => {
+            println!("{} | {}", snapshot.project.name, snapshot.project.state);
+            println!("Sources: {}", snapshot.sources.len());
+            println!("Next action: {:?}", snapshot.next_action);
+            if let Some(run) = snapshot.latest_run {
+                println!("Latest run: {} | {}", run.id.as_str(), run.state);
+            }
+            if let Some(revision) = snapshot.latest_revision {
+                println!(
+                    "Latest revision: {} | {} | {}",
+                    revision.id.as_str(),
+                    revision.status,
+                    revision.name
+                );
+            }
+            println!(
+                "Open review items: {}",
+                snapshot.unresolved_review_items.len()
+            );
+            println!("Doubtful segments: {}", snapshot.doubtful_segments);
+            println!("Low-confidence words: {}", snapshot.low_confidence_words);
+            println!("Recent exports: {}", snapshot.recent_exports.len());
         }
         Output::LegacyImport(summary) => {
             println!("Imported project: {}", summary.project.name);
@@ -1032,6 +1063,20 @@ mod tests {
                 command: ProjectCommand::New { name, projects_dir }
             } if name == "Lecture week 3"
                 && projects_dir == std::path::Path::new("test-projects")
+        ));
+    }
+
+    #[test]
+    fn parses_project_workspace_snapshot() {
+        let cli =
+            Cli::try_parse_from(["lecturetron", "project", "workspace", "projects/project-1"])
+                .expect("workspace command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Workspace { project }
+            } if project == std::path::Path::new("projects/project-1")
         ));
     }
 

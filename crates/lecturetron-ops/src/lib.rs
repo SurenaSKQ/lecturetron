@@ -232,6 +232,33 @@ pub struct RevisionDiff {
     pub changes: Vec<SegmentRevisionChange>,
 }
 
+/// Suggested next step for the persisted project workflow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceNextAction {
+    ImportAudio,
+    ConfigureRun,
+    ResumeRun,
+    MonitorRun,
+    ReviewTranscript,
+    ExportTranscript,
+}
+
+/// Immutable project workspace read model shared by the CLI and GUI.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkspaceSnapshot {
+    pub schema_version: u32,
+    pub project: ProjectSummary,
+    pub sources: Vec<SourceSummary>,
+    pub latest_run: Option<RunSummary>,
+    pub latest_revision: Option<RevisionSummary>,
+    pub recent_exports: Vec<lecturetron_project::ExportSummary>,
+    pub unresolved_review_items: Vec<ReviewItemSummary>,
+    pub doubtful_segments: usize,
+    pub low_confidence_words: usize,
+    pub next_action: WorkspaceNextAction,
+}
+
 /// Returns the machine and available runtime device snapshot.
 pub fn doctor_report() -> DoctorReport {
     let (wavo_devices, device_probe_error) = match wavo_available_devices() {
@@ -403,6 +430,78 @@ pub fn preview_source_plan(
             })
             .collect(),
     })
+}
+
+/// Builds the dashboard snapshot from records in one local project store.
+pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSnapshot, OpsError> {
+    let project = ProjectStore::open(project_path)?;
+    let summary = project.summary()?;
+    let sources = project.sources()?;
+    let runs = project.runs()?;
+    let revisions = project.revisions()?;
+    let exports = project.exports()?;
+    let latest_run = runs.into_iter().next();
+    let latest_revision = revisions.into_iter().next();
+    let unresolved_review_items = if let Some(revision) = &latest_revision {
+        project
+            .review_items(&revision.id)?
+            .into_iter()
+            .filter(|item| !item.resolved)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let (doubtful_segments, low_confidence_words) = if let Some(revision) = &latest_revision {
+        let snapshot = project.revision_snapshot(&revision.id)?;
+        snapshot
+            .segments
+            .iter()
+            .fold((0, 0), |(segments, words), segment| {
+                (
+                    segments + usize::from(segment.confidence.is_some_and(|value| value < 0.5)),
+                    words
+                        + segment
+                            .words
+                            .iter()
+                            .filter(|word| word.confidence.is_some_and(|value| value < 0.5))
+                            .count(),
+                )
+            })
+    } else {
+        (0, 0)
+    };
+    let next_action = if sources.is_empty() && latest_revision.is_none() {
+        WorkspaceNextAction::ImportAudio
+    } else if let Some(run) = &latest_run {
+        match run.state.as_str() {
+            "running" => WorkspaceNextAction::MonitorRun,
+            "paused" | "cancelled" | "failed" => WorkspaceNextAction::ResumeRun,
+            _ if latest_revision.is_none() => WorkspaceNextAction::ConfigureRun,
+            _ => workspace_revision_action(latest_revision.as_ref()),
+        }
+    } else {
+        workspace_revision_action(latest_revision.as_ref())
+    };
+    Ok(WorkspaceSnapshot {
+        schema_version: 1,
+        project: summary,
+        sources,
+        latest_run,
+        latest_revision,
+        recent_exports: exports.into_iter().take(5).collect(),
+        unresolved_review_items,
+        doubtful_segments,
+        low_confidence_words,
+        next_action,
+    })
+}
+
+fn workspace_revision_action(revision: Option<&RevisionSummary>) -> WorkspaceNextAction {
+    match revision.map(|revision| revision.status.as_str()) {
+        Some("engine" | "draft") => WorkspaceNextAction::ReviewTranscript,
+        Some("published") => WorkspaceNextAction::ExportTranscript,
+        _ => WorkspaceNextAction::ConfigureRun,
+    }
 }
 
 /// Creates a local project through the versioned project store.
@@ -1440,6 +1539,11 @@ mod tests {
                 .expect("resolved review items list")[0]
                 .resolved
         );
+        let workspace = workspace_snapshot(&project.path).expect("review workspace snapshot");
+        assert_eq!(workspace.next_action, WorkspaceNextAction::ReviewTranscript);
+        assert!(workspace.unresolved_review_items.is_empty());
+        assert_eq!(workspace.doubtful_segments, 0);
+        assert_eq!(workspace.low_confidence_words, 0);
         restore_engine_segment(
             &project.path,
             normalized_revision.as_str(),
@@ -1590,7 +1694,16 @@ mod tests {
 
         let project =
             create_project(root.path().join("projects"), "Plan preview").expect("project creation");
+        assert_eq!(
+            workspace_snapshot(&project.path)
+                .expect("empty workspace snapshot")
+                .next_action,
+            WorkspaceNextAction::ImportAudio
+        );
         let source = add_audio_source(&project.path, &audio_path, true).expect("source added");
+        let workspace = workspace_snapshot(&project.path).expect("workspace snapshot");
+        assert_eq!(workspace.next_action, WorkspaceNextAction::ConfigureRun);
+        assert_eq!(workspace.sources.len(), 1);
         let plan = preview_source_plan(&project.path, Some(source.id.as_str()), Some("balanced"))
             .expect("plan preview succeeds");
 
