@@ -512,9 +512,19 @@ fn print_text(output: Output) {
                 "Engine transcript segments imported: {}",
                 summary.imported_engine_segments
             );
+            println!(
+                "Transcript revisions imported: {}",
+                summary.imported_revisions
+            );
             println!("Legacy files archived: {}", summary.archived_legacy_files);
             if !summary.missing_sources.is_empty() {
                 println!("Missing source files: {}", summary.missing_sources.len());
+            }
+            if !summary.unimported_revisions.is_empty() {
+                println!(
+                    "Revisions retained only in the legacy archive: {}",
+                    summary.unimported_revisions.len()
+                );
             }
         }
         Output::Source(source) => {

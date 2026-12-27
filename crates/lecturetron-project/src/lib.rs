@@ -281,6 +281,26 @@ pub struct ChunkSave<'a> {
     pub cache_key: &'a str,
 }
 
+/// Review note or flag supplied while importing a transcript revision.
+pub struct ImportedReviewItem<'a> {
+    pub segment_id: &'a SegmentId,
+    pub kind: &'a str,
+    pub body: &'a str,
+    pub resolved: bool,
+}
+
+/// Existing revision snapshot supplied by the migration layer.
+pub struct ImportedRevision<'a> {
+    pub id: &'a RevisionId,
+    pub parent_id: Option<&'a RevisionId>,
+    pub source_id: &'a RevisionId,
+    pub name: &'a str,
+    pub author_label: &'a str,
+    pub status: &'a str,
+    pub segments: &'a [Segment],
+    pub review_items: &'a [ImportedReviewItem<'a>],
+}
+
 /// Errors from project creation, discovery, and schema migration.
 #[derive(Debug, Error)]
 pub enum ProjectError {
@@ -901,6 +921,106 @@ impl ProjectStore {
             })
             .collect::<Result<Vec<Segment>, _>>()?;
         Ok(RevisionSnapshot { revision, segments })
+    }
+
+    /// Persists an existing transcript revision and review metadata atomically.
+    pub fn import_revision_snapshot(
+        &mut self,
+        imported: ImportedRevision<'_>,
+    ) -> Result<(), ProjectError> {
+        let name = imported.name.trim();
+        if name.is_empty() || !matches!(imported.status, "draft" | "published") {
+            return Err(ProjectError::InvalidRunData(
+                "imported revision needs a name and draft or published status".to_owned(),
+            ));
+        }
+        for segment in imported.segments {
+            segment
+                .validate()
+                .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+        }
+        let now = unix_time()?;
+        let project_id = self.summary()?.id;
+        let transaction = self.connection.transaction()?;
+        let source_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1 AND project_id=?2)",
+            params![imported.source_id.as_str(), project_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !source_exists {
+            return Err(ProjectError::InvalidRunData(
+                "imported revision source does not belong to this project".to_owned(),
+            ));
+        }
+        if let Some(parent_id) = imported.parent_id {
+            let parent_exists: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM revisions WHERE id=?1 AND project_id=?2)",
+                params![parent_id.as_str(), project_id.as_str()],
+                |row| row.get(0),
+            )?;
+            if !parent_exists {
+                return Err(ProjectError::InvalidRunData(
+                    "imported revision parent does not belong to this project".to_owned(),
+                ));
+            }
+        }
+        transaction.execute(
+            "INSERT INTO revisions(id, project_id, parent_revision_id, source_revision_id, \
+             name, author_label, status, created_at, published_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                imported.id.as_str(),
+                project_id.as_str(),
+                imported.parent_id.map(RevisionId::as_str),
+                imported.source_id.as_str(),
+                name,
+                imported.author_label,
+                imported.status,
+                now,
+                (imported.status == "published").then_some(now)
+            ],
+        )?;
+        for (ordinal, segment) in imported.segments.iter().enumerate() {
+            let payload = serde_json::to_string(segment)
+                .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+            transaction.execute(
+                "INSERT INTO revision_segments(revision_id, segment_id, ordinal, payload_json) \
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    imported.id.as_str(),
+                    segment.id.as_str(),
+                    i64::try_from(ordinal).map_err(|_| ProjectError::SourceTooLarge)?,
+                    payload
+                ],
+            )?;
+        }
+        for item in imported.review_items {
+            if item.kind.trim().is_empty()
+                || !imported
+                    .segments
+                    .iter()
+                    .any(|segment| segment.id == *item.segment_id)
+            {
+                return Err(ProjectError::InvalidRunData(
+                    "imported review item has an invalid kind or segment identifier".to_owned(),
+                ));
+            }
+            transaction.execute(
+                "INSERT INTO review_items(id, revision_id, segment_id, kind, body, resolved, \
+                 created_at, updated_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    imported.id.as_str(),
+                    item.segment_id.as_str(),
+                    item.kind.trim(),
+                    item.body,
+                    item.resolved,
+                    now
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Creates an editable draft as a complete copy of an existing revision.

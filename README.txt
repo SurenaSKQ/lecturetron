@@ -212,8 +212,9 @@ does not change the wavo Vulkan route; use --backend wavo for Vulkan inference.
 Python projects can be copied into a new Rust project with `project
 import-python`. Audio sources are copied, and the original manifest, transcript
 revisions, exports, and legacy state database are retained under
-`legacy-python/` in the imported project. The original Python project is left
-unchanged.
+`legacy-python/` in the imported project. The engine transcript, readable user
+revisions, and their notes/flags are also imported into the native Rust store.
+The original Python project is left unchanged.
 
 Add --json after the command name for versioned JSON output. Model entries are
 experimental candidates until language-specific quality and hardware tests

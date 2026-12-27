@@ -1,11 +1,13 @@
 //! Import of filesystem projects created by the Python application.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lecturetron_domain::{Segment, SegmentId, Word};
-use lecturetron_project::{ChunkSave, ProjectStore, ProjectSummary, RunStart};
+use lecturetron_domain::{RevisionId, Segment, SegmentId, Word};
+use lecturetron_project::{
+    ChunkSave, ImportedReviewItem, ImportedRevision, ProjectStore, ProjectSummary, RunStart,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -18,6 +20,8 @@ pub struct LegacyImportSummary {
     pub imported_sources: usize,
     pub missing_sources: Vec<PathBuf>,
     pub imported_engine_segments: usize,
+    pub imported_revisions: usize,
+    pub unimported_revisions: Vec<String>,
     pub archived_legacy_files: usize,
 }
 
@@ -30,6 +34,8 @@ struct LegacyManifest {
     sources: Vec<LegacySource>,
     #[serde(default)]
     runs: Vec<LegacyRun>,
+    #[serde(default)]
+    revisions: Vec<LegacyRevision>,
 }
 
 #[derive(Deserialize)]
@@ -40,6 +46,24 @@ struct LegacySource {
 #[derive(Deserialize)]
 struct LegacyRun {
     model_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyRevision {
+    id: String,
+    #[serde(default)]
+    name: String,
+    parent_id: Option<String>,
+    author: Option<String>,
+    status: Option<String>,
+    #[serde(default)]
+    notes: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    flags: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    resolved: Vec<String>,
+    #[serde(default)]
+    stale_segments: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +161,7 @@ pub fn import_python_project(
         .into_iter()
         .find(|path| path.is_file());
         let mut imported_engine_segments = 0;
+        let mut engine_revision_id = None;
         if let Some(transcript_path) = transcript_path {
             let payload: LegacyTranscript = serde_json::from_slice(&fs::read(&transcript_path)?)
                 .map_err(|error| {
@@ -181,8 +206,30 @@ pub fn import_python_project(
                 )?;
                 store.finish_run(&run_id, "complete", 0, None)?;
                 imported_engine_segments = segments.len();
+                engine_revision_id = store
+                    .runs()?
+                    .into_iter()
+                    .find(|run| run.id == run_id)
+                    .and_then(|run| run.output_revision_id);
             }
         }
+
+        let (imported_revisions, unimported_revisions) = match engine_revision_id.as_ref() {
+            Some(engine_revision_id) => import_revisions(
+                source_project,
+                &manifest.revisions,
+                engine_revision_id,
+                &mut store,
+            )?,
+            None => (
+                0,
+                manifest
+                    .revisions
+                    .iter()
+                    .map(|revision| revision.id.clone())
+                    .collect(),
+            ),
+        };
 
         let archived_legacy_files = archive_legacy_files(source_project, &project_path)?;
         let mut summary = store.summary()?;
@@ -198,6 +245,8 @@ pub fn import_python_project(
             imported_sources,
             missing_sources,
             imported_engine_segments,
+            imported_revisions,
+            unimported_revisions,
             archived_legacy_files,
         })
     })();
@@ -249,6 +298,146 @@ fn convert_segments(legacy: Vec<LegacySegment>) -> Result<Vec<Segment>, OpsError
             Ok(segment)
         })
         .collect()
+}
+
+fn import_revisions(
+    source_project: &Path,
+    revisions: &[LegacyRevision],
+    engine_revision_id: &RevisionId,
+    store: &mut ProjectStore,
+) -> Result<(usize, Vec<String>), OpsError> {
+    let mut imported = HashMap::from([("engine".to_owned(), engine_revision_id.clone())]);
+    let mut pending: Vec<&LegacyRevision> = revisions.iter().collect();
+    let mut unimported = Vec::new();
+    let mut imported_count = 0;
+
+    while !pending.is_empty() {
+        let mut deferred = Vec::new();
+        let mut made_progress = false;
+        for legacy in pending {
+            if !safe_revision_id(&legacy.id) {
+                unimported.push(format!("{} (invalid identifier)", legacy.id));
+                continue;
+            }
+            if imported.contains_key(&legacy.id) {
+                unimported.push(format!("{} (duplicate identifier)", legacy.id));
+                continue;
+            }
+            let parent_key = legacy.parent_id.as_deref().unwrap_or("engine");
+            let Some(parent_id) = imported.get(parent_key) else {
+                deferred.push(legacy);
+                continue;
+            };
+            let path = source_project
+                .join("transcripts/revisions")
+                .join(format!("{}.json", legacy.id));
+            let file = match fs::read(&path) {
+                Ok(file) => file,
+                Err(_) => {
+                    unimported.push(format!("{} (snapshot missing)", legacy.id));
+                    continue;
+                }
+            };
+            let payload: LegacyTranscript = match serde_json::from_slice(&file) {
+                Ok(payload) => payload,
+                Err(_) => {
+                    unimported.push(format!("{} (snapshot invalid)", legacy.id));
+                    continue;
+                }
+            };
+            let segments = match convert_segments(payload.segments) {
+                Ok(segments) => segments,
+                Err(_) => {
+                    unimported.push(format!("{} (segments invalid)", legacy.id));
+                    continue;
+                }
+            };
+            let status = match legacy.status.as_deref().unwrap_or("draft") {
+                "draft" => "draft",
+                "published" | "immutable" => "published",
+                _ => {
+                    unimported.push(format!("{} (unsupported status)", legacy.id));
+                    continue;
+                }
+            };
+            let resolved: HashSet<&str> = legacy.resolved.iter().map(String::as_str).collect();
+            let segment_ids: HashMap<&str, &SegmentId> = segments
+                .iter()
+                .map(|segment| (segment.id.as_str(), &segment.id))
+                .collect();
+            let mut review_items = Vec::new();
+            for (segment_id, notes) in &legacy.notes {
+                if let Some(id) = segment_ids.get(segment_id.as_str()) {
+                    for note in notes {
+                        review_items.push(ImportedReviewItem {
+                            segment_id: id,
+                            kind: "note",
+                            body: note,
+                            resolved: resolved.contains(segment_id.as_str()),
+                        });
+                    }
+                }
+            }
+            for (segment_id, flags) in &legacy.flags {
+                if let Some(id) = segment_ids.get(segment_id.as_str()) {
+                    for flag in flags {
+                        review_items.push(ImportedReviewItem {
+                            segment_id: id,
+                            kind: "flag",
+                            body: flag,
+                            resolved: resolved.contains(segment_id.as_str()),
+                        });
+                    }
+                }
+            }
+            for segment_id in &legacy.stale_segments {
+                if let Some(id) = segment_ids.get(segment_id.as_str()) {
+                    review_items.push(ImportedReviewItem {
+                        segment_id: id,
+                        kind: "alignment_stale",
+                        body: "Imported word timing may be stale after a text edit.",
+                        resolved: resolved.contains(segment_id.as_str()),
+                    });
+                }
+            }
+            let revision_id =
+                RevisionId::new(legacy.id.clone()).ok_or(OpsError::EmptyIdentifier)?;
+            store.import_revision_snapshot(ImportedRevision {
+                id: &revision_id,
+                parent_id: Some(parent_id),
+                source_id: engine_revision_id,
+                name: if legacy.name.trim().is_empty() {
+                    "Imported revision"
+                } else {
+                    &legacy.name
+                },
+                author_label: legacy.author.as_deref().unwrap_or("local user"),
+                status,
+                segments: &segments,
+                review_items: &review_items,
+            })?;
+            imported.insert(legacy.id.clone(), revision_id);
+            imported_count += 1;
+            made_progress = true;
+        }
+        if !made_progress {
+            unimported.extend(
+                deferred
+                    .into_iter()
+                    .map(|revision| format!("{} (parent revision unavailable)", revision.id)),
+            );
+            break;
+        }
+        pending = deferred;
+    }
+    Ok((imported_count, unimported))
+}
+
+fn safe_revision_id(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn archive_legacy_files(source: &Path, destination: &Path) -> Result<usize, OpsError> {
@@ -316,7 +505,17 @@ mod tests {
                 "language": "fa",
                 "sources": [{"path": audio_path.to_string_lossy()}],
                 "runs": [{"model_id": "whisper-small"}],
-                "revisions": [{"id": "review-1"}],
+                "revisions": [{
+                    "id": "review-1",
+                    "name": "Reviewed transcript",
+                    "parent_id": "engine",
+                    "author": "lecturer",
+                    "status": "published",
+                    "notes": {"legacy-s1": ["check technical term"]},
+                    "flags": {"legacy-s1": ["doubtful"]},
+                    "resolved": ["legacy-s1"],
+                    "stale_segments": ["legacy-s1"]
+                }],
                 "exports": [{"path": "exports/lecture.srt"}],
             }))
             .expect("manifest JSON"),
@@ -338,11 +537,21 @@ mod tests {
             serde_json::to_vec(&raw).expect("raw transcript JSON"),
         )
         .expect("raw transcript written");
+        let revision = serde_json::json!({
+            "meta": {"revision": {"id": "review-1"}},
+            "segments": [{
+                "id": "legacy-s1",
+                "start": 0.0,
+                "end": 1.2,
+                "text": "درس امروز بررسی‌شده",
+                "language": "fa"
+            }]
+        });
         fs::write(
             legacy.join("transcripts/revisions/review-1.json"),
-            b"revision snapshot",
+            serde_json::to_vec(&revision).expect("revision JSON"),
         )
-        .expect("revision archived source");
+        .expect("revision snapshot written");
         fs::write(
             legacy.join("exports/lecture.srt"),
             b"1\n00:00:00,000 --> 00:00:01,200\n",
@@ -356,6 +565,8 @@ mod tests {
         assert_eq!(summary.imported_sources, 1);
         assert!(summary.missing_sources.is_empty());
         assert_eq!(summary.imported_engine_segments, 1);
+        assert_eq!(summary.imported_revisions, 1);
+        assert!(summary.unimported_revisions.is_empty());
         assert_eq!(summary.project.source_count, 1);
         assert!(summary.archived_legacy_files >= 4);
         let imported = ProjectStore::open(&summary.project.path).expect("Rust project opens");
@@ -366,6 +577,24 @@ mod tests {
             .expect("imported transcript opens");
         assert_eq!(transcript.segments[0].id.as_str(), "legacy-s1");
         assert_eq!(transcript.segments[0].words[0].text, "درس");
+        let review_id = RevisionId::new("review-1").expect("legacy revision ID");
+        let reviewed = imported
+            .revision_snapshot(&review_id)
+            .expect("user revision imports natively");
+        assert_eq!(reviewed.revision.status, "published");
+        assert_eq!(reviewed.segments[0].text, "درس امروز بررسی‌شده");
+        let review_items = imported
+            .review_items(&review_id)
+            .expect("review metadata imports");
+        assert_eq!(review_items.len(), 3);
+        assert!(review_items.iter().any(|item| item.kind == "note"));
+        assert!(review_items.iter().any(|item| item.kind == "flag"));
+        assert!(
+            review_items
+                .iter()
+                .any(|item| item.kind == "alignment_stale")
+        );
+        assert!(review_items.iter().all(|item| item.resolved));
         assert_eq!(
             fs::read(legacy.join("transcripts/raw.json")).expect("original transcript remains"),
             serde_json::to_vec(&raw).expect("same source serialization")
