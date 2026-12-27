@@ -92,9 +92,23 @@ pub struct ChunkingSettings {
     pub max_seconds: f64,
     pub context_before_seconds: f64,
     pub context_after_seconds: f64,
+    #[serde(default = "default_max_gap_seconds")]
+    pub max_gap_seconds: f64,
+    #[serde(default = "default_true")]
+    pub align_to_silence: bool,
+    #[serde(default)]
+    pub keep_silence_chunks: bool,
     pub parallel_chunks: u32,
     pub vad_backend: VadBackend,
     pub vad_threshold: f32,
+}
+
+fn default_max_gap_seconds() -> f64 {
+    6.0
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Denoise and loudness settings for prepared audio.
@@ -159,6 +173,9 @@ impl Default for EffectiveConfig {
                 max_seconds: 45.0,
                 context_before_seconds: 2.0,
                 context_after_seconds: 2.0,
+                max_gap_seconds: default_max_gap_seconds(),
+                align_to_silence: true,
+                keep_silence_chunks: false,
                 parallel_chunks: 1,
                 vad_backend: VadBackend::Energy,
                 vad_threshold: 0.5,
@@ -209,6 +226,9 @@ pub struct ProfilePatch {
     pub max_seconds: Option<f64>,
     pub context_before_seconds: Option<f64>,
     pub context_after_seconds: Option<f64>,
+    pub max_gap_seconds: Option<f64>,
+    pub align_to_silence: Option<bool>,
+    pub keep_silence_chunks: Option<bool>,
     pub parallel_chunks: Option<u32>,
     pub vad_backend: Option<VadBackend>,
     pub vad_threshold: Option<f32>,
@@ -275,6 +295,12 @@ impl ProfilePatch {
         assign!(
             config.chunking.context_after_seconds,
             self.context_after_seconds
+        );
+        assign!(config.chunking.max_gap_seconds, self.max_gap_seconds);
+        assign!(config.chunking.align_to_silence, self.align_to_silence);
+        assign!(
+            config.chunking.keep_silence_chunks,
+            self.keep_silence_chunks
         );
         assign!(config.chunking.parallel_chunks, self.parallel_chunks);
         assign!(config.chunking.vad_backend, self.vad_backend);
@@ -519,6 +545,11 @@ pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
             "chunk context must be finite and non-negative",
         ));
     }
+    if !chunk.max_gap_seconds.is_finite() || chunk.max_gap_seconds <= 0.0 {
+        return Err(ConfigError::InvalidValue(
+            "maximum chunk gap must be finite and positive",
+        ));
+    }
     if chunk.parallel_chunks == 0 {
         return Err(ConfigError::InvalidValue(
             "parallel chunk count must be positive",
@@ -648,5 +679,36 @@ mod tests {
             apply_profile(&mut config, profile.name).expect("named profile is valid");
             validate(&config).expect("effective profile settings are valid");
         }
+    }
+
+    #[test]
+    fn old_effective_configuration_defaults_new_chunk_planner_fields() {
+        let mut value = serde_json::to_value(EffectiveConfig::default()).expect("serialize config");
+        let chunking = value
+            .get_mut("chunking")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("chunking object");
+        chunking.remove("max_gap_seconds");
+        chunking.remove("align_to_silence");
+        chunking.remove("keep_silence_chunks");
+
+        let decoded: EffectiveConfig = serde_json::from_value(value).expect("legacy config loads");
+
+        assert_eq!(decoded.chunking.max_gap_seconds, 6.0);
+        assert!(decoded.chunking.align_to_silence);
+        assert!(!decoded.chunking.keep_silence_chunks);
+    }
+
+    #[test]
+    fn rejects_non_finite_or_non_positive_chunk_gap() {
+        let mut config = EffectiveConfig::default();
+        config.chunking.max_gap_seconds = 0.0;
+
+        assert_eq!(
+            validate(&config),
+            Err(ConfigError::InvalidValue(
+                "maximum chunk gap must be finite and positive"
+            ))
+        );
     }
 }

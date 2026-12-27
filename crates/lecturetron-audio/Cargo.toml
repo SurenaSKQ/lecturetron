@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 hound.workspace = true
+lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 thiserror.workspace = true
 

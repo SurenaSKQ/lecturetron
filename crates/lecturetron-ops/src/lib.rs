@@ -7,9 +7,11 @@ pub use exports::{
 };
 
 use lecturetron_audio::{
-    AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, SpeechRegion, stream_wav,
+    AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, plan_chunks, stream_wav,
 };
-use lecturetron_config::{ConfigError, EffectiveConfig, apply_profile, profiles, validate};
+use lecturetron_config::{
+    ChunkingSettings, ConfigError, EffectiveConfig, apply_profile, profiles, validate,
+};
 use lecturetron_domain::RunId;
 use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
 use lecturetron_infer_wavo::WavoEngine;
@@ -262,6 +264,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &plan_fingerprint,
         &run_id,
         &decode_options,
+        &config.chunking,
         &mut engine,
         &mut project,
     );
@@ -391,12 +394,14 @@ pub fn publish_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Re
     Ok(project.publish_revision(&revision_id)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn transcribe_speech_regions(
     source_path: &Path,
     block_seconds: u32,
     plan_fingerprint: &str,
     run_id: &RunId,
     decode_options: &DecodeOptions,
+    chunking: &ChunkingSettings,
     engine: &mut impl AsrEngine,
     project: &mut ProjectStore,
 ) -> Result<(), AudioError> {
@@ -409,61 +414,56 @@ fn transcribe_speech_regions(
     let sample_count = stream_wav(source_path, block_seconds, |block| {
         vad.push(&block).map_err(|error| error.to_string())
     })?;
-    let mut regions = vad
+    let regions = vad
         .finish()
         .map_err(|error| AudioError::Consumer(error.to_string()))?;
-    if regions.is_empty() {
-        let duration = sample_count as f64 / 16_000.0;
-        let mut start = 0.0;
-        while start < duration {
-            let end = (start + f64::from(block_seconds)).min(duration);
-            regions.push(SpeechRegion {
-                start_seconds: start,
-                end_seconds: end,
-            });
-            start = end;
-        }
+    let duration = sample_count as f64 / 16_000.0;
+    if duration <= 0.0 {
+        return Ok(());
     }
+    let plan = plan_chunks(
+        &regions,
+        duration,
+        chunking,
+        f64::from(DEFAULT_BLOCK_SECONDS),
+    )
+    .map_err(|error| AudioError::Consumer(error.to_string()))?;
 
     let mut next_region = 0usize;
     let mut region_audio = Vec::new();
-    let mut ordinal = 0u32;
     stream_wav(source_path, block_seconds, |block| {
         let block_start = block.start_seconds;
         let block_end = block_start + block.duration_seconds();
-        while let Some(region) = regions.get(next_region).copied() {
-            if region.start_seconds >= block_end - 1e-9 {
+        while let Some(chunk) = plan.chunks.get(next_region).copied() {
+            if chunk.audio_start_seconds >= block_end - 1e-9 {
                 break;
             }
-            if region.end_seconds <= block_start + 1e-9 {
+            if chunk.audio_end_seconds <= block_start + 1e-9 {
                 next_region += 1;
                 continue;
             }
             let rate = f64::from(block.sample_rate_hz);
-            let from = ((region.start_seconds - block_start).max(0.0) * rate).round() as usize;
-            let to = ((region.end_seconds - block_start).min(block.duration_seconds()) * rate)
+            let from = ((chunk.audio_start_seconds - block_start).max(0.0) * rate).round() as usize;
+            let to = ((chunk.audio_end_seconds - block_start).min(block.duration_seconds()) * rate)
                 .round()
                 .clamp(0.0, block.samples.len() as f64) as usize;
             if from < to {
                 region_audio.extend_from_slice(&block.samples[from.min(to)..to]);
             }
-            if region.end_seconds <= block_end + 1e-9 {
+            if chunk.audio_end_seconds <= block_end + 1e-9 {
                 let samples = std::mem::take(&mut region_audio);
                 transcribe_chunk(
                     engine,
                     project,
                     run_id,
                     plan_fingerprint,
-                    ordinal,
-                    region.start_seconds,
-                    region.end_seconds,
+                    chunk.ordinal,
+                    chunk.audio_start_seconds,
+                    chunk.audio_end_seconds,
                     samples,
                     decode_options,
                 )
                 .map_err(|error| error.to_string())?;
-                ordinal = ordinal
-                    .checked_add(1)
-                    .ok_or_else(|| "chunk ordinal overflow".to_owned())?;
                 next_region += 1;
             } else {
                 break;
@@ -471,7 +471,7 @@ fn transcribe_speech_regions(
         }
         Ok(())
     })?;
-    if next_region != regions.len() || !region_audio.is_empty() {
+    if next_region != plan.chunks.len() || !region_audio.is_empty() {
         return Err(AudioError::Consumer(
             "audio stream ended before all speech regions were read".to_owned(),
         ));
@@ -732,20 +732,24 @@ mod tests {
             })
             .expect("run starts");
         let mut engine = RecordingEngine::default();
+        let mut chunking = EffectiveConfig::default().chunking;
+        chunking.context_before_seconds = 0.1;
+        chunking.context_after_seconds = 0.1;
         transcribe_speech_regions(
             &audio_path,
             2,
             "vad-plan",
             &run_id,
             &DecodeOptions::default(),
+            &chunking,
             &mut engine,
             &mut store,
         )
         .expect("speech is transcribed");
 
         assert_eq!(engine.blocks.len(), 1);
-        assert!(engine.blocks[0].start_seconds > 0.7);
-        assert!(engine.blocks[0].duration_seconds() < 1.2);
+        assert!(engine.blocks[0].start_seconds > 0.6);
+        assert!(engine.blocks[0].duration_seconds() < 1.3);
         let run = store
             .runs()
             .expect("run history")

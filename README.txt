@@ -166,10 +166,11 @@ half-space, filler and repetition rules into a new draft while preserving the
 raw engine revision. Segment and word timing reflow is not ported yet.
 Interrupted runs resume only when the source,
 model artifact, profile settings, and resolved device still match; completed
-chunks reuse their saved output. The run path uses energy VAD to skip long
-silences and pad speech regions; silence-aligned chunk-boundary selection,
-Silero VAD, and model-quality qualification remain future work. The AMD
-Vulkan smoke test uses
+chunks reuse their saved output. The run path uses energy VAD and a
+configuration-driven chunk planner to skip long silences, pack nearby speech,
+optionally retain silence chunks, and bound context to the adapter window.
+Fine-grained acoustic boundary refinement, Silero VAD, and model-quality
+qualification remain future work. The AMD Vulkan smoke test uses
 generated silence and does not establish transcription quality, long-form
 behavior, or VRAM fit.
 

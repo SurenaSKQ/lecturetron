@@ -578,6 +578,7 @@ name = "lecturetron-audio"
 version = "0.1.0"
 dependencies = [
  "hound",
+ "lecturetron-config",
  "lecturetron-inference",
  "tempfile",
  "thiserror",
@@ -603,6 +604,7 @@ version = "0.1.0"
 dependencies = [
  "lecturetron-domain",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 
