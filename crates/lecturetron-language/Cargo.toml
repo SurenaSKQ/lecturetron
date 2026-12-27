@@ -1,0 +1,11 @@
+[package]
+name = "lecturetron-language"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lecturetron-config = { path = "../lecturetron-config" }
+regex.workspace = true
+unicode-normalization.workspace = true

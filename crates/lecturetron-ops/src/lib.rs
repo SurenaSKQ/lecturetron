@@ -13,6 +13,7 @@ use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, S
 use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
 use lecturetron_inference::{AsrEngine, DecodeOptions, InferenceError};
+use lecturetron_language::PersianNormalizer;
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
     RunResume, RunStart, RunSummary, SourceSummary,
@@ -382,6 +383,29 @@ pub fn create_draft_revision(
         RevisionId::new(source_revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
     Ok(project.create_draft_revision(&source_revision_id, name, author_label)?)
+}
+
+/// Creates a draft with default Persian cleanup applied while retaining the
+/// source revision and immutable engine output.
+pub fn create_normalized_revision(
+    project_path: impl AsRef<Path>,
+    source_revision_id: &str,
+    name: &str,
+    author_label: &str,
+) -> Result<RevisionId, OpsError> {
+    let source_revision_id =
+        RevisionId::new(source_revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    let revision_id = project.create_draft_revision(&source_revision_id, name, author_label)?;
+    let normalizer = PersianNormalizer::default();
+    let snapshot = project.revision_snapshot(&revision_id)?;
+    for segment in snapshot.segments {
+        let normalized = normalizer.normalize(&segment.text);
+        if normalized != segment.text {
+            project.edit_segment_text(&revision_id, &segment.id, &normalized)?;
+        }
+    }
+    Ok(revision_id)
 }
 
 /// Applies a timing-preserving text edit to a draft revision.

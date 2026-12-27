@@ -9,6 +9,7 @@ members = [
     "crates/lecturetron-cli",
     "crates/lecturetron-project",
     "crates/lecturetron-audio",
+    "crates/lecturetron-language",
 ]
 [workspace.package]
 edition = "2024"
@@ -20,4 +21,6 @@ serde = { version = "1.0", features = ["derive"] }
 sha2 = "0.10"
 hound = "3.5"
 thiserror = "2.0"
+regex = "1.11"
+unicode-normalization = "0.1"
 uuid = { version = "1.17", features = ["v4", "serde"] }
