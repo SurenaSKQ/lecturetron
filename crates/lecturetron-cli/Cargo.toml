@@ -13,6 +13,7 @@ path = "src/main.rs"
 default = []
 whisper-cpp = ["lecturetron-ops/whisper-cpp"]
 whisper-cuda = ["lecturetron-ops/whisper-cuda"]
+whisper-vulkan = ["lecturetron-ops/whisper-vulkan"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }

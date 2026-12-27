@@ -78,10 +78,14 @@ pub enum ModelError {
 pub fn runtime_capabilities(
     whisper_cpp_enabled: bool,
     whisper_cuda_enabled: bool,
+    whisper_vulkan_enabled: bool,
 ) -> Vec<RuntimeCapability> {
     let mut whisper_compute = vec!["cpu".to_owned()];
     if whisper_cuda_enabled {
         whisper_compute.push("cuda".to_owned());
+    }
+    if whisper_vulkan_enabled {
+        whisper_compute.push("vulkan".to_owned());
     }
     vec![
         RuntimeCapability {
@@ -138,6 +142,7 @@ pub fn validate_selection(
     device: &DevicePreference,
     whisper_cpp_enabled: bool,
     whisper_cuda_enabled: bool,
+    whisper_vulkan_enabled: bool,
 ) -> Result<ModelArtifactInfo, ModelError> {
     let artifact = inspect_artifact(path)?;
     let expected = match adapter {
@@ -162,10 +167,10 @@ pub fn validate_selection(
                 device: "CUDA",
             });
         }
-        (ModelAdapter::WhisperCpp, DevicePreference::Vulkan { .. }) => {
+        (ModelAdapter::WhisperCpp, DevicePreference::Vulkan { .. }) if !whisper_vulkan_enabled => {
             return Err(ModelError::UnsupportedDevice {
                 adapter: "whisper.cpp",
-                device: "Vulkan",
+                device: "Vulkan (not enabled in this build)",
             });
         }
         (ModelAdapter::WhisperCpp, DevicePreference::Cuda { .. }) if !whisper_cuda_enabled => {
@@ -215,6 +220,7 @@ mod tests {
                 ModelAdapter::WhisperCpp,
                 &DevicePreference::Cpu,
                 true,
+                false,
                 false
             ),
             Err(ModelError::UnsupportedFormat { .. })
@@ -225,6 +231,7 @@ mod tests {
                 ModelAdapter::Wavo,
                 &DevicePreference::Cuda { device_index: 0 },
                 true,
+                false,
                 false
             ),
             Err(ModelError::UnsupportedDevice { .. })
@@ -234,6 +241,7 @@ mod tests {
                 &gguf,
                 ModelAdapter::Wavo,
                 &DevicePreference::Vulkan { adapter_id: None },
+                false,
                 false,
                 false
             )
@@ -248,15 +256,28 @@ mod tests {
                 ModelAdapter::WhisperCpp,
                 &DevicePreference::Vulkan { adapter_id: None },
                 true,
+                false,
                 false
             ),
             Err(ModelError::UnsupportedDevice { .. })
         ));
+        assert!(
+            validate_selection(
+                &ggml,
+                ModelAdapter::WhisperCpp,
+                &DevicePreference::Vulkan { adapter_id: None },
+                true,
+                false,
+                true
+            )
+            .is_ok()
+        );
         assert!(matches!(
             validate_selection(
                 &ggml,
                 ModelAdapter::WhisperCpp,
                 &DevicePreference::Cpu,
+                false,
                 false,
                 false
             ),
@@ -268,6 +289,7 @@ mod tests {
                 ModelAdapter::WhisperCpp,
                 &DevicePreference::Cuda { device_index: 0 },
                 true,
+                false,
                 false
             ),
             Err(ModelError::UnsupportedDevice { .. })
@@ -278,7 +300,8 @@ mod tests {
                 ModelAdapter::WhisperCpp,
                 &DevicePreference::Cuda { device_index: 0 },
                 true,
-                true
+                true,
+                false
             )
             .is_ok()
         );
@@ -286,10 +309,16 @@ mod tests {
 
     #[test]
     fn capability_matrix_keeps_qualification_distinct_from_build_availability() {
-        let capabilities = runtime_capabilities(false, false);
+        let capabilities = runtime_capabilities(false, false, true);
         assert!(capabilities[0].build_enabled);
         assert!(capabilities[0].compute_apis.contains(&"vulkan".to_owned()));
         assert!(!capabilities[0].hardware_qualified);
         assert!(!capabilities[1].build_enabled);
+        assert!(capabilities[1].compute_apis.contains(&"vulkan".to_owned()));
+
+        let gpu_build = runtime_capabilities(true, true, true);
+        assert!(gpu_build[1].build_enabled);
+        assert_eq!(gpu_build[1].compute_apis, ["cpu", "cuda", "vulkan"]);
+        assert!(!gpu_build[1].hardware_qualified);
     }
 }

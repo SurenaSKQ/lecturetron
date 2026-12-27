@@ -171,6 +171,7 @@ pub fn model_catalog() -> ModelCatalogReport {
         runtimes: runtime_capabilities(
             cfg!(feature = "whisper-cpp"),
             cfg!(feature = "whisper-cuda"),
+            cfg!(feature = "whisper-vulkan"),
         ),
     }
 }
@@ -238,6 +239,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &request.device,
         cfg!(feature = "whisper-cpp"),
         cfg!(feature = "whisper-cuda"),
+        cfg!(feature = "whisper-vulkan"),
     )?;
     let mut engine = build_engine(request.backend, model_id, request.device);
     engine.load(request.model_path)?;

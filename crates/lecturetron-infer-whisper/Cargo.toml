@@ -7,10 +7,17 @@ license.workspace = true
 
 [features]
 default = []
-whisper-cpp = ["dep:transcribe-rs", "transcribe-rs/whisper-cpp"]
-whisper-cuda = ["whisper-cpp", "transcribe-rs/whisper-cuda"]
+whisper-cpp = [
+    "dep:transcribe-rs",
+    "dep:whisper-rs",
+    "transcribe-rs/whisper-cpp",
+    "whisper-rs/raw-api",
+]
+whisper-cuda = ["whisper-cpp", "transcribe-rs/whisper-cuda", "whisper-rs/cuda"]
+whisper-vulkan = ["whisper-cpp", "transcribe-rs/whisper-vulkan", "whisper-rs/vulkan"]
 
 [dependencies]
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 transcribe-rs = { workspace = true, optional = true }
+whisper-rs = { version = "=0.16.0", default-features = false, features = ["raw-api"], optional = true }

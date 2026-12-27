@@ -8,12 +8,13 @@ use lecturetron_domain::{
 };
 use lecturetron_domain::{DevicePreference, EngineDescriptor, ModelId, Segment};
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
+#[cfg(feature = "whisper-cpp")]
+use std::ffi::CStr;
 
 #[cfg(all(feature = "whisper-cuda", not(feature = "whisper-cpp")))]
 compile_error!("whisper-cuda requires whisper-cpp");
 
-/// whisper.cpp model wrapper. GPU use is enabled only when the CUDA feature is
-/// present and a CUDA device is explicitly selected or resolved by `Auto`.
+/// whisper.cpp model wrapper with build-time CPU, CUDA, and Vulkan paths.
 pub struct WhisperCppEngine {
     model_id: ModelId,
     preference: DevicePreference,
@@ -35,66 +36,157 @@ impl WhisperCppEngine {
 
     #[cfg(feature = "whisper-cpp")]
     fn resolve_device(&self) -> Result<(bool, u32, ComputeApi), InferenceError> {
-        use transcribe_rs::whisper_cpp::gpu::list_gpu_devices;
-
-        let gpu_api = if cfg!(feature = "whisper-cuda") {
-            Some("CUDA")
-        } else {
-            None
-        };
+        let devices = whisper_gpu_devices();
         match &self.preference {
             DevicePreference::Cpu => Ok((false, 0, ComputeApi::Cpu)),
             DevicePreference::Auto => {
-                #[cfg(feature = "whisper-cuda")]
-                if let Some(device) = list_gpu_devices()
-                    .into_iter()
-                    .max_by_key(|item| item.total_vram)
-                {
-                    let index = u32::try_from(device.id).map_err(|_| {
-                        InferenceError::Adapter(
-                            "whisper.cpp reported a negative GPU index".to_owned(),
-                        )
-                    })?;
-                    return Ok((
-                        true,
-                        index,
-                        ComputeApi::Cuda {
-                            device_index: index,
-                        },
-                    ));
+                for api in ["CUDA", "Vulkan"] {
+                    if let Some(device) = best_gpu(&devices, api) {
+                        return device_selection(device, api);
+                    }
                 }
                 Ok((false, 0, ComputeApi::Cpu))
             }
             DevicePreference::Cuda { device_index } => {
-                if gpu_api.is_none() {
+                if !cfg!(feature = "whisper-cuda") {
                     return Err(InferenceError::UnsupportedDevice(
                         "whisper.cpp CUDA support was not compiled into this build".to_owned(),
                     ));
                 }
-                let device = list_gpu_devices()
+                let device = devices
                     .into_iter()
-                    .find(|device| u32::try_from(device.id).ok() == Some(*device_index))
+                    .find(|device| {
+                        device.api.eq_ignore_ascii_case("CUDA")
+                            && u32::try_from(device.id).ok() == Some(*device_index)
+                    })
                     .ok_or_else(|| {
                         InferenceError::UnsupportedDevice(format!(
                             "CUDA device {device_index} was not found by whisper.cpp"
                         ))
                     })?;
-                let index = u32::try_from(device.id).map_err(|_| {
-                    InferenceError::Adapter("whisper.cpp reported a negative GPU index".to_owned())
-                })?;
-                Ok((
-                    true,
-                    index,
-                    ComputeApi::Cuda {
-                        device_index: index,
-                    },
-                ))
+                device_selection(device, "CUDA")
             }
-            DevicePreference::Vulkan { .. } => Err(InferenceError::UnsupportedDevice(
-                "whisper.cpp adapter is built for CPU/CUDA; use wavo for Vulkan".to_owned(),
-            )),
+            DevicePreference::Vulkan { adapter_id } => {
+                if !cfg!(feature = "whisper-vulkan") {
+                    return Err(InferenceError::UnsupportedDevice(
+                        "whisper.cpp Vulkan support was not compiled into this build".to_owned(),
+                    ));
+                }
+                let device = devices
+                    .into_iter()
+                    .filter(|device| device.api.eq_ignore_ascii_case("Vulkan"))
+                    .find(|device| {
+                        adapter_id
+                            .as_ref()
+                            .is_none_or(|requested| device.name == *requested)
+                    })
+                    .ok_or_else(|| {
+                        InferenceError::UnsupportedDevice(match adapter_id {
+                            Some(name) => format!("Vulkan adapter {name} was not found"),
+                            None => "no Vulkan adapter was found by whisper.cpp".to_owned(),
+                        })
+                    })?;
+                device_selection(device, "Vulkan")
+            }
         }
     }
+}
+
+#[cfg(feature = "whisper-cpp")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WhisperGpuDevice {
+    id: i32,
+    name: String,
+    api: String,
+    total_vram: usize,
+}
+
+#[cfg(feature = "whisper-cpp")]
+fn whisper_gpu_devices() -> Vec<WhisperGpuDevice> {
+    use whisper_rs::whisper_rs_sys as sys;
+
+    let gpu_type = sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_GPU as i32;
+    let igpu_type = sys::ggml_backend_dev_type_GGML_BACKEND_DEVICE_TYPE_IGPU as i32;
+    let mut gpu_id = 0_i32;
+    let mut devices = Vec::new();
+    // SAFETY: the ggml API owns the device registry and returns borrowed pointers
+    // that remain valid while the process keeps the compiled backend loaded.
+    unsafe {
+        for index in 0..sys::ggml_backend_dev_count() {
+            let device = sys::ggml_backend_dev_get(index);
+            if device.is_null() {
+                continue;
+            }
+            let device_type = sys::ggml_backend_dev_type(device) as i32;
+            if device_type != gpu_type && device_type != igpu_type {
+                continue;
+            }
+            let name_ptr = sys::ggml_backend_dev_description(device);
+            let name = if name_ptr.is_null() {
+                format!("GPU {gpu_id}")
+            } else {
+                CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+            };
+            let registry = sys::ggml_backend_dev_backend_reg(device);
+            let api_ptr = if registry.is_null() {
+                std::ptr::null()
+            } else {
+                sys::ggml_backend_reg_name(registry)
+            };
+            let api = if api_ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(api_ptr).to_string_lossy().into_owned()
+            };
+            let (mut free_vram, mut total_vram) = (0_usize, 0_usize);
+            sys::ggml_backend_dev_memory(device, &mut free_vram, &mut total_vram);
+            devices.push(WhisperGpuDevice {
+                id: gpu_id,
+                name,
+                api,
+                total_vram,
+            });
+            gpu_id += 1;
+        }
+    }
+    devices
+}
+
+#[cfg(feature = "whisper-cpp")]
+fn best_gpu(devices: &[WhisperGpuDevice], api: &str) -> Option<WhisperGpuDevice> {
+    devices
+        .iter()
+        .filter(|device| device.api.eq_ignore_ascii_case(api))
+        .max_by(|left, right| {
+            left.total_vram
+                .cmp(&right.total_vram)
+                .then_with(|| right.name.cmp(&left.name))
+        })
+        .cloned()
+}
+
+#[cfg(feature = "whisper-cpp")]
+fn device_selection(
+    device: WhisperGpuDevice,
+    api: &str,
+) -> Result<(bool, u32, ComputeApi), InferenceError> {
+    let index = u32::try_from(device.id).map_err(|_| {
+        InferenceError::Adapter("whisper.cpp reported a negative GPU index".to_owned())
+    })?;
+    let compute_api = match api {
+        "CUDA" => ComputeApi::Cuda {
+            device_index: index,
+        },
+        "Vulkan" => ComputeApi::Vulkan {
+            adapter_id: Some(device.name),
+        },
+        _ => {
+            return Err(InferenceError::UnsupportedDevice(format!(
+                "whisper.cpp backend {api} is not supported by this adapter"
+            )));
+        }
+    };
+    Ok((true, index, compute_api))
 }
 
 impl AsrEngine for WhisperCppEngine {
@@ -274,6 +366,37 @@ fn adapter_error(error: impl std::fmt::Display) -> InferenceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "whisper-cpp")]
+    #[test]
+    fn chooses_devices_by_backend_when_cuda_and_vulkan_are_both_present() {
+        let devices = vec![
+            WhisperGpuDevice {
+                id: 0,
+                name: "NVIDIA test adapter".to_owned(),
+                api: "CUDA".to_owned(),
+                total_vram: 8,
+            },
+            WhisperGpuDevice {
+                id: 1,
+                name: "AMD test adapter".to_owned(),
+                api: "Vulkan".to_owned(),
+                total_vram: 4,
+            },
+        ];
+
+        let vulkan = best_gpu(&devices, "Vulkan").expect("Vulkan adapter");
+        let selection = device_selection(vulkan, "Vulkan").expect("explicit Vulkan selection");
+        assert!(selection.0);
+        assert_eq!(selection.1, 1);
+        assert_eq!(
+            selection.2,
+            ComputeApi::Vulkan {
+                adapter_id: Some("AMD test adapter".to_owned())
+            }
+        );
+        assert_eq!(best_gpu(&devices, "Metal"), None);
+    }
 
     fn model_id() -> ModelId {
         ModelId::new("whisper-multilingual").expect("non-empty model ID")

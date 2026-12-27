@@ -9,6 +9,7 @@ license.workspace = true
 default = []
 whisper-cpp = ["lecturetron-infer-whisper/whisper-cpp"]
 whisper-cuda = ["lecturetron-infer-whisper/whisper-cuda"]
+whisper-vulkan = ["lecturetron-infer-whisper/whisper-vulkan"]
 
 [dependencies]
 lecturetron-audio = { path = "../lecturetron-audio" }
