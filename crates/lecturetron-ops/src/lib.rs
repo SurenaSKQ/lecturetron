@@ -4,7 +4,7 @@ mod exports;
 mod legacy_import;
 pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
-    export_revision,
+    export_revision, reexport,
 };
 pub use lecturetron_project::ReviewItemSummary;
 pub use legacy_import::{LegacyImportSummary, import_python_project};

@@ -4,7 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use lecturetron_domain::RevisionId;
+use lecturetron_domain::{ExportId, RevisionId};
 use lecturetron_project::{ExportSummary, ProjectError, ProjectStore, RevisionSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -67,6 +67,12 @@ pub enum ExportError {
     InvalidRange,
     #[error("revision identifier cannot be empty")]
     EmptyRevisionId,
+    #[error("export identifier cannot be empty")]
+    EmptyExportId,
+    #[error("export {0} was not found in this project")]
+    ExportNotFound(String),
+    #[error("stored export contains an unsupported format: {0}")]
+    UnsupportedStoredFormat(String),
     #[error("export serialization failed: {0}")]
     Serialization(String),
     #[error(transparent)]
@@ -197,6 +203,45 @@ fn write_formats(
 /// Reads persisted export jobs through the export workflow service.
 pub fn export_history(project_path: impl AsRef<Path>) -> Result<Vec<ExportSummary>, ExportError> {
     Ok(ProjectStore::open(project_path)?.exports()?)
+}
+
+/// Re-runs a prior export with its saved revision, range, formats, and directory.
+pub fn reexport(
+    project_path: impl AsRef<Path>,
+    export_id: &str,
+) -> Result<ExportExecutionSummary, ExportError> {
+    let export_id = ExportId::new(export_id).ok_or(ExportError::EmptyExportId)?;
+    let project = ProjectStore::open(project_path)?;
+    let previous = project
+        .exports()?
+        .into_iter()
+        .find(|export| export.id == export_id)
+        .ok_or_else(|| ExportError::ExportNotFound(export_id.as_str().to_owned()))?;
+    let formats: Vec<_> = previous
+        .formats
+        .iter()
+        .map(|format| match format.as_str() {
+            "txt" | "text" => Ok(ExportFormat::Text),
+            "srt" => Ok(ExportFormat::Srt),
+            "vtt" => Ok(ExportFormat::Vtt),
+            "json" => Ok(ExportFormat::Json),
+            other => Err(ExportError::UnsupportedStoredFormat(other.to_owned())),
+        })
+        .collect::<Result<_, _>>()?;
+    let range_ms = match (previous.start_ms, previous.end_ms) {
+        (None, None) => None,
+        (Some(start), Some(end)) => Some((start, end)),
+        _ => return Err(ExportError::InvalidRange),
+    };
+    let project_path = project.path().to_path_buf();
+    let output_dir = PathBuf::from(previous.output_dir);
+    export_revision(ExportRequest {
+        project_path: &project_path,
+        revision_id: previous.revision_id.as_str(),
+        output_dir: &output_dir,
+        formats: &formats,
+        range_ms,
+    })
 }
 
 fn render(
@@ -388,6 +433,22 @@ mod tests {
                 .expect("export history")
                 .len(),
             1
+        );
+
+        let repeated = reexport(&project_summary.path, result.export.id.as_str())
+            .expect("saved export can be repeated");
+        assert_eq!(repeated.segment_count, 1);
+        assert_eq!(repeated.export.revision_id, result.export.revision_id);
+        assert_eq!(repeated.export.start_ms, Some(4000));
+        assert_eq!(repeated.export.end_ms, Some(7000));
+        assert_eq!(repeated.export.formats, vec!["txt", "srt"]);
+        assert_eq!(repeated.files.len(), 2);
+        assert!(repeated.files.iter().all(|path| path.exists()));
+        assert_eq!(
+            export_history(&project_summary.path)
+                .expect("export history includes repeated export")
+                .len(),
+            2
         );
     }
 

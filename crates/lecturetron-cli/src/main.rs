@@ -12,7 +12,7 @@ use lecturetron_ops::{
     delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
     export_history, export_revision, import_python_project, list_projects, list_runs,
     merge_revision_segments, model_catalog, preview_source_plan, profile_catalog,
-    project_effective_config, publish_revision, resolve_revision_review_item,
+    project_effective_config, publish_revision, reexport, resolve_revision_review_item,
     restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
     run_detail_snapshot, set_project_config, split_revision_segment,
     transcribe_source_with_control, workspace_snapshot,
@@ -236,6 +236,10 @@ enum ProjectCommand {
         start_ms: Option<i64>,
         #[arg(long)]
         end_ms: Option<i64>,
+    },
+    ReExport {
+        project: std::path::PathBuf,
+        export_id: String,
     },
     Exports {
         project: std::path::PathBuf,
@@ -688,6 +692,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 range_ms,
             })?)
         }
+        Command::Project {
+            command: ProjectCommand::ReExport { project, export_id },
+        } => Output::Export(reexport(project, &export_id)?),
         Command::Project {
             command: ProjectCommand::Exports { project },
         } => Output::Exports(export_history(project)?),
@@ -1610,5 +1617,25 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn parses_reexport_by_saved_export_id() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "re-export",
+            "projects/project-1",
+            "export-1",
+        ])
+        .expect("re-export command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::ReExport { project, export_id }
+            } if project == std::path::Path::new("projects/project-1")
+                && export_id == "export-1"
+        ));
     }
 }
