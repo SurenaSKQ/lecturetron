@@ -46,13 +46,18 @@ pub enum ComputeApi {
 }
 
 /// A user's requested device. The resolved device is reported separately.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "preference", rename_all = "snake_case")]
 pub enum DevicePreference {
+    #[default]
     Auto,
     Cpu,
-    Cuda { device_index: u32 },
-    Vulkan { adapter_id: Option<String> },
+    Cuda {
+        device_index: u32,
+    },
+    Vulkan {
+        adapter_id: Option<String>,
+    },
 }
 
 /// Indicates whether the engine can return word-level or segment-level timing.

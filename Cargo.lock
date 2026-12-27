@@ -366,6 +366,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lecturetron-config"
+version = "0.1.0"
+dependencies = [
+ "lecturetron-domain",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
 name = "lecturetron-domain"
 version = "0.1.0"
 dependencies = [

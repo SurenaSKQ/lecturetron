@@ -1,0 +1,652 @@
+//! Typed defaults and named workflow profiles.
+
+use lecturetron_domain::DevicePreference;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// The transcription or translation task requested from an adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Task {
+    #[default]
+    Transcribe,
+    TranslateToEnglish,
+}
+
+/// Inference precision requested from a compatible adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Dtype {
+    #[default]
+    Auto,
+    Float32,
+    Float16,
+    Bfloat16,
+}
+
+/// Runtime selection for model variants that can run in process or over HTTP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Runtime {
+    #[default]
+    Auto,
+    Http,
+}
+
+/// Voice activity detector used to find speech regions and chunk boundaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VadBackend {
+    #[default]
+    Energy,
+    Silero,
+    None,
+}
+
+/// Noise-reduction stage selected for a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiseMethod {
+    #[default]
+    None,
+    SpectralGate,
+}
+
+/// Loudness target applied during audio preparation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Loudness {
+    #[default]
+    None,
+    Peak,
+    Rms,
+    Ebu,
+}
+
+/// Parameters passed to a selected speech model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelSettings {
+    pub model_id: Option<String>,
+    pub quantization: Option<String>,
+    pub runtime: Runtime,
+    pub device: DevicePreference,
+    pub dtype: Dtype,
+    pub max_vram_gb: Option<f32>,
+    pub batch_size: u32,
+    pub beam_size: u32,
+    pub best_of: u32,
+    pub temperature: f32,
+    pub fallback_temperatures: Vec<f32>,
+    pub word_timestamps: bool,
+    pub vad_filter: bool,
+    pub language: Option<String>,
+    pub task: Task,
+    pub hotwords: Vec<String>,
+}
+
+/// Chunk size and speech-boundary behavior.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChunkingSettings {
+    pub target_seconds: f64,
+    pub min_seconds: f64,
+    pub max_seconds: f64,
+    pub context_before_seconds: f64,
+    pub context_after_seconds: f64,
+    pub parallel_chunks: u32,
+    pub vad_backend: VadBackend,
+    pub vad_threshold: f32,
+}
+
+/// Denoise and loudness settings for prepared audio.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DenoiseSettings {
+    pub enabled: bool,
+    pub method: DenoiseMethod,
+    pub noise_sample_seconds: f64,
+    pub loudness: Loudness,
+    pub max_gain_db: f32,
+}
+
+/// Reversible language cleanup policies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostprocessSettings {
+    pub enabled: bool,
+    pub remove_fillers: bool,
+    pub collapse_repeats: bool,
+    pub drop_hallucinations: bool,
+    pub sentence_split: bool,
+    pub persian_normalize: bool,
+    pub persian_digits: bool,
+    pub fix_half_space: bool,
+    pub strip_tatweel: bool,
+    pub normalize_arabic_letters: bool,
+}
+
+/// Full effective configuration used by a planned or active run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectiveConfig {
+    pub model: ModelSettings,
+    pub chunking: ChunkingSettings,
+    pub denoise: DenoiseSettings,
+    pub postprocess: PostprocessSettings,
+    pub use_cache: bool,
+}
+
+impl Default for EffectiveConfig {
+    fn default() -> Self {
+        Self {
+            model: ModelSettings {
+                model_id: None,
+                quantization: Some("auto".to_owned()),
+                runtime: Runtime::Auto,
+                device: DevicePreference::Auto,
+                dtype: Dtype::Auto,
+                max_vram_gb: None,
+                batch_size: 1,
+                beam_size: 5,
+                best_of: 5,
+                temperature: 0.0,
+                fallback_temperatures: vec![0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                word_timestamps: true,
+                vad_filter: true,
+                language: Some("fa".to_owned()),
+                task: Task::Transcribe,
+                hotwords: Vec::new(),
+            },
+            chunking: ChunkingSettings {
+                target_seconds: 30.0,
+                min_seconds: 8.0,
+                max_seconds: 45.0,
+                context_before_seconds: 2.0,
+                context_after_seconds: 2.0,
+                parallel_chunks: 1,
+                vad_backend: VadBackend::Energy,
+                vad_threshold: 0.5,
+            },
+            denoise: DenoiseSettings {
+                enabled: true,
+                method: DenoiseMethod::SpectralGate,
+                noise_sample_seconds: 1.5,
+                loudness: Loudness::Rms,
+                max_gain_db: 18.0,
+            },
+            postprocess: PostprocessSettings {
+                enabled: true,
+                remove_fillers: true,
+                collapse_repeats: true,
+                drop_hallucinations: true,
+                sentence_split: true,
+                persian_normalize: true,
+                persian_digits: true,
+                fix_half_space: true,
+                strip_tatweel: true,
+                normalize_arabic_letters: true,
+            },
+            use_cache: true,
+        }
+    }
+}
+
+/// Partial values that override defaults or project-level configuration.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProfilePatch {
+    pub model_id: Option<String>,
+    pub quantization: Option<String>,
+    pub runtime: Option<Runtime>,
+    pub device: Option<DevicePreference>,
+    pub dtype: Option<Dtype>,
+    pub max_vram_gb: Option<f32>,
+    pub batch_size: Option<u32>,
+    pub beam_size: Option<u32>,
+    pub best_of: Option<u32>,
+    pub temperature: Option<f32>,
+    pub fallback_temperatures: Option<Vec<f32>>,
+    pub word_timestamps: Option<bool>,
+    pub vad_filter: Option<bool>,
+    pub language: Option<String>,
+    pub task: Option<Task>,
+    pub target_seconds: Option<f64>,
+    pub max_seconds: Option<f64>,
+    pub context_before_seconds: Option<f64>,
+    pub context_after_seconds: Option<f64>,
+    pub parallel_chunks: Option<u32>,
+    pub vad_backend: Option<VadBackend>,
+    pub vad_threshold: Option<f32>,
+    pub denoise_enabled: Option<bool>,
+    pub denoise_method: Option<DenoiseMethod>,
+    pub noise_sample_seconds: Option<f64>,
+    pub loudness: Option<Loudness>,
+    pub max_gain_db: Option<f32>,
+    pub postprocess_enabled: Option<bool>,
+    pub remove_fillers: Option<bool>,
+    pub collapse_repeats: Option<bool>,
+    pub drop_hallucinations: Option<bool>,
+    pub sentence_split: Option<bool>,
+    pub persian_normalize: Option<bool>,
+    pub persian_digits: Option<bool>,
+    pub fix_half_space: Option<bool>,
+    pub strip_tatweel: Option<bool>,
+    pub normalize_arabic_letters: Option<bool>,
+    pub use_cache: Option<bool>,
+}
+
+impl ProfilePatch {
+    /// Applies only values set by a named profile.
+    pub fn apply(&self, config: &mut EffectiveConfig) {
+        macro_rules! assign {
+            ($field:expr, $patch:expr) => {
+                if let Some(value) = &$patch {
+                    $field = value.clone();
+                }
+            };
+        }
+        macro_rules! assign_option {
+            ($field:expr, $patch:expr) => {
+                if let Some(value) = &$patch {
+                    $field = Some(value.clone());
+                }
+            };
+        }
+
+        assign_option!(config.model.model_id, self.model_id);
+        assign_option!(config.model.quantization, self.quantization);
+        assign!(config.model.runtime, self.runtime);
+        assign!(config.model.device, self.device);
+        assign!(config.model.dtype, self.dtype);
+        assign_option!(config.model.max_vram_gb, self.max_vram_gb);
+        assign!(config.model.batch_size, self.batch_size);
+        assign!(config.model.beam_size, self.beam_size);
+        assign!(config.model.best_of, self.best_of);
+        assign!(config.model.temperature, self.temperature);
+        assign!(
+            config.model.fallback_temperatures,
+            self.fallback_temperatures
+        );
+        assign!(config.model.word_timestamps, self.word_timestamps);
+        assign!(config.model.vad_filter, self.vad_filter);
+        assign_option!(config.model.language, self.language);
+        assign!(config.model.task, self.task);
+        assign!(config.chunking.target_seconds, self.target_seconds);
+        assign!(config.chunking.max_seconds, self.max_seconds);
+        assign!(
+            config.chunking.context_before_seconds,
+            self.context_before_seconds
+        );
+        assign!(
+            config.chunking.context_after_seconds,
+            self.context_after_seconds
+        );
+        assign!(config.chunking.parallel_chunks, self.parallel_chunks);
+        assign!(config.chunking.vad_backend, self.vad_backend);
+        assign!(config.chunking.vad_threshold, self.vad_threshold);
+        assign!(config.denoise.enabled, self.denoise_enabled);
+        assign!(config.denoise.method, self.denoise_method);
+        assign!(
+            config.denoise.noise_sample_seconds,
+            self.noise_sample_seconds
+        );
+        assign!(config.denoise.loudness, self.loudness);
+        assign!(config.denoise.max_gain_db, self.max_gain_db);
+        assign!(config.postprocess.enabled, self.postprocess_enabled);
+        assign!(config.postprocess.remove_fillers, self.remove_fillers);
+        assign!(config.postprocess.collapse_repeats, self.collapse_repeats);
+        assign!(
+            config.postprocess.drop_hallucinations,
+            self.drop_hallucinations
+        );
+        assign!(config.postprocess.sentence_split, self.sentence_split);
+        assign!(config.postprocess.persian_normalize, self.persian_normalize);
+        assign!(config.postprocess.persian_digits, self.persian_digits);
+        assign!(config.postprocess.fix_half_space, self.fix_half_space);
+        assign!(config.postprocess.strip_tatweel, self.strip_tatweel);
+        assign!(
+            config.postprocess.normalize_arabic_letters,
+            self.normalize_arabic_letters
+        );
+        assign!(config.use_cache, self.use_cache);
+    }
+}
+
+/// A named set of validated configuration overrides.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub patch: ProfilePatch,
+}
+
+/// All profile names carried forward from the Python implementation.
+pub fn profiles() -> Vec<Profile> {
+    vec![
+        Profile {
+            name: "balanced",
+            description: "Settings for one mid-range GPU.",
+            patch: ProfilePatch {
+                target_seconds: Some(30.0),
+                max_seconds: Some(45.0),
+                parallel_chunks: Some(1),
+                beam_size: Some(5),
+                device: Some(DevicePreference::Auto),
+                language: Some("fa".to_owned()),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "fast",
+            description: "Greedy decoding and short chunks for quick drafts.",
+            patch: ProfilePatch {
+                target_seconds: Some(20.0),
+                max_seconds: Some(30.0),
+                beam_size: Some(1),
+                best_of: Some(1),
+                word_timestamps: Some(false),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "accurate",
+            description: "Wider beams and longer context for higher fidelity.",
+            patch: ProfilePatch {
+                target_seconds: Some(45.0),
+                max_seconds: Some(60.0),
+                context_before_seconds: Some(3.0),
+                context_after_seconds: Some(3.0),
+                beam_size: Some(8),
+                best_of: Some(8),
+                temperature: Some(0.0),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "tiny-vram",
+            description: "Conservative memory use for a small GPU or CPU fallback.",
+            patch: ProfilePatch {
+                target_seconds: Some(25.0),
+                max_seconds: Some(30.0),
+                parallel_chunks: Some(1),
+                device: Some(DevicePreference::Auto),
+                dtype: Some(Dtype::Auto),
+                max_vram_gb: Some(4.0),
+                batch_size: Some(1),
+                beam_size: Some(1),
+                best_of: Some(1),
+                quantization: Some("auto".to_owned()),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "cpu-only",
+            description: "CPU inference with quantized weights and several workers.",
+            patch: ProfilePatch {
+                target_seconds: Some(20.0),
+                parallel_chunks: Some(4),
+                device: Some(DevicePreference::Cpu),
+                quantization: Some("auto".to_owned()),
+                beam_size: Some(1),
+                best_of: Some(1),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "noisy",
+            description: "Denoising, tighter speech detection, and a recovery temperature ladder.",
+            patch: ProfilePatch {
+                denoise_enabled: Some(true),
+                denoise_method: Some(DenoiseMethod::SpectralGate),
+                noise_sample_seconds: Some(2.5),
+                loudness: Some(Loudness::Rms),
+                max_gain_db: Some(22.0),
+                vad_backend: Some(VadBackend::Silero),
+                vad_threshold: Some(0.4),
+                vad_filter: Some(true),
+                fallback_temperatures: Some(vec![0.0, 0.2, 0.4, 0.6, 0.8, 1.0]),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "persian",
+            description: "Persian language hint and Unicode normalization.",
+            patch: ProfilePatch {
+                language: Some("fa".to_owned()),
+                task: Some(Task::Transcribe),
+                persian_normalize: Some(true),
+                persian_digits: Some(true),
+                fix_half_space: Some(true),
+                strip_tatweel: Some(true),
+                normalize_arabic_letters: Some(true),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "verbatim",
+            description: "Preserve fillers, repetitions, and the original sentence flow.",
+            patch: ProfilePatch {
+                remove_fillers: Some(false),
+                collapse_repeats: Some(false),
+                drop_hallucinations: Some(false),
+                sentence_split: Some(false),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "gguf",
+            description: "Qwen3-ASR 1.7B GGUF over an OpenAI-compatible runtime.",
+            patch: ProfilePatch {
+                model_id: Some("qwen3-asr-1.7b".to_owned()),
+                quantization: Some("gguf-q6_k_xl".to_owned()),
+                runtime: Some(Runtime::Http),
+                device: Some(DevicePreference::Auto),
+                dtype: Some(Dtype::Auto),
+                beam_size: Some(1),
+                batch_size: Some(1),
+                word_timestamps: Some(false),
+                target_seconds: Some(30.0),
+                max_seconds: Some(30.0),
+                parallel_chunks: Some(1),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "qwen-fa-text",
+            description: "Persian Qwen3-ASR output for text exports without word alignment.",
+            patch: ProfilePatch {
+                model_id: Some("qwen3-asr-0.6b".to_owned()),
+                quantization: Some("none".to_owned()),
+                language: Some("fa".to_owned()),
+                word_timestamps: Some(false),
+                target_seconds: Some(45.0),
+                max_seconds: Some(60.0),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "long-form",
+            description: "Large windows for a model that supports long recordings.",
+            patch: ProfilePatch {
+                model_id: Some("vibevoice-asr".to_owned()),
+                quantization: Some("nf4".to_owned()),
+                device: Some(DevicePreference::Cpu),
+                target_seconds: Some(1800.0),
+                max_seconds: Some(3600.0),
+                parallel_chunks: Some(1),
+                use_cache: Some(true),
+                ..ProfilePatch::default()
+            },
+        },
+    ]
+}
+
+/// Resolves a profile name and overlays its values on defaults or project settings.
+pub fn apply_profile(config: &mut EffectiveConfig, name: &str) -> Result<(), ConfigError> {
+    let normalized = name.trim().to_lowercase();
+    let profile = profiles()
+        .into_iter()
+        .find(|profile| profile.name == normalized)
+        .ok_or(ConfigError::UnknownProfile(normalized))?;
+    profile.patch.apply(config);
+    validate(config)
+}
+
+/// Checks values shared by planning and inference before a run starts.
+pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
+    let chunk = &config.chunking;
+    if !chunk.target_seconds.is_finite() || chunk.target_seconds <= 1.0 {
+        return Err(ConfigError::InvalidValue(
+            "chunk target must exceed one second",
+        ));
+    }
+    if !chunk.max_seconds.is_finite() || chunk.max_seconds < chunk.target_seconds {
+        return Err(ConfigError::InvalidValue(
+            "maximum chunk length must be at least the target length",
+        ));
+    }
+    if !chunk.min_seconds.is_finite() || chunk.min_seconds <= 0.0 {
+        return Err(ConfigError::InvalidValue(
+            "minimum chunk length must be positive",
+        ));
+    }
+    if chunk.min_seconds > chunk.target_seconds {
+        return Err(ConfigError::InvalidValue(
+            "minimum chunk length cannot exceed the target length",
+        ));
+    }
+    if !chunk.context_before_seconds.is_finite()
+        || !chunk.context_after_seconds.is_finite()
+        || chunk.context_before_seconds < 0.0
+        || chunk.context_after_seconds < 0.0
+    {
+        return Err(ConfigError::InvalidValue(
+            "chunk context must be finite and non-negative",
+        ));
+    }
+    if chunk.parallel_chunks == 0 {
+        return Err(ConfigError::InvalidValue(
+            "parallel chunk count must be positive",
+        ));
+    }
+    if config.model.beam_size == 0 || config.model.best_of == 0 || config.model.batch_size == 0 {
+        return Err(ConfigError::InvalidValue(
+            "batch size, beam size, and best-of count must be positive",
+        ));
+    }
+    if !config.model.temperature.is_finite() || config.model.temperature < 0.0 {
+        return Err(ConfigError::InvalidValue(
+            "model temperature must be finite and non-negative",
+        ));
+    }
+    if config
+        .model
+        .max_vram_gb
+        .is_some_and(|budget| !budget.is_finite() || budget <= 0.0)
+    {
+        return Err(ConfigError::InvalidValue(
+            "VRAM budget must be finite and positive",
+        ));
+    }
+    if config
+        .model
+        .fallback_temperatures
+        .iter()
+        .any(|temperature| !temperature.is_finite() || *temperature < 0.0)
+    {
+        return Err(ConfigError::InvalidValue(
+            "fallback temperatures must be finite and non-negative",
+        ));
+    }
+    if !(0.0..=1.0).contains(&chunk.vad_threshold) {
+        return Err(ConfigError::InvalidValue(
+            "voice activity threshold must be between zero and one",
+        ));
+    }
+    if !config.denoise.noise_sample_seconds.is_finite()
+        || config.denoise.noise_sample_seconds <= 0.0
+        || !config.denoise.max_gain_db.is_finite()
+        || config.denoise.max_gain_db < 0.0
+    {
+        return Err(ConfigError::InvalidValue(
+            "denoise duration must be positive and maximum gain non-negative",
+        ));
+    }
+    Ok(())
+}
+
+/// Invalid profile selection or effective settings.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConfigError {
+    #[error("unknown profile {0}")]
+    UnknownProfile(String),
+    #[error("invalid configuration: {0}")]
+    InvalidValue(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exposes_all_profiles_from_the_python_workflow() {
+        let names: Vec<_> = profiles().into_iter().map(|profile| profile.name).collect();
+
+        assert_eq!(
+            names,
+            [
+                "balanced",
+                "fast",
+                "accurate",
+                "tiny-vram",
+                "cpu-only",
+                "noisy",
+                "persian",
+                "verbatim",
+                "gguf",
+                "qwen-fa-text",
+                "long-form",
+            ]
+        );
+    }
+
+    #[test]
+    fn tiny_vram_does_not_assume_a_cuda_device() {
+        let mut config = EffectiveConfig::default();
+
+        apply_profile(&mut config, "tiny-vram").expect("profile is valid");
+
+        assert_eq!(config.model.device, DevicePreference::Auto);
+        assert_eq!(config.model.max_vram_gb, Some(4.0));
+        assert_eq!(config.model.batch_size, 1);
+        assert_eq!(config.chunking.parallel_chunks, 1);
+    }
+
+    #[test]
+    fn profile_overlay_preserves_unmentioned_project_values() {
+        let mut config = EffectiveConfig::default();
+        config.model.hotwords = vec!["Khwarizmi".to_owned()];
+        config.chunking.context_before_seconds = 4.0;
+
+        apply_profile(&mut config, "noisy").expect("profile is valid");
+
+        assert_eq!(config.model.hotwords, ["Khwarizmi"]);
+        assert_eq!(config.chunking.context_before_seconds, 4.0);
+        assert_eq!(config.chunking.vad_backend, VadBackend::Silero);
+    }
+
+    #[test]
+    fn rejects_unknown_profile_names() {
+        let mut config = EffectiveConfig::default();
+
+        assert_eq!(
+            apply_profile(&mut config, "not-a-profile"),
+            Err(ConfigError::UnknownProfile("not-a-profile".to_owned()))
+        );
+    }
+
+    #[test]
+    fn every_profile_produces_a_valid_effective_configuration() {
+        for profile in profiles() {
+            let mut config = EffectiveConfig::default();
+
+            apply_profile(&mut config, profile.name).expect("named profile is valid");
+            validate(&config).expect("effective profile settings are valid");
+        }
+    }
+}

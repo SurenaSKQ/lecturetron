@@ -4,6 +4,7 @@ members = [
     "crates/lecturetron-domain",
     "crates/lecturetron-inference",
     "crates/lecturetron-infer-wavo",
+    "crates/lecturetron-config",
 ]
 default-members = ["crates/lecturetron-domain"]
 
