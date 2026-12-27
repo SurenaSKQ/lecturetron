@@ -38,6 +38,8 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -118,6 +120,49 @@ pub struct RunExecutionSummary {
     pub run: RunSummary,
     pub segment_count: usize,
 }
+
+/// Cooperative pause/cancellation token for a transcription job. A stop takes
+/// effect at the next audio or chunk boundary; an active model call is allowed
+/// to finish so its chunk can be saved atomically before the run stops.
+#[derive(Clone, Default)]
+pub struct RunControl {
+    directive: Arc<AtomicU8>,
+}
+
+impl RunControl {
+    /// Requests a pause after the current model call and durable chunk save.
+    pub fn pause(&self) {
+        let _ = self
+            .directive
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Requests cancellation of a running job.
+    pub fn cancel(&self) {
+        self.directive.store(2, Ordering::Release);
+    }
+
+    /// Reports whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.directive.load(Ordering::Acquire) == 2
+    }
+
+    /// Reports whether either pause or cancellation has been requested.
+    pub fn is_stopped(&self) -> bool {
+        self.directive.load(Ordering::Acquire) != 0
+    }
+
+    fn stop_marker(&self) -> Option<&'static str> {
+        match self.directive.load(Ordering::Acquire) {
+            1 => Some(RUN_PAUSED_MARKER),
+            2 => Some(RUN_CANCELLED_MARKER),
+            _ => None,
+        }
+    }
+}
+
+const RUN_CANCELLED_MARKER: &str = "lecturetron-run-cancelled-at-durable-boundary";
+const RUN_PAUSED_MARKER: &str = "lecturetron-run-paused-at-durable-boundary";
 
 /// Bounded waveform data for an audio timeline, ready for GUI or CLI rendering.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -260,6 +305,19 @@ pub fn add_audio_source(
 
 /// Transcribes a stored WAV source in bounded blocks and persists each result.
 pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary, OpsError> {
+    transcribe_source_with_control(request, &RunControl::default())
+}
+
+/// Runs or resumes transcription with cooperative cancellation control.
+pub fn transcribe_source_with_control(
+    request: RunRequest<'_>,
+    control: &RunControl,
+) -> Result<RunExecutionSummary, OpsError> {
+    if control.is_stopped() {
+        return Err(OpsError::Run(
+            "run was stopped before model loading began".to_owned(),
+        ));
+    }
     let mut config = effective_config(request.profile)?;
     config.model.model_id = Some(request.model_id.to_owned());
     config.model.device = request.device.clone();
@@ -376,12 +434,10 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &config.chunking,
         engine.as_mut(),
         &mut project,
+        control,
     );
     let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (state, error) = match streamed {
-        Ok(_) => ("complete", None),
-        Err(error) => ("failed", Some(error.to_string())),
-    };
+    let (state, error) = terminal_run_state(streamed);
     project.finish_run(&run_id, state, elapsed_ms, error.as_deref())?;
     engine.unload()?;
     if let Some(error) = error {
@@ -396,6 +452,15 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         run,
         segment_count: project.engine_segment_count(&run_id)?,
     })
+}
+
+fn terminal_run_state(result: Result<(), AudioError>) -> (&'static str, Option<String>) {
+    match result {
+        Ok(()) => ("complete", None),
+        Err(AudioError::Consumer(detail)) if detail == RUN_CANCELLED_MARKER => ("cancelled", None),
+        Err(AudioError::Consumer(detail)) if detail == RUN_PAUSED_MARKER => ("paused", None),
+        Err(error) => ("failed", Some(error.to_string())),
+    }
 }
 
 fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
@@ -544,6 +609,7 @@ fn transcribe_speech_regions(
     chunking: &ChunkingSettings,
     engine: &mut dyn AsrEngine,
     project: &mut ProjectStore,
+    control: &RunControl,
 ) -> Result<(), AudioError> {
     let vad_config = EnergyVadConfig {
         energy_floor_db: chunking.vad_energy_floor_db,
@@ -562,6 +628,9 @@ fn transcribe_speech_regions(
     let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
         .map_err(|error| AudioError::Consumer(error.to_string()))?;
     let sample_count = stream_audio(source_path, block_seconds, |block| {
+        if let Some(marker) = control.stop_marker() {
+            return Err(marker.to_owned());
+        }
         let mut block = block;
         if denoiser.is_active() && !denoiser.is_primed() {
             denoiser
@@ -598,9 +667,15 @@ fn transcribe_speech_regions(
     let mut next_region = 0usize;
     let mut region_audio = Vec::new();
     stream_audio(source_path, block_seconds, |block| {
+        if let Some(marker) = control.stop_marker() {
+            return Err(marker.to_owned());
+        }
         let block_start = block.start_seconds;
         let block_end = block_start + block.duration_seconds();
         while let Some(chunk) = plan.chunks.get(next_region).copied() {
+            if let Some(marker) = control.stop_marker() {
+                return Err(marker.to_owned());
+            }
             if chunk.audio_start_seconds >= block_end - 1e-9 {
                 break;
             }
@@ -725,6 +800,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingEngine {
         blocks: Vec<AudioBlock>,
+        cancel_after_transcribe: Option<RunControl>,
     }
 
     impl AsrEngine for RecordingEngine {
@@ -742,6 +818,9 @@ mod tests {
             _options: &DecodeOptions,
         ) -> Result<Vec<Segment>, InferenceError> {
             self.blocks.push(audio.clone());
+            if let Some(control) = self.cancel_after_transcribe.take() {
+                control.cancel();
+            }
             Ok(Vec::new())
         }
 
@@ -763,6 +842,26 @@ mod tests {
 
         assert_eq!(catalog.len(), 11);
         assert!(catalog.iter().any(|profile| profile.name == "tiny-vram"));
+    }
+
+    #[test]
+    fn run_control_markers_map_to_persisted_terminal_states() {
+        assert_eq!(terminal_run_state(Ok(())), ("complete", None));
+        assert_eq!(
+            terminal_run_state(Err(AudioError::Consumer(RUN_PAUSED_MARKER.to_owned()))),
+            ("paused", None)
+        );
+        assert_eq!(
+            terminal_run_state(Err(AudioError::Consumer(RUN_CANCELLED_MARKER.to_owned()))),
+            ("cancelled", None)
+        );
+        assert_eq!(
+            terminal_run_state(Err(AudioError::Consumer("decoder failed".to_owned()))),
+            (
+                "failed",
+                Some("audio stream consumer failed: decoder failed".to_owned())
+            )
+        );
     }
 
     #[test]
@@ -1007,6 +1106,7 @@ mod tests {
             &chunking,
             &mut engine,
             &mut store,
+            &RunControl::default(),
         )
         .expect("speech is transcribed");
 
@@ -1034,6 +1134,7 @@ mod tests {
             &no_vad_config.chunking,
             &mut engine,
             &mut store,
+            &RunControl::default(),
         )
         .expect("uniform planning runs when VAD is disabled");
         assert_eq!(engine.blocks.len(), before_no_vad + 1);
@@ -1047,6 +1148,200 @@ mod tests {
             .find(|run| run.id == run_id)
             .expect("run exists");
         assert_eq!(run.chunks_done, 1);
+    }
+
+    #[test]
+    fn cancellation_commits_the_active_chunk_and_resume_reuses_it() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = root.path().join("longer.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&audio_path, spec).expect("WAV writer");
+        for index in 0..48_000 {
+            let angle = std::f32::consts::TAU * 180.0 * index as f32 / 16_000.0;
+            writer
+                .write_sample(0.3 * angle.sin())
+                .expect("write deterministic fixture");
+        }
+        writer.finalize().expect("WAV finalized");
+
+        let project = ProjectStore::create(root.path().join("projects"), "Cancellable run")
+            .expect("project creation");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let config_json = "{}";
+        let device_json = "{\"api\":\"cpu\"}";
+        let source_digest = "fixture-audio";
+        let plan_fingerprint = "cancel-resume-plan";
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fake"),
+                engine_id: Some("fake"),
+                actual_device_json: Some(device_json),
+                effective_config_json: config_json,
+                source_digest,
+                plan_fingerprint,
+            })
+            .expect("run starts");
+
+        let mut config = EffectiveConfig::default();
+        config.model.vad_filter = false;
+        config.denoise.enabled = false;
+        config.chunking.target_seconds = 1.0;
+        config.chunking.min_seconds = 0.5;
+        config.chunking.max_seconds = 1.0;
+        config.chunking.context_before_seconds = 0.0;
+        config.chunking.context_after_seconds = 0.0;
+        let control = RunControl::default();
+        let mut cancelling_engine = RecordingEngine {
+            blocks: Vec::new(),
+            cancel_after_transcribe: Some(control.clone()),
+        };
+        let cancelled = transcribe_speech_regions(
+            &audio_path,
+            1,
+            plan_fingerprint,
+            &run_id,
+            &DecodeOptions::default(),
+            false,
+            &config.denoise,
+            &config.chunking,
+            &mut cancelling_engine,
+            &mut store,
+            &control,
+        );
+        assert!(matches!(
+            cancelled,
+            Err(AudioError::Consumer(detail)) if detail == RUN_CANCELLED_MARKER
+        ));
+        assert_eq!(cancelling_engine.blocks.len(), 1);
+        assert_eq!(store.chunks(&run_id).expect("saved chunks").len(), 1);
+        store
+            .finish_run(&run_id, "cancelled", 25, None)
+            .expect("cancellation is persisted");
+
+        store
+            .resume_run(
+                &run_id,
+                RunResume {
+                    model_id: "fake",
+                    engine_id: "fake",
+                    actual_device_json: device_json,
+                    effective_config_json: config_json,
+                    source_digest,
+                    plan_fingerprint,
+                },
+            )
+            .expect("cancelled job resumes with matching inputs");
+        let mut resumed_engine = RecordingEngine::default();
+        transcribe_speech_regions(
+            &audio_path,
+            1,
+            plan_fingerprint,
+            &run_id,
+            &DecodeOptions::default(),
+            false,
+            &config.denoise,
+            &config.chunking,
+            &mut resumed_engine,
+            &mut store,
+            &RunControl::default(),
+        )
+        .expect("remaining chunks finish on resume");
+        store
+            .finish_run(&run_id, "complete", 40, None)
+            .expect("resumed job completes");
+
+        let run = store
+            .runs()
+            .expect("run history")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("run exists");
+        assert_eq!(run.state, "complete");
+        assert_eq!(run.cache_reused, 1);
+        assert_eq!(run.chunks_done, run.chunks_total);
+
+        let paused_fingerprint = "pause-resume-plan";
+        let paused_run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fake"),
+                engine_id: Some("fake"),
+                actual_device_json: Some(device_json),
+                effective_config_json: config_json,
+                source_digest,
+                plan_fingerprint: paused_fingerprint,
+            })
+            .expect("second run starts");
+        let pause_control = RunControl::default();
+        pause_control.pause();
+        assert!(pause_control.is_stopped());
+        assert!(!pause_control.is_cancelled());
+        let paused = transcribe_speech_regions(
+            &audio_path,
+            1,
+            paused_fingerprint,
+            &paused_run_id,
+            &DecodeOptions::default(),
+            false,
+            &config.denoise,
+            &config.chunking,
+            &mut RecordingEngine::default(),
+            &mut store,
+            &pause_control,
+        );
+        assert!(matches!(
+            paused,
+            Err(AudioError::Consumer(detail)) if detail == RUN_PAUSED_MARKER
+        ));
+        store
+            .finish_run(&paused_run_id, "paused", 5, None)
+            .expect("pause is persisted");
+        store
+            .resume_run(
+                &paused_run_id,
+                RunResume {
+                    model_id: "fake",
+                    engine_id: "fake",
+                    actual_device_json: device_json,
+                    effective_config_json: config_json,
+                    source_digest,
+                    plan_fingerprint: paused_fingerprint,
+                },
+            )
+            .expect("paused job resumes with matching inputs");
+        transcribe_speech_regions(
+            &audio_path,
+            1,
+            paused_fingerprint,
+            &paused_run_id,
+            &DecodeOptions::default(),
+            false,
+            &config.denoise,
+            &config.chunking,
+            &mut RecordingEngine::default(),
+            &mut store,
+            &RunControl::default(),
+        )
+        .expect("resumed paused job completes");
+        store
+            .finish_run(&paused_run_id, "complete", 40, None)
+            .expect("paused job finishes");
+        assert_eq!(
+            store
+                .runs()
+                .expect("run history")
+                .into_iter()
+                .find(|run| run.id == paused_run_id)
+                .expect("paused run exists")
+                .state,
+            "complete"
+        );
     }
 
     #[test]
@@ -1089,6 +1384,7 @@ mod tests {
             &effective.chunking,
             &mut engine,
             &mut store,
+            &RunControl::default(),
         )
         .expect("M4A source reaches the selected engine");
 
