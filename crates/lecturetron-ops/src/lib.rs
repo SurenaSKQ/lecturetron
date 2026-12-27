@@ -3,7 +3,9 @@
 use lecturetron_config::{ConfigError, EffectiveConfig, apply_profile, profiles, validate};
 use lecturetron_domain::ComputeDevice;
 use lecturetron_infer_wavo::{WavoModelSummary, available_devices, available_models};
+use lecturetron_project::{ProjectError, ProjectStore, ProjectSummary};
 use serde::Serialize;
+use std::path::Path;
 use thiserror::Error;
 
 /// A versioned report of the local inference and platform environment.
@@ -37,6 +39,8 @@ pub struct ModelCatalogReport {
 pub enum OpsError {
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    Project(#[from] ProjectError),
 }
 
 /// Returns the machine and available runtime device snapshot.
@@ -84,6 +88,19 @@ pub fn model_catalog() -> ModelCatalogReport {
         engine: "wavo".to_owned(),
         models: available_models(),
     }
+}
+
+/// Creates a local project through the versioned project store.
+pub fn create_project(
+    projects_dir: impl AsRef<Path>,
+    name: &str,
+) -> Result<ProjectSummary, OpsError> {
+    Ok(ProjectStore::create(projects_dir, name)?)
+}
+
+/// Lists local Rust projects through the versioned project store.
+pub fn list_projects(projects_dir: impl AsRef<Path>) -> Result<Vec<ProjectSummary>, OpsError> {
+    Ok(ProjectStore::list(projects_dir)?)
 }
 
 #[cfg(test)]

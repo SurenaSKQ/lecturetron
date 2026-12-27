@@ -3,9 +3,10 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use lecturetron_config::EffectiveConfig;
 use lecturetron_ops::{
-    DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, doctor_report, effective_config,
-    model_catalog, profile_catalog,
+    DoctorReport, ModelCatalogReport, OpsError, ProfileSummary, create_project, doctor_report,
+    effective_config, list_projects, model_catalog, profile_catalog,
 };
+use lecturetron_project::ProjectSummary;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -27,9 +28,26 @@ enum Command {
     Doctor,
     Models,
     Profiles,
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProjectCommand {
+    New {
+        name: String,
+        #[arg(long, default_value = "projects")]
+        projects_dir: std::path::PathBuf,
+    },
+    List {
+        #[arg(long, default_value = "projects")]
+        projects_dir: std::path::PathBuf,
     },
 }
 
@@ -47,6 +65,8 @@ enum Output {
     Doctor(DoctorReport),
     Models(ModelCatalogReport),
     Profiles(Vec<ProfileSummary>),
+    Project(ProjectSummary),
+    Projects(Vec<ProjectSummary>),
     EffectiveConfig(EffectiveConfig),
 }
 
@@ -79,6 +99,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Doctor => Output::Doctor(doctor_report()),
         Command::Models => Output::Models(model_catalog()),
         Command::Profiles => Output::Profiles(profile_catalog()),
+        Command::Project {
+            command: ProjectCommand::New { name, projects_dir },
+        } => Output::Project(create_project(projects_dir, &name)?),
+        Command::Project {
+            command: ProjectCommand::List { projects_dir },
+        } => Output::Projects(list_projects(projects_dir)?),
         Command::Config {
             command: ConfigCommand::Validate { profile },
         } => Output::EffectiveConfig(effective_config(profile.as_deref())?),
@@ -102,6 +128,25 @@ fn print_text(output: Output) {
     match output {
         Output::Doctor(report) => print_doctor(report),
         Output::Models(report) => print_models(report),
+        Output::Project(project) => {
+            println!("Created project: {}", project.name);
+            println!("ID: {}", project.id.as_str());
+            println!("Path: {}", project.path.display());
+        }
+        Output::Projects(projects) => {
+            if projects.is_empty() {
+                println!("No Rust projects found.");
+            }
+            for project in projects {
+                println!(
+                    "{} | {} | {} sources | {}",
+                    project.name,
+                    project.state,
+                    project.source_count,
+                    project.path.display()
+                );
+            }
+        }
         Output::Profiles(profiles) => {
             for profile in profiles {
                 println!("{:<14} {}", profile.name, profile.description);
@@ -189,6 +234,27 @@ mod tests {
             Command::Config {
                 command: ConfigCommand::Validate { profile: Some(name) }
             } if name == "tiny-vram"
+        ));
+    }
+
+    #[test]
+    fn parses_project_creation_with_a_selected_root() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "new",
+            "Lecture week 3",
+            "--projects-dir",
+            "test-projects",
+        ])
+        .expect("project command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::New { name, projects_dir }
+            } if name == "Lecture week 3"
+                && projects_dir == std::path::Path::new("test-projects")
         ));
     }
 }
