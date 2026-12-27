@@ -59,6 +59,16 @@ or memory use. The silence output is not a Persian benchmark. The run did not
 measure peak VRAM, and it does not establish compatibility with 4 GB or 8 GB
 cards as a class.
 
+WHISPER.CPP BUILD CHECK
+=======================
+
+The `whisper-cpp` CPU feature builds on this Windows toolchain, and its adapter
+tests pass. Enabling `whisper-vulkan` fails in `whisper-rs-sys` because the
+Vulkan SDK headers are absent and `VULKAN_SDK` is unset. The Vulkan loader is
+present, and wavo's independent wgpu Vulkan path runs on the AMD adapter. That
+does not establish ggml `VkCompute` support through whisper.cpp. CUDA has not
+been built or qualified on this AMD-only machine.
+
 OPEN GATES
 ==========
 
@@ -72,6 +82,8 @@ OPEN GATES
      same fixtures before selecting the release adapter matrix.
   5. Review source, runtime, and model-artifact licenses for every selected
      combination.
+  6. Provide/install a Vulkan SDK for Windows `whisper-rs` builds, then verify
+     ggml `VkCompute` on AMD; qualify CUDA separately on NVIDIA hardware.
 
 The Phase 0 gate remains open. This implementation is an AMD Vulkan candidate,
 not a final decision for the Rust rewrite.
