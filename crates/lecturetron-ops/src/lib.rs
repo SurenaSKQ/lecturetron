@@ -438,6 +438,7 @@ fn parse_block_ordinal(block_id: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lecturetron_domain::{Segment, SegmentId, Word};
 
     #[test]
     fn reports_all_profiles_through_the_shared_operation() {
@@ -472,5 +473,80 @@ mod tests {
 
         assert_eq!(report.engine, "wavo");
         assert!(report.models.iter().any(|model| model.id == "whisper-tiny"));
+    }
+
+    #[test]
+    fn normalized_revision_preserves_engine_output_and_marks_word_alignment_stale() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project =
+            ProjectStore::create(root.path(), "Persian revision").expect("project creation");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("persian"),
+                model_id: Some("whisper-tiny"),
+                engine_id: Some("test"),
+                actual_device_json: Some("{\"kind\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "plan-fingerprint",
+            })
+            .expect("run starts");
+        let segments = [Segment {
+            id: SegmentId::new("engine-segment-1").expect("segment identifier"),
+            start_seconds: 0.0,
+            end_seconds: 2.0,
+            text: "كتابها".to_owned(),
+            language_tag: Some("fa".to_owned()),
+            speaker: None,
+            confidence: Some(0.9),
+            words: vec![Word {
+                text: "كتابها".to_owned(),
+                start_seconds: 0.0,
+                end_seconds: 2.0,
+                confidence: Some(0.9),
+            }],
+        }];
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    segments: &segments,
+                    elapsed_ms: 500,
+                    error: None,
+                    cache_key: "chunk-key-0",
+                },
+            )
+            .expect("chunk saves");
+        store
+            .finish_run(&run_id, "complete", 500, None)
+            .expect("run completes");
+        let engine_revision = store.runs().expect("run history")[0]
+            .output_revision_id
+            .clone()
+            .expect("engine revision exists");
+        drop(store);
+
+        let normalized_revision = create_normalized_revision(
+            &project.path,
+            engine_revision.as_str(),
+            "Persian cleanup",
+            "test",
+        )
+        .expect("normalized draft is created");
+        let store = ProjectStore::open(&project.path).expect("project reopens");
+        let raw = store
+            .revision_snapshot(&engine_revision)
+            .expect("engine snapshot");
+        let draft = store
+            .revision_snapshot(&normalized_revision)
+            .expect("normalized snapshot");
+
+        assert_eq!(raw.segments[0].text, "كتابها");
+        assert_eq!(draft.segments[0].text, "کتاب‌ها");
+        assert!(draft.segments[0].words.is_empty());
     }
 }
