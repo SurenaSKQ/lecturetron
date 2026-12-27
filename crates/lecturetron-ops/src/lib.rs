@@ -11,8 +11,8 @@ use lecturetron_audio::{
     stream_wav,
 };
 use lecturetron_config::{
-    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Task, apply_profile, profiles,
-    validate,
+    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Task, VadBackend,
+    apply_profile, profiles, validate,
 };
 use lecturetron_domain::RunId;
 use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
@@ -171,6 +171,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
     config.model.model_id = Some(request.model_id.to_owned());
     config.model.device = request.device.clone();
     validate(&config)?;
+    validate_vad_backend(&config)?;
     let effective_config_json =
         serde_json::to_string(&config).map_err(|error| OpsError::Run(error.to_string()))?;
 
@@ -262,6 +263,7 @@ pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary,
         &plan_fingerprint,
         &run_id,
         &decode_options,
+        config.model.vad_filter,
         &config.denoise,
         &config.chunking,
         &mut engine,
@@ -294,6 +296,16 @@ fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
         translate_to_english: config.model.task == Task::TranslateToEnglish,
         hotwords: config.model.hotwords.clone(),
     }
+}
+
+fn validate_vad_backend(config: &EffectiveConfig) -> Result<(), OpsError> {
+    if config.model.vad_filter && config.chunking.vad_backend == VadBackend::Silero {
+        return Err(OpsError::Run(
+            "Silero VAD is not available in this build; select energy VAD or disable VAD"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn digest_file(path: &Path) -> Result<String, OpsError> {
@@ -408,36 +420,50 @@ fn transcribe_speech_regions(
     plan_fingerprint: &str,
     run_id: &RunId,
     decode_options: &DecodeOptions,
+    vad_filter: bool,
     denoise_settings: &DenoiseSettings,
     chunking: &ChunkingSettings,
     engine: &mut impl AsrEngine,
     project: &mut ProjectStore,
 ) -> Result<(), AudioError> {
     let vad_config = EnergyVadConfig {
+        energy_floor_db: chunking.vad_energy_floor_db,
+        energy_relative_db: chunking.vad_energy_relative_db,
+        min_speech_ms: chunking.vad_min_speech_ms,
+        min_silence_ms: chunking.vad_min_silence_ms,
+        speech_pad_ms: chunking.vad_speech_pad_ms,
         max_speech_seconds: (f64::from(block_seconds) - 0.4).max(0.1),
         ..EnergyVadConfig::default()
     };
-    let mut vad =
-        EnergyVad::new(vad_config).map_err(|error| AudioError::Consumer(error.to_string()))?;
+    let mut vad = if vad_filter && chunking.vad_backend == VadBackend::Energy {
+        Some(EnergyVad::new(vad_config).map_err(|error| AudioError::Consumer(error.to_string()))?)
+    } else {
+        None
+    };
     let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
         .map_err(|error| AudioError::Consumer(error.to_string()))?;
     let sample_count = stream_wav(source_path, block_seconds, |block| {
         let mut block = block;
-        if denoiser.is_active() {
-            if !denoiser.is_primed() {
-                denoiser
-                    .prime(&block.samples)
-                    .map_err(|error| error.to_string())?;
-            }
-            block.samples = denoiser
-                .process(&block.samples)
+        if denoiser.is_active() && !denoiser.is_primed() {
+            denoiser
+                .prime(&block.samples)
                 .map_err(|error| error.to_string())?;
         }
-        vad.push(&block).map_err(|error| error.to_string())
+        if let Some(vad) = &mut vad {
+            if denoiser.is_active() {
+                block.samples = denoiser
+                    .process(&block.samples)
+                    .map_err(|error| error.to_string())?;
+            }
+            vad.push(&block).map_err(|error| error.to_string())?;
+        }
+        Ok(())
     })?;
     let regions = vad
-        .finish()
+        .map(EnergyVad::finish)
+        .transpose()
         .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    let regions = regions.unwrap_or_default();
     let duration = sample_count as f64 / 16_000.0;
     if duration <= 0.0 {
         return Ok(());
@@ -646,6 +672,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_silero_when_vad_is_enabled_instead_of_substituting_energy_vad() {
+        let mut config = EffectiveConfig::default();
+        config.chunking.vad_backend = VadBackend::Silero;
+
+        assert!(matches!(
+            validate_vad_backend(&config),
+            Err(OpsError::Run(detail)) if detail.contains("Silero VAD is not available")
+        ));
+        config.model.vad_filter = false;
+        assert!(validate_vad_backend(&config).is_ok());
+    }
+
+    #[test]
     fn doctor_report_includes_platform_and_cpu_fields() {
         let report = doctor_report();
 
@@ -785,6 +824,7 @@ mod tests {
             "vad-plan",
             &run_id,
             &DecodeOptions::default(),
+            effective.model.vad_filter,
             &denoise,
             &chunking,
             &mut engine,
@@ -795,6 +835,33 @@ mod tests {
         assert_eq!(engine.blocks.len(), 1);
         assert!(engine.blocks[0].start_seconds > 0.6);
         assert!(engine.blocks[0].duration_seconds() < 1.3);
+
+        let mut no_vad_config = EffectiveConfig::default();
+        no_vad_config.model.vad_filter = false;
+        no_vad_config.denoise.enabled = false;
+        no_vad_config.chunking.target_seconds = 10.0;
+        no_vad_config.chunking.min_seconds = 1.0;
+        no_vad_config.chunking.max_seconds = 12.0;
+        no_vad_config.chunking.context_before_seconds = 0.0;
+        no_vad_config.chunking.context_after_seconds = 0.0;
+        let before_no_vad = engine.blocks.len();
+        transcribe_speech_regions(
+            &audio_path,
+            2,
+            "no-vad-plan",
+            &run_id,
+            &DecodeOptions::default(),
+            false,
+            &no_vad_config.denoise,
+            &no_vad_config.chunking,
+            &mut engine,
+            &mut store,
+        )
+        .expect("uniform planning runs when VAD is disabled");
+        assert_eq!(engine.blocks.len(), before_no_vad + 1);
+        assert_eq!(engine.blocks[before_no_vad].start_seconds, 0.0);
+        assert!((engine.blocks[before_no_vad].duration_seconds() - 2.6).abs() < 1e-4);
+
         let run = store
             .runs()
             .expect("run history")

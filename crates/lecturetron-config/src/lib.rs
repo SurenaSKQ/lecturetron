@@ -101,6 +101,16 @@ pub struct ChunkingSettings {
     pub parallel_chunks: u32,
     pub vad_backend: VadBackend,
     pub vad_threshold: f32,
+    #[serde(default = "default_vad_energy_floor_db")]
+    pub vad_energy_floor_db: f32,
+    #[serde(default = "default_vad_energy_relative_db")]
+    pub vad_energy_relative_db: f32,
+    #[serde(default = "default_vad_min_speech_ms")]
+    pub vad_min_speech_ms: u32,
+    #[serde(default = "default_vad_min_silence_ms")]
+    pub vad_min_silence_ms: u32,
+    #[serde(default = "default_vad_speech_pad_ms")]
+    pub vad_speech_pad_ms: u32,
 }
 
 fn default_max_gap_seconds() -> f64 {
@@ -109,6 +119,26 @@ fn default_max_gap_seconds() -> f64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_vad_energy_floor_db() -> f32 {
+    -45.0
+}
+
+fn default_vad_energy_relative_db() -> f32 {
+    8.0
+}
+
+fn default_vad_min_speech_ms() -> u32 {
+    250
+}
+
+fn default_vad_min_silence_ms() -> u32 {
+    300
+}
+
+fn default_vad_speech_pad_ms() -> u32 {
+    200
 }
 
 /// Denoise and loudness settings for prepared audio.
@@ -219,6 +249,11 @@ impl Default for EffectiveConfig {
                 parallel_chunks: 1,
                 vad_backend: VadBackend::Energy,
                 vad_threshold: 0.5,
+                vad_energy_floor_db: default_vad_energy_floor_db(),
+                vad_energy_relative_db: default_vad_energy_relative_db(),
+                vad_min_speech_ms: default_vad_min_speech_ms(),
+                vad_min_silence_ms: default_vad_min_silence_ms(),
+                vad_speech_pad_ms: default_vad_speech_pad_ms(),
             },
             denoise: DenoiseSettings {
                 enabled: true,
@@ -280,6 +315,11 @@ pub struct ProfilePatch {
     pub parallel_chunks: Option<u32>,
     pub vad_backend: Option<VadBackend>,
     pub vad_threshold: Option<f32>,
+    pub vad_energy_floor_db: Option<f32>,
+    pub vad_energy_relative_db: Option<f32>,
+    pub vad_min_speech_ms: Option<u32>,
+    pub vad_min_silence_ms: Option<u32>,
+    pub vad_speech_pad_ms: Option<u32>,
     pub denoise_enabled: Option<bool>,
     pub denoise_method: Option<DenoiseMethod>,
     pub noise_sample_seconds: Option<f64>,
@@ -353,6 +393,17 @@ impl ProfilePatch {
         assign!(config.chunking.parallel_chunks, self.parallel_chunks);
         assign!(config.chunking.vad_backend, self.vad_backend);
         assign!(config.chunking.vad_threshold, self.vad_threshold);
+        assign!(
+            config.chunking.vad_energy_floor_db,
+            self.vad_energy_floor_db
+        );
+        assign!(
+            config.chunking.vad_energy_relative_db,
+            self.vad_energy_relative_db
+        );
+        assign!(config.chunking.vad_min_speech_ms, self.vad_min_speech_ms);
+        assign!(config.chunking.vad_min_silence_ms, self.vad_min_silence_ms);
+        assign!(config.chunking.vad_speech_pad_ms, self.vad_speech_pad_ms);
         assign!(config.denoise.enabled, self.denoise_enabled);
         assign!(config.denoise.method, self.denoise_method);
         assign!(
@@ -463,15 +514,19 @@ pub fn profiles() -> Vec<Profile> {
         },
         Profile {
             name: "noisy",
-            description: "Denoising, tighter speech detection, and a recovery temperature ladder.",
+            description: "Denoising, tighter energy speech detection, and recovery temperatures.",
             patch: ProfilePatch {
                 denoise_enabled: Some(true),
                 denoise_method: Some(DenoiseMethod::SpectralGate),
                 noise_sample_seconds: Some(2.5),
                 loudness: Some(Loudness::Rms),
                 max_gain_db: Some(22.0),
-                vad_backend: Some(VadBackend::Silero),
-                vad_threshold: Some(0.4),
+                vad_backend: Some(VadBackend::Energy),
+                vad_energy_floor_db: Some(-48.0),
+                vad_energy_relative_db: Some(6.0),
+                vad_min_speech_ms: Some(150),
+                vad_min_silence_ms: Some(200),
+                vad_speech_pad_ms: Some(150),
                 vad_filter: Some(true),
                 fallback_temperatures: Some(vec![0.0, 0.2, 0.4, 0.6, 0.8, 1.0]),
                 ..ProfilePatch::default()
@@ -637,6 +692,17 @@ pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
             "voice activity threshold must be between zero and one",
         ));
     }
+    if !chunk.vad_energy_floor_db.is_finite()
+        || !(-100.0..=0.0).contains(&chunk.vad_energy_floor_db)
+        || !chunk.vad_energy_relative_db.is_finite()
+        || !(0.0..=80.0).contains(&chunk.vad_energy_relative_db)
+        || chunk.vad_min_speech_ms == 0
+        || chunk.vad_min_silence_ms == 0
+    {
+        return Err(ConfigError::InvalidValue(
+            "energy VAD settings must stay within their valid ranges",
+        ));
+    }
     if !config.denoise.noise_sample_seconds.is_finite()
         || config.denoise.noise_sample_seconds <= 0.0
         || config.denoise.noise_sample_seconds > 30.0
@@ -724,7 +790,7 @@ mod tests {
 
         assert_eq!(config.model.hotwords, ["Khwarizmi"]);
         assert_eq!(config.chunking.context_before_seconds, 4.0);
-        assert_eq!(config.chunking.vad_backend, VadBackend::Silero);
+        assert_eq!(config.chunking.vad_backend, VadBackend::Energy);
     }
 
     #[test]
@@ -757,6 +823,15 @@ mod tests {
         chunking.remove("max_gap_seconds");
         chunking.remove("align_to_silence");
         chunking.remove("keep_silence_chunks");
+        for field in [
+            "vad_energy_floor_db",
+            "vad_energy_relative_db",
+            "vad_min_speech_ms",
+            "vad_min_silence_ms",
+            "vad_speech_pad_ms",
+        ] {
+            chunking.remove(field);
+        }
         let denoise = value
             .get_mut("denoise")
             .and_then(serde_json::Value::as_object_mut)
@@ -779,6 +854,8 @@ mod tests {
         assert_eq!(decoded.chunking.max_gap_seconds, 6.0);
         assert!(decoded.chunking.align_to_silence);
         assert!(!decoded.chunking.keep_silence_chunks);
+        assert_eq!(decoded.chunking.vad_energy_floor_db, -45.0);
+        assert_eq!(decoded.chunking.vad_energy_relative_db, 8.0);
         assert_eq!(decoded.denoise.highpass_hz, 65.0);
         assert_eq!(decoded.denoise.preemphasis, 0.97);
         assert_eq!(decoded.denoise.target_dbfs, -20.0);

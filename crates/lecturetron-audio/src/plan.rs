@@ -289,6 +289,11 @@ mod tests {
             parallel_chunks: 1,
             vad_backend: lecturetron_config::VadBackend::Energy,
             vad_threshold: 0.5,
+            vad_energy_floor_db: -45.0,
+            vad_energy_relative_db: 8.0,
+            vad_min_speech_ms: 250,
+            vad_min_silence_ms: 300,
+            vad_speech_pad_ms: 200,
         }
     }
 
