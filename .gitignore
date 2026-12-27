@@ -1,29 +1,54 @@
-# --- python ----------------------------------------------------------------
+# Python bytecode and package/build output
 __pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
 .eggs/
+pip-wheel-metadata/
 build/
 dist/
+site/
+.Python
+
+# Python environments and local interpreter selection
 .venv/
 venv/
 env/
+ENV/
 .python-version
 
-# --- tooling caches ---------------------------------------------------------
+# Python test, type-check, lint, and coverage artifacts
 .pytest_cache/
+.pytest-tmp-*
 .mypy_cache/
+.dmypy.json
+.pyre/
 .ruff_cache/
+.tox/
+.nox/
 .coverage
-htmlcov/
+.coverage.*
 coverage.xml
-uv.lock
-uv.lock.bak
+htmlcov/
 
-# --- project data / weights ------------------------------------------------
-# Never commit audio, model weights, or transcripts of real lectures.
+# Rust build output. Keep Cargo.lock tracked for reproducible app builds.
+/target/
+
+# Local plans and scratch output
+/tmp/
+
+# Local assistant skills loaded for this workspace
+.agents/
+skills-lock.json
+
+# Project data, source recordings, and model weights
 data/
 projects/
+models/
+weights/
+checkpoints/
+hf_cache/
+.cache/
 *.wav
 *.flac
 *.mp3
@@ -35,25 +60,20 @@ projects/
 *.mkv
 *.webm
 *.srt.v2
-models/
-weights/
-checkpoints/
 *.bin
 *.pt
 *.pth
 *.onnx
 *.safetensors
-.cache/
-hf_cache/
 
-# --- secrets / local config ------------------------------------------------
+# Local secrets and machine-specific configuration
 .env
 .env.*
 !.env.example
 lecturetron.local.toml
 config.local.toml
 
-# --- editors / OS ----------------------------------------------------------
+# Editor and operating-system files
 .idea/
 .vscode/*
 !.vscode/extensions.json
@@ -62,3 +82,7 @@ config.local.toml
 Thumbs.db
 desktop.ini
 *.swp
+
+# Python lockfile is intentionally not committed for this library's optional extras.
+uv.lock
+uv.lock.bak
