@@ -62,7 +62,7 @@ pub struct EngineHealth {
 /// Adapter interface used by workflow orchestration.
 pub trait AsrEngine: Send {
     /// Returns the resolved engine and model identity.
-    fn descriptor(&self) -> &EngineDescriptor;
+    fn descriptor(&self) -> Option<&EngineDescriptor>;
 
     /// Loads model resources from the selected artifact path.
     fn load(&mut self, model_path: &Path) -> Result<(), InferenceError>;
@@ -92,6 +92,10 @@ pub enum InferenceError {
     ModelNotFound(String),
     #[error("requested language is not supported: {0}")]
     UnsupportedLanguage(String),
+    #[error("requested device is not supported by this adapter: {0}")]
+    UnsupportedDevice(String),
+    #[error("requested transcription task is not supported: {0}")]
+    UnsupportedTask(String),
     #[error("engine is not loaded")]
     NotLoaded,
     #[error("inference adapter failed: {0}")]
