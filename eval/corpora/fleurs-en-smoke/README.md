@@ -52,12 +52,19 @@ This one-item result checks CPU/Vulkan output parity and execution only; it
 does not establish general accuracy or performance. Run records and hypotheses
 remain in ignored `tmp/fleurs-en-one/`.
 
-### Parakeet v3 Vulkan spot check
+### Parakeet v3 same-artifact CPU/Vulkan spot check
 
-The same first English item was run with the Wavo Parakeet v3 Q8_0 GGUF on
-the AMD Radeon RX 5700 XT through Vulkan. The run completed in 2,129 ms and
-returned word-level timestamps. It scored 12.99% CER / 14.29% WER for this
-single clean utterance. The artifact SHA-256 was
+The same first English item was run with the same Wavo Parakeet v3 Q8_0 GGUF
+on CPU and on the AMD Radeon RX 5700 XT through Vulkan. Both outputs were
+byte-identical, returned word-level timestamps, and scored 12.99% CER / 14.29%
+WER for this single clean utterance.
+
+| Backend | Recorded run time | Actual device |
+| --- | ---: | --- |
+| Wavo CPU | 28,703 ms | CPU |
+| Wavo Vulkan | 2,129 ms | AMD Radeon RX 5700 XT |
+
+The artifact SHA-256 was
 `5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7`.
 
 Parakeet detects among its supported languages itself, so the Wavo adapter
@@ -65,8 +72,8 @@ must leave its forced-language option unset even when the evaluation manifest
 labels the reference language. The adapter now follows Wavo's per-model
 `takes_language` capability and reports automatic detection for multilingual
 models that cannot accept a hint. This spot check does not qualify accuracy,
-noisy speech, long-form behavior, or 4 GB/8 GB memory fit. Its run journal and
-transcript remain in ignored `tmp/fleurs-en-one/`.
+noisy speech, long-form behavior, or 4 GB/8 GB memory fit. Its run journals
+and transcripts remain in ignored `tmp/fleurs-en-one/`.
 
 ### Eight-item backend comparison
 

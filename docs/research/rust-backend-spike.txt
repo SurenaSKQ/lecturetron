@@ -40,10 +40,10 @@ transcribed one second of generated silence without using a recording. It
 returned the text "you". This demonstrates a working GPU load and inference
 call, and exposes a silence hallucination that later filtering must test.
 
-The Wavo Parakeet v3 Q8_0 model also completed one clean 5.64-second English
-FLEURS-R item on the RX 5700 XT Vulkan adapter in 2,129 ms and returned
-word-level timestamps. The item scored 12.99% CER and 14.29% WER. Its artifact
-SHA-256 is
+The Wavo Parakeet v3 Q8_0 model completed one clean 5.64-second English
+FLEURS-R item on CPU in 28,703 ms and on the RX 5700 XT Vulkan adapter in
+2,129 ms. The hypotheses were byte-identical, both returned word-level
+timestamps, and both scored 12.99% CER and 14.29% WER. Its artifact SHA-256 is
 5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7. This is a
 single-item multilingual-model smoke check, not a quality, noise, long-form,
 or VRAM-fit qualification. The Wavo adapter now honors each loaded model's
