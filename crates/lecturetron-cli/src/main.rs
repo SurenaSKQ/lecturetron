@@ -396,7 +396,10 @@ enum Output {
     Export(ExportExecutionSummary),
     Exports(Vec<ExportSummary>),
     EffectiveConfig(EffectiveConfig),
-    Evaluation(lecturetron_eval::CerScore),
+    Evaluation {
+        character: lecturetron_eval::CerScore,
+        word: lecturetron_eval::WordErrorScore,
+    },
     EvalCorpus(lecturetron_eval::CorpusScore),
     EvalRun(EvalRunReport),
 }
@@ -491,10 +494,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             let reference = lecturetron_eval::read_reference(reference)?;
             let hypothesis = std::fs::read_to_string(hypothesis)?;
-            Output::Evaluation(lecturetron_eval::character_error_rate(
-                &reference,
-                &hypothesis,
-            ))
+            Output::Evaluation {
+                character: lecturetron_eval::character_error_rate(&reference, &hypothesis),
+                word: lecturetron_eval::word_error_rate(&reference, &hypothesis),
+            }
         }
         Command::Eval {
             command:
@@ -1373,32 +1376,41 @@ fn print_text(output: Output) {
             println!("Chunk target: {} seconds", config.chunking.target_seconds);
             println!("Maximum chunk: {} seconds", config.chunking.max_seconds);
         }
-        Output::Evaluation(score) => println!(
-            "CER {:.2}% | S {} D {} I {} | ref {} chars | hyp {} chars",
-            score.cer * 100.0,
-            score.substitutions,
-            score.deletions,
-            score.insertions,
-            score.reference_chars,
-            score.hypothesis_chars,
+        Output::Evaluation { character, word } => println!(
+            "CER {:.2}% (S {} D {} I {}; ref {} chars, hyp {}) | WER {:.2}% (S {} D {} I {}; ref {} words, hyp {})",
+            character.cer * 100.0,
+            character.substitutions,
+            character.deletions,
+            character.insertions,
+            character.reference_chars,
+            character.hypothesis_chars,
+            word.wer * 100.0,
+            word.substitutions,
+            word.deletions,
+            word.insertions,
+            word.reference_words,
+            word.hypothesis_words,
         ),
         Output::EvalCorpus(corpus) => {
             for item in &corpus.items {
                 println!(
-                    "{}: CER {:.2}% | S {} D {} I {} | ref {} hyp {}",
+                    "{}: CER {:.2}% | WER {:.2}% | char S {} D {} I {} | word S {} D {} I {}",
                     item.item,
                     item.score.cer * 100.0,
+                    item.word_score.wer * 100.0,
                     item.score.substitutions,
                     item.score.deletions,
                     item.score.insertions,
-                    item.score.reference_chars,
-                    item.score.hypothesis_chars,
+                    item.word_score.substitutions,
+                    item.word_score.deletions,
+                    item.word_score.insertions,
                 );
             }
             println!(
-                "{}: weighted CER {:.2}% over {} item(s)",
+                "{}: reference-weighted CER {:.2}% and WER {:.2}% over {} item(s)",
                 corpus.name,
                 corpus.mean_cer * 100.0,
+                corpus.mean_wer * 100.0,
                 corpus.items.len(),
             );
             for item in corpus.skipped_items {

@@ -1,4 +1,4 @@
-//! Memory-bounded Persian character error rate scoring for model evaluation.
+//! Memory-bounded Persian transcript scoring for model evaluation.
 
 use lecturetron_language::{normalize_digits, normalize_letters};
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,7 @@ pub struct CorpusScore {
     pub items: Vec<NamedItemScore>,
     pub skipped_items: Vec<String>,
     pub mean_cer: f64,
+    pub mean_wer: f64,
 }
 
 /// A corpus item identifier and its score.
@@ -79,6 +80,25 @@ pub struct NamedItemScore {
     pub item: String,
     #[serde(flatten)]
     pub score: ItemScore,
+    pub word_score: WordErrorScore,
+}
+
+/// Word edit counts and normalized lengths for one reference/hypothesis pair.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct WordErrorScore {
+    pub substitutions: usize,
+    pub deletions: usize,
+    pub insertions: usize,
+    pub reference_words: usize,
+    pub hypothesis_words: usize,
+    pub wer: f64,
+}
+
+impl WordErrorScore {
+    /// Total number of word edits in the selected optimal alignment.
+    pub fn distance(self) -> usize {
+        self.substitutions + self.deletions + self.insertions
+    }
 }
 
 #[derive(Deserialize)]
@@ -214,6 +234,7 @@ pub fn score_corpus(
             source,
         })?;
         let score = character_error_rate(&reference, &hypothesis);
+        let word_score = word_error_rate(&reference, &hypothesis);
         items.push(NamedItemScore {
             item: item.id.clone(),
             score: ItemScore {
@@ -224,6 +245,7 @@ pub fn score_corpus(
                 hypothesis_chars: score.hypothesis_chars,
                 cer: score.cer,
             },
+            word_score,
         });
     }
     if items.is_empty() {
@@ -239,11 +261,22 @@ pub fn score_corpus(
     } else {
         total_distance as f64 / reference_chars as f64
     };
+    let reference_words: usize = items
+        .iter()
+        .map(|item| item.word_score.reference_words)
+        .sum();
+    let word_distance: usize = items.iter().map(|item| item.word_score.distance()).sum();
+    let mean_wer = if reference_words == 0 {
+        0.0
+    } else {
+        word_distance as f64 / reference_words as f64
+    };
     Ok(CorpusScore {
         name: corpus.name.clone(),
         items,
         skipped_items,
         mean_cer,
+        mean_wer,
     })
 }
 
@@ -311,6 +344,36 @@ pub fn character_error_rate(reference: &str, hypothesis: &str) -> CerScore {
     }
 }
 
+/// Scores word-level edits after applying the shared Persian scoring rules.
+/// Whitespace separates tokens; punctuation and script variants are normalized
+/// within each token using the same policy as character error rate.
+pub fn word_error_rate(reference: &str, hypothesis: &str) -> WordErrorScore {
+    let reference = scoring_words(reference);
+    let hypothesis = scoring_words(hypothesis);
+    let mut counts = EditCounts::default();
+    align(&reference, &hypothesis, &mut counts);
+    let wer = if reference.is_empty() {
+        f64::from(!hypothesis.is_empty())
+    } else {
+        counts.distance() as f64 / reference.len() as f64
+    };
+    WordErrorScore {
+        substitutions: counts.substitutions,
+        deletions: counts.deletions,
+        insertions: counts.insertions,
+        reference_words: reference.len(),
+        hypothesis_words: hypothesis.len(),
+        wer,
+    }
+}
+
+fn scoring_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(normalize_for_scoring)
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
 #[derive(Default)]
 struct EditCounts {
     substitutions: usize,
@@ -344,14 +407,14 @@ fn is_diacritic(ch: char) -> bool {
     matches!(ch, '\u{064b}'..='\u{0655}' | '\u{0670}')
 }
 
-fn align(reference: &[char], hypothesis: &[char], counts: &mut EditCounts) {
+fn align<T: PartialEq>(reference: &[T], hypothesis: &[T], counts: &mut EditCounts) {
     match (reference.len(), hypothesis.len()) {
         (0, _) => counts.insertions += hypothesis.len(),
         (_, 0) => counts.deletions += reference.len(),
         (1, _) => {
-            let target = reference[0];
-            let position = hypothesis.iter().position(|ch| *ch == target).unwrap_or(0);
-            if hypothesis[position] == target {
+            let target = &reference[0];
+            let position = hypothesis.iter().position(|ch| ch == target).unwrap_or(0);
+            if &hypothesis[position] == target {
                 counts.insertions += hypothesis.len() - 1;
             } else {
                 counts.substitutions += 1;
@@ -359,9 +422,9 @@ fn align(reference: &[char], hypothesis: &[char], counts: &mut EditCounts) {
             }
         }
         (_, 1) => {
-            let target = hypothesis[0];
-            let position = reference.iter().position(|ch| *ch == target).unwrap_or(0);
-            if reference[position] == target {
+            let target = &hypothesis[0];
+            let position = reference.iter().position(|ch| ch == target).unwrap_or(0);
+            if &reference[position] == target {
                 counts.deletions += reference.len() - 1;
             } else {
                 counts.substitutions += 1;
@@ -383,7 +446,7 @@ fn align(reference: &[char], hypothesis: &[char], counts: &mut EditCounts) {
     }
 }
 
-fn forward_row(reference: &[char], hypothesis: &[char]) -> Vec<usize> {
+fn forward_row<T: PartialEq>(reference: &[T], hypothesis: &[T]) -> Vec<usize> {
     let mut row: Vec<usize> = (0..=hypothesis.len()).collect();
     for (row_index, ref_char) in reference.iter().enumerate() {
         let mut next = Vec::with_capacity(hypothesis.len() + 1);
@@ -399,7 +462,7 @@ fn forward_row(reference: &[char], hypothesis: &[char]) -> Vec<usize> {
     row
 }
 
-fn backward_row(reference: &[char], hypothesis: &[char]) -> Vec<usize> {
+fn backward_row<T: PartialEq>(reference: &[T], hypothesis: &[T]) -> Vec<usize> {
     let mut row: Vec<usize> = (0..=hypothesis.len()).rev().collect();
     for (offset, ref_char) in reference.iter().rev().enumerate() {
         let mut next = vec![0; hypothesis.len() + 1];
