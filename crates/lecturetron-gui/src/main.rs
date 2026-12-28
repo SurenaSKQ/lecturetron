@@ -2655,6 +2655,8 @@ impl Workspace {
                             .when(is_draft, |this| {
                                 let path = project_path.clone();
                                 let id = revision_id.clone();
+                                let key_path = path.clone();
+                                let key_id = id.clone();
                                 this.child(
                                     div()
                                         .id("publish-revision")
@@ -2663,19 +2665,13 @@ impl Workspace {
                                         .bg(rgb(c.teal))
                                         .text_color(rgb(0xffffff))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match publish_revision(&path, &id) {
-                                                Ok(()) => {
-                                                    this.error = None;
-                                                    this.load_snapshot();
-                                                }
-                                                Err(error) => {
-                                                    this.error = Some(format!(
-                                                        "Could not publish revision: {error}"
-                                                    ))
-                                                }
+                                        .focusable()
+                                        .aria_label("Publish selected transcript revision")
+                                        .on_click(cx.listener(move |this, _, _, cx| this.publish_transcript_revision(&path, &id, cx)))
+                                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.publish_transcript_revision(&key_path, &key_id, cx);
                                             }
-                                            cx.notify();
                                         }))
                                         .child("Publish revision"),
                                 )
@@ -2683,7 +2679,10 @@ impl Workspace {
                             .when(!is_draft, |this| {
                                 let path = project_path.clone();
                                 let id = revision_id.clone();
+                                let key_path = path.clone();
+                                let key_id = id.clone();
                                 let name = draft_name.clone();
+                                let key_name = name.clone();
                                 this.child(
                                     div()
                                         .id("create-draft-revision")
@@ -2692,24 +2691,13 @@ impl Workspace {
                                         .border_1()
                                         .border_color(rgb(c.line))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            match create_draft_revision(
-                                                &path,
-                                                &id,
-                                                &name,
-                                                "Local user",
-                                            ) {
-                                                Ok(_) => {
-                                                    this.error = None;
-                                                    this.load_snapshot();
-                                                }
-                                                Err(error) => {
-                                                    this.error = Some(format!(
-                                                        "Could not create draft: {error}"
-                                                    ))
-                                                }
+                                        .focusable()
+                                        .aria_label("Create a draft from the selected transcript revision")
+                                        .on_click(cx.listener(move |this, _, _, cx| this.create_transcript_draft(&path, &id, &name, cx)))
+                                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.create_transcript_draft(&key_path, &key_id, &key_name, cx);
                                             }
-                                            cx.notify();
                                         }))
                                         .child("Create draft"),
                                 )
@@ -2721,6 +2709,8 @@ impl Workspace {
                                 |this, engine_id| {
                                     let path = project_path.clone();
                                     let id = engine_id.clone();
+                                    let key_path = path.clone();
+                                    let key_id = id.clone();
                                     this.child(
                                         div()
                                             .id("revert-revision-to-engine")
@@ -2729,24 +2719,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                match create_draft_revision(
-                                                    &path,
-                                                    &id,
-                                                    "Engine output review",
-                                                    "Local user",
-                                                ) {
-                                                    Ok(_) => {
-                                                        this.error = None;
-                                                        this.load_snapshot();
-                                                    }
-                                                    Err(error) => {
-                                                        this.error = Some(format!(
-                                                            "Could not create engine-based revision: {error}"
-                                                        ));
-                                                    }
+                                            .focusable()
+                                            .aria_label("Create a review draft from immutable engine output")
+                                            .on_click(cx.listener(move |this, _, _, cx| this.create_transcript_draft(&path, &id, "Engine output review", cx)))
+                                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.create_transcript_draft(&key_path, &key_id, "Engine output review", cx);
                                                 }
-                                                cx.notify();
                                             }))
                                             .child("Revert to engine output"),
                                     )
@@ -2767,6 +2746,9 @@ impl Workspace {
                     .children(self.revisions.iter().map(|revision| {
                         let path = project_path.clone();
                         let id = revision.id.as_str().to_owned();
+                        let key_path = path.clone();
+                        let key_id = id.clone();
+                        let accessible_name = format!("Open revision {}, {}", revision.name, revision.status);
                         let active = revision.id.as_str() == revision_id;
                         div()
                             .id(format!("revision-{}", revision.id.as_str()))
@@ -2775,32 +2757,13 @@ impl Workspace {
                             .cursor_pointer()
                             .bg(rgb(if active { c.selected } else { c.pane }))
                             .text_color(rgb(if active { c.blue } else { c.ink }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                match revision_snapshot(&path, &id) {
-                                    Ok(snapshot) => {
-                                        this.transcript = Some(snapshot);
-                                        this.revision_diff = None;
-                                        this.error = None;
-                                        match revision_review_items(&path, &id) {
-                                            Ok(items) => this.review_items = items,
-                                            Err(error) => {
-                                                this.error = Some(format!(
-                                                    "Could not load review notes: {error}"
-                                                ));
-                                            }
-                                        }
-                                        this.selected_segment_id = None;
-                                        this.segment_offset = 0;
-                                        this.edit_buffer = None;
-                                        this.selected_run = None;
-                                        this.refresh_edit_history(&path, &id);
-                                    }
-                                    Err(error) => {
-                                        this.error =
-                                            Some(format!("Could not load revision: {error}"))
-                                    }
+                            .focusable()
+                            .aria_label(accessible_name)
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_transcript_revision(&path, &id, cx)))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.select_transcript_revision(&key_path, &key_id, cx);
                                 }
-                                cx.notify();
                             }))
                             .child(format!("{} · {}", revision.name, revision.status))
                     })),
@@ -2813,6 +2776,9 @@ impl Workspace {
                     let path = project_path.clone();
                     let base_id = engine_id.clone();
                     let target_id = revision_id.clone();
+                    let key_path = path.clone();
+                    let key_base_id = base_id.clone();
+                    let key_target_id = target_id.clone();
                     this.child(
                         div()
                             .id("compare-engine-revision")
@@ -2838,19 +2804,13 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        match compare_revisions(&path, &base_id, &target_id) {
-                                            Ok(diff) => {
-                                                this.revision_diff = Some(diff);
-                                                this.error = None;
-                                            }
-                                            Err(error) => {
-                                                this.error = Some(format!(
-                                                    "Could not compare revisions: {error}"
-                                                ));
-                                            }
+                                    .focusable()
+                                    .aria_label("Compare selected revision with engine output")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.compare_transcript_revisions(&path, &base_id, &target_id, cx)))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.compare_transcript_revisions(&key_path, &key_base_id, &key_target_id, cx);
                                         }
-                                        cx.notify();
                                     }))
                                     .child("Compare with engine"),
                             ),
@@ -2931,10 +2891,23 @@ impl Workspace {
                                 c.paper
                             }))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label(if self.transcript_review_filter {
+                                "Show all transcript segments"
+                            } else {
+                                "Filter transcript to review candidates"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.transcript_review_filter = !this.transcript_review_filter;
                                 this.segment_offset = 0;
                                 cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.transcript_review_filter = !this.transcript_review_filter;
+                                    this.segment_offset = 0;
+                                    cx.notify();
+                                }
                             }))
                             .child(if self.transcript_review_filter {
                                 "Show all segments"
@@ -2967,10 +2940,19 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
+                                .focusable()
+                                .aria_label("Clear the selected audio range filter")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.transcript_range_filter = None;
                                     this.segment_offset = 0;
                                     cx.notify();
+                                }))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if is_activation_key(&event.keystroke.key) {
+                                        this.transcript_range_filter = None;
+                                        this.segment_offset = 0;
+                                        cx.notify();
+                                    }
                                 }))
                                 .child("Clear range filter"),
                         ),
@@ -3015,10 +2997,18 @@ impl Workspace {
                                         .cursor_pointer()
                                         .border_1()
                                         .border_color(rgb(c.line))
+                                        .focusable()
+                                        .aria_label("Show previous transcript segments")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.segment_offset =
                                                 this.segment_offset.saturating_sub(200);
                                             cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.segment_offset = this.segment_offset.saturating_sub(200);
+                                                cx.notify();
+                                            }
                                         }))
                                         .child("Previous"),
                                 )
@@ -3032,10 +3022,18 @@ impl Workspace {
                                         .cursor_pointer()
                                         .border_1()
                                         .border_color(rgb(c.line))
+                                        .focusable()
+                                        .aria_label("Show next transcript segments")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.segment_offset =
                                                 this.segment_offset.saturating_add(200);
                                             cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.segment_offset = this.segment_offset.saturating_add(200);
+                                                cx.notify();
+                                            }
                                         }))
                                         .child("Next"),
                                 )
@@ -3056,6 +3054,8 @@ impl Workspace {
                             .map(|segment| {
                                 let selected = self.selected_segment_id.as_deref()
                                     == Some(segment.id.as_str());
+                                let segment_id = segment.id.as_str().to_owned();
+                                let key_segment_id = segment_id.clone();
                                 let start_seconds = segment.start_seconds;
                                 div()
                                     .id(format!("segment-{}", segment.id.as_str()))
@@ -3068,8 +3068,19 @@ impl Workspace {
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
                                     .bg(rgb(if selected { c.selected } else { c.paper }))
+                                    .focusable()
+                                    .aria_label(format!(
+                                        "Select transcript segment at {}, {}",
+                                        format_timestamp(segment.start_seconds),
+                                        compact_diff_text(Some(&segment.text))
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_audio_position(start_seconds, window, cx);
+                                        this.select_transcript_segment(&segment_id, start_seconds, window, cx);
+                                    }))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.select_transcript_segment(&key_segment_id, start_seconds, window, cx);
+                                        }
                                     }))
                                     .child(
                                         div()
@@ -3112,6 +3123,95 @@ impl Workspace {
                     ),
             )
             .into_any_element()
+    }
+
+    fn publish_transcript_revision(
+        &mut self,
+        path: &std::path::Path,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match publish_revision(path, id) {
+            Ok(()) => {
+                self.error = None;
+                self.load_snapshot();
+            }
+            Err(error) => self.error = Some(format!("Could not publish revision: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn create_transcript_draft(
+        &mut self,
+        path: &std::path::Path,
+        source_revision_id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match create_draft_revision(path, source_revision_id, name, "Local user") {
+            Ok(_) => {
+                self.error = None;
+                self.load_snapshot();
+            }
+            Err(error) => self.error = Some(format!("Could not create draft: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn select_transcript_revision(
+        &mut self,
+        path: &std::path::Path,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match revision_snapshot(path, id) {
+            Ok(snapshot) => {
+                self.transcript = Some(snapshot);
+                self.revision_diff = None;
+                self.error = None;
+                match revision_review_items(path, id) {
+                    Ok(items) => self.review_items = items,
+                    Err(error) => {
+                        self.error = Some(format!("Could not load review notes: {error}"))
+                    }
+                }
+                self.selected_segment_id = None;
+                self.segment_offset = 0;
+                self.edit_buffer = None;
+                self.selected_run = None;
+                self.refresh_edit_history(path, id);
+            }
+            Err(error) => self.error = Some(format!("Could not load revision: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn compare_transcript_revisions(
+        &mut self,
+        path: &std::path::Path,
+        base_id: &str,
+        target_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match compare_revisions(path, base_id, target_id) {
+            Ok(diff) => {
+                self.revision_diff = Some(diff);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not compare revisions: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn select_transcript_segment(
+        &mut self,
+        segment_id: &str,
+        start_seconds: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_segment_id = Some(segment_id.to_owned());
+        self.select_audio_position(start_seconds, window, cx);
     }
 
     fn audio_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -5617,6 +5717,10 @@ fn compute_api_key(api: &ComputeApi) -> &'static str {
     }
 }
 
+fn is_activation_key(key: &str) -> bool {
+    matches!(key, "enter" | "space")
+}
+
 fn format_action(action: lecturetron_ops::WorkspaceNextAction) -> &'static str {
     use lecturetron_ops::WorkspaceNextAction as A;
     match action {
@@ -5858,5 +5962,13 @@ mod tests {
 
         assert!(device_remediation(&cpu, None).contains("CPU inference is available"));
         assert!(device_remediation(&gpu, None).contains("No built model adapter reports vulkan"));
+    }
+
+    #[test]
+    fn keyboard_controls_activate_only_on_enter_or_space() {
+        assert!(is_activation_key("enter"));
+        assert!(is_activation_key("space"));
+        assert!(!is_activation_key("escape"));
+        assert!(!is_activation_key("tab"));
     }
 }
