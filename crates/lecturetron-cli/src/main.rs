@@ -10,7 +10,7 @@ use lecturetron_ops::{
     RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot, add_audio_source,
     add_revision_review_item, compare_revisions, create_draft_revision, create_normalized_revision,
     create_project, delete_revision_segment, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, fetch_model_variant_with_progress,
+    effective_config, export_history, export_revision, fetch_model_variant_with_control,
     import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
     preview_source_plan, profile_catalog, project_effective_config, publish_revision, reexport,
     resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
@@ -21,6 +21,8 @@ use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
 };
 use serde::Serialize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -399,32 +401,36 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     models_dir,
                 }),
         } => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let handler_cancel = Arc::clone(&cancel);
+            ctrlc::set_handler(move || handler_cancel.store(true, Ordering::Relaxed))?;
+            eprintln!("Press Ctrl+C to cancel the model download.");
             let mut last_update = Instant::now();
-            let artifact =
-                fetch_model_variant_with_progress(&variant_id, models_dir, |progress| {
-                    if progress.phase == lecturetron_ops::ModelFetchPhase::Complete
-                        || last_update.elapsed() >= Duration::from_millis(250)
-                    {
-                        let percent = progress
-                            .total_bytes
-                            .filter(|total| *total > 0)
-                            .map(|total| progress.received_bytes.saturating_mul(100) / total);
-                        match percent {
-                            Some(percent) => eprint!(
-                                "\r{}: {:?} {percent}% ({}/{})",
-                                progress.variant_id,
-                                progress.phase,
-                                progress.received_bytes,
-                                progress.total_bytes.unwrap_or_default(),
-                            ),
-                            None => eprint!(
-                                "\r{}: {:?} {} bytes",
-                                progress.variant_id, progress.phase, progress.received_bytes
-                            ),
-                        }
-                        last_update = Instant::now();
+            let artifact = fetch_model_variant_with_control(&variant_id, models_dir, |progress| {
+                if progress.phase == lecturetron_ops::ModelFetchPhase::Complete
+                    || last_update.elapsed() >= Duration::from_millis(250)
+                {
+                    let percent = progress
+                        .total_bytes
+                        .filter(|total| *total > 0)
+                        .map(|total| progress.received_bytes.saturating_mul(100) / total);
+                    match percent {
+                        Some(percent) => eprint!(
+                            "\r{}: {:?} {percent}% ({}/{})",
+                            progress.variant_id,
+                            progress.phase,
+                            progress.received_bytes,
+                            progress.total_bytes.unwrap_or_default(),
+                        ),
+                        None => eprint!(
+                            "\r{}: {:?} {} bytes",
+                            progress.variant_id, progress.phase, progress.received_bytes
+                        ),
                     }
-                })?;
+                    last_update = Instant::now();
+                }
+                !cancel.load(Ordering::Relaxed)
+            })?;
             eprintln!();
             Output::ModelArtifact(artifact)
         }

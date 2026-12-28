@@ -111,11 +111,27 @@ pub fn fetch_model_artifact_with_progress(
     cache_dir: impl AsRef<Path>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PathBuf, InferenceError> {
+    fetch_model_artifact_with_control(model_id, cache_dir, |done, total| {
+        progress(done, total);
+        true
+    })
+}
+
+/// Pulls one pinned catalog model and stops when the callback returns `false`.
+#[cfg(feature = "hub")]
+pub fn fetch_model_artifact_with_control(
+    model_id: &str,
+    cache_dir: impl AsRef<Path>,
+    mut progress: impl FnMut(u64, u64) -> bool,
+) -> Result<PathBuf, InferenceError> {
     wavo::hub::Hub::at(cache_dir.as_ref().to_path_buf())
         .prepare(false)
         .pull(model_id, |state| {
-            progress(state.done, state.total);
-            ControlFlow::Continue(())
+            if progress(state.done, state.total) {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
         })
         .map_err(adapter_error)
 }

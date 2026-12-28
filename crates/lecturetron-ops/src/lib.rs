@@ -11,7 +11,7 @@ pub use lecturetron_project::ReviewItemSummary;
 pub use legacy_import::{LegacyImportSummary, import_python_project};
 pub use model_fetch::{
     ModelFetchError, ModelFetchPhase, ModelFetchProgress, ModelFetchSummary, fetch_model_variant,
-    fetch_model_variant_with_progress,
+    fetch_model_variant_with_control, fetch_model_variant_with_progress,
 };
 
 use lecturetron_audio::{

@@ -42,6 +42,8 @@ pub struct ModelFetchProgress {
 /// Errors while resolving, fetching, or verifying a model artifact.
 #[derive(Debug, Error)]
 pub enum ModelFetchError {
+    #[error("model fetch was cancelled")]
+    Cancelled,
     #[error("no downloadable model variant named {0}")]
     UnknownVariant(String),
     #[error("model download failed: {0}")]
@@ -69,46 +71,71 @@ pub fn fetch_model_variant_with_progress(
     models_dir: impl AsRef<Path>,
     mut progress: impl FnMut(ModelFetchProgress),
 ) -> Result<ModelFetchSummary, ModelFetchError> {
+    fetch_model_variant_with_control(variant_id, models_dir, |snapshot| {
+        progress(snapshot);
+        true
+    })
+}
+
+/// Fetches a model while reporting progress and checking whether work should
+/// continue. Returning `false` cancels before publishing an incomplete file.
+pub fn fetch_model_variant_with_control(
+    variant_id: &str,
+    models_dir: impl AsRef<Path>,
+    mut progress: impl FnMut(ModelFetchProgress) -> bool,
+) -> Result<ModelFetchSummary, ModelFetchError> {
     let variant = super::model_catalog()
         .variants
         .into_iter()
         .find(|variant| variant.id == variant_id)
         .ok_or_else(|| ModelFetchError::UnknownVariant(variant_id.to_owned()))?;
-    progress(progress_snapshot(
+    if !progress(progress_snapshot(
         &variant,
         ModelFetchPhase::Resolving,
         0,
         Some(variant.artifact_bytes),
-    ));
+    )) {
+        return Err(ModelFetchError::Cancelled);
+    }
     let artifact = match variant.adapter {
         ModelAdapter::WhisperCpp => fetch_variant(&variant, models_dir.as_ref(), &mut progress)?,
         ModelAdapter::Wavo => {
             let cache_dir = models_dir.as_ref().join("wavo-hub");
-            let path = lecturetron_infer_wavo::fetch_model_artifact_with_progress(
+            let mut cancelled = false;
+            let path = lecturetron_infer_wavo::fetch_model_artifact_with_control(
                 &variant.id,
                 cache_dir,
                 |done, total| {
-                    progress(progress_snapshot(
+                    cancelled = !progress(progress_snapshot(
                         &variant,
                         ModelFetchPhase::Downloading,
                         done,
                         Some(total),
                     ));
+                    !cancelled
                 },
             )
-            .map_err(|error| ModelFetchError::Runtime(error.to_string()))?;
+            .map_err(|error| {
+                if cancelled {
+                    ModelFetchError::Cancelled
+                } else {
+                    ModelFetchError::Runtime(error.to_string())
+                }
+            })?;
             let total = fs::metadata(&path)?.len();
-            progress(progress_snapshot(
+            if !progress(progress_snapshot(
                 &variant,
                 ModelFetchPhase::Verifying,
                 total,
                 Some(total),
-            ));
+            )) {
+                return Err(ModelFetchError::Cancelled);
+            }
             let sha256 = file_sha256(&path)?;
             summary(&variant, path, None, sha256)?
         }
     };
-    progress(progress_snapshot(
+    let _ = progress(progress_snapshot(
         &variant,
         ModelFetchPhase::Complete,
         artifact.artifact_bytes,
@@ -120,7 +147,7 @@ pub fn fetch_model_variant_with_progress(
 fn fetch_variant(
     variant: &ModelVariant,
     models_dir: &Path,
-    progress: &mut impl FnMut(ModelFetchProgress),
+    progress: &mut impl FnMut(ModelFetchProgress) -> bool,
 ) -> Result<ModelFetchSummary, ModelFetchError> {
     let revision = variant
         .source_revision
@@ -134,12 +161,14 @@ fn fetch_variant(
     let target = variant_dir.join(&variant.file_name);
 
     if target.exists() {
-        progress(progress_snapshot(
+        if !progress(progress_snapshot(
             variant,
             ModelFetchPhase::Verifying,
             0,
             Some(variant.artifact_bytes),
-        ));
+        )) {
+            return Err(ModelFetchError::Cancelled);
+        }
         verify_variant_artifact(&target, variant)?;
         let sha256 = variant
             .source_sha256
@@ -173,22 +202,26 @@ fn fetch_variant(
             }
             output.write_all(&buffer[..count])?;
             received_bytes = received_bytes.saturating_add(count as u64);
-            progress(progress_snapshot(
+            if !progress(progress_snapshot(
                 variant,
                 ModelFetchPhase::Downloading,
                 received_bytes,
                 total_bytes,
-            ));
+            )) {
+                return Err(ModelFetchError::Cancelled);
+            }
         }
         output.sync_all()?;
         drop(output);
 
-        progress(progress_snapshot(
+        if !progress(progress_snapshot(
             variant,
             ModelFetchPhase::Verifying,
             received_bytes,
             total_bytes,
-        ));
+        )) {
+            return Err(ModelFetchError::Cancelled);
+        }
         publish_verified(variant, &partial, &target)
     })();
 
@@ -295,7 +328,7 @@ mod tests {
         fs::create_dir_all(&variant_dir).expect("variant directory");
         let path = variant_dir.join(&variant.file_name);
         fs::write(&path, b"not the catalog artifact").expect("write invalid artifact");
-        let mut ignored_progress = |_| {};
+        let mut ignored_progress = |_| true;
 
         assert!(matches!(
             fetch_variant(&variant, directory.path(), &mut ignored_progress),
@@ -324,12 +357,37 @@ mod tests {
         let mut phases = Vec::new();
 
         let fetched = fetch_variant(&variant, directory.path(), &mut |event| {
-            phases.push(event.phase)
+            phases.push(event.phase);
+            true
         })
         .expect("cached model is reused");
 
         assert_eq!(fetched.reused_existing, Some(true));
         assert_eq!(phases, vec![ModelFetchPhase::Verifying]);
+    }
+
+    #[test]
+    fn cancellation_during_resolution_does_not_create_model_directories() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut phases = Vec::new();
+
+        let result = fetch_model_variant_with_control(
+            "whisper-cpp-tiny-q8_0",
+            directory.path(),
+            |snapshot| {
+                phases.push(snapshot.phase);
+                false
+            },
+        );
+
+        assert!(matches!(result, Err(ModelFetchError::Cancelled)));
+        assert_eq!(phases, vec![ModelFetchPhase::Resolving]);
+        assert_eq!(
+            fs::read_dir(directory.path())
+                .expect("list directory")
+                .count(),
+            0
+        );
     }
 
     #[test]
