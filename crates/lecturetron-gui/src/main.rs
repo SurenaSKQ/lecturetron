@@ -1388,6 +1388,68 @@ impl Workspace {
         cx.notify();
     }
 
+    fn cycle_playback_speed(&mut self, cx: &mut Context<Self>) {
+        self.playback_speed = match self.playback_speed {
+            speed if speed < 1.0 => 1.0,
+            speed if speed < 1.25 => 1.25,
+            speed if speed < 1.5 => 1.5,
+            speed if speed < 2.0 => 2.0,
+            _ => 0.75,
+        };
+        if let Some(playback) = &self.playback {
+            playback.set_speed(self.playback_speed);
+        }
+        cx.notify();
+    }
+
+    fn mark_range_start(&mut self, cx: &mut Context<Self>) {
+        self.range_start_seconds = Some(self.playhead_seconds);
+        self.loop_range_enabled = false;
+        if let Some(playback) = &self.playback {
+            playback.set_loop_range(None);
+        }
+        cx.notify();
+    }
+
+    fn mark_range_end(&mut self, cx: &mut Context<Self>) {
+        self.range_end_seconds = Some(self.playhead_seconds);
+        self.loop_range_enabled = false;
+        if let Some(playback) = &self.playback {
+            playback.set_loop_range(None);
+        }
+        cx.notify();
+    }
+
+    fn clear_audio_range(&mut self, cx: &mut Context<Self>) {
+        self.range_start_seconds = None;
+        self.range_end_seconds = None;
+        self.loop_range_enabled = false;
+        if let Some(playback) = &self.playback {
+            playback.set_loop_range(None);
+        }
+        cx.notify();
+    }
+
+    fn review_audio_range(&mut self, cx: &mut Context<Self>) {
+        if let Some(range) = self.selected_range_seconds() {
+            self.transcript_range_filter = Some(range);
+            self.transcript_review_filter = false;
+            self.segment_offset = 0;
+            self.page = Page::Transcript;
+        }
+        cx.notify();
+    }
+
+    fn start_audio_range_run(&mut self, cx: &mut Context<Self>) {
+        let Some(range_ms) = self.selected_range_ms() else {
+            self.error = Some("Mark both ends of a valid range before transcribing it.".to_owned());
+            cx.notify();
+            return;
+        };
+        self.page = Page::Runs;
+        self.pick_model_and_start_run(None, Some(range_ms), cx);
+    }
+
     fn toggle_range_loop(&mut self, cx: &mut Context<Self>) {
         let Some(range) = self.selected_range_seconds() else {
             self.error =
@@ -3169,7 +3231,14 @@ impl Workspace {
                             .bg(rgb(c.blue))
                             .text_color(rgb(c.white))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label(if is_playing { "Pause audio" } else { "Play audio" })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx)))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.toggle_playback(cx);
+                                }
+                            }))
                             .child(if is_playing { "Pause" } else { "Play" }),
                     )
                     .child(
@@ -3180,8 +3249,15 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label("Seek backward five seconds")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.select_audio_position(this.playhead_seconds - 5.0, window, cx)
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.select_audio_position(this.playhead_seconds - 5.0, window, cx);
+                                }
                             }))
                             .child("−5s"),
                     )
@@ -3193,8 +3269,15 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label("Seek forward five seconds")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.select_audio_position(this.playhead_seconds + 5.0, window, cx)
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.select_audio_position(this.playhead_seconds + 5.0, window, cx);
+                                }
                             }))
                             .child("+5s"),
                     )
@@ -3206,18 +3289,13 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.playback_speed = match this.playback_speed {
-                                    speed if speed < 1.0 => 1.0,
-                                    speed if speed < 1.25 => 1.25,
-                                    speed if speed < 1.5 => 1.5,
-                                    speed if speed < 2.0 => 2.0,
-                                    _ => 0.75,
-                                };
-                                if let Some(playback) = &this.playback {
-                                    playback.set_speed(this.playback_speed);
+                            .focusable()
+                            .aria_label(format!("Playback speed {} times; activate to change", self.playback_speed))
+                            .on_click(cx.listener(|this, _, _, cx| this.cycle_playback_speed(cx)))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.cycle_playback_speed(cx);
                                 }
-                                cx.notify();
                             }))
                             .child(format!("{}×", self.playback_speed)),
                     )
@@ -3229,13 +3307,13 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.range_start_seconds = Some(this.playhead_seconds);
-                                this.loop_range_enabled = false;
-                                if let Some(playback) = &this.playback {
-                                    playback.set_loop_range(None);
+                            .focusable()
+                            .aria_label("Mark audio range start at playhead")
+                            .on_click(cx.listener(|this, _, _, cx| this.mark_range_start(cx)))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.mark_range_start(cx);
                                 }
-                                cx.notify();
                             }))
                             .child("Mark in"),
                     )
@@ -3247,13 +3325,13 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.range_end_seconds = Some(this.playhead_seconds);
-                                this.loop_range_enabled = false;
-                                if let Some(playback) = &this.playback {
-                                    playback.set_loop_range(None);
+                            .focusable()
+                            .aria_label("Mark audio range end at playhead")
+                            .on_click(cx.listener(|this, _, _, cx| this.mark_range_end(cx)))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.mark_range_end(cx);
                                 }
-                                cx.notify();
                             }))
                             .child("Mark out"),
                     )
@@ -3266,9 +3344,17 @@ impl Workspace {
                                 .bg(rgb(c.violet))
                                 .text_color(rgb(c.white))
                                 .cursor_pointer()
+                                .focusable()
+                                .aria_label("Export the selected audio range")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.page = Page::Exports;
                                     cx.notify();
+                                }))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.page = Page::Exports;
+                                        cx.notify();
+                                    }
                                 }))
                                 .child("Export range"),
                         )
@@ -3291,8 +3377,19 @@ impl Workspace {
                                     c.paper
                                 }))
                                 .cursor_pointer()
+                                .focusable()
+                                .aria_label(if self.loop_range_enabled {
+                                    "Stop looping selected range"
+                                } else {
+                                    "Loop selected range"
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_range_loop(cx);
+                                }))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.toggle_range_loop(cx);
+                                    }
                                 }))
                                 .child(if self.loop_range_enabled {
                                     "Stop range loop"
@@ -3310,14 +3407,13 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(range) = this.selected_range_seconds() {
-                                        this.transcript_range_filter = Some(range);
-                                        this.transcript_review_filter = false;
-                                        this.segment_offset = 0;
-                                        this.page = Page::Transcript;
+                                .focusable()
+                                .aria_label("Review transcript segments in selected range")
+                                .on_click(cx.listener(|this, _, _, cx| this.review_audio_range(cx)))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.review_audio_range(cx);
                                     }
-                                    cx.notify();
                                 }))
                                 .child("Review range"),
                         )
@@ -3329,9 +3425,13 @@ impl Workspace {
                                 .bg(rgb(c.violet))
                                 .text_color(rgb(c.white))
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.page = Page::Runs;
-                                    this.pick_model_and_start_run(None, range_ms, cx);
+                                .focusable()
+                                .aria_label("Transcribe selected audio range")
+                                .on_click(cx.listener(|this, _, _, cx| this.start_audio_range_run(cx)))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.start_audio_range_run(cx);
+                                    }
                                 }))
                                 .child("Transcribe range"),
                         )
@@ -3347,14 +3447,13 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.range_start_seconds = None;
-                                        this.range_end_seconds = None;
-                                        this.loop_range_enabled = false;
-                                        if let Some(playback) = &this.playback {
-                                            playback.set_loop_range(None);
+                                    .focusable()
+                                    .aria_label("Clear selected audio range")
+                                    .on_click(cx.listener(|this, _, _, cx| this.clear_audio_range(cx)))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                            this.clear_audio_range(cx);
                                         }
-                                        cx.notify();
                                     }))
                                     .child("Clear range"),
                             )
