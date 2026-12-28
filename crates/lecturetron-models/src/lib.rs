@@ -375,8 +375,8 @@ pub fn inspect_artifact(path: impl AsRef<Path>) -> Result<ModelArtifactInfo, Mod
         .map_err(|error| ModelError::UnknownFormat(format!("{} ({error})", path.display())))?;
     let format = match &magic[..count] {
         b"GGUF" => ModelArtifactFormat::Gguf,
-        // whisper.cpp's legacy ggml model header uses the little-endian "ggml" magic.
-        b"ggml" => ModelArtifactFormat::Ggml,
+        // The little-endian GGML magic (0x67676d6c) appears as these bytes.
+        b"lmgg" => ModelArtifactFormat::Ggml,
         _ => ModelArtifactFormat::Unknown,
     };
     if format == ModelArtifactFormat::Unknown {
@@ -473,7 +473,7 @@ mod tests {
             }
         );
         let ggml = directory.path().join("legacy.bin");
-        fs::write(&ggml, b"ggmlweights").expect("write GGML fixture");
+        fs::write(&ggml, b"lmggweights").expect("write GGML fixture");
         assert_eq!(
             inspect_artifact(ggml).expect("inspect GGML").format,
             ModelArtifactFormat::Ggml
@@ -520,7 +520,7 @@ mod tests {
         );
 
         let ggml = directory.path().join("whisper");
-        fs::write(&ggml, b"ggml").expect("write fixture");
+        fs::write(&ggml, b"lmgg").expect("write fixture");
         assert!(matches!(
             validate_selection(
                 &ggml,
