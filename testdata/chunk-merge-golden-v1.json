@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "persian_zwnj_timed_overlap",
+      "overlap_budget": 8,
+      "chunks": [
+        { "ordinal": 0, "core": [0.0, 30.0], "audio": [0.0, 32.0] },
+        { "ordinal": 1, "core": [30.0, 60.0], "audio": [28.0, 60.0] }
+      ],
+      "results": {
+        "0": [
+          { "id": "left-early", "start": 0.0, "end": 28.0, "text": "متن", "words": [] },
+          {
+            "id": "left-shared", "start": 29.8, "end": 30.2, "text": "می‌رود کتاب",
+            "words": [
+              { "text": "می‌رود", "start": 29.8, "end": 30.0 },
+              { "text": "کتاب", "start": 30.0, "end": 30.2 }
+            ]
+          }
+        ],
+        "1": [
+          {
+            "id": "right-shared", "start": 29.8, "end": 30.2, "text": "میرود کتاب",
+            "words": [
+              { "text": "میرود", "start": 29.8, "end": 30.0 },
+              { "text": "کتاب", "start": 30.0, "end": 30.2 }
+            ]
+          },
+          { "id": "right-later", "start": 31.0, "end": 32.0, "text": "ادامه", "words": [] }
+        ]
+      },
+      "expected": {
+        "segments": [
+          { "text": "متن", "start": 0.0, "end": 28.0 },
+          { "text": "می‌رود کتاب", "start": 29.8, "end": 30.2 },
+          { "text": "ادامه", "start": 31.0, "end": 32.0 }
+        ],
+        "dropped_duplicates": 2
+      }
+    },
+    {
+      "name": "punctuation_between_matched_words_is_removed",
+      "overlap_budget": 8,
+      "chunks": [
+        { "ordinal": 0, "core": [0.0, 30.0], "audio": [0.0, 32.0] },
+        { "ordinal": 1, "core": [30.0, 60.0], "audio": [28.0, 60.0] }
+      ],
+      "results": {
+        "0": [
+          { "id": "left", "start": 29.8, "end": 30.2, "text": "سلام دنیا", "words": [
+            { "text": "سلام", "start": 29.8, "end": 30.0 },
+            { "text": "دنیا", "start": 30.0, "end": 30.2 }
+          ] }
+        ],
+        "1": [
+          { "id": "right", "start": 29.8, "end": 30.2, "text": "سلام ، دنیا", "words": [
+            { "text": "سلام", "start": 29.8, "end": 29.9 },
+            { "text": "،", "start": 29.9, "end": 30.0 },
+            { "text": "دنیا", "start": 30.0, "end": 30.2 }
+          ] },
+          { "id": "later", "start": 31.0, "end": 32.0, "text": "خوب", "words": [] }
+        ]
+      },
+      "expected": {
+        "segments": [
+          { "text": "سلام دنیا", "start": 29.8, "end": 30.2 },
+          { "text": "خوب", "start": 31.0, "end": 32.0 }
+        ],
+        "dropped_duplicates": 3
+      }
+    },
+    {
+      "name": "lookalike_text_with_distant_timing_is_kept",
+      "overlap_budget": 8,
+      "chunks": [
+        { "ordinal": 0, "core": [0.0, 30.0], "audio": [0.0, 32.0] },
+        { "ordinal": 1, "core": [30.0, 60.0], "audio": [28.0, 60.0] }
+      ],
+      "results": {
+        "0": [ { "id": "left", "start": 20.0, "end": 20.2, "text": "alpha", "words": [
+          { "text": "alpha", "start": 20.0, "end": 20.2 }
+        ] } ],
+        "1": [ { "id": "right", "start": 30.0, "end": 30.2, "text": "alpha", "words": [
+          { "text": "alpha", "start": 30.0, "end": 30.2 }
+        ] } ]
+      },
+      "expected": {
+        "segments": [
+          { "text": "alpha", "start": 20.0, "end": 20.2 },
+          { "text": "alpha", "start": 30.0, "end": 30.2 }
+        ],
+        "dropped_duplicates": 0
+      }
+    },
+    {
+      "name": "punctuated_sentence_seam_blends",
+      "overlap_budget": 8,
+      "chunks": [
+        { "ordinal": 0, "core": [0.0, 30.0], "audio": [0.0, 32.0] },
+        { "ordinal": 1, "core": [30.0, 60.0], "audio": [28.0, 60.0] }
+      ],
+      "results": {
+        "0": [ { "id": "left", "start": 29.0, "end": 30.0, "text": "سلام،", "words": [] } ],
+        "1": [ { "id": "right", "start": 30.0, "end": 31.0, "text": "دوستان", "words": [] } ]
+      },
+      "expected": {
+        "segments": [ { "text": "سلام، دوستان", "start": 29.0, "end": 31.0 } ],
+        "dropped_duplicates": 0
+      }
+    },
+    {
+      "name": "word_timing_clips_context_padding",
+      "overlap_budget": 8,
+      "chunks": [ { "ordinal": 0, "core": [10.0, 20.0], "audio": [8.0, 22.0] } ],
+      "results": {
+        "0": [ { "id": "padding", "start": 8.0, "end": 22.0, "text": "قبل داخل بعد", "words": [
+          { "text": "قبل", "start": 8.1, "end": 8.5 },
+          { "text": "داخل", "start": 10.1, "end": 10.5 },
+          { "text": "بعد", "start": 21.6, "end": 21.9 }
+        ] } ]
+      },
+      "expected": {
+        "segments": [ { "text": "داخل", "start": 9.65, "end": 20.35 } ],
+        "dropped_duplicates": 0
+      }
+    }
+  ]
+}

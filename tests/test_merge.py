@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import pytest
+
 from lecturetron.audio.plan import ChunkPlanner
 from lecturetron.audio.vad import SpeechRegion, VADResult
 from lecturetron.backends.base import envelope_untimed_segments
@@ -15,6 +20,55 @@ from lecturetron.transcribe.merge import (
 from lecturetron.types import PlannedChunk, Segment, TimeSpan, Word
 
 ZWNJ = "\u200c"
+
+
+def test_shared_chunk_merge_goldens_match_python() -> None:
+    fixture_path = Path(__file__).resolve().parents[1] / "testdata" / "chunk-merge-golden-v1.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert fixture["schema_version"] == 1
+
+    for case in fixture["cases"]:
+        plan = [
+            _chunk(chunk["ordinal"], tuple(chunk["core"]), tuple(chunk["audio"]))
+            for chunk in case["chunks"]
+        ]
+        results = {
+            f"c{ordinal}": [
+                Segment(
+                    id=segment["id"],
+                    start=segment["start"],
+                    end=segment["end"],
+                    text=segment["text"],
+                    words=[
+                        Word(
+                            start=word["start"],
+                            end=word["end"],
+                            word=word["text"],
+                        )
+                        for word in segment["words"]
+                    ],
+                )
+                for segment in segments
+            ]
+            for ordinal, segments in case["results"].items()
+        }
+        merged, report = merge_chunk_results(
+            results,
+            plan,
+            overlap_budget=case["overlap_budget"],
+        )
+
+        expected = case["expected"]
+        assert [segment.text for segment in merged] == [
+            segment["text"] for segment in expected["segments"]
+        ], case["name"]
+        assert [segment.start for segment in merged] == pytest.approx(
+            [segment["start"] for segment in expected["segments"]], abs=1e-8
+        ), case["name"]
+        assert [segment.end for segment in merged] == pytest.approx(
+            [segment["end"] for segment in expected["segments"]], abs=1e-8
+        ), case["name"]
+        assert report.dropped_duplicates == expected["dropped_duplicates"], case["name"]
 
 
 def _chunk(index: int, core: tuple[float, float], audio: tuple[float, float]) -> PlannedChunk:

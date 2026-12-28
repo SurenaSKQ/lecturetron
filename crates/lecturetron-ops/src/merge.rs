@@ -150,8 +150,8 @@ fn clip_to_core(segment: Segment, chunk: &PlannedChunk, tolerance: f64) -> Optio
     }
     let mut clipped = segment;
     clipped.text = join_words(words.iter().map(|word| word.text.as_str()));
-    clipped.start_seconds = words[0].start_seconds;
-    clipped.end_seconds = words.last()?.end_seconds;
+    clipped.start_seconds = clipped_start;
+    clipped.end_seconds = clipped_end;
     clipped.words = words;
     Some(clipped)
 }
@@ -431,5 +431,100 @@ mod tests {
         let (merged, report) = merge_chunk_results(&results, &plan, 8);
         assert_eq!(merged.len(), 2);
         assert_eq!(report.dropped_duplicates, 0);
+    }
+
+    #[test]
+    fn shared_python_chunk_merge_goldens_match_rust() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../testdata/chunk-merge-golden-v1.json"))
+                .expect("shared merge fixture is valid JSON");
+        assert_eq!(fixture["schema_version"].as_u64(), Some(1));
+
+        for case in fixture["cases"].as_array().expect("fixture cases") {
+            let name = case["name"].as_str().expect("case name");
+            let plan: Vec<_> = case["chunks"]
+                .as_array()
+                .expect("planned chunks")
+                .iter()
+                .map(|value| {
+                    let core = value["core"].as_array().expect("core span");
+                    let audio = value["audio"].as_array().expect("audio span");
+                    PlannedChunk {
+                        ordinal: value["ordinal"].as_u64().expect("ordinal") as u32,
+                        core_start_seconds: core[0].as_f64().expect("core start"),
+                        core_end_seconds: core[1].as_f64().expect("core end"),
+                        audio_start_seconds: audio[0].as_f64().expect("audio start"),
+                        audio_end_seconds: audio[1].as_f64().expect("audio end"),
+                    }
+                })
+                .collect();
+            let mut results = BTreeMap::new();
+            for (ordinal, segments) in case["results"].as_object().expect("chunk outputs") {
+                let segments = segments
+                    .as_array()
+                    .expect("segment list")
+                    .iter()
+                    .map(|value| {
+                        let words = value["words"]
+                            .as_array()
+                            .expect("word list")
+                            .iter()
+                            .map(|word| Word {
+                                text: word["text"].as_str().expect("word text").to_owned(),
+                                start_seconds: word["start"].as_f64().expect("word start"),
+                                end_seconds: word["end"].as_f64().expect("word end"),
+                                confidence: None,
+                            })
+                            .collect();
+                        Segment {
+                            id: SegmentId::new(value["id"].as_str().expect("segment identifier"))
+                                .expect("fixture segment ID is valid"),
+                            start_seconds: value["start"].as_f64().expect("segment start"),
+                            end_seconds: value["end"].as_f64().expect("segment end"),
+                            text: value["text"].as_str().expect("segment text").to_owned(),
+                            language_tag: None,
+                            speaker: None,
+                            confidence: None,
+                            words,
+                        }
+                    })
+                    .collect();
+                results.insert(ordinal.parse::<u32>().expect("chunk ordinal key"), segments);
+            }
+            let overlap_budget = case["overlap_budget"].as_u64().expect("overlap budget") as usize;
+            let (merged, report) = merge_chunk_results(&results, &plan, overlap_budget);
+            let expected = case["expected"]["segments"]
+                .as_array()
+                .expect("expected merged segments");
+
+            assert_eq!(merged.len(), expected.len(), "{name}");
+            for (actual, expected) in merged.iter().zip(expected) {
+                assert_eq!(
+                    actual.text,
+                    expected["text"].as_str().expect("expected text"),
+                    "{name}"
+                );
+                assert!(
+                    (actual.start_seconds - expected["start"].as_f64().expect("expected start"))
+                        .abs()
+                        < 1e-8,
+                    "{name}: unexpected start {}",
+                    actual.start_seconds
+                );
+                assert!(
+                    (actual.end_seconds - expected["end"].as_f64().expect("expected end")).abs()
+                        < 1e-8,
+                    "{name}: unexpected end {}",
+                    actual.end_seconds
+                );
+            }
+            assert_eq!(
+                report.dropped_duplicates,
+                case["expected"]["dropped_duplicates"]
+                    .as_u64()
+                    .expect("duplicate count") as usize,
+                "{name}"
+            );
+        }
     }
 }
