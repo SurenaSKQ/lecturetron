@@ -438,6 +438,79 @@ impl Workspace {
             .filter_map(|source| source.duration_ms)
             .sum::<i64>();
         let action = format!("Next: {}", format_action(snapshot.next_action));
+        let latest_run = if let Some(run) = &snapshot.latest_run {
+            let model = run.model_id.as_deref().unwrap_or("model not recorded");
+            let profile = run.profile.as_deref().unwrap_or("custom profile");
+            let elapsed = run
+                .elapsed_ms
+                .map_or_else(|| "in progress".to_owned(), format_millis);
+            let factor = run.elapsed_ms.filter(|_| duration > 0).map_or_else(
+                || "—".to_owned(),
+                |elapsed| format!("{:.2}×", elapsed as f64 / duration as f64),
+            );
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("{} · {}", model, profile)),
+                        )
+                        .child(status_badge(&run.state, c)),
+                )
+                .child(div().text_color(rgb(c.muted)).child(format!(
+                    "{} chunks · {} failed · {} cached · {} elapsed · {} realtime",
+                    run.chunks_done, run.chunks_failed, run.cache_reused, elapsed, factor
+                )))
+                .when_some(run.error.as_ref(), |this, error| {
+                    this.child(div().text_color(rgb(0x992f31)).child(error.clone()))
+                })
+        } else {
+            div()
+                .text_color(rgb(c.muted))
+                .child("No transcription run has been recorded for this project.")
+        };
+        let revision_line = snapshot.latest_revision.as_ref().map_or_else(
+            || "No transcript revision yet".to_owned(),
+            |revision| {
+                format!(
+                    "{} · {} · {}",
+                    revision.name, revision.status, revision.author_label
+                )
+            },
+        );
+        let exports = if snapshot.recent_exports.is_empty() {
+            div().text_color(rgb(c.muted)).child("No exports yet")
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .children(snapshot.recent_exports.iter().map(|export| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(div().child(format!(
+                            "{} · {}",
+                            export.formats.join(", "),
+                            export.state
+                        )))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(c.muted))
+                                .child(export.output_dir.clone()),
+                        )
+                }))
+        };
         div()
             .id("overview-scroll")
             .size_full()
@@ -471,8 +544,9 @@ impl Workspace {
                             .child(action),
                     ),
             )
-            .child(div().flex().gap(px(10.)).children([
+            .child(div().flex().flex_row().gap(px(10.)).children([
                 stat_card("Audio duration", format_duration(duration), c),
+                stat_card("Sources", snapshot.sources.len().to_string(), c),
                 stat_card(
                     "Review items",
                     snapshot.unresolved_review_items.len().to_string(),
@@ -495,7 +569,28 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(c.line))
                     .bg(rgb(c.white))
-                    .child("LATEST RUN"),
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted))
+                            .child("LATEST RUN"),
+                    )
+                    .child(latest_run),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.))
+                    .child(section_card(
+                        "CURRENT TRANSCRIPT",
+                        div().child(revision_line),
+                        c,
+                    ))
+                    .child(section_card("RECENT EXPORTS", exports, c)),
             )
             .into_any_element()
     }
@@ -600,6 +695,58 @@ fn stat_card(label: &'static str, value: String, c: Palette) -> impl IntoElement
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(value),
         )
+}
+
+fn section_card(
+    content_title: &'static str,
+    content: impl IntoElement,
+    c: Palette,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .p(px(14.))
+        .border_1()
+        .border_color(rgb(c.line))
+        .bg(rgb(c.white))
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(c.muted))
+                .child(content_title),
+        )
+        .child(content)
+}
+
+fn status_badge(state: &str, c: Palette) -> impl IntoElement {
+    let (color, label) = match state {
+        "complete" => (0x356247, "Complete".to_owned()),
+        "running" => (c.blue, "Running".to_owned()),
+        "paused" => (0x87500c, "Paused".to_owned()),
+        "cancelled" => (c.muted, "Cancelled".to_owned()),
+        "failed" => (0x992f31, "Failed".to_owned()),
+        _ => (c.muted, state.to_owned()),
+    };
+    div()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(2.))
+        .bg(rgb(color))
+        .text_color(rgb(0xffffff))
+        .text_size(px(11.))
+        .child(label)
+}
+
+fn format_millis(milliseconds: i64) -> String {
+    let seconds = milliseconds.max(0) / 1000;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    }
 }
 
 fn format_action(action: lecturetron_ops::WorkspaceNextAction) -> &'static str {
