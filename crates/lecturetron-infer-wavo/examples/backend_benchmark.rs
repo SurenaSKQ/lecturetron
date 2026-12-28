@@ -28,15 +28,15 @@ struct BenchmarkResult {
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let model_path = args.next().ok_or(
-        "usage: cargo run -p lecturetron-infer-wavo --example backend_benchmark -- <model.gguf> <audio-file> <cpu|vulkan>",
+        "usage: cargo run -p lecturetron-infer-wavo --example backend_benchmark -- <model.gguf> <audio-file> <auto|cpu|vulkan>",
     )?;
     let audio_path = args.next().ok_or(
-        "usage: cargo run -p lecturetron-infer-wavo --example backend_benchmark -- <model.gguf> <audio-file> <cpu|vulkan>",
+        "usage: cargo run -p lecturetron-infer-wavo --example backend_benchmark -- <model.gguf> <audio-file> <auto|cpu|vulkan>",
     )?;
     let requested_device = args
         .next()
         .and_then(|value| value.into_string().ok())
-        .ok_or("device must be cpu or vulkan")?;
+        .ok_or("device must be auto, cpu, or vulkan")?;
     if args.next().is_some() {
         return Err("too many arguments".into());
     }
@@ -48,11 +48,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .and_then(|name| name.to_str())
         .and_then(ModelId::new)
         .ok_or("model filename must contain a valid UTF-8 model identifier")?;
-    let preference = match requested_device.as_str() {
-        "cpu" => DevicePreference::Cpu,
-        "vulkan" => DevicePreference::Vulkan { adapter_id: None },
-        _ => return Err("device must be cpu or vulkan".into()),
-    };
+    let preference = requested_device_preference(&requested_device)?;
 
     let mut engine = WavoEngine::new(model_id.clone(), preference);
     let load_started = Instant::now();
@@ -62,11 +58,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .descriptor()
         .ok_or("model load did not resolve an engine descriptor")?;
     let actual_device = descriptor.actual_compute_api.clone();
-    match (requested_device.as_str(), &actual_device) {
-        ("cpu", ComputeApi::Cpu) | ("vulkan", ComputeApi::Vulkan { .. }) => {}
-        (requested, actual) => {
-            return Err(format!("requested {requested}, but runtime resolved {actual:?}").into());
-        }
+    if !requested_device_matches(&requested_device, &actual_device) {
+        return Err(format!(
+            "requested {}, but runtime resolved {actual_device:?}",
+            requested_device
+        )
+        .into());
     }
 
     let mut audio_samples = 0_u64;
@@ -105,4 +102,61 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+fn requested_device_preference(value: &str) -> Result<DevicePreference, &'static str> {
+    match value {
+        "auto" => Ok(DevicePreference::Auto),
+        "cpu" => Ok(DevicePreference::Cpu),
+        "vulkan" => Ok(DevicePreference::Vulkan { adapter_id: None }),
+        _ => Err("device must be auto, cpu, or vulkan"),
+    }
+}
+
+fn requested_device_matches(requested: &str, actual: &ComputeApi) -> bool {
+    match requested {
+        "auto" => matches!(actual, ComputeApi::Cpu | ComputeApi::Vulkan { .. }),
+        "cpu" => matches!(actual, ComputeApi::Cpu),
+        "vulkan" => matches!(actual, ComputeApi::Vulkan { .. }),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_auto_cpu_and_vulkan_preferences() {
+        assert_eq!(
+            requested_device_preference("auto").expect("auto preference"),
+            DevicePreference::Auto
+        );
+        assert_eq!(
+            requested_device_preference("cpu").expect("CPU preference"),
+            DevicePreference::Cpu
+        );
+        assert_eq!(
+            requested_device_preference("vulkan").expect("Vulkan preference"),
+            DevicePreference::Vulkan { adapter_id: None }
+        );
+        assert!(requested_device_preference("cuda").is_err());
+    }
+
+    #[test]
+    fn auto_accepts_only_a_real_cpu_or_vulkan_resolution() {
+        assert!(requested_device_matches("auto", &ComputeApi::Cpu));
+        assert!(requested_device_matches(
+            "auto",
+            &ComputeApi::Vulkan {
+                adapter_id: Some("AMD Radeon RX 5700 XT".to_owned()),
+            }
+        ));
+        assert!(!requested_device_matches(
+            "auto",
+            &ComputeApi::Other {
+                name: "software renderer".to_owned(),
+            }
+        ));
+    }
 }
