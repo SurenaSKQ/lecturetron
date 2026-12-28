@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const DATABASE_NAME: &str = "project.sqlite3";
-const CURRENT_SCHEMA_VERSION: u32 = 5;
+const CURRENT_SCHEMA_VERSION: u32 = 6;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE projects (
@@ -176,6 +176,7 @@ pub struct RunSummary {
     pub profile: Option<String>,
     pub model_id: Option<String>,
     pub model_artifact_path: Option<String>,
+    pub model_artifact_digest: Option<String>,
     pub engine_id: Option<String>,
     pub actual_device_json: Option<String>,
     pub effective_config_json: String,
@@ -219,6 +220,7 @@ pub struct RunResume<'a> {
 struct StoredResumeIdentity {
     state: String,
     model_id: Option<String>,
+    model_artifact_digest: Option<String>,
     engine_id: Option<String>,
     actual_device_json: Option<String>,
     effective_config_json: String,
@@ -777,9 +779,24 @@ impl ProjectStore {
         input: RunStart<'_>,
         range_ms: Option<(i64, i64)>,
     ) -> Result<RunId, ProjectError> {
+        self.start_run_with_range_and_artifact_digest(input, range_ms, None)
+    }
+
+    /// Creates a durable run and records the digest of the exact model artifact used.
+    pub fn start_run_with_range_and_artifact_digest(
+        &mut self,
+        input: RunStart<'_>,
+        range_ms: Option<(i64, i64)>,
+        model_artifact_digest: Option<&str>,
+    ) -> Result<RunId, ProjectError> {
         if range_ms.is_some_and(|(start, end)| start < 0 || end <= start) {
             return Err(ProjectError::InvalidRunData(
                 "run range must have non-negative start and end after start".to_owned(),
+            ));
+        }
+        if model_artifact_digest.is_some_and(|digest| !is_sha256_digest(digest)) {
+            return Err(ProjectError::InvalidRunData(
+                "model artifact digest must be a 64-character SHA-256 value".to_owned(),
             ));
         }
         if let Some(device) = input.actual_device_json {
@@ -792,16 +809,17 @@ impl ProjectStore {
         let now = unix_time()?;
         let project_id = self.summary()?.id;
         self.connection.execute(
-            "INSERT INTO runs(id, project_id, state, profile, model_id, model_artifact_path, engine_id, \
+            "INSERT INTO runs(id, project_id, state, profile, model_id, model_artifact_path, model_artifact_digest, engine_id, \
              actual_device_json, effective_config_json, plan_fingerprint, source_digest, started_at, \
              range_start_ms, range_end_ms) \
-             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id.as_str(),
                 project_id.as_str(),
                 input.profile,
                 input.model_id,
                 input.model_artifact_path,
+                model_artifact_digest,
                 input.engine_id,
                 input.actual_device_json,
                 input.effective_config_json,
@@ -817,10 +835,25 @@ impl ProjectStore {
 
     /// Reopens an interrupted or failed run only when every input fingerprint matches.
     pub fn resume_run(&mut self, run_id: &RunId, input: RunResume<'_>) -> Result<(), ProjectError> {
+        self.resume_run_with_artifact_digest(run_id, input, None)
+    }
+
+    /// Resumes a matching run and records the exact artifact digest used for retry.
+    pub fn resume_run_with_artifact_digest(
+        &mut self,
+        run_id: &RunId,
+        input: RunResume<'_>,
+        model_artifact_digest: Option<&str>,
+    ) -> Result<(), ProjectError> {
+        if model_artifact_digest.is_some_and(|digest| !is_sha256_digest(digest)) {
+            return Err(ProjectError::InvalidRunData(
+                "model artifact digest must be a 64-character SHA-256 value".to_owned(),
+            ));
+        }
         let stored = self
             .connection
             .query_row(
-                "SELECT state, model_id, engine_id, actual_device_json, effective_config_json, \
+                "SELECT state, model_id, model_artifact_digest, engine_id, actual_device_json, effective_config_json, \
                  source_digest, plan_fingerprint FROM runs WHERE id=?1 AND \
                  project_id=(SELECT id FROM projects LIMIT 1)",
                 [run_id.as_str()],
@@ -828,11 +861,12 @@ impl ProjectStore {
                     Ok(StoredResumeIdentity {
                         state: row.get(0)?,
                         model_id: row.get(1)?,
-                        engine_id: row.get(2)?,
-                        actual_device_json: row.get(3)?,
-                        effective_config_json: row.get(4)?,
-                        source_digest: row.get(5)?,
-                        plan_fingerprint: row.get(6)?,
+                        model_artifact_digest: row.get(2)?,
+                        engine_id: row.get(3)?,
+                        actual_device_json: row.get(4)?,
+                        effective_config_json: row.get(5)?,
+                        source_digest: row.get(6)?,
+                        plan_fingerprint: row.get(7)?,
                     })
                 },
             )
@@ -846,6 +880,10 @@ impl ProjectStore {
             stored.state.as_str(),
             "running" | "failed" | "paused" | "cancelled"
         ) || stored.model_id.as_deref() != Some(input.model_id)
+            || stored
+                .model_artifact_digest
+                .as_deref()
+                .is_some_and(|stored_digest| Some(stored_digest) != model_artifact_digest)
             || stored.engine_id.as_deref() != Some(input.engine_id)
             || stored.actual_device_json.as_deref() != Some(input.actual_device_json)
             || stored.effective_config_json != input.effective_config_json
@@ -858,8 +896,13 @@ impl ProjectStore {
         }
         self.connection.execute(
             "UPDATE runs SET state='running', error=NULL, finished_at=NULL, \
-             model_artifact_path=COALESCE(?2, model_artifact_path) WHERE id=?1",
-            params![run_id.as_str(), input.model_artifact_path],
+             model_artifact_path=COALESCE(?2, model_artifact_path), \
+             model_artifact_digest=COALESCE(?3, model_artifact_digest) WHERE id=?1",
+            params![
+                run_id.as_str(),
+                input.model_artifact_path,
+                model_artifact_digest
+            ],
         )?;
         Ok(())
     }
@@ -1050,7 +1093,7 @@ impl ProjectStore {
     /// Lists persisted runs with newest activity first.
     pub fn runs(&self) -> Result<Vec<RunSummary>, ProjectError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, state, profile, model_id, model_artifact_path, engine_id, actual_device_json, \
+            "SELECT id, state, profile, model_id, model_artifact_path, model_artifact_digest, engine_id, actual_device_json, \
              (SELECT id FROM revisions r WHERE r.source_run_id=runs.id AND r.status='engine' LIMIT 1), \
              source_digest, plan_fingerprint, chunks_total, chunks_done, chunks_failed, \
              cache_reused, elapsed_ms, error, started_at, finished_at, range_start_ms, range_end_ms, \
@@ -1068,19 +1111,20 @@ impl ProjectStore {
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
                 row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(8)?,
                 row.get::<_, String>(9)?,
-                row.get::<_, i64>(10)?,
+                row.get::<_, String>(10)?,
                 row.get::<_, i64>(11)?,
                 row.get::<_, i64>(12)?,
                 row.get::<_, i64>(13)?,
-                row.get::<_, Option<i64>>(14)?,
-                row.get::<_, Option<String>>(15)?,
-                row.get::<_, i64>(16)?,
-                row.get::<_, Option<i64>>(17)?,
+                row.get::<_, i64>(14)?,
+                row.get::<_, Option<i64>>(15)?,
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, i64>(17)?,
                 row.get::<_, Option<i64>>(18)?,
                 row.get::<_, Option<i64>>(19)?,
-                row.get::<_, String>(20)?,
+                row.get::<_, Option<i64>>(20)?,
+                row.get::<_, String>(21)?,
             ))
         })?;
         rows.map(|row| -> Result<RunSummary, ProjectError> {
@@ -1090,6 +1134,7 @@ impl ProjectStore {
                 profile,
                 model_id,
                 model_artifact_path,
+                model_artifact_digest,
                 engine_id,
                 actual_device_json,
                 output_revision_id,
@@ -1122,6 +1167,7 @@ impl ProjectStore {
                 profile,
                 model_id,
                 model_artifact_path,
+                model_artifact_digest,
                 engine_id,
                 actual_device_json,
                 effective_config_json,
@@ -2081,6 +2127,13 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_path TEXT;")?;
         transaction.pragma_update(None, "user_version", 5)?;
         transaction.commit()?;
+        version = 5;
+    }
+    if version == 5 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_digest TEXT;")?;
+        transaction.pragma_update(None, "user_version", 6)?;
+        transaction.commit()?;
     }
     Ok(())
 }
@@ -2091,6 +2144,10 @@ fn unix_time() -> Result<i64, ProjectError> {
         .map_err(|_| ProjectError::InvalidClock)?
         .as_secs();
     i64::try_from(seconds).map_err(|_| ProjectError::InvalidClock)
+}
+
+fn is_sha256_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn seconds_to_millis(seconds: f64) -> Result<i64, ProjectError> {
@@ -2331,7 +2388,7 @@ mod tests {
         let project = ProjectStore::create(root.path(), "هفته سوم").expect("project creation");
         let store = ProjectStore::open(&project.path).expect("published project opens");
 
-        assert_eq!(store.schema_version().expect("schema version"), 5);
+        assert_eq!(store.schema_version().expect("schema version"), 6);
         assert_eq!(project.name, "هفته سوم");
         assert!(project.path.join("audio").is_dir());
         assert!(project.path.join("transcripts").is_dir());
@@ -2388,7 +2445,7 @@ mod tests {
 
         let store = ProjectStore::open(&path).expect("schema-one project migrates");
         let summary = store.summary().expect("project remains readable");
-        assert_eq!(store.schema_version().expect("schema version"), 5);
+        assert_eq!(store.schema_version().expect("schema version"), 6);
         assert_eq!(summary.name, "Existing project");
         assert_eq!(summary.title, "Existing title");
         assert_eq!(store.project_config_json().expect("default config"), "{}");
@@ -2396,6 +2453,104 @@ mod tests {
             store.runs().expect("existing run is preserved")[0].model_artifact_path,
             None
         );
+        assert_eq!(
+            store.runs().expect("existing run is preserved")[0].model_artifact_digest,
+            None
+        );
+    }
+
+    #[test]
+    fn run_artifact_digest_is_persisted_and_checked_when_resuming() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Artifact identity").expect("project");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+        let original_digest = "a".repeat(64);
+        let changed_digest = "b".repeat(64);
+        let run_id = store
+            .start_run_with_range_and_artifact_digest(
+                RunStart {
+                    profile: Some("balanced"),
+                    model_id: Some("qwen3-asr-1.7b"),
+                    model_artifact_path: Some("models/qwen3-asr-1.7b.gguf"),
+                    engine_id: Some("wavo"),
+                    actual_device_json: Some("{\"api\":\"vulkan\",\"adapter_id\":null}"),
+                    effective_config_json: "{}",
+                    source_digest: "source-digest",
+                    plan_fingerprint: "plan-with-model-digest",
+                },
+                Some((500, 1_500)),
+                Some(original_digest.as_str()),
+            )
+            .expect("run starts with artifact identity");
+        store
+            .finish_run(&run_id, "failed", 50, Some("interrupted"))
+            .expect("run records interruption");
+
+        let resume_input = || RunResume {
+            model_id: "qwen3-asr-1.7b",
+            model_artifact_path: Some("models/qwen3-asr-1.7b.gguf"),
+            engine_id: "wavo",
+            actual_device_json: "{\"api\":\"vulkan\",\"adapter_id\":null}",
+            effective_config_json: "{}",
+            source_digest: "source-digest",
+            plan_fingerprint: "plan-with-model-digest",
+        };
+        assert!(matches!(
+            store.resume_run_with_artifact_digest(
+                &run_id,
+                resume_input(),
+                Some(changed_digest.as_str())
+            ),
+            Err(ProjectError::InvalidRunData(_))
+        ));
+        assert!(matches!(
+            store.resume_run_with_artifact_digest(&run_id, resume_input(), None),
+            Err(ProjectError::InvalidRunData(_))
+        ));
+        store
+            .resume_run_with_artifact_digest(
+                &run_id,
+                resume_input(),
+                Some(original_digest.as_str()),
+            )
+            .expect("run resumes with the same artifact");
+
+        let persisted = store
+            .runs()
+            .expect("run history")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("run exists");
+        assert_eq!(
+            persisted.model_artifact_digest.as_deref(),
+            Some(original_digest.as_str())
+        );
+        assert_eq!(persisted.range_ms, Some((500, 1_500)));
+    }
+
+    #[test]
+    fn rejects_malformed_model_artifact_digests() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Bad digest").expect("project");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+
+        let result = store.start_run_with_range_and_artifact_digest(
+            RunStart {
+                profile: None,
+                model_id: Some("model"),
+                model_artifact_path: None,
+                engine_id: Some("wavo"),
+                actual_device_json: None,
+                effective_config_json: "{}",
+                source_digest: "source",
+                plan_fingerprint: "plan",
+            },
+            None,
+            Some("not-a-sha256"),
+        );
+
+        assert!(matches!(result, Err(ProjectError::InvalidRunData(_))));
+        assert!(store.runs().expect("run history").is_empty());
     }
 
     #[test]

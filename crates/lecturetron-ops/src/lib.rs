@@ -966,7 +966,7 @@ fn transcribe_source_in_range_with_control(
     let run_id = match request.resume_run_id {
         Some(value) => {
             let run_id = RunId::new(value).ok_or(OpsError::EmptyIdentifier)?;
-            project.resume_run(
+            project.resume_run_with_artifact_digest(
                 &run_id,
                 RunResume {
                     model_id: model_id_text,
@@ -977,10 +977,11 @@ fn transcribe_source_in_range_with_control(
                     source_digest: &source.digest,
                     plan_fingerprint: &plan_fingerprint,
                 },
+                Some(&model_artifact_digest),
             )?;
             run_id
         }
-        None => project.start_run_with_range(
+        None => project.start_run_with_range_and_artifact_digest(
             RunStart {
                 profile: request.profile,
                 model_id: Some(model_id_text),
@@ -992,6 +993,7 @@ fn transcribe_source_in_range_with_control(
                 plan_fingerprint: &plan_fingerprint,
             },
             range_ms,
+            Some(&model_artifact_digest),
         )?,
     };
     let run_started = Instant::now();

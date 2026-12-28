@@ -5774,6 +5774,11 @@ impl Workspace {
                         current.model_id.as_deref().unwrap_or("unknown").to_owned(),
                     ),
                     (
+                        "Artifact SHA-256",
+                        artifact_digest_summary(baseline.model_artifact_digest.as_deref()),
+                        artifact_digest_summary(current.model_artifact_digest.as_deref()),
+                    ),
+                    (
                         "Profile",
                         baseline.profile.as_deref().unwrap_or("custom").to_owned(),
                         current.profile.as_deref().unwrap_or("custom").to_owned(),
@@ -5893,6 +5898,14 @@ impl Workspace {
                         elapsed
                     )))
                     .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(range))
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .text_color(rgb(c.muted))
+                            .child(artifact_digest_summary(
+                                run.model_artifact_digest.as_deref(),
+                            )),
+                    )
             }))
             .into_any_element()
     }
@@ -6378,6 +6391,18 @@ fn format_run_range(range_ms: Option<(i64, i64)>) -> String {
     )
 }
 
+fn artifact_digest_summary(digest: Option<&str>) -> String {
+    let Some(digest) = digest else {
+        return "Artifact SHA-256 unavailable".to_owned();
+    };
+    let prefix: String = digest.chars().take(12).collect();
+    if digest.chars().count() > 12 {
+        format!("Artifact SHA-256 {prefix}…")
+    } else {
+        format!("Artifact SHA-256 {prefix}")
+    }
+}
+
 fn sort_diagnostic_devices(devices: &mut [ComputeDevice], sort: DiagnosticSort) {
     match sort {
         DiagnosticSort::Name => devices.sort_by_key(|device| device.name.to_lowercase()),
@@ -6751,6 +6776,18 @@ mod tests {
         assert!(is_activation_key("space"));
         assert!(!is_activation_key("escape"));
         assert!(!is_activation_key("tab"));
+    }
+
+    #[test]
+    fn artifact_digest_summary_marks_prefix_and_unknown_values() {
+        assert_eq!(
+            artifact_digest_summary(Some("0123456789abcdef")),
+            "Artifact SHA-256 0123456789ab…"
+        );
+        assert_eq!(
+            artifact_digest_summary(None),
+            "Artifact SHA-256 unavailable"
+        );
     }
 
     #[test]
