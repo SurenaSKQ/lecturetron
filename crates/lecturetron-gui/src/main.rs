@@ -7,14 +7,15 @@ use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
 use lecturetron_config::EffectiveConfig;
+use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
-    DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ProfileSummary,
-    RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot, add_audio_source,
-    create_draft_revision, create_project, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revision, list_projects, list_runs, model_catalog, profile_catalog,
-    project_effective_config, project_waveform_snapshot, publish_revision, reexport,
-    restore_engine_segment, revision_catalog, revision_snapshot, run_detail_snapshot,
-    workspace_snapshot,
+    AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ProfileSummary,
+    RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot,
+    add_audio_source, create_draft_revision, create_project, doctor_report, edit_revision_segment,
+    effective_config, export_history, export_revision, list_projects, list_runs, model_catalog,
+    profile_catalog, project_effective_config, project_waveform_snapshot, publish_revision,
+    reexport, restore_engine_segment, revision_catalog, revision_snapshot, run_detail_snapshot,
+    transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -68,6 +69,8 @@ struct Workspace {
     effective_config: Option<EffectiveConfig>,
     global_defaults: Option<EffectiveConfig>,
     selected_profile: Option<String>,
+    run_active: bool,
+    run_control: Option<RunControl>,
     revisions: Vec<RevisionSummary>,
     transcript: Option<RevisionSnapshot>,
     selected_segment_id: Option<String>,
@@ -170,6 +173,148 @@ impl Workspace {
                     Err(error) => {
                         workspace.load_projects();
                         workspace.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+            update_result?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn pick_model_and_start_run(&mut self, cx: &mut Context<Self>) {
+        if self.run_active {
+            self.error = Some("A transcription run is already active.".to_owned());
+            cx.notify();
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select a local model artifact".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(model_path) = paths.into_iter().next() {
+                        workspace.start_run(model_path, cx);
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => {
+                    workspace.error = Some(format!("Could not open model picker: {error}"))
+                }
+                Err(error) => {
+                    workspace.error = Some(format!("Could not read model selection: {error}"))
+                }
+            });
+            update_result?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn start_run(&mut self, model_path: PathBuf, cx: &mut Context<Self>) {
+        let Some(project_path) = self.selected.clone() else {
+            self.error = Some("Create or select a project before starting a run.".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(source_id) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.sources.first())
+            .map(|source| source.id.as_str().to_owned())
+        else {
+            self.error = Some("Add an audio source before starting a run.".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(config) = self.effective_config.as_ref() else {
+            self.error =
+                Some("Resolve the effective configuration before starting a run.".to_owned());
+            cx.notify();
+            return;
+        };
+        let file_name = model_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let catalog_entry = self.model_catalog.as_ref().and_then(|catalog| {
+            catalog
+                .variants
+                .iter()
+                .find(|variant| variant.file_name == file_name)
+        });
+        let model_id = catalog_entry
+            .map(|variant| variant.id.clone())
+            .or_else(|| {
+                model_path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "local-model".to_owned());
+        let backend = match catalog_entry.map(|variant| variant.adapter).or_else(|| {
+            model_path
+                .extension()
+                .and_then(|extension| match extension.to_str() {
+                    Some("bin" | "ggml") => Some(ModelAdapter::WhisperCpp),
+                    Some("gguf") => Some(ModelAdapter::Wavo),
+                    _ => None,
+                })
+        }) {
+            Some(ModelAdapter::WhisperCpp) => AsrBackend::WhisperCpp,
+            _ => AsrBackend::Wavo,
+        };
+        let device = config.model.device.clone();
+        let profile = self.selected_profile.clone();
+        let control = RunControl::default();
+        self.run_control = Some(control.clone());
+        self.run_active = true;
+        self.error = None;
+        cx.notify();
+        let refresh_project_path = project_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    transcribe_source_with_control(
+                        RunRequest {
+                            project_path: &project_path,
+                            source_id: Some(&source_id),
+                            model_path: &model_path,
+                            model_id: &model_id,
+                            backend,
+                            profile: profile.as_deref(),
+                            language_override: None,
+                            device,
+                            resume_run_id: None,
+                        },
+                        &control,
+                    )
+                    .map(|summary| summary.run)
+                    .map_err(|error| error.to_string())
+                })
+                .await;
+            let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
+                workspace.run_active = false;
+                workspace.run_control = None;
+                match result {
+                    Ok(run) => {
+                        workspace.load_snapshot();
+                        if let Ok(detail) =
+                            run_detail_snapshot(&refresh_project_path, run.id.as_str())
+                        {
+                            workspace.selected_run = Some(detail);
+                            workspace.page = Page::Runs;
+                        }
+                        workspace.error = None;
+                    }
+                    Err(error) => {
+                        workspace.load_snapshot();
+                        workspace.error = Some(format!("Transcription run failed: {error}"));
                     }
                 }
                 cx.notify();
@@ -1919,15 +2064,6 @@ impl Workspace {
                 .placeholder_page(c, "Run center", "Choose a project to inspect its runs.")
                 .into_any_element();
         };
-        if self.runs.is_empty() {
-            return self
-                .placeholder_page(
-                    c,
-                    "Run center",
-                    "No transcription runs have been recorded for this project.",
-                )
-                .into_any_element();
-        }
         let project_path = project_path.clone();
         div()
             .id("runs-scroll")
@@ -1948,6 +2084,68 @@ impl Workspace {
                     .text_color(rgb(c.muted))
                     .child("Persisted run history · select a run to inspect its chunk diagnostics"),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("start-run-action")
+                            .px(px(12.))
+                            .py(px(8.))
+                            .bg(rgb(if self.run_active { c.line } else { c.blue }))
+                            .text_color(rgb(c.white))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_model_and_start_run(cx)
+                            }))
+                            .child(if self.run_active { "Run active" } else { "Start run · choose model" }),
+                    )
+                    .when(self.run_active, |this| {
+                        this.child(
+                            div()
+                                .id("pause-run-action")
+                                .px(px(10.))
+                                .py(px(8.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(control) = &this.run_control {
+                                        control.pause();
+                                        this.error = Some("Pause requested; it will take effect after the current chunk is saved.".to_owned());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Pause after chunk"),
+                        )
+                        .child(
+                            div()
+                                .id("cancel-run-action")
+                                .px(px(10.))
+                                .py(px(8.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(control) = &this.run_control {
+                                        control.cancel();
+                                        this.error = Some("Cancellation requested; it will take effect after the current chunk is saved.".to_owned());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Cancel run"),
+                        )
+                    })
+                    .when(self.run_active, |this| {
+                        this.child(div().text_color(rgb(c.muted)).child("Preparing model and audio…"))
+                    }),
+            )
+            .when(self.runs.is_empty(), |this| {
+                this.child(div().text_color(rgb(c.muted)).child("No transcription runs have been recorded for this project."))
+            })
             .children(self.runs.iter().map(|run| {
                 let project_path = project_path.clone();
                 let run_id = run.id.as_str().to_owned();
@@ -2369,6 +2567,8 @@ fn main() {
                         effective_config: None,
                         global_defaults: None,
                         selected_profile: None,
+                        run_active: false,
+                        run_control: None,
                         revisions: Vec::new(),
                         transcript: None,
                         selected_segment_id: None,

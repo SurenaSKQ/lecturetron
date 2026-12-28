@@ -3027,6 +3027,7 @@ dependencies = [
  "gpui-base",
  "gpui_platform",
  "lecturetron-config",
+ "lecturetron-models",
  "lecturetron-ops",
  "lecturetron-project",
 ]

@@ -16,3 +16,4 @@ gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae35287
 lecturetron-ops = { path = "../lecturetron-ops" }
 lecturetron-project = { path = "../lecturetron-project" }
 lecturetron-config = { path = "../lecturetron-config" }
+lecturetron-models = { path = "../lecturetron-models" }
