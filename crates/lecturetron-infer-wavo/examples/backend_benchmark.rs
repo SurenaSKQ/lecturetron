@@ -11,6 +11,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 struct BenchmarkResult {
     schema_version: u32,
+    adapter: &'static str,
     model_id: String,
     model_path: String,
     audio_path: String,
@@ -89,6 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let inference_seconds = inference_ms as f64 / 1000.0;
     let result = BenchmarkResult {
         schema_version: 1,
+        adapter: "wavo",
         model_id: model_id.as_str().to_owned(),
         model_path: model_path.display().to_string(),
         audio_path: audio_path.display().to_string(),
