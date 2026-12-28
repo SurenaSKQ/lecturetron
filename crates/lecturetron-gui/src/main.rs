@@ -746,6 +746,7 @@ impl Workspace {
             Ok(()) => match revision_snapshot(&path, &revision_id) {
                 Ok(snapshot) => {
                     self.transcript = Some(snapshot);
+                    self.revision_diff = None;
                     self.undo_stack.push(EditStep {
                         revision_id,
                         segment_id,
@@ -783,6 +784,7 @@ impl Workspace {
             Ok(()) => match revision_snapshot(&project_path, &step.revision_id) {
                 Ok(snapshot) => {
                     self.transcript = Some(snapshot);
+                    self.revision_diff = None;
                     if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str()) {
                         if let Some(buffer) = &self.edit_buffer {
                             buffer.update(cx, |state, cx| {
@@ -823,6 +825,7 @@ impl Workspace {
             Ok(()) => match revision_snapshot(&project_path, &step.revision_id) {
                 Ok(snapshot) => {
                     self.transcript = Some(snapshot);
+                    self.revision_diff = None;
                     if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str()) {
                         if let Some(buffer) = &self.edit_buffer {
                             buffer.update(cx, |state, cx| {
@@ -875,6 +878,7 @@ impl Workspace {
                         return;
                     };
                     self.transcript = Some(snapshot);
+                    self.revision_diff = None;
                     self.undo_stack.clear();
                     self.redo_stack.clear();
                     if let Some(buffer) = &self.edit_buffer {
