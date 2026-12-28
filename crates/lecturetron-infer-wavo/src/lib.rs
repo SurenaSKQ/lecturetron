@@ -159,7 +159,15 @@ impl WavoEngine {
         match &self.preference {
             DevicePreference::Auto => {
                 let devices = wavo::devices().map_err(adapter_error)?;
-                match devices.iter().position(|device| device.api == Api::Vulkan) {
+                let candidates: Vec<_> = devices
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, device)| {
+                        (device.api == Api::Vulkan)
+                            .then_some((index, wavo_device_kind(device.kind)))
+                    })
+                    .collect();
+                match preferred_vulkan_index(&candidates) {
                     Some(index) => Ok(Backend::GpuAt(index)),
                     None => Ok(Backend::Cpu),
                 }
@@ -189,6 +197,37 @@ impl WavoEngine {
             }
         }
     }
+}
+
+fn wavo_device_kind(kind: wavo::DeviceKind) -> DeviceKind {
+    match kind {
+        wavo::DeviceKind::DiscreteGpu => DeviceKind::DiscreteGpu,
+        wavo::DeviceKind::IntegratedGpu => DeviceKind::IntegratedGpu,
+        wavo::DeviceKind::SoftwareGpu => DeviceKind::SoftwareGpu,
+        wavo::DeviceKind::OtherGpu => DeviceKind::OtherGpu,
+        wavo::DeviceKind::Cpu => DeviceKind::Cpu,
+        wavo::DeviceKind::NeuralEngine => DeviceKind::NeuralEngine,
+        _ => DeviceKind::Unknown,
+    }
+}
+
+fn preferred_vulkan_index(candidates: &[(usize, DeviceKind)]) -> Option<usize> {
+    candidates
+        .iter()
+        .filter_map(|(index, kind)| {
+            let rank = match kind {
+                DeviceKind::DiscreteGpu => 0,
+                DeviceKind::IntegratedGpu => 1,
+                DeviceKind::OtherGpu => 2,
+                DeviceKind::SoftwareGpu
+                | DeviceKind::Cpu
+                | DeviceKind::NeuralEngine
+                | DeviceKind::Unknown => return None,
+            };
+            Some((rank, *index))
+        })
+        .min()
+        .map(|(_, index)| index)
 }
 
 impl AsrEngine for WavoEngine {
@@ -384,6 +423,25 @@ mod tests {
             engine.requested_backend(),
             Err(InferenceError::UnsupportedDevice(_))
         ));
+    }
+
+    #[test]
+    fn automatic_vulkan_selection_prefers_physical_gpu_over_software() {
+        let candidates = [
+            (0, DeviceKind::SoftwareGpu),
+            (1, DeviceKind::IntegratedGpu),
+            (2, DeviceKind::DiscreteGpu),
+            (3, DeviceKind::OtherGpu),
+        ];
+
+        assert_eq!(preferred_vulkan_index(&candidates), Some(2));
+    }
+
+    #[test]
+    fn automatic_vulkan_selection_uses_cpu_when_only_software_exists() {
+        let candidates = [(0, DeviceKind::SoftwareGpu), (1, DeviceKind::SoftwareGpu)];
+
+        assert_eq!(preferred_vulkan_index(&candidates), None);
     }
 
     #[test]
