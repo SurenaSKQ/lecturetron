@@ -1263,6 +1263,14 @@ impl Workspace {
         }
     }
 
+    fn adjust_playback_speed(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.playback_speed = (self.playback_speed + delta).clamp(0.5, 2.0);
+        if let Some(playback) = &self.playback {
+            playback.set_speed(self.playback_speed);
+        }
+        cx.notify();
+    }
+
     fn selected_range_ms(&self) -> Option<(i64, i64)> {
         let (start, end) = (self.range_start_seconds?, self.range_end_seconds?);
         let start_ms = (start.min(end) * 1000.0).round() as i64;
@@ -1485,6 +1493,52 @@ impl Render for Workspace {
                 let command =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                 if !command {
+                    if this.page == Page::Audio {
+                        match event.keystroke.key.as_str() {
+                            "space" => {
+                                cx.stop_propagation();
+                                this.toggle_playback(cx);
+                                return;
+                            }
+                            "arrowleft" => {
+                                cx.stop_propagation();
+                                this.select_audio_position(this.playhead_seconds - 5.0, window, cx);
+                                return;
+                            }
+                            "arrowright" => {
+                                cx.stop_propagation();
+                                this.select_audio_position(this.playhead_seconds + 5.0, window, cx);
+                                return;
+                            }
+                            "home" => {
+                                cx.stop_propagation();
+                                this.select_audio_position(0.0, window, cx);
+                                return;
+                            }
+                            "end" => {
+                                cx.stop_propagation();
+                                if let Some(duration) = this
+                                    .waveform
+                                    .as_ref()
+                                    .map(|waveform| waveform.duration_seconds)
+                                {
+                                    this.select_audio_position(duration, window, cx);
+                                }
+                                return;
+                            }
+                            "[" => {
+                                cx.stop_propagation();
+                                this.adjust_playback_speed(-0.25, cx);
+                                return;
+                            }
+                            "]" => {
+                                cx.stop_propagation();
+                                this.adjust_playback_speed(0.25, cx);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
                     return;
                 }
                 match event.keystroke.key.as_str() {
@@ -2895,6 +2949,14 @@ impl Workspace {
                             )
                         },
                     ),
+            )
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(4.))
+                    .text_size(px(10.))
+                    .text_color(rgb(c.muted))
+                    .child("Space play/pause · ←/→ seek 5 seconds · Home/End jump · [ / ] playback speed"),
             )
             .child(
                 div()
