@@ -175,7 +175,7 @@ struct Workspace {
     run_filter: RunFilter,
     diagnostic_sort: DiagnosticSort,
     exports: Vec<ExportSummary>,
-    export_formats: [bool; 5],
+    export_formats: [bool; 6],
     selected_export_revision: Option<String>,
     diagnostics: Option<DoctorReport>,
     model_catalog: Option<ModelCatalogReport>,
@@ -3512,6 +3512,7 @@ impl Workspace {
             (ExportFormat::Vtt, "VTT", 2),
             (ExportFormat::Json, "JSON", 3),
             (ExportFormat::Markdown, "Markdown", 4),
+            (ExportFormat::Docx, "DOCX", 5),
         ];
         let selected_revision_id = self.selected_export_revision.clone().or_else(|| {
             self.revisions
@@ -3646,6 +3647,7 @@ impl Workspace {
                                     ExportFormat::Vtt,
                                     ExportFormat::Json,
                                     ExportFormat::Markdown,
+                                    ExportFormat::Docx,
                                 ]
                                 .into_iter()
                                 .zip(this.export_formats)
@@ -5554,7 +5556,7 @@ fn main() {
                         run_filter: RunFilter::All,
                         diagnostic_sort: DiagnosticSort::Name,
                         exports: Vec::new(),
-                        export_formats: [true, true, false, false, false],
+                        export_formats: [true, true, false, false, false, false],
                         selected_export_revision: None,
                         diagnostics: None,
                         model_catalog: None,

@@ -1,9 +1,10 @@
 //! Revision-aware transcript rendering and atomic local export jobs.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
+use docx_rs::{Docx, Paragraph, ParagraphProperty, Run};
 use lecturetron_domain::{ExportId, RevisionId};
 use lecturetron_project::{ExportSummary, ProjectError, ProjectStore, RevisionSnapshot};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,7 @@ pub enum ExportFormat {
     Vtt,
     Json,
     Markdown,
+    Docx,
 }
 
 impl ExportFormat {
@@ -28,6 +30,7 @@ impl ExportFormat {
             Self::Vtt => "vtt",
             Self::Json => "json",
             Self::Markdown => "md",
+            Self::Docx => "docx",
         }
     }
 
@@ -38,6 +41,7 @@ impl ExportFormat {
             Self::Vtt => "vtt",
             Self::Json => "json",
             Self::Markdown => "markdown",
+            Self::Docx => "docx",
         }
     }
 }
@@ -181,13 +185,18 @@ fn write_formats(
             let target = output_dir.join(file_name);
             let staging =
                 output_dir.join(format!(".{}.{}.tmp", &export_id[..8], format.extension()));
-            let content = render(*format, snapshot, segments)?;
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&staging)?;
             staging_files.push(staging.clone());
-            file.write_all(content.as_bytes())?;
+            match format {
+                ExportFormat::Docx => write_docx(&mut file, snapshot, segments)?,
+                _ => {
+                    let content = render(*format, snapshot, segments)?;
+                    file.write_all(content.as_bytes())?;
+                }
+            }
             file.sync_all()?;
             fs::rename(&staging, &target)?;
             files.push(target);
@@ -229,6 +238,7 @@ pub fn reexport(
             "vtt" => Ok(ExportFormat::Vtt),
             "json" => Ok(ExportFormat::Json),
             "md" | "markdown" => Ok(ExportFormat::Markdown),
+            "docx" => Ok(ExportFormat::Docx),
             other => Err(ExportError::UnsupportedStoredFormat(other.to_owned())),
         })
         .collect::<Result<_, _>>()?;
@@ -309,7 +319,56 @@ fn render(
             }
             Ok(output)
         }
+        ExportFormat::Docx => Err(ExportError::Serialization(
+            "DOCX output must use the binary document writer".to_owned(),
+        )),
     }
+}
+
+fn write_docx<W: Write + Seek>(
+    output: &mut W,
+    snapshot: &RevisionSnapshot,
+    segments: &[lecturetron_domain::Segment],
+) -> Result<(), ExportError> {
+    let mut document = Docx::new();
+    document = document.add_paragraph(
+        Paragraph::new().add_run(Run::new().bold().add_text(snapshot.revision.name.clone())),
+    );
+    document = document.add_paragraph(Paragraph::new().add_run(Run::new().italic().add_text(
+        format!(
+            "Revision: {} · {}",
+            snapshot.revision.status, snapshot.revision.author_label
+        ),
+    )));
+    for segment in segments {
+        let times = format!(
+            "{}–{}",
+            timestamp(segment.start_seconds, '.'),
+            timestamp(segment.end_seconds, '.')
+        );
+        document =
+            document.add_paragraph(Paragraph::new().add_run(Run::new().italic().add_text(times)));
+        let mut paragraph = Paragraph::new();
+        paragraph.property = ParagraphProperty::new().bidi(segment_is_rtl(segment));
+        paragraph = paragraph.add_run(Run::new().add_text(segment.text.clone()));
+        document = document.add_paragraph(paragraph);
+    }
+    document
+        .build()
+        .pack(output)
+        .map_err(|error| ExportError::Serialization(error.to_string()))
+}
+
+fn segment_is_rtl(segment: &lecturetron_domain::Segment) -> bool {
+    if segment.language_tag.as_deref().is_some_and(|language| {
+        language.starts_with("fa") || language.starts_with("ar") || language.starts_with("he")
+    }) {
+        return true;
+    }
+    segment
+        .text
+        .chars()
+        .any(|character| matches!(character as u32, 0x0590..=0x08FF | 0xFB1D..=0xFEFC))
 }
 
 fn timestamp(seconds: f64, decimal_separator: char) -> String {
@@ -436,6 +495,7 @@ mod tests {
             ExportFormat::Text,
             ExportFormat::Srt,
             ExportFormat::Markdown,
+            ExportFormat::Docx,
         ];
 
         let result = export_revision(ExportRequest {
@@ -448,7 +508,7 @@ mod tests {
         .expect("export succeeds");
 
         assert_eq!(result.segment_count, 1);
-        assert_eq!(result.files.len(), 3);
+        assert_eq!(result.files.len(), 4);
         let text_path = result
             .files
             .iter()
@@ -475,6 +535,19 @@ mod tests {
                 .expect("Markdown reads")
                 .contains("سلام lecture")
         );
+        let docx_path = result
+            .files
+            .iter()
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "docx")
+            })
+            .expect("DOCX output exists");
+        let docx_bytes = fs::read(docx_path).expect("DOCX reads");
+        let docx_json = docx_rs::read_docx(&docx_bytes)
+            .expect("generated DOCX is a valid Office document")
+            .json();
+        assert!(docx_json.contains("سلام lecture"));
         assert_eq!(result.export.state, "complete");
         assert_eq!(
             export_history(&project_summary.path)
@@ -489,8 +562,11 @@ mod tests {
         assert_eq!(repeated.export.revision_id, result.export.revision_id);
         assert_eq!(repeated.export.start_ms, Some(4000));
         assert_eq!(repeated.export.end_ms, Some(7000));
-        assert_eq!(repeated.export.formats, vec!["txt", "srt", "markdown"]);
-        assert_eq!(repeated.files.len(), 3);
+        assert_eq!(
+            repeated.export.formats,
+            vec!["txt", "srt", "markdown", "docx"]
+        );
+        assert_eq!(repeated.files.len(), 4);
         assert!(repeated.files.iter().all(|path| path.exists()));
         assert_eq!(
             export_history(&project_summary.path)

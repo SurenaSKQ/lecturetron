@@ -51,6 +51,7 @@ symphonia = {
 uuid = { version = "1.17", features = ["v4", "serde"] }
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
+docx-rs = { version = "=0.4.22", default-features = false }
 
 [patch.crates-io]
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }

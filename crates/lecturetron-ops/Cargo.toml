@@ -12,6 +12,7 @@ whisper-cuda = ["lecturetron-infer-whisper/whisper-cuda"]
 whisper-vulkan = ["lecturetron-infer-whisper/whisper-vulkan"]
 
 [dependencies]
+docx-rs.workspace = true
 lecturetron-audio = { path = "../lecturetron-audio" }
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-domain = { path = "../lecturetron-domain" }
