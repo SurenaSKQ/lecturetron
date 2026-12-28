@@ -15,11 +15,14 @@ use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ProfileSummary,
     RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot,
-    add_audio_source, create_draft_revision, create_project, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, list_projects, list_runs, model_catalog,
-    profile_catalog, project_effective_config, project_source_path, project_waveform_snapshot,
-    publish_revision, reexport, restore_engine_segment, revision_catalog, revision_snapshot,
-    run_detail_snapshot, set_project_config, transcribe_source_with_control, workspace_snapshot,
+    add_audio_source, add_revision_review_item, create_draft_revision, create_project,
+    delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
+    export_history, export_revision, list_projects, list_runs, merge_revision_segments,
+    model_catalog, profile_catalog, project_effective_config, project_source_path,
+    project_waveform_snapshot, publish_revision, reexport, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
+    run_detail_snapshot, set_project_config, split_revision_segment,
+    transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -564,6 +567,185 @@ impl Workspace {
             },
             Err(error) => self.error = Some(format!("Could not restore engine text: {error}")),
         }
+    }
+
+    fn split_selected_segment(&mut self, cx: &mut Context<Self>) {
+        let Some(project_path) = self.selected.clone() else {
+            return;
+        };
+        let Some(transcript) = self.transcript.as_ref() else {
+            return;
+        };
+        if transcript.revision.status != "draft" {
+            self.error = Some("Create a draft revision before splitting a segment.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(segment_id) = self.selected_segment_id.clone() else {
+            return;
+        };
+        let Some(segment) = transcript
+            .segments
+            .iter()
+            .find(|segment| segment.id.as_str() == segment_id)
+        else {
+            return;
+        };
+        let Some((left_text, right_text)) = split_text_midpoint(&segment.text) else {
+            self.error = Some("A segment needs at least two words to split.".to_owned());
+            cx.notify();
+            return;
+        };
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        let split_seconds = (segment.start_seconds + segment.end_seconds) / 2.0;
+        match split_revision_segment(
+            &project_path,
+            &revision_id,
+            &segment_id,
+            split_seconds,
+            &left_text,
+            &right_text,
+        ) {
+            Ok(right_id) => {
+                self.load_snapshot();
+                self.selected_segment_id = Some(right_id.as_str().to_owned());
+                self.edit_buffer = None;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not split segment: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn merge_selected_with_next(&mut self, cx: &mut Context<Self>) {
+        let Some(project_path) = self.selected.clone() else {
+            return;
+        };
+        let Some(transcript) = self.transcript.as_ref() else {
+            return;
+        };
+        if transcript.revision.status != "draft" {
+            self.error = Some("Create a draft revision before merging segments.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(index) = transcript
+            .segments
+            .iter()
+            .position(|segment| self.selected_segment_id.as_deref() == Some(segment.id.as_str()))
+        else {
+            return;
+        };
+        let Some(next_segment) = transcript.segments.get(index + 1) else {
+            self.error = Some("There is no following segment to merge.".to_owned());
+            cx.notify();
+            return;
+        };
+        let left_id = transcript.segments[index].id.as_str().to_owned();
+        let right_id = next_segment.id.as_str().to_owned();
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        match merge_revision_segments(&project_path, &revision_id, &left_id, &right_id) {
+            Ok(()) => {
+                self.load_snapshot();
+                self.selected_segment_id = Some(left_id);
+                self.edit_buffer = None;
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not merge segments: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn delete_selected_segment(&mut self, cx: &mut Context<Self>) {
+        let Some(project_path) = self.selected.clone() else {
+            return;
+        };
+        let Some(transcript) = self.transcript.as_ref() else {
+            return;
+        };
+        if transcript.revision.status != "draft" {
+            self.error = Some("Create a draft revision before deleting a segment.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(segment_id) = self.selected_segment_id.clone() else {
+            return;
+        };
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        match delete_revision_segment(&project_path, &revision_id, &segment_id) {
+            Ok(()) => {
+                self.load_snapshot();
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not delete segment: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn flag_selected_segment(&mut self, cx: &mut Context<Self>) {
+        let Some(project_path) = self.selected.clone() else {
+            return;
+        };
+        let Some(transcript) = self.transcript.as_ref() else {
+            return;
+        };
+        if transcript.revision.status != "draft" {
+            self.error = Some("Create a draft revision before adding review flags.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(segment_id) = self.selected_segment_id.clone() else {
+            return;
+        };
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        match add_revision_review_item(
+            &project_path,
+            &revision_id,
+            &segment_id,
+            "flag",
+            "Needs manual review",
+        ) {
+            Ok(_) => {
+                self.load_snapshot();
+                self.selected_segment_id = Some(segment_id);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not flag segment: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn resolve_selected_review_items(&mut self, cx: &mut Context<Self>) {
+        let (Some(project_path), Some(transcript), Some(segment_id)) = (
+            self.selected.clone(),
+            self.transcript.as_ref(),
+            self.selected_segment_id.clone(),
+        ) else {
+            return;
+        };
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        match revision_review_items(&project_path, &revision_id) {
+            Ok(items) => {
+                let result = items
+                    .iter()
+                    .filter(|item| item.segment_id.as_str() == segment_id && !item.resolved)
+                    .try_for_each(|item| {
+                        resolve_revision_review_item(&project_path, &item.id, true)
+                    });
+                match result {
+                    Ok(()) => {
+                        self.load_snapshot();
+                        self.selected_segment_id = Some(segment_id);
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Could not resolve review items: {error}"))
+                    }
+                }
+            }
+            Err(error) => self.error = Some(format!("Could not load review items: {error}")),
+        }
+        cx.notify();
     }
 
     fn load_waveform(&mut self, cx: &mut Context<Self>) {
@@ -2925,6 +3107,81 @@ impl Workspace {
                     .p(px(12.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("SEGMENT"))
                     .child(editor)
+                    .when(is_draft, |this| {
+                        this.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .id("split-segment")
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.split_selected_segment(cx);
+                                        }))
+                                        .child("Split"),
+                                )
+                                .child(
+                                    div()
+                                        .id("merge-next-segment")
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.merge_selected_with_next(cx);
+                                        }))
+                                        .child("Merge next"),
+                                )
+                                .child(
+                                    div()
+                                        .id("flag-segment")
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.flag_selected_segment(cx);
+                                        }))
+                                        .child("Flag"),
+                                )
+                                .child(
+                                    div()
+                                        .id("resolve-segment-review")
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.resolve_selected_review_items(cx);
+                                        }))
+                                        .child("Resolve flags"),
+                                )
+                                .child(
+                                    div()
+                                        .id("delete-segment")
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.red))
+                                        .text_color(rgb(c.red))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.delete_selected_segment(cx);
+                                        }))
+                                        .child("Delete"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(11.))
@@ -3145,6 +3402,15 @@ fn is_rtl_text(text: &str, language_tag: Option<&str>) -> bool {
         || text.chars().any(|character| {
             matches!(character as u32, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff)
         })
+}
+
+fn split_text_midpoint(text: &str) -> Option<(String, String)> {
+    let words: Vec<_> = text.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    let midpoint = words.len() / 2;
+    Some((words[..midpoint].join(" "), words[midpoint..].join(" ")))
 }
 
 fn reveal_path(path: &std::path::Path) -> Result<(), String> {
