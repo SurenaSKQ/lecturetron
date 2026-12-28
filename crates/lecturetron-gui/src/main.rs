@@ -3897,6 +3897,25 @@ impl Workspace {
                         }))
                         .children(catalog.variants.iter().take(48).map(|variant| {
                             let variant_id = variant.id.clone();
+                            let runtime = catalog
+                                .runtimes
+                                .iter()
+                                .find(|runtime| runtime.adapter == variant.adapter);
+                            let runtime_state = runtime.map_or("runtime unavailable", |runtime| {
+                                if runtime.build_enabled {
+                                    "runtime built"
+                                } else {
+                                    "runtime not built"
+                                }
+                            });
+                            let runtime_apis = runtime
+                                .map(|runtime| runtime.compute_apis.join("/") )
+                                .unwrap_or_else(|| "no APIs".to_owned());
+                            let fit_state = if variant.memory_measurements.is_empty() {
+                                "VRAM fit unmeasured"
+                            } else {
+                                "VRAM measurements available"
+                            };
                             div()
                                 .flex()
                                 .flex_row()
@@ -3907,7 +3926,17 @@ impl Workspace {
                                 .py(px(5.))
                                 .border_1()
                                 .border_color(rgb(c.line))
-                                .child(format!("{} · {:?} · {:?} · {:?} · {} MB", variant.id, variant.adapter, variant.qualification, variant.artifact_format, variant.artifact_bytes / 1_000_000))
+                                .child(format!(
+                                    "{} · {:?} · {:?} · {:?} · {} MB · {} ({}) · {}",
+                                    variant.id,
+                                    variant.adapter,
+                                    variant.qualification,
+                                    variant.artifact_format,
+                                    variant.artifact_bytes / 1_000_000,
+                                    runtime_state,
+                                    runtime_apis,
+                                    fit_state
+                                ))
                                 .child(
                                     div()
                                         .id(format!("fetch-model-{}", variant.id))
