@@ -5090,7 +5090,13 @@ impl Workspace {
             .runs
             .iter()
             .find(|run| matches!(run.state.as_str(), "failed" | "paused" | "cancelled"))
-            .map(|run| (run.id.as_str().to_owned(), run.state.clone()));
+            .map(|run| {
+                (
+                    run.id.as_str().to_owned(),
+                    run.state.clone(),
+                    run.chunks_failed,
+                )
+            });
         let active_run = self
             .runs
             .iter()
@@ -5274,7 +5280,14 @@ impl Workspace {
                         .child(format!("{done} / {total} chunks · {failed} failed")),
                 )
             })
-            .when_some(resumable_run, |this, (run_id, state)| {
+            .when_some(resumable_run, |this, (run_id, state, failed)| {
+                let click_run_id = run_id.clone();
+                let keyboard_run_id = run_id.clone();
+                let action_label = if failed > 0 {
+                    "Retry failed chunks · choose model"
+                } else {
+                    "Resume · choose model"
+                };
                 this.child(
                     div()
                         .flex()
@@ -5290,11 +5303,35 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
+                                .focusable()
+                                .focus_visible(|style| {
+                                    style.border_2().border_color(rgb(c.blue))
+                                })
+                                .aria_label(action_label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_model_and_start_run(Some(run_id.clone()), None, cx)
+                                    this.pick_model_and_start_run(
+                                        Some(click_run_id.clone()),
+                                        None,
+                                        cx,
+                                    )
                                 }))
-                                .child("Resume · choose model"),
+                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                    if is_activation_key(&event.keystroke.key) {
+                                        this.pick_model_and_start_run(
+                                            Some(keyboard_run_id.clone()),
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(action_label),
                         ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(c.muted))
+                        .child("Completed chunks are reused; failed and incomplete chunks run again."),
                 )
             })
             .when_some(run_comparison, |this, (baseline, current)| {
@@ -5756,6 +5793,14 @@ impl Workspace {
                                     chunk.retry_count
                                 )),
                         )
+                        .when_some(chunk.error.as_ref(), |this, error| {
+                            this.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(c.red))
+                                    .child(error.clone()),
+                            )
+                        })
                 });
             div()
                 .flex()
