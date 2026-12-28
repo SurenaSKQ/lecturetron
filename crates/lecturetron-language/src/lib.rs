@@ -2,50 +2,30 @@
 //! Persian normalization follows the Python implementation's operation order
 //! so combining repairs remain idempotent.
 
-use lecturetron_config::PostprocessSettings;
+use lecturetron_config::{EffectiveConfig, PostprocessSettings};
 use regex::Regex;
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
 const ZWNJ: char = '\u{200c}';
-const DEFAULT_FILLERS: [&str; 6] = ["یه", "اِ", "امم", "،嗯", "اکه", "اگه"];
 
-/// Persian-focused normalization policy. Filler terms and repeat threshold are
-/// kept explicit here until they become first-class project configuration.
+/// Persian-focused normalization policy, including project-configured noise rules.
 #[derive(Clone, Debug)]
 pub struct PersianNormalizer {
     pub settings: PostprocessSettings,
-    pub filler_words: Vec<String>,
-    pub max_word_repeat: usize,
 }
 
 impl Default for PersianNormalizer {
     fn default() -> Self {
         Self {
-            settings: PostprocessSettings {
-                enabled: true,
-                remove_fillers: true,
-                collapse_repeats: true,
-                drop_hallucinations: true,
-                sentence_split: true,
-                persian_normalize: true,
-                persian_digits: true,
-                fix_half_space: true,
-                strip_tatweel: true,
-                normalize_arabic_letters: true,
-            },
-            filler_words: DEFAULT_FILLERS.iter().map(|s| (*s).to_owned()).collect(),
-            max_word_repeat: 3,
+            settings: EffectiveConfig::default().postprocess,
         }
     }
 }
 
 impl PersianNormalizer {
     pub fn with_settings(settings: PostprocessSettings) -> Self {
-        Self {
-            settings,
-            ..Self::default()
-        }
+        Self { settings }
     }
 
     /// Normalize text in the same sequence as the established Python path.
@@ -68,7 +48,7 @@ impl PersianNormalizer {
             out = normalize_punctuation(&out);
         }
         if self.settings.remove_fillers {
-            for filler in &self.filler_words {
+            for filler in &self.settings.filler_words {
                 out = remove_filler(&out, filler);
             }
         }
@@ -77,7 +57,7 @@ impl PersianNormalizer {
             out = fix_half_space_text(&out);
         }
         if self.settings.collapse_repeats {
-            out = collapse_repeats(&out, self.max_word_repeat);
+            out = collapse_repeats(&out, self.settings.max_word_repeat as usize);
         }
         collapse_spaces(&out)
     }
@@ -402,12 +382,20 @@ mod tests {
         ))
         .expect("shared Persian normalization fixture is valid JSON");
         assert_eq!(fixture["schema_version"].as_u64(), Some(1));
-        let normalizer = PersianNormalizer::default();
-
         for case in fixture["cases"].as_array().expect("fixture cases") {
             let name = case["name"].as_str().expect("case name");
             let input = case["input"].as_str().expect("case input");
             let expected = case["expected"].as_str().expect("expected output");
+            let mut settings = serde_json::to_value(EffectiveConfig::default().postprocess)
+                .expect("default settings serialize");
+            if let Some(overrides) = case.get("settings").and_then(serde_json::Value::as_object) {
+                settings
+                    .as_object_mut()
+                    .expect("settings are an object")
+                    .extend(overrides.clone());
+            }
+            let settings = serde_json::from_value(settings).expect("case settings are valid");
+            let normalizer = PersianNormalizer::with_settings(settings);
             let actual = normalizer.normalize(input);
             assert_eq!(actual, expected, "{name}");
             assert_eq!(

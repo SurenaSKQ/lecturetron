@@ -18,6 +18,10 @@
     { "name": "zwnj_between_number_and_word", "input": "۲۰۲۴‌سال", "expected": "۲۰۲۴ سال" },
     { "name": "remove_invisible_controls", "input": "سلام​ دنیا‮", "expected": "سلام دنیا" },
     { "name": "preserve_alef_madda", "input": "آب آموزش", "expected": "آب آموزش" },
-    { "name": "punctuation_without_spacing", "input": "سلام،دنیا", "expected": "سلام،دنیا" }
+    { "name": "punctuation_without_spacing", "input": "سلام،دنیا", "expected": "سلام،دنیا" },
+    { "name": "configured_filler_words", "input": "خب این یه کتاب", "settings": { "filler_words": ["خب"] }, "expected": "این یه کتاب" },
+    { "name": "preserve_fillers_when_disabled", "input": "یه کتاب", "settings": { "remove_fillers": false }, "expected": "یه کتاب" },
+    { "name": "configured_repeat_threshold", "input": "مووود", "settings": { "max_word_repeat": 4 }, "expected": "مووود" },
+    { "name": "preserve_repeats_when_disabled", "input": "خوب خوب خوب خوب", "settings": { "collapse_repeats": false }, "expected": "خوب خوب خوب خوب" }
   ]
 }

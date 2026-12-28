@@ -34,9 +34,10 @@ def test_shared_persian_normalization_goldens_match_python() -> None:
     assert fixture["schema_version"] == 1
 
     for case in fixture["cases"]:
-        actual = _norm(case["input"])
+        config = PostprocessConfig(**case.get("settings", {}))
+        actual = PersianNormalizer(config).normalize(case["input"])
         assert actual == case["expected"], case["name"]
-        assert _norm(actual) == actual, case["name"]
+        assert PersianNormalizer(config).normalize(actual) == actual, case["name"]
 
 
 def _norm(text: str) -> str:

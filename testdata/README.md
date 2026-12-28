@@ -14,4 +14,5 @@ duplicate rejection, sentence blending, and clipping of timed padding words.
 `persian-normalization-golden-v1.json` records expected default Persian text
 normalization for Arabic letter variants, digits, punctuation, fillers,
 repetitions, mixed scripts, ZWNJ repair, and invisible controls. Both the Python
-and Rust language tests consume this file and check idempotence.
+and Rust language tests consume this file, check idempotence, and exercise
+project overrides for filler terms and repeat thresholds.

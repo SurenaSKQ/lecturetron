@@ -202,7 +202,11 @@ fn default_noise_reduction_strength() -> f32 {
 pub struct PostprocessSettings {
     pub enabled: bool,
     pub remove_fillers: bool,
+    #[serde(default = "default_filler_words")]
+    pub filler_words: Vec<String>,
     pub collapse_repeats: bool,
+    #[serde(default = "default_max_word_repeat")]
+    pub max_word_repeat: u32,
     pub drop_hallucinations: bool,
     pub sentence_split: bool,
     pub persian_normalize: bool,
@@ -210,6 +214,17 @@ pub struct PostprocessSettings {
     pub fix_half_space: bool,
     pub strip_tatweel: bool,
     pub normalize_arabic_letters: bool,
+}
+
+fn default_filler_words() -> Vec<String> {
+    ["یه", "اِ", "امم", "،嗯", "اکه", "اگه"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn default_max_word_repeat() -> u32 {
+    3
 }
 
 /// Full effective configuration used by a planned or active run.
@@ -280,7 +295,9 @@ impl Default for EffectiveConfig {
             postprocess: PostprocessSettings {
                 enabled: true,
                 remove_fillers: true,
+                filler_words: default_filler_words(),
                 collapse_repeats: true,
+                max_word_repeat: default_max_word_repeat(),
                 drop_hallucinations: true,
                 sentence_split: true,
                 persian_normalize: true,
@@ -335,7 +352,9 @@ pub struct ProfilePatch {
     pub max_gain_db: Option<f32>,
     pub postprocess_enabled: Option<bool>,
     pub remove_fillers: Option<bool>,
+    pub filler_words: Option<Vec<String>>,
     pub collapse_repeats: Option<bool>,
+    pub max_word_repeat: Option<u32>,
     pub drop_hallucinations: Option<bool>,
     pub sentence_split: Option<bool>,
     pub persian_normalize: Option<bool>,
@@ -426,7 +445,9 @@ impl ProfilePatch {
         assign!(config.denoise.max_gain_db, self.max_gain_db);
         assign!(config.postprocess.enabled, self.postprocess_enabled);
         assign!(config.postprocess.remove_fillers, self.remove_fillers);
+        assign!(config.postprocess.filler_words, self.filler_words);
         assign!(config.postprocess.collapse_repeats, self.collapse_repeats);
+        assign!(config.postprocess.max_word_repeat, self.max_word_repeat);
         assign!(
             config.postprocess.drop_hallucinations,
             self.drop_hallucinations
@@ -680,6 +701,11 @@ pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
             "model temperature must be finite and non-negative",
         ));
     }
+    if config.postprocess.max_word_repeat < 2 {
+        return Err(ConfigError::InvalidValue(
+            "maximum repeated-character count must be at least two",
+        ));
+    }
     if config
         .model
         .max_vram_gb
@@ -861,6 +887,12 @@ mod tests {
         ] {
             denoise.remove(field);
         }
+        let postprocess = value
+            .get_mut("postprocess")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("postprocess object");
+        postprocess.remove("filler_words");
+        postprocess.remove("max_word_repeat");
 
         let decoded: EffectiveConfig = serde_json::from_value(value).expect("legacy config loads");
 
@@ -874,6 +906,8 @@ mod tests {
         assert_eq!(decoded.denoise.preemphasis, 0.97);
         assert_eq!(decoded.denoise.target_dbfs, -20.0);
         assert!(decoded.denoise.denoise_only_speech);
+        assert_eq!(decoded.postprocess.filler_words, default_filler_words());
+        assert_eq!(decoded.postprocess.max_word_repeat, 3);
     }
 
     #[test]
@@ -898,5 +932,18 @@ mod tests {
             validate(&config),
             Err(ConfigError::InvalidValue(_))
         ));
+    }
+
+    #[test]
+    fn validates_postprocess_repeat_threshold() {
+        let mut config = EffectiveConfig::default();
+        config.postprocess.max_word_repeat = 1;
+
+        assert_eq!(
+            validate(&config),
+            Err(ConfigError::InvalidValue(
+                "maximum repeated-character count must be at least two"
+            ))
+        );
     }
 }
