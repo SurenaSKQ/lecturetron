@@ -41,6 +41,14 @@ enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy)]
+enum PaletteCommand {
+    NewProject,
+    AddAudio,
+    StartRun,
+    Page(Page),
+}
+
 impl Page {
     const ALL: [(Self, &'static str, &'static str); 7] = [
         (Self::Projects, "PR", "Projects"),
@@ -98,6 +106,7 @@ struct Workspace {
     dark: bool,
     undo_stack: Vec<EditStep>,
     redo_stack: Vec<EditStep>,
+    command_palette_open: bool,
 }
 
 #[derive(Clone)]
@@ -1149,6 +1158,12 @@ impl Render for Workspace {
             .bg(rgb(colors.paper))
             .text_color(rgb(colors.ink))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.command_palette_open {
+                    cx.stop_propagation();
+                    this.command_palette_open = false;
+                    cx.notify();
+                    return;
+                }
                 let command =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                 if !command {
@@ -1177,6 +1192,11 @@ impl Render for Workspace {
                         this.page = Page::Exports;
                         cx.notify();
                     }
+                    "p" => {
+                        cx.stop_propagation();
+                        this.command_palette_open = !this.command_palette_open;
+                        cx.notify();
+                    }
                     _ => {}
                 }
             }))
@@ -1197,6 +1217,9 @@ impl Render for Workspace {
                     }),
             )
             .child(self.render_status(colors))
+            .when(self.command_palette_open, |this| {
+                this.child(self.render_command_palette(colors, cx))
+            })
     }
 }
 
@@ -2941,6 +2964,73 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn run_palette_command(&mut self, command: PaletteCommand, cx: &mut Context<Self>) {
+        self.command_palette_open = false;
+        match command {
+            PaletteCommand::NewProject => self.create_empty_project(cx),
+            PaletteCommand::AddAudio => self.pick_audio_files(cx),
+            PaletteCommand::StartRun => {
+                self.page = Page::Runs;
+                self.pick_model_and_start_run(None, cx);
+            }
+            PaletteCommand::Page(page) => {
+                self.page = page;
+                if page == Page::Audio {
+                    self.edit_buffer = None;
+                    self.load_waveform(cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_command_palette(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let commands = [
+            (PaletteCommand::NewProject, "Create project"),
+            (PaletteCommand::AddAudio, "Add or import audio"),
+            (PaletteCommand::StartRun, "Start transcription run"),
+            (PaletteCommand::Page(Page::Projects), "Go to Projects"),
+            (PaletteCommand::Page(Page::Overview), "Go to Overview"),
+            (PaletteCommand::Page(Page::Transcript), "Go to Transcript"),
+            (PaletteCommand::Page(Page::Audio), "Go to Audio"),
+            (PaletteCommand::Page(Page::Runs), "Go to Runs"),
+            (PaletteCommand::Page(Page::Exports), "Go to Exports"),
+            (PaletteCommand::Page(Page::Settings), "Go to Settings"),
+        ];
+        div()
+            .id("command-palette")
+            .absolute()
+            .top(px(50.))
+            .left(px(280.))
+            .w(px(420.))
+            .p(px(8.))
+            .bg(rgb(c.white))
+            .border_1()
+            .border_color(rgb(c.blue))
+            .shadow_lg()
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(7.))
+                    .text_size(px(11.))
+                    .text_color(rgb(c.muted))
+                    .child("COMMAND PALETTE · Ctrl/⌘ P to close"),
+            )
+            .children(commands.into_iter().map(|(command, label)| {
+                div()
+                    .id(format!("palette-command-{label}"))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(c.selected)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_palette_command(command, cx);
+                    }))
+                    .child(label)
+            }))
+            .into_any_element()
+    }
+
     fn runs_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(project_path) = self.selected.as_ref() else {
             return self
@@ -3659,6 +3749,7 @@ fn main() {
                         dark: false,
                         undo_stack: Vec::new(),
                         redo_stack: Vec::new(),
+                        command_palette_open: false,
                     };
                     workspace.load_projects();
                     workspace
