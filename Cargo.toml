@@ -12,6 +12,7 @@ members = [
     "crates/lecturetron-audio",
     "crates/lecturetron-language",
     "crates/lecturetron-models",
+    "crates/lecturetron-eval",
 ]
 [workspace.package]
 edition = "2024"

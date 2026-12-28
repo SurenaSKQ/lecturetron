@@ -1,0 +1,16 @@
+[package]
+name = "lecturetron-eval"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+lecturetron-language = { path = "../lecturetron-language" }
+serde.workspace = true
+thiserror.workspace = true
+toml = "1.2"
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile = "3.24"

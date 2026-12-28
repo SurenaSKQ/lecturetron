@@ -134,6 +134,28 @@ several items rather than one long one:
 HOW TO SCORE
 ============
 
+The Rust CLI can score one already-generated hypothesis directly. It uses
+the Rust implementation of Persian comparison normalization and emits a
+readable summary or versioned JSON:
+
+  cargo run -p lecturetron-cli -- eval score \
+      --reference ref.txt --hypothesis hyp.txt
+  cargo run -p lecturetron-cli -- --json eval score \
+      --reference ref.txt --hypothesis hyp.txt
+
+Blank lines and lines beginning with `#` are ignored in reference files.
+The hypothesis is read as-is. This command does not run a model; use raw
+engine output so the score measures recognition rather than post-processing.
+
+The manifest scorer evaluates every item with an available `<id>.txt` file
+and reports per-item scores, missing hypotheses, and a reference-length-weighted
+mean:
+
+  cargo run -p lecturetron-cli -- eval corpus \
+      --manifest eval/manifest.toml --hypothesis-dir out/
+  cargo run -p lecturetron-cli -- --json eval corpus \
+      --manifest eval/manifest.toml --hypothesis-dir out/ --item lecture-01
+
 One reference against one transcript:
 
   python scripts/eval_cer.py --reference ref.txt --hypothesis hyp.txt

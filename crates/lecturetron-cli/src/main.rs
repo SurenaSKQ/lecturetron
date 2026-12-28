@@ -42,6 +42,10 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Doctor,
+    Eval {
+        #[command(subcommand)]
+        command: EvalCommand,
+    },
     Models {
         #[command(subcommand)]
         command: Option<ModelsCommand>,
@@ -54,6 +58,24 @@ enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EvalCommand {
+    Score {
+        #[arg(long)]
+        reference: std::path::PathBuf,
+        #[arg(long)]
+        hypothesis: std::path::PathBuf,
+    },
+    Corpus {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        hypothesis_dir: std::path::PathBuf,
+        #[arg(long)]
+        item: Option<String>,
     },
 }
 
@@ -350,6 +372,8 @@ enum Output {
     Export(ExportExecutionSummary),
     Exports(Vec<ExportSummary>),
     EffectiveConfig(EffectiveConfig),
+    Evaluation(lecturetron_eval::CerScore),
+    EvalCorpus(lecturetron_eval::CorpusScore),
 }
 
 #[derive(Serialize)]
@@ -374,6 +398,8 @@ enum CliError {
     Export(#[from] ExportError),
     #[error(transparent)]
     ModelFetch(#[from] ModelFetchError),
+    #[error(transparent)]
+    Evaluation(#[from] lecturetron_eval::EvalError),
     #[error("could not install Ctrl+C handler: {0}")]
     SignalHandler(#[from] ctrlc::Error),
     #[error("--start-ms and --end-ms must be supplied together")]
@@ -393,6 +419,35 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), CliError> {
     let output = match cli.command {
         Command::Doctor => Output::Doctor(doctor_report()),
+        Command::Eval {
+            command:
+                EvalCommand::Score {
+                    reference,
+                    hypothesis,
+                },
+        } => {
+            let reference = lecturetron_eval::read_reference(reference)?;
+            let hypothesis = std::fs::read_to_string(hypothesis)?;
+            Output::Evaluation(lecturetron_eval::character_error_rate(
+                &reference,
+                &hypothesis,
+            ))
+        }
+        Command::Eval {
+            command:
+                EvalCommand::Corpus {
+                    manifest,
+                    hypothesis_dir,
+                    item,
+                },
+        } => {
+            let corpus = lecturetron_eval::load_eval_set(manifest)?;
+            Output::EvalCorpus(lecturetron_eval::score_corpus(
+                &corpus,
+                hypothesis_dir,
+                item.as_deref(),
+            )?)
+        }
         Command::Models { command: None } => Output::Models(model_catalog()),
         Command::Models {
             command:
@@ -1102,6 +1157,38 @@ fn print_text(output: Output) {
             println!("Chunk target: {} seconds", config.chunking.target_seconds);
             println!("Maximum chunk: {} seconds", config.chunking.max_seconds);
         }
+        Output::Evaluation(score) => println!(
+            "CER {:.2}% | S {} D {} I {} | ref {} chars | hyp {} chars",
+            score.cer * 100.0,
+            score.substitutions,
+            score.deletions,
+            score.insertions,
+            score.reference_chars,
+            score.hypothesis_chars,
+        ),
+        Output::EvalCorpus(corpus) => {
+            for item in &corpus.items {
+                println!(
+                    "{}: CER {:.2}% | S {} D {} I {} | ref {} hyp {}",
+                    item.item,
+                    item.score.cer * 100.0,
+                    item.score.substitutions,
+                    item.score.deletions,
+                    item.score.insertions,
+                    item.score.reference_chars,
+                    item.score.hypothesis_chars,
+                );
+            }
+            println!(
+                "{}: weighted CER {:.2}% over {} item(s)",
+                corpus.name,
+                corpus.mean_cer * 100.0,
+                corpus.items.len(),
+            );
+            for item in corpus.skipped_items {
+                println!("Skipped {item}: no hypothesis file was found.");
+            }
+        }
     }
 }
 
@@ -1180,6 +1267,57 @@ fn print_models(report: ModelCatalogReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_eval_score_paths() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "eval",
+            "score",
+            "--reference",
+            "ref.txt",
+            "--hypothesis",
+            "hyp.txt",
+        ])
+        .expect("evaluation score command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Eval {
+                command: EvalCommand::Score { reference, hypothesis }
+            } if reference == std::path::Path::new("ref.txt")
+                && hypothesis == std::path::Path::new("hyp.txt")
+        ));
+    }
+
+    #[test]
+    fn parses_eval_corpus_paths_and_optional_item() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "eval",
+            "corpus",
+            "--manifest",
+            "eval/manifest.toml",
+            "--hypothesis-dir",
+            "out",
+            "--item",
+            "lecture-01",
+        ])
+        .expect("evaluation corpus command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Eval {
+                command: EvalCommand::Corpus {
+                    manifest,
+                    hypothesis_dir,
+                    item: Some(item),
+                }
+            } if manifest == std::path::Path::new("eval/manifest.toml")
+                && hypothesis_dir == std::path::Path::new("out")
+                && item == "lecture-01"
+        ));
+    }
 
     #[test]
     fn parses_profile_and_json_commands() {

@@ -15,6 +15,17 @@ safe. To use a corpus, point the manifest at the files and run:
   python scripts/eval_cer.py --manifest eval/manifest.toml \
       --hypothesis-dir out/
 
+For one reference/hypothesis pair with the Rust CLI:
+
+  cargo run -p lecturetron-cli -- eval score \
+      --reference eval/items/lecture-01/reference.txt \
+      --hypothesis out/lecture-01.txt
+
+To score available outputs for every manifest item:
+
+  cargo run -p lecturetron-cli -- eval corpus \
+      --manifest eval/manifest.toml --hypothesis-dir out/
+
 docs/evaluation.txt holds the format, the rules for writing a reference
 and the way to score an engine.
 
