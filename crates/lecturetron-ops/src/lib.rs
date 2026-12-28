@@ -252,6 +252,24 @@ pub enum WorkspaceNextAction {
     ExportTranscript,
 }
 
+/// One persisted run or export event shown in the project activity timeline.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WorkspaceActivity {
+    pub id: String,
+    pub kind: WorkspaceActivityKind,
+    pub timestamp: i64,
+    pub state: String,
+    pub summary: String,
+}
+
+/// The durable record family behind one activity timeline entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceActivityKind {
+    Run,
+    Export,
+}
+
 /// Immutable project workspace read model shared by the CLI and GUI.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WorkspaceSnapshot {
@@ -261,6 +279,7 @@ pub struct WorkspaceSnapshot {
     pub latest_run: Option<RunSummary>,
     pub latest_revision: Option<RevisionSummary>,
     pub recent_exports: Vec<lecturetron_project::ExportSummary>,
+    pub recent_activity: Vec<WorkspaceActivity>,
     pub unresolved_review_items: Vec<ReviewItemSummary>,
     pub doubtful_segments: usize,
     pub low_confidence_words: usize,
@@ -547,8 +566,35 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
     let runs = project.runs()?;
     let revisions = project.revisions()?;
     let exports = project.exports()?;
-    let latest_run = runs.into_iter().next();
+    let latest_run = runs.first().cloned();
     let latest_revision = revisions.into_iter().next();
+    let mut recent_activity = runs
+        .iter()
+        .map(|run| WorkspaceActivity {
+            id: format!("run:{}", run.id.as_str()),
+            kind: WorkspaceActivityKind::Run,
+            timestamp: run.finished_at.unwrap_or(run.started_at),
+            state: run.state.clone(),
+            summary: format!(
+                "Transcription run · {} chunks complete, {} failed",
+                run.chunks_done, run.chunks_failed
+            ),
+        })
+        .chain(exports.iter().map(|export| WorkspaceActivity {
+            id: format!("export:{}", export.id.as_str()),
+            kind: WorkspaceActivityKind::Export,
+            timestamp: export.finished_at.unwrap_or(export.created_at),
+            state: export.state.clone(),
+            summary: format!("Export · {}", export.formats.join(", ")),
+        }))
+        .collect::<Vec<_>>();
+    recent_activity.sort_by(|left, right| {
+        right
+            .timestamp
+            .cmp(&left.timestamp)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    recent_activity.truncate(10);
     let unresolved_review_items = if let Some(revision) = &latest_revision {
         project
             .review_items(&revision.id)?
@@ -590,12 +636,13 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
         workspace_revision_action(latest_revision.as_ref())
     };
     Ok(WorkspaceSnapshot {
-        schema_version: 1,
+        schema_version: 2,
         project: summary,
         sources,
         latest_run,
         latest_revision,
         recent_exports: exports.into_iter().take(5).collect(),
+        recent_activity,
         unresolved_review_items,
         doubtful_segments,
         low_confidence_words,

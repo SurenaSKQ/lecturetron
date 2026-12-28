@@ -31,6 +31,7 @@ use lecturetron_project::{
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -2320,6 +2321,47 @@ impl Workspace {
                         )
                 }))
         };
+        let activity = if snapshot.recent_activity.is_empty() {
+            div()
+                .text_color(rgb(c.muted))
+                .child("Project activity will appear here after a run or export.")
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .children(snapshot.recent_activity.iter().map(|item| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(item.summary.clone())
+                                .child(div().text_size(px(11.)).text_color(rgb(c.muted)).child(
+                                    format!(
+                                        "{} · {}",
+                                        match item.kind {
+                                            lecturetron_ops::WorkspaceActivityKind::Run => "Run",
+                                            lecturetron_ops::WorkspaceActivityKind::Export =>
+                                                "Export",
+                                        },
+                                        item.state
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(c.muted))
+                                .child(format_activity_age(item.timestamp)),
+                        )
+                }))
+        };
         div()
             .id("overview-scroll")
             .size_full()
@@ -2401,6 +2443,7 @@ impl Workspace {
                     ))
                     .child(section_card("RECENT EXPORTS", exports, c)),
             )
+            .child(section_card("RECENT ACTIVITY", activity, c))
             .into_any_element()
     }
 
@@ -5022,6 +5065,23 @@ fn format_timestamp(seconds: f64) -> String {
         (total / 60) % 60,
         total % 60
     )
+}
+
+fn format_activity_age(timestamp: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    let timestamp = u64::try_from(timestamp).unwrap_or_default();
+    let elapsed = now.saturating_sub(timestamp);
+    if elapsed < 60 {
+        "just now".to_owned()
+    } else if elapsed < 3_600 {
+        format!("{} min ago", elapsed / 60)
+    } else if elapsed < 86_400 {
+        format!("{} hr ago", elapsed / 3_600)
+    } else {
+        format!("{} days ago", elapsed / 86_400)
+    }
 }
 
 fn compact_diff_text(text: Option<&str>) -> String {
