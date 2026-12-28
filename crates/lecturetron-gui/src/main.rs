@@ -1,7 +1,7 @@
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, FontWeight, IntoElement, Render, SharedString, Window,
-    WindowBounds, WindowOptions, div, px, rgb, size,
+    App, Bounds, Context, Entity, FontWeight, IntoElement, PathPromptOptions, Render, SharedString,
+    Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 use gpui_base::Input;
 use gpui_base::input::InputState;
@@ -9,11 +9,12 @@ use gpui_platform::application;
 use lecturetron_config::EffectiveConfig;
 use lecturetron_ops::{
     DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ProfileSummary,
-    RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot, create_draft_revision, doctor_report,
-    edit_revision_segment, effective_config, export_history, export_revision, list_projects,
-    list_runs, model_catalog, profile_catalog, project_effective_config, project_waveform_snapshot,
-    publish_revision, reexport, restore_engine_segment, revision_catalog, revision_snapshot,
-    run_detail_snapshot, workspace_snapshot,
+    RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot, add_audio_source,
+    create_draft_revision, create_project, doctor_report, edit_revision_segment, effective_config,
+    export_history, export_revision, list_projects, list_runs, model_catalog, profile_catalog,
+    project_effective_config, project_waveform_snapshot, publish_revision, reexport,
+    restore_engine_segment, revision_catalog, revision_snapshot, run_detail_snapshot,
+    workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -98,6 +99,85 @@ impl Workspace {
             }
             Err(error) => self.error = Some(format!("Could not load projects: {error}")),
         }
+    }
+
+    fn create_empty_project(&mut self, cx: &mut Context<Self>) {
+        let name = format!("Lecture project {}", self.projects.len() + 1);
+        match create_project("projects", &name) {
+            Ok(project) => {
+                self.selected = Some(project.path);
+                self.page = Page::Overview;
+                self.error = None;
+                self.load_projects();
+                cx.notify();
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not create project: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn pick_audio_files(&mut self, cx: &mut Context<Self>) {
+        let existing_project = self.selected.clone();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select lecture audio files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver.await;
+            let outcome = match picked {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => {
+                    let result = cx
+                        .background_spawn(async move {
+                            let project_path = if let Some(project_path) = existing_project {
+                                project_path
+                            } else {
+                                let first_name = paths
+                                    .first()
+                                    .and_then(|path| path.file_stem())
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .filter(|name| !name.trim().is_empty())
+                                    .unwrap_or_else(|| "Lecture recording".to_owned());
+                                create_project("projects", &first_name)
+                                    .map_err(|error| error.to_string())?
+                                    .path
+                            };
+                            for path in paths {
+                                add_audio_source(&project_path, path, true)
+                                    .map_err(|error| error.to_string())?;
+                            }
+                            Ok::<PathBuf, String>(project_path)
+                        })
+                        .await;
+                    result.map(Some)
+                }
+                Ok(Ok(_)) => Ok(None),
+                Ok(Err(error)) => Err(format!("Could not open audio picker: {error}")),
+                Err(error) => Err(format!("Could not read audio selection: {error}")),
+            };
+            let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
+                match outcome {
+                    Ok(Some(project_path)) => {
+                        workspace.selected = Some(project_path);
+                        workspace.page = Page::Overview;
+                        workspace.error = None;
+                        workspace.load_projects();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        workspace.load_projects();
+                        workspace.error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+            update_result?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn load_snapshot(&mut self) {
@@ -449,6 +529,32 @@ impl Workspace {
             .child(div().text_color(rgb(c.muted)).child(title))
             .child(div().w(px(1.)).h(px(20.)).bg(rgb(c.line)))
             .child(div().child(self.page.title()))
+            .child(
+                div()
+                    .id("new-project-action")
+                    .px(px(9.))
+                    .py(px(5.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|this, _, _, cx| this.create_empty_project(cx)))
+                    .child("New project"),
+            )
+            .child(
+                div()
+                    .id("add-audio-action")
+                    .px(px(9.))
+                    .py(px(5.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_audio_files(cx)))
+                    .child("Add audio"),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -621,7 +727,7 @@ impl Workspace {
 
     fn render_page(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
-            Page::Projects => self.projects_page(c),
+            Page::Projects => self.projects_page(c, cx),
             Page::Overview => self.overview_page(c),
             Page::Transcript => self.transcript_page(c, cx),
             Page::Audio => self.audio_page(c, cx),
@@ -639,7 +745,7 @@ impl Workspace {
             .child(body)
     }
 
-    fn projects_page(&self, c: Palette) -> gpui::AnyElement {
+    fn projects_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let sub = if self.projects.is_empty() {
             "Create or import a project to begin the local workflow."
         } else {
@@ -667,10 +773,24 @@ impl Workspace {
                     .bg(rgb(c.white))
                     .p(px(12.))
                     .children(self.projects.iter().map(|project| {
-                        div().py(px(7.)).child(format!(
-                            "{}   ·   {} sources   ·   {}",
-                            project.title, project.source_count, project.state
-                        ))
+                        let path = project.path.clone();
+                        let selected = self.selected.as_ref() == Some(&project.path);
+                        div()
+                            .id(format!("project-{}", project.id.as_str()))
+                            .py(px(7.))
+                            .px(px(8.))
+                            .bg(rgb(if selected { c.selected } else { c.white }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected = Some(path.clone());
+                                this.page = Page::Overview;
+                                this.load_snapshot();
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{}   ·   {} sources   ·   {}",
+                                project.title, project.source_count, project.state
+                            ))
                     })),
             )
             .into_any_element()
