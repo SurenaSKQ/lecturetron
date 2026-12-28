@@ -1393,9 +1393,17 @@ fn print_text(output: Output) {
         ),
         Output::EvalCorpus(corpus) => {
             for item in &corpus.items {
+                let notes = if item.notes.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", item.notes)
+                };
                 println!(
-                    "{}: CER {:.2}% | WER {:.2}% | char S {} D {} I {} | word S {} D {} I {}",
+                    "{} [{} · {:.0}s{}]: CER {:.2}% | WER {:.2}% | char S {} D {} I {} | word S {} D {} I {}",
                     item.item,
+                    item.language,
+                    item.seconds,
+                    notes,
                     item.score.cer * 100.0,
                     item.word_score.wer * 100.0,
                     item.score.substitutions,

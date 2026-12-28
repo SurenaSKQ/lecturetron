@@ -78,6 +78,9 @@ pub struct CorpusScore {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NamedItemScore {
     pub item: String,
+    pub language: String,
+    pub seconds: f64,
+    pub notes: String,
     #[serde(flatten)]
     pub score: ItemScore,
     pub word_score: WordErrorScore,
@@ -237,6 +240,9 @@ pub fn score_corpus(
         let word_score = word_error_rate(&reference, &hypothesis);
         items.push(NamedItemScore {
             item: item.id.clone(),
+            language: item.language.clone(),
+            seconds: item.seconds,
+            notes: item.notes.clone(),
             score: ItemScore {
                 substitutions: score.substitutions,
                 deletions: score.deletions,
