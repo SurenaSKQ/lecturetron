@@ -2034,6 +2034,10 @@ mod tests {
         let root = tempfile::tempdir().expect("temporary root");
         let project =
             ProjectStore::create(root.path(), "Persian revision").expect("project creation");
+        let mut project_config = EffectiveConfig::default();
+        project_config.postprocess.filler_words = vec!["خب".to_owned()];
+        project_config.postprocess.max_word_repeat = 4;
+        set_project_config(&project.path, &project_config).expect("custom postprocess saves");
         let mut store = ProjectStore::open(&project.path).expect("project opens");
         let run_id = store
             .start_run(RunStart {
@@ -2047,28 +2051,50 @@ mod tests {
                 plan_fingerprint: "plan-fingerprint",
             })
             .expect("run starts");
-        let segments = [Segment {
-            id: SegmentId::new("engine-segment-1").expect("segment identifier"),
-            start_seconds: 0.0,
-            end_seconds: 2.0,
-            text: "كتابها".to_owned(),
-            language_tag: Some("fa".to_owned()),
-            speaker: None,
-            confidence: Some(0.9),
-            words: vec![Word {
-                text: "كتابها".to_owned(),
+        let segments = [
+            Segment {
+                id: SegmentId::new("engine-segment-1").expect("segment identifier"),
                 start_seconds: 0.0,
                 end_seconds: 2.0,
+                text: "كتابها".to_owned(),
+                language_tag: Some("fa".to_owned()),
+                speaker: None,
                 confidence: Some(0.9),
-            }],
-        }];
+                words: vec![Word {
+                    text: "كتابها".to_owned(),
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    confidence: Some(0.9),
+                }],
+            },
+            Segment {
+                id: SegmentId::new("engine-segment-2").expect("segment identifier"),
+                start_seconds: 2.1,
+                end_seconds: 3.0,
+                text: "خب درس".to_owned(),
+                language_tag: Some("fa".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+            Segment {
+                id: SegmentId::new("engine-segment-3").expect("segment identifier"),
+                start_seconds: 3.1,
+                end_seconds: 3.8,
+                text: "مووود".to_owned(),
+                language_tag: Some("fa".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+        ];
         store
             .save_chunk(
                 &run_id,
                 ChunkSave {
                     ordinal: 0,
                     start_seconds: 0.0,
-                    end_seconds: 2.0,
+                    end_seconds: 4.0,
                     segments: &segments,
                     elapsed_ms: 500,
                     error: None,
@@ -2103,20 +2129,27 @@ mod tests {
         assert_eq!(raw.segments[0].text, "كتابها");
         assert_eq!(draft.segments[0].text, "کتاب‌ها");
         assert!(draft.segments[0].words.is_empty());
+        assert_eq!(draft.segments[1].text, "درس");
+        assert_eq!(draft.segments[2].text, "مووود");
         let diff = compare_revisions(
             &project.path,
             engine_revision.as_str(),
             normalized_revision.as_str(),
         )
         .expect("revision comparison succeeds");
-        assert_eq!(diff.edited, 1);
+        assert_eq!(diff.edited, 2);
         assert_eq!(diff.added, 0);
         assert_eq!(diff.removed, 0);
-        assert_eq!(diff.changes[0].segment_id, raw.segments[0].id.as_str());
-        assert!(!diff.changes[0].timing_changed);
-        assert!(diff.changes[0].word_alignment_changed);
-        assert_eq!(diff.changes[0].before_text.as_deref(), Some("كتابها"));
-        assert_eq!(diff.changes[0].after_text.as_deref(), Some("کتاب‌ها"));
+        let first_change = diff
+            .changes
+            .iter()
+            .find(|change| change.segment_id == raw.segments[0].id.as_str())
+            .expect("first segment has a normalization change");
+        assert_eq!(first_change.segment_id, raw.segments[0].id.as_str());
+        assert!(!first_change.timing_changed);
+        assert!(first_change.word_alignment_changed);
+        assert_eq!(first_change.before_text.as_deref(), Some("كتابها"));
+        assert_eq!(first_change.after_text.as_deref(), Some("کتاب‌ها"));
         assert!(
             revision_edit_history_state(&project.path, normalized_revision.as_str())
                 .expect("normalized edit history loads")
@@ -2126,20 +2159,17 @@ mod tests {
             undo_revision_edit(&project.path, normalized_revision.as_str())
                 .expect("normalization can be undone")
                 .as_ref(),
-            Some(&raw.segments[0].id)
+            Some(&raw.segments[1].id)
         );
-        assert_eq!(
-            revision_snapshot(&project.path, normalized_revision.as_str())
-                .expect("undo restores prior segment text")
-                .segments[0]
-                .text,
-            "كتابها"
-        );
+        let undone = revision_snapshot(&project.path, normalized_revision.as_str())
+            .expect("undo restores prior segment text");
+        assert_eq!(undone.segments[0].text, "کتاب‌ها");
+        assert_eq!(undone.segments[1].text, "خب درس");
         assert_eq!(
             redo_revision_edit(&project.path, normalized_revision.as_str())
                 .expect("normalization can be redone")
                 .as_ref(),
-            Some(&raw.segments[0].id)
+            Some(&raw.segments[1].id)
         );
 
         let right_id = split_revision_segment(
@@ -2156,7 +2186,7 @@ mod tests {
                 .expect("split revision loads")
                 .segments
                 .len(),
-            2
+            4
         );
         merge_revision_segments(
             &project.path,
@@ -2210,11 +2240,14 @@ mod tests {
             raw.segments[0].id.as_str(),
         )
         .expect("draft segment deletes");
+        let after_delete = revision_snapshot(&project.path, normalized_revision.as_str())
+            .expect("deleted revision loads");
+        assert_eq!(after_delete.segments.len(), 2);
         assert!(
-            revision_snapshot(&project.path, normalized_revision.as_str())
-                .expect("deleted revision loads")
+            after_delete
                 .segments
-                .is_empty()
+                .iter()
+                .all(|segment| segment.id != raw.segments[0].id)
         );
     }
 
