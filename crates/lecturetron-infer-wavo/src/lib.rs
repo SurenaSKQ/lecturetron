@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DeviceKind, DevicePreference, EngineCapabilities, EngineDescriptor,
-    EngineId, LanguageSupport, ModelId, Segment, SegmentId, TimingSupport,
+    EngineId, LanguageSupport, ModelId, Segment, SegmentId, TimingSupport, Word,
 };
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
 #[cfg(feature = "hub")]
@@ -237,7 +237,7 @@ impl AsrEngine for WavoEngine {
                 detection: false,
                 language_tags: model.languages().to_vec(),
             },
-            timing: TimingSupport::None,
+            timing: model_timing_support(self.model_id.as_str()),
             max_window_seconds: model
                 .max_audio_ms()
                 .map(|milliseconds| milliseconds.div_ceil(1000)),
@@ -285,6 +285,15 @@ impl AsrEngine for WavoEngine {
         let id = SegmentId::new(format!("{}:wavo:0", audio.block_id)).ok_or_else(|| {
             InferenceError::InvalidAudioBlock("block identifier is empty".to_owned())
         })?;
+        let words = if self
+            .descriptor
+            .as_ref()
+            .is_some_and(|descriptor| descriptor.capabilities.timing == TimingSupport::Word)
+        {
+            timed_words(&transcript, audio)
+        } else {
+            Vec::new()
+        };
         Ok(vec![Segment {
             id,
             start_seconds: audio.start_seconds,
@@ -293,7 +302,7 @@ impl AsrEngine for WavoEngine {
             language_tag: transcript.language,
             speaker: None,
             confidence: None,
-            words: Vec::new(),
+            words,
         }])
     }
 
@@ -316,6 +325,38 @@ impl AsrEngine for WavoEngine {
 
 fn adapter_error(error: impl std::fmt::Display) -> InferenceError {
     InferenceError::Adapter(error.to_string())
+}
+
+fn model_timing_support(model_id: &str) -> TimingSupport {
+    #[cfg(feature = "hub")]
+    if let Some(model) = wavo::hub::MODELS
+        .iter()
+        .find(|model| model.name == model_id)
+        && model.word_times()
+    {
+        return TimingSupport::Word;
+    }
+
+    let _ = model_id;
+    TimingSupport::None
+}
+
+fn timed_words(transcript: &wavo::Transcript, audio: &AudioBlock) -> Vec<Word> {
+    let duration = audio.duration_seconds();
+    transcript
+        .words()
+        .into_iter()
+        .map(|word| {
+            let start = (f64::from(word.start_ms) / 1000.0).min(duration);
+            let end = (f64::from(word.end_ms) / 1000.0).min(duration).max(start);
+            Word {
+                text: word.text,
+                start_seconds: audio.start_seconds + start,
+                end_seconds: audio.start_seconds + end,
+                confidence: None,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -350,6 +391,50 @@ mod tests {
         let result = engine.load(Path::new("models/not-present.gguf"));
 
         assert!(matches!(result, Err(InferenceError::ModelNotFound(_))));
+    }
+
+    #[test]
+    fn converts_wavo_word_times_to_absolute_bounded_project_times() {
+        let mut transcript = wavo::Transcript::default();
+        let mut first = wavo::Token::default();
+        first.piece = "▁salam".to_owned();
+        first.start_ms = 500;
+        let mut second = wavo::Token::default();
+        second.piece = "▁donya".to_owned();
+        second.start_ms = 1_200;
+        transcript.tokens = vec![first, second];
+        let audio = AudioBlock {
+            block_id: "timed-words".to_owned(),
+            start_seconds: 10.0,
+            sample_rate_hz: 16_000,
+            samples: vec![0.0; 32_000],
+        };
+
+        let words = timed_words(&transcript, &audio);
+
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "salam");
+        assert!((words[0].start_seconds - 10.5).abs() < 1e-9);
+        assert!((words[0].end_seconds - 10.7).abs() < 1e-9);
+        assert_eq!(words[1].text, "donya");
+        assert!((words[1].start_seconds - 11.2).abs() < 1e-9);
+        assert!((words[1].end_seconds - 11.4).abs() < 1e-9);
+    }
+
+    #[cfg(feature = "hub")]
+    #[test]
+    fn timing_capabilities_follow_the_pinned_wavo_model_catalog() {
+        let word_timed = wavo::hub::MODELS
+            .iter()
+            .find(|model| model.word_times())
+            .expect("catalog has a word-timed model");
+        let untimed = wavo::hub::MODELS
+            .iter()
+            .find(|model| !model.word_times())
+            .expect("catalog has a model without word timing");
+
+        assert_eq!(model_timing_support(word_timed.name), TimingSupport::Word);
+        assert_eq!(model_timing_support(untimed.name), TimingSupport::None);
     }
 
     #[test]
