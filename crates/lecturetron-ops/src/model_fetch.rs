@@ -179,10 +179,6 @@ fn fetch_variant(
 
     let partial = variant_dir.join(format!(".{}.{}.partial", variant.file_name, Uuid::new_v4()));
     let result = (|| {
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&partial)?;
         let url = format!(
             "https://huggingface.co/{}/resolve/{revision}/{}",
             variant.repository, variant.file_name
@@ -192,8 +188,44 @@ fn fetch_variant(
             .map_err(|error| ModelFetchError::Network(error.to_string()))?;
         let response_bytes = response.body().content_length();
         let total_bytes = response_bytes.or(Some(variant.artifact_bytes));
+        let received_bytes = stream_download(
+            response.into_body().into_reader(),
+            &partial,
+            variant,
+            total_bytes,
+            progress,
+        )?;
+
+        if !progress(progress_snapshot(
+            variant,
+            ModelFetchPhase::Verifying,
+            received_bytes,
+            total_bytes,
+        )) {
+            return Err(ModelFetchError::Cancelled);
+        }
+        publish_verified(variant, &partial, &target)
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(partial);
+    }
+    result
+}
+
+fn stream_download(
+    mut reader: impl Read,
+    partial: &Path,
+    variant: &ModelVariant,
+    total_bytes: Option<u64>,
+    progress: &mut impl FnMut(ModelFetchProgress) -> bool,
+) -> Result<u64, ModelFetchError> {
+    let result = (|| {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(partial)?;
         let mut received_bytes = 0_u64;
-        let mut reader = response.into_body().into_reader();
         let mut buffer = [0_u8; 256 * 1024];
         loop {
             let count = reader.read(&mut buffer)?;
@@ -212,19 +244,8 @@ fn fetch_variant(
             }
         }
         output.sync_all()?;
-        drop(output);
-
-        if !progress(progress_snapshot(
-            variant,
-            ModelFetchPhase::Verifying,
-            received_bytes,
-            total_bytes,
-        )) {
-            return Err(ModelFetchError::Cancelled);
-        }
-        publish_verified(variant, &partial, &target)
+        Ok(received_bytes)
     })();
-
     if result.is_err() {
         let _ = fs::remove_file(partial);
     }
@@ -388,6 +409,27 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn cancellation_after_download_bytes_removes_the_partial_file() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let partial = directory.path().join("download.partial");
+        let variant = whisper_cpp_variants()
+            .into_iter()
+            .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
+            .expect("tiny variant");
+
+        let result = stream_download(
+            io::Cursor::new(b"model bytes"),
+            &partial,
+            &variant,
+            Some(11),
+            &mut |_| false,
+        );
+
+        assert!(matches!(result, Err(ModelFetchError::Cancelled)));
+        assert!(!partial.exists());
     }
 
     #[test]
