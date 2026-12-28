@@ -5953,10 +5953,12 @@ fn is_rtl_text(text: &str, language_tag: Option<&str>) -> bool {
             "ar" | "fa" | "ur" | "ps"
         )
     });
-    language_is_rtl
-        || text.chars().any(|character| {
+    text.chars()
+        .find(|character| character.is_alphabetic())
+        .map(|character| {
             matches!(character as u32, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff)
         })
+        .unwrap_or(language_is_rtl)
 }
 
 fn split_text_midpoint(text: &str) -> Option<(String, String)> {
@@ -6131,5 +6133,15 @@ mod tests {
         assert!(is_activation_key("space"));
         assert!(!is_activation_key("escape"));
         assert!(!is_activation_key("tab"));
+    }
+
+    #[test]
+    fn transcript_alignment_follows_first_strong_character_in_mixed_text() {
+        assert!(is_rtl_text("فارسی Whisper large-v3", Some("fa")));
+        assert!(!is_rtl_text("Whisper large-v3 برای فارسی", Some("fa")));
+        assert!(!is_rtl_text("English only", Some("fa")));
+        assert!(is_rtl_text("... ۱۲۳", Some("fa")));
+        assert!(is_rtl_text("עברית and English", None));
+        assert!(!is_rtl_text("English و فارسی", None));
     }
 }
