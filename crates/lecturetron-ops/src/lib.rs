@@ -435,6 +435,30 @@ pub fn waveform_snapshot(
     })
 }
 
+/// Loads a project's source and builds its bounded waveform timeline snapshot.
+/// Relative source paths are resolved against the project directory here so
+/// GUI callers never need to know the project's storage layout.
+pub fn project_waveform_snapshot(
+    project_path: impl AsRef<Path>,
+    source_id: Option<&str>,
+    bucket_ms: u32,
+) -> Result<WaveformSnapshot, OpsError> {
+    let project = ProjectStore::open(project_path)?;
+    let sources = project.sources()?;
+    let source = match source_id {
+        Some(id) => sources.iter().find(|source| source.id.as_str() == id),
+        None => sources.first(),
+    }
+    .ok_or_else(|| OpsError::Run("requested audio source was not found".to_owned()))?;
+    let source_path = PathBuf::from(&source.path);
+    let source_path = if source_path.is_absolute() {
+        source_path
+    } else {
+        project.path().join(source_path)
+    };
+    waveform_snapshot(source_path, bucket_ms)
+}
+
 /// Analyzes a project source and previews the same VAD/chunking logic used by
 /// transcription, without loading a model or creating a run.
 pub fn preview_source_plan(

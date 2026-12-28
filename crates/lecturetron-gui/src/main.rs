@@ -7,9 +7,10 @@ use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
 use lecturetron_ops::{
-    RunDetailSnapshot, WorkspaceSnapshot, create_draft_revision, edit_revision_segment,
-    list_projects, list_runs, publish_revision, restore_engine_segment, revision_catalog,
-    revision_snapshot, run_detail_snapshot, workspace_snapshot,
+    RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot, create_draft_revision,
+    edit_revision_segment, list_projects, list_runs, project_waveform_snapshot, publish_revision,
+    restore_engine_segment, revision_catalog, revision_snapshot, run_detail_snapshot,
+    workspace_snapshot,
 };
 use lecturetron_project::{ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary};
 use std::path::PathBuf;
@@ -56,6 +57,10 @@ struct Workspace {
     selected_segment_id: Option<String>,
     segment_offset: usize,
     edit_buffer: Option<Entity<InputState>>,
+    waveform: Option<WaveformSnapshot>,
+    waveform_path: Option<String>,
+    waveform_loading: bool,
+    playhead_seconds: f64,
     error: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
@@ -88,6 +93,10 @@ impl Workspace {
         self.selected_segment_id = None;
         self.segment_offset = 0;
         self.edit_buffer = None;
+        self.waveform = None;
+        self.waveform_path = None;
+        self.waveform_loading = false;
+        self.playhead_seconds = 0.0;
         self.snapshot = self
             .selected
             .as_ref()
@@ -200,6 +209,86 @@ impl Workspace {
             },
             Err(error) => self.error = Some(format!("Could not restore engine text: {error}")),
         }
+    }
+
+    fn load_waveform(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.sources.first())
+        else {
+            self.waveform = None;
+            self.waveform_path = None;
+            self.waveform_loading = false;
+            self.error = Some("Add an audio source before opening the audio workspace.".to_owned());
+            cx.notify();
+            return;
+        };
+        if self.waveform_path.as_deref() == Some(source.path.as_str()) && self.waveform.is_some() {
+            return;
+        }
+        let Some(project_path) = self.selected.clone() else {
+            self.error = Some("Select a project before loading its audio.".to_owned());
+            cx.notify();
+            return;
+        };
+        let source_id = source.id.as_str().to_owned();
+        let source_path = source.path.clone();
+        self.waveform = None;
+        self.waveform_path = Some(source_path);
+        self.waveform_loading = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    project_waveform_snapshot(project_path, Some(&source_id), 250)
+                })
+                .await;
+            let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
+                workspace.waveform_loading = false;
+                match result {
+                    Ok(waveform) => workspace.waveform = Some(waveform),
+                    Err(error) => {
+                        workspace.error = Some(format!("Could not analyze audio waveform: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+            update_result?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn select_audio_position(&mut self, seconds: f64, window: &mut Window, cx: &mut Context<Self>) {
+        self.playhead_seconds = seconds.max(0.0);
+        let selected = self.transcript.as_ref().and_then(|snapshot| {
+            snapshot
+                .segments
+                .iter()
+                .find(|segment| {
+                    segment.start_seconds <= self.playhead_seconds
+                        && self.playhead_seconds <= segment.end_seconds
+                })
+                .map(|segment| {
+                    (
+                        segment.id.as_str().to_owned(),
+                        segment.text.clone(),
+                        snapshot.revision.status == "draft",
+                    )
+                })
+        });
+        if let Some((segment_id, text, editable)) = selected {
+            self.selected_segment_id = Some(segment_id);
+            self.selected_run = None;
+            self.edit_buffer =
+                editable.then(|| cx.new(|cx| InputState::new(window, cx).default_value(text)));
+        } else {
+            self.selected_segment_id = None;
+            self.edit_buffer = None;
+        }
+        cx.notify();
     }
 
     fn palette(&self) -> Palette {
@@ -407,6 +496,9 @@ impl Workspace {
                     .text_color(rgb(if active { c.blue } else { c.muted }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = page;
+                        if page == Page::Audio {
+                            this.load_waveform(cx);
+                        }
                         cx.notify();
                     }))
                     .child(
@@ -492,10 +584,22 @@ impl Workspace {
             Page::Projects => self.projects_page(c),
             Page::Overview => self.overview_page(c),
             Page::Transcript => self.transcript_page(c, cx),
-            Page::Audio => self.placeholder_page(c, "Audio workspace", "Waveform, speech regions, chunks, and range selection will share one timeline.").into_any_element(),
+            Page::Audio => self.audio_page(c, cx),
             Page::Runs => self.runs_page(c, cx),
-            Page::Exports => self.placeholder_page(c, "Export center", "Choose a revision, range, formats, and output location.").into_any_element(),
-            Page::Settings => self.placeholder_page(c, "Settings and diagnostics", "Profiles, model fit, backends, preparation, and effective configuration.").into_any_element(),
+            Page::Exports => self
+                .placeholder_page(
+                    c,
+                    "Export center",
+                    "Choose a revision, range, formats, and output location.",
+                )
+                .into_any_element(),
+            Page::Settings => self
+                .placeholder_page(
+                    c,
+                    "Settings and diagnostics",
+                    "Profiles, model fit, backends, preparation, and effective configuration.",
+                )
+                .into_any_element(),
         };
         div()
             .id("workspace-page")
@@ -970,9 +1074,7 @@ impl Workspace {
                             .map(|segment| {
                                 let selected = self.selected_segment_id.as_deref()
                                     == Some(segment.id.as_str());
-                                let segment_id = segment.id.as_str().to_owned();
-                                let segment_text = segment.text.clone();
-                                let editable = transcript.revision.status == "draft";
+                                let start_seconds = segment.start_seconds;
                                 div()
                                     .id(format!("segment-{}", segment.id.as_str()))
                                     .flex()
@@ -985,17 +1087,7 @@ impl Workspace {
                                     .cursor_pointer()
                                     .bg(rgb(if selected { c.selected } else { c.paper }))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.selected_segment_id = Some(segment_id.clone());
-                                        this.selected_run = None;
-                                        this.edit_buffer = if editable {
-                                            Some(cx.new(|cx| {
-                                                InputState::new(window, cx)
-                                                    .default_value(segment_text.clone())
-                                            }))
-                                        } else {
-                                            None
-                                        };
-                                        cx.notify();
+                                        this.select_audio_position(start_seconds, window, cx);
                                     }))
                                     .child(
                                         div()
@@ -1027,6 +1119,201 @@ impl Workspace {
                                                 },
                                             )),
                                     )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn audio_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Audio workspace",
+                    "Choose a project to inspect its audio.",
+                )
+                .into_any_element();
+        };
+        let Some(source) = snapshot.sources.first() else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Audio workspace",
+                    "Add an audio source before opening the timeline.",
+                )
+                .into_any_element();
+        };
+        let Some(waveform) = self.waveform.as_ref() else {
+            let message = if self.waveform_loading {
+                "Analyzing waveform in the background…"
+            } else {
+                "Waveform is not available. Retry the analysis from this page."
+            };
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .p(px(24.))
+                .gap(px(12.))
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::BOLD)
+                        .child("Audio workspace"),
+                )
+                .child(div().text_color(rgb(c.muted)).child(message))
+                .when(!self.waveform_loading, |this| {
+                    this.child(
+                        div()
+                            .id("retry-waveform-load")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.load_waveform(cx)))
+                            .child("Retry waveform"),
+                    )
+                })
+                .into_any_element();
+        };
+        let duration = waveform.duration_seconds;
+        let stride = (waveform.buckets.len().saturating_add(799) / 800).max(1);
+        let transcript = self.transcript.as_ref();
+        div()
+            .id("audio-workspace")
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .p(px(20.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(21.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Audio & timeline"),
+                            )
+                            .child(div().text_color(rgb(c.muted)).child(format!(
+                                "{} · {} segments",
+                                source.original_name,
+                                transcript.map_or(0, |item| item.segments.len())
+                            ))),
+                    )
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                        "{} / {}",
+                        format_timestamp(self.playhead_seconds),
+                        format_timestamp(duration)
+                    ))),
+            )
+            .child(
+                div()
+                    .p(px(16.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .id("waveform-timeline")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(1.))
+                            .h(px(92.))
+                            .p(px(8.))
+                            .bg(rgb(c.white))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .children(waveform.buckets.chunks(stride).enumerate().map(
+                                |(index, buckets)| {
+                                    let amplitude = buckets
+                                        .iter()
+                                        .map(|bucket| bucket.max.abs().max(bucket.min.abs()))
+                                        .fold(0.0_f32, f32::max);
+                                    let seek_to = buckets.first().map_or(0.0, |bucket| {
+                                        bucket.start_seconds + bucket.duration_seconds / 2.0
+                                    });
+                                    let height = px(8. + amplitude.clamp(0.0, 1.0) * 66.0);
+                                    let active = self.playhead_seconds
+                                        >= buckets
+                                            .first()
+                                            .map_or(0.0, |bucket| bucket.start_seconds)
+                                        && self.playhead_seconds
+                                            < buckets.last().map_or(0.0, |bucket| {
+                                                bucket.start_seconds + bucket.duration_seconds
+                                            });
+                                    div()
+                                        .id(format!("waveform-column-{index}"))
+                                        .flex_1()
+                                        .h(height)
+                                        .bg(rgb(if active { c.blue } else { c.teal }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.select_audio_position(seek_to, window, cx);
+                                        }))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .mt(px(5.))
+                            .text_size(px(10.))
+                            .text_color(rgb(c.muted))
+                            .child("00:00:00")
+                            .child(format_timestamp(duration)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("audio-segment-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(
+                        transcript
+                            .into_iter()
+                            .flat_map(|snapshot| snapshot.segments.iter().take(200))
+                            .map(|segment| {
+                                let selected = self.selected_segment_id.as_deref()
+                                    == Some(segment.id.as_str());
+                                let seek_to = segment.start_seconds;
+                                div()
+                                    .id(format!("audio-segment-{}", segment.id.as_str()))
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(10.))
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .border_b_1()
+                                    .border_color(rgb(c.line))
+                                    .bg(rgb(if selected { c.selected } else { c.paper }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_audio_position(seek_to, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(88.))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(c.muted))
+                                            .child(format_timestamp(segment.start_seconds)),
+                                    )
+                                    .child(div().flex_1().child(segment.text.clone()))
                             }),
                     ),
             )
@@ -1463,6 +1750,10 @@ fn main() {
                         selected_segment_id: None,
                         segment_offset: 0,
                         edit_buffer: None,
+                        waveform: None,
+                        waveform_path: None,
+                        waveform_loading: false,
+                        playhead_seconds: 0.0,
                         error: None,
                         explorer_open: true,
                         inspector_open: true,
