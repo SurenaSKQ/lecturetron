@@ -245,6 +245,72 @@ struct Workspace {
 }
 
 impl Workspace {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let project_name_input =
+            cx.new(|cx| InputState::new(window, cx).default_value("New Lecture"));
+        Self {
+            page: Page::Projects,
+            projects: Vec::new(),
+            selected: None,
+            snapshot: None,
+            selected_source_id: None,
+            runs: Vec::new(),
+            selected_run: None,
+            run_compare_id: None,
+            run_filter: RunFilter::All,
+            diagnostic_sort: DiagnosticSort::Name,
+            exports: Vec::new(),
+            export_formats: [true, true, false, false, false, false],
+            selected_export_revision: None,
+            diagnostics: None,
+            model_catalog: None,
+            profiles: Vec::new(),
+            effective_config: None,
+            project_config: None,
+            global_defaults: None,
+            selected_profile: None,
+            run_active: false,
+            run_control: None,
+            revisions: Vec::new(),
+            transcript: None,
+            selected_segment_id: None,
+            segment_offset: 0,
+            edit_buffer: None,
+            waveform: None,
+            waveform_path: None,
+            waveform_loading: false,
+            playhead_seconds: 0.0,
+            playback: None,
+            playback_speed: 1.0,
+            range_start_seconds: None,
+            range_end_seconds: None,
+            loop_range_enabled: false,
+            error: None,
+            explorer_open: true,
+            inspector_open: true,
+            dark: false,
+            edit_history: RevisionEditHistoryState {
+                can_undo: false,
+                can_redo: false,
+            },
+            command_palette_open: false,
+            command_palette_index: 0,
+            command_palette_query: String::new(),
+            transcript_review_filter: false,
+            transcript_range_filter: None,
+            revision_diff: None,
+            review_items: Vec::new(),
+            review_note_input: cx.new(|cx| InputState::new(window, cx)),
+            model_fetch_progress: None,
+            model_fetch_status: None,
+            model_fetch_active: false,
+            downloaded_model: None,
+            project_creation_open: false,
+            project_name_input,
+            project_audio_files: Vec::new(),
+        }
+    }
+
     fn current_source(&self) -> Option<&SourceSummary> {
         let snapshot = self.snapshot.as_ref()?;
         choose_audio_source(snapshot.sources.iter(), self.selected_source_id.as_deref())
@@ -2310,6 +2376,7 @@ impl Workspace {
 
     fn render_explorer(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut pane = div()
+            .debug_selector(|| "workspace-explorer".to_owned())
             .w(px(232.))
             .flex()
             .flex_col()
@@ -6189,6 +6256,7 @@ impl Workspace {
                 .into_any_element()
         };
         div()
+            .debug_selector(|| "workspace-inspector".to_owned())
             .w(px(width))
             .flex()
             .flex_col()
@@ -6555,69 +6623,7 @@ fn main() {
             |window, cx| {
                 window.set_window_title("LectureTron");
                 cx.new(|cx| {
-                    let project_name_input =
-                        cx.new(|cx| InputState::new(window, cx).default_value("New Lecture"));
-                    let mut workspace = Workspace {
-                        page: Page::Projects,
-                        projects: Vec::new(),
-                        selected: None,
-                        snapshot: None,
-                        selected_source_id: None,
-                        runs: Vec::new(),
-                        selected_run: None,
-                        run_compare_id: None,
-                        run_filter: RunFilter::All,
-                        diagnostic_sort: DiagnosticSort::Name,
-                        exports: Vec::new(),
-                        export_formats: [true, true, false, false, false, false],
-                        selected_export_revision: None,
-                        diagnostics: None,
-                        model_catalog: None,
-                        profiles: Vec::new(),
-                        effective_config: None,
-                        project_config: None,
-                        global_defaults: None,
-                        selected_profile: None,
-                        run_active: false,
-                        run_control: None,
-                        revisions: Vec::new(),
-                        transcript: None,
-                        selected_segment_id: None,
-                        segment_offset: 0,
-                        edit_buffer: None,
-                        waveform: None,
-                        waveform_path: None,
-                        waveform_loading: false,
-                        playhead_seconds: 0.0,
-                        playback: None,
-                        playback_speed: 1.0,
-                        range_start_seconds: None,
-                        range_end_seconds: None,
-                        loop_range_enabled: false,
-                        error: None,
-                        explorer_open: true,
-                        inspector_open: true,
-                        dark: false,
-                        edit_history: RevisionEditHistoryState {
-                            can_undo: false,
-                            can_redo: false,
-                        },
-                        command_palette_open: false,
-                        command_palette_index: 0,
-                        command_palette_query: String::new(),
-                        transcript_review_filter: false,
-                        transcript_range_filter: None,
-                        revision_diff: None,
-                        review_items: Vec::new(),
-                        review_note_input: cx.new(|cx| InputState::new(window, cx)),
-                        model_fetch_progress: None,
-                        model_fetch_status: None,
-                        model_fetch_active: false,
-                        downloaded_model: None,
-                        project_creation_open: false,
-                        project_name_input,
-                        project_audio_files: Vec::new(),
-                    };
+                    let mut workspace = Workspace::new(window, cx);
                     workspace.load_projects();
                     workspace
                 })
@@ -6631,7 +6637,65 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
     use lecturetron_domain::DeviceKind;
+
+    #[gpui::test]
+    async fn workspace_panes_follow_compact_and_wide_window_sizes(cx: &mut TestAppContext) {
+        let window = cx
+            .update(|cx| {
+                let bounds = Bounds::centered(None, size(px(800.), px(600.)), cx);
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |window, cx| cx.new(|cx| Workspace::new(window, cx)),
+                )
+            })
+            .await
+            .expect("workspace window opens in the headless GPUI test context");
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let _workspace = window
+            .root(&mut visual)
+            .expect("headless window has a workspace root");
+
+        assert!(visual.debug_bounds("workspace-explorer").is_none());
+        assert!(visual.debug_bounds("workspace-inspector").is_none());
+
+        visual.simulate_resize(size(px(900.), px(700.)));
+        visual.run_until_parked();
+        assert_eq!(
+            visual
+                .debug_bounds("workspace-explorer")
+                .expect("explorer is visible above the compact breakpoint")
+                .size
+                .width
+                .as_f32(),
+            232.0
+        );
+        assert_eq!(
+            visual
+                .debug_bounds("workspace-inspector")
+                .expect("inspector is visible above the compact breakpoint")
+                .size
+                .width
+                .as_f32(),
+            244.0
+        );
+
+        visual.simulate_resize(size(px(1440.), px(900.)));
+        visual.run_until_parked();
+        assert_eq!(
+            visual
+                .debug_bounds("workspace-inspector")
+                .expect("wide inspector remains visible")
+                .size
+                .width
+                .as_f32(),
+            284.0
+        );
+    }
 
     fn device(name: &str, api: ComputeApi, kind: DeviceKind, memory: Option<u64>) -> ComputeDevice {
         ComputeDevice {
