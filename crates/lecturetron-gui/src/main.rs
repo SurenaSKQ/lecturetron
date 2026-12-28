@@ -742,6 +742,11 @@ struct Palette {
     teal: u32,
     violet: u32,
     white: u32,
+    red: u32,
+    amber: u32,
+    green: u32,
+    error_bg: u32,
+    on_accent: u32,
 }
 
 impl Palette {
@@ -759,23 +764,33 @@ impl Palette {
             teal: 0x086861,
             violet: 0x674b87,
             white: 0xffffff,
+            red: 0x992f31,
+            amber: 0x87500c,
+            green: 0x356247,
+            error_bg: 0xf1dede,
+            on_accent: 0xffffff,
         }
     }
 
     fn dark() -> Self {
         Self {
-            chrome: 0x242725,
-            pane: 0x2b2f2c,
-            paper: 0x202321,
-            rail: 0x303431,
-            line: 0x4a504b,
-            ink: 0xe5e8e4,
-            muted: 0xaab2ac,
-            blue: 0x83b9df,
-            selected: 0x34434b,
-            teal: 0x6fc1b6,
+            chrome: 0x222729,
+            pane: 0x2a3032,
+            paper: 0x191d1f,
+            rail: 0x1f2426,
+            line: 0x4b5356,
+            ink: 0xe4e8e6,
+            muted: 0xabb5b4,
+            blue: 0x91c9f0,
+            selected: 0x293f50,
+            teal: 0x86cec0,
             violet: 0xc7b1e5,
-            white: 0x171a18,
+            white: 0x1f2426,
+            red: 0xf5a3a0,
+            amber: 0xe9bc76,
+            green: 0x9bcdad,
+            error_bg: 0x432c2d,
+            on_accent: 0x16212a,
         }
     }
 }
@@ -847,7 +862,6 @@ impl Workspace {
                     .py(px(5.))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .rounded(px(2.))
                     .cursor_pointer()
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| this.create_empty_project(cx)))
@@ -860,7 +874,6 @@ impl Workspace {
                     .py(px(5.))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .rounded(px(2.))
                     .cursor_pointer()
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_audio_files(cx)))
@@ -874,7 +887,6 @@ impl Workspace {
                     .py(px(5.))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .rounded(px(2.))
                     .cursor_pointer()
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -890,7 +902,6 @@ impl Workspace {
                     .py(px(5.))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .rounded(px(2.))
                     .cursor_pointer()
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -910,7 +921,6 @@ impl Workspace {
                     .py(px(5.))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .rounded(px(2.))
                     .cursor_pointer()
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -947,7 +957,6 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .gap(px(1.))
-                    .rounded(px(3.))
                     .cursor_pointer()
                     .bg(rgb(if active { c.selected } else { c.rail }))
                     .text_color(rgb(if active { c.blue } else { c.muted }))
@@ -1007,7 +1016,6 @@ impl Workspace {
                     .mx(px(6.))
                     .my(px(2.))
                     .p(px(9.))
-                    .rounded(px(3.))
                     .cursor_pointer()
                     .bg(rgb(if selected { c.selected } else { c.pane }))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1155,7 +1163,7 @@ impl Workspace {
                     run.chunks_done, run.chunks_failed, run.cache_reused, elapsed, factor
                 )))
                 .when_some(run.error.as_ref(), |this, error| {
-                    this.child(div().text_color(rgb(0x992f31)).child(error.clone()))
+                    this.child(div().text_color(rgb(c.red)).child(error.clone()))
                 })
         } else {
             div()
@@ -1429,7 +1437,6 @@ impl Workspace {
                             .id(format!("revision-{}", revision.id.as_str()))
                             .px(px(10.))
                             .py(px(5.))
-                            .rounded(px(2.))
                             .cursor_pointer()
                             .bg(rgb(if active { c.selected } else { c.pane }))
                             .text_color(rgb(if active { c.blue } else { c.ink }))
@@ -1565,6 +1572,13 @@ impl Workspace {
                                         div()
                                             .flex_1()
                                             .text_size(px(15.))
+                                            .when(
+                                                is_rtl_text(
+                                                    &segment.text,
+                                                    segment.language_tag.as_deref(),
+                                                ),
+                                                |this| this.text_right().font_family("Vazirmatn"),
+                                            )
                                             .child(segment.text.clone()),
                                     )
                                     .child(
@@ -1928,7 +1942,18 @@ impl Workspace {
                                             .text_color(rgb(c.muted))
                                             .child(format_timestamp(segment.start_seconds)),
                                     )
-                                    .child(div().flex_1().child(segment.text.clone()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .when(
+                                                is_rtl_text(
+                                                    &segment.text,
+                                                    segment.language_tag.as_deref(),
+                                                ),
+                                                |this| this.text_right().font_family("Vazirmatn"),
+                                            )
+                                            .child(segment.text.clone()),
+                                    )
                             }),
                     ),
             )
@@ -2350,7 +2375,7 @@ impl Workspace {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Machine diagnostics"))
                     .child(div().mt(px(6.)).child(format!("{} · {} · CPU inference {}", diagnostics.operating_system, diagnostics.architecture, if diagnostics.cpu_available { "available" } else { "unavailable" })))
                     .when_some(diagnostics.device_probe_error.as_ref(), |this, error| {
-                        this.child(div().mt(px(4.)).text_color(rgb(0x992f31)).child(format!("Device probe: {error}")))
+                        this.child(div().mt(px(4.)).text_color(rgb(c.red)).child(format!("Device probe: {error}")))
                     })
                     .when(diagnostics.devices.is_empty(), |this| {
                         this.child(div().mt(px(4.)).text_color(rgb(c.muted)).child("No GPU runtime reported a usable device."))
@@ -2631,6 +2656,7 @@ impl Workspace {
                     self.selected_segment_id.as_deref() == Some(segment.id.as_str())
                 })
             }) {
+                let is_rtl = is_rtl_text(&segment.text, segment.language_tag.as_deref());
                 let is_draft = self
                     .transcript
                     .as_ref()
@@ -2642,6 +2668,7 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
+                            .when(is_rtl, |this| this.text_right().font_family("Vazirmatn"))
                             .child(
                                 div()
                                     .p(px(8.))
@@ -2792,10 +2819,14 @@ impl Workspace {
             .flex()
             .items_center()
             .px(px(10.))
-            .bg(rgb(c.chrome))
+            .bg(rgb(if self.error.is_some() {
+                c.error_bg
+            } else {
+                c.chrome
+            }))
             .text_size(px(11.))
             .child(if let Some(error) = &self.error {
-                div().text_color(rgb(0x992f31)).child(error.clone())
+                div().text_color(rgb(c.red)).child(error.clone())
             } else {
                 div()
                     .text_color(rgb(c.muted))
@@ -2852,19 +2883,18 @@ fn section_card(
 
 fn status_badge(state: &str, c: Palette) -> impl IntoElement {
     let (color, label) = match state {
-        "complete" => (0x356247, "Complete".to_owned()),
+        "complete" => (c.green, "Complete".to_owned()),
         "running" => (c.blue, "Running".to_owned()),
-        "paused" => (0x87500c, "Paused".to_owned()),
+        "paused" => (c.amber, "Paused".to_owned()),
         "cancelled" => (c.muted, "Cancelled".to_owned()),
-        "failed" => (0x992f31, "Failed".to_owned()),
+        "failed" => (c.red, "Failed".to_owned()),
         _ => (c.muted, state.to_owned()),
     };
     div()
         .px(px(8.))
         .py(px(3.))
-        .rounded(px(2.))
         .bg(rgb(color))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(c.on_accent))
         .text_size(px(11.))
         .child(label)
 }
@@ -2908,6 +2938,19 @@ fn format_timestamp(seconds: f64) -> String {
         (total / 60) % 60,
         total % 60
     )
+}
+
+fn is_rtl_text(text: &str, language_tag: Option<&str>) -> bool {
+    let language_is_rtl = language_tag.is_some_and(|tag| {
+        matches!(
+            tag.split('-').next().unwrap_or_default(),
+            "ar" | "fa" | "ur" | "ps"
+        )
+    });
+    language_is_rtl
+        || text.chars().any(|character| {
+            matches!(character as u32, 0x0590..=0x08ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff)
+        })
 }
 
 fn reveal_path(path: &std::path::Path) -> Result<(), String> {
