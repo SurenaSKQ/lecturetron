@@ -617,6 +617,9 @@ impl Workspace {
             cx.notify();
             return;
         };
+        let previous_run = resume_run_id
+            .as_ref()
+            .and_then(|run_id| self.runs.iter().find(|run| run.id.as_str() == run_id));
         let file_name = model_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -627,19 +630,26 @@ impl Workspace {
                 .iter()
                 .find(|variant| variant.file_name == file_name)
         });
-        let backend = match catalog_entry.map(|variant| variant.adapter).or_else(|| {
-            model_path
-                .extension()
-                .and_then(|extension| match extension.to_str() {
-                    Some("bin" | "ggml") => Some(ModelAdapter::WhisperCpp),
-                    Some("gguf") => Some(ModelAdapter::Wavo),
-                    _ => None,
+        let backend = saved_run_backend(previous_run.and_then(|run| run.engine_id.as_deref()))
+            .or_else(|| {
+                catalog_entry.map(|variant| match variant.adapter {
+                    ModelAdapter::WhisperCpp => AsrBackend::WhisperCpp,
+                    ModelAdapter::Wavo => AsrBackend::Wavo,
                 })
-        }) {
-            Some(ModelAdapter::WhisperCpp) => AsrBackend::WhisperCpp,
-            _ => AsrBackend::Wavo,
-        };
-        let model_id = model_id_for_artifact_path(&model_path, backend)
+            })
+            .or_else(|| {
+                model_path
+                    .extension()
+                    .and_then(|extension| match extension.to_str() {
+                        Some("bin" | "ggml") => Some(AsrBackend::WhisperCpp),
+                        Some("gguf") => Some(AsrBackend::Wavo),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(AsrBackend::Wavo);
+        let model_id = previous_run
+            .and_then(|run| run.model_id.clone())
+            .or_else(|| model_id_for_artifact_path(&model_path, backend))
             .or_else(|| config.model.model_id.clone())
             .or_else(|| {
                 model_path
@@ -647,8 +657,12 @@ impl Workspace {
                     .map(|name| name.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "local-model".to_owned());
-        let device = config.model.device.clone();
-        let profile = self.selected_profile.clone();
+        let device = previous_run
+            .and_then(|run| saved_run_device_preference(run.actual_device_json.as_deref()))
+            .unwrap_or_else(|| config.model.device.clone());
+        let profile = previous_run
+            .and_then(|run| run.profile.clone())
+            .or_else(|| self.selected_profile.clone());
         let control = RunControl::default();
         self.run_control = Some(control.clone());
         self.run_active = true;
@@ -6104,6 +6118,24 @@ fn is_rtl_text(text: &str, language_tag: Option<&str>) -> bool {
         .unwrap_or(language_is_rtl)
 }
 
+fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
+    match engine_id {
+        Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
+        Some("wavo") => Some(AsrBackend::Wavo),
+        _ => None,
+    }
+}
+
+fn saved_run_device_preference(actual_device_json: Option<&str>) -> Option<DevicePreference> {
+    let api: ComputeApi = serde_json::from_str(actual_device_json?).ok()?;
+    Some(match api {
+        ComputeApi::Cpu => DevicePreference::Cpu,
+        ComputeApi::Cuda { device_index } => DevicePreference::Cuda { device_index },
+        ComputeApi::Vulkan { adapter_id } => DevicePreference::Vulkan { adapter_id },
+        _ => DevicePreference::Auto,
+    })
+}
+
 fn split_text_midpoint(text: &str) -> Option<(String, String)> {
     let words: Vec<_> = text.split_whitespace().collect();
     if words.len() < 2 {
@@ -6276,6 +6308,31 @@ mod tests {
         assert!(is_activation_key("space"));
         assert!(!is_activation_key("escape"));
         assert!(!is_activation_key("tab"));
+    }
+
+    #[test]
+    fn resume_preserves_the_backend_recorded_by_the_run() {
+        assert_eq!(
+            saved_run_backend(Some("whisper.cpp")),
+            Some(AsrBackend::WhisperCpp)
+        );
+        assert_eq!(saved_run_backend(Some("wavo")), Some(AsrBackend::Wavo));
+        assert_eq!(saved_run_backend(None), None);
+    }
+
+    #[test]
+    fn resume_prefers_the_last_reported_compute_api() {
+        assert_eq!(
+            saved_run_device_preference(Some("{\"api\":\"cpu\"}")),
+            Some(DevicePreference::Cpu)
+        );
+        assert_eq!(
+            saved_run_device_preference(Some("{\"api\":\"vulkan\",\"adapter_id\":\"amd-0\"}")),
+            Some(DevicePreference::Vulkan {
+                adapter_id: Some("amd-0".to_owned())
+            })
+        );
+        assert_eq!(saved_run_device_preference(Some("invalid")), None);
     }
 
     #[test]

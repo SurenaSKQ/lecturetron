@@ -3175,6 +3175,7 @@ dependencies = [
  "lecturetron-ops",
  "lecturetron-project",
  "rodio",
+ "serde_json",
 ]
 
 [[package]]

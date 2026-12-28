@@ -24,4 +24,5 @@ lecturetron-project = { path = "../lecturetron-project" }
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-models = { path = "../lecturetron-models" }
+serde_json = "1.0"
 rodio = { version = "=0.23.0", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
