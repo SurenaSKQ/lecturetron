@@ -1991,6 +1991,7 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .cursor_pointer()
                     .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label("Create project")
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| this.create_empty_project(cx)))
@@ -2010,6 +2011,7 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .cursor_pointer()
                     .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label("Add audio")
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_audio_files(cx)))
@@ -2030,6 +2032,7 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .cursor_pointer()
                     .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label(if self.dark {
                         "Switch to light theme"
                     } else {
@@ -2057,6 +2060,7 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .cursor_pointer()
                     .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label(if self.explorer_open {
                         "Hide projects panel"
                     } else {
@@ -2088,6 +2092,7 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .cursor_pointer()
                     .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label(if self.inspector_open {
                         "Hide inspector"
                     } else {
@@ -2136,6 +2141,7 @@ impl Workspace {
                     .gap(px(1.))
                     .cursor_pointer()
                     .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label(label)
                     .bg(rgb(if active { c.selected } else { c.rail }))
                     .text_color(rgb(if active { c.blue } else { c.muted }))
@@ -2199,6 +2205,7 @@ impl Workspace {
                     .p(px(9.))
                     .cursor_pointer()
                     .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label(label)
                     .bg(rgb(if selected { c.selected } else { c.pane }))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2291,6 +2298,7 @@ impl Workspace {
                             .bg(rgb(if selected { c.selected } else { c.white }))
                             .cursor_pointer()
                             .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.select_project(click_path.clone(), cx);
@@ -2359,6 +2367,9 @@ impl Workspace {
                                     .border_color(rgb(c.blue))
                                     .cursor_pointer()
                                     .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
                                     .aria_label("Browse for audio files")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pick_project_creation_files(cx);
@@ -2441,6 +2452,9 @@ impl Workspace {
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
                                     .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
                                     .aria_label("Cancel project creation")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.project_creation_open = false;
@@ -2472,6 +2486,9 @@ impl Workspace {
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
                                     .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
                                     .aria_label("Create project")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.create_project_from_form(cx);
@@ -2820,7 +2837,7 @@ impl Workspace {
                                         .bg(rgb(c.teal))
                                         .text_color(rgb(0xffffff))
                                         .cursor_pointer()
-                                        .focusable()
+                                        .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                         .aria_label("Publish selected transcript revision")
                                         .on_click(cx.listener(move |this, _, _, cx| this.publish_transcript_revision(&path, &id, cx)))
                                         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -2846,7 +2863,7 @@ impl Workspace {
                                         .border_1()
                                         .border_color(rgb(c.line))
                                         .cursor_pointer()
-                                        .focusable()
+                                        .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                         .aria_label("Create a draft from the selected transcript revision")
                                         .on_click(cx.listener(move |this, _, _, cx| this.create_transcript_draft(&path, &id, &name, cx)))
                                         .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -2874,7 +2891,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Create a review draft from immutable engine output")
                                             .on_click(cx.listener(move |this, _, _, cx| this.create_transcript_draft(&path, &id, "Engine output review", cx)))
                                             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -2912,7 +2929,7 @@ impl Workspace {
                             .cursor_pointer()
                             .bg(rgb(if active { c.selected } else { c.pane }))
                             .text_color(rgb(if active { c.blue } else { c.ink }))
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(accessible_name)
                             .on_click(cx.listener(move |this, _, _, cx| this.select_transcript_revision(&path, &id, cx)))
                             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -2959,7 +2976,7 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
-                                    .focusable()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label("Compare selected revision with engine output")
                                     .on_click(cx.listener(move |this, _, _, cx| this.compare_transcript_revisions(&path, &base_id, &target_id, cx)))
                                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -3046,7 +3063,7 @@ impl Workspace {
                                 c.paper
                             }))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(if self.transcript_review_filter {
                                 "Show all transcript segments"
                             } else {
@@ -3095,7 +3112,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
-                                .focusable()
+                                .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                 .aria_label("Clear the selected audio range filter")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.transcript_range_filter = None;
@@ -3152,7 +3169,7 @@ impl Workspace {
                                         .cursor_pointer()
                                         .border_1()
                                         .border_color(rgb(c.line))
-                                        .focusable()
+                                        .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                         .aria_label("Show previous transcript segments")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.segment_offset =
@@ -3177,7 +3194,7 @@ impl Workspace {
                                         .cursor_pointer()
                                         .border_1()
                                         .border_color(rgb(c.line))
-                                        .focusable()
+                                        .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                         .aria_label("Show next transcript segments")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.segment_offset =
@@ -3223,7 +3240,7 @@ impl Workspace {
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
                                     .bg(rgb(if selected { c.selected } else { c.paper }))
-                                    .focusable()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label(format!(
                                         "Select transcript segment at {}, {}",
                                         format_timestamp(segment.start_seconds),
@@ -3486,7 +3503,7 @@ impl Workspace {
                             .bg(rgb(c.blue))
                             .text_color(rgb(c.white))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(if is_playing { "Pause audio" } else { "Play audio" })
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx)))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3504,7 +3521,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label("Seek backward five seconds")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.select_audio_position(this.playhead_seconds - 5.0, window, cx)
@@ -3524,7 +3541,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label("Seek forward five seconds")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.select_audio_position(this.playhead_seconds + 5.0, window, cx)
@@ -3544,7 +3561,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(format!("Playback speed {} times; activate to change", self.playback_speed))
                             .on_click(cx.listener(|this, _, _, cx| this.cycle_playback_speed(cx)))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3562,7 +3579,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label("Mark audio range start at playhead")
                             .on_click(cx.listener(|this, _, _, cx| this.mark_range_start(cx)))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3580,7 +3597,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label("Mark audio range end at playhead")
                             .on_click(cx.listener(|this, _, _, cx| this.mark_range_end(cx)))
                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3599,7 +3616,7 @@ impl Workspace {
                                 .bg(rgb(c.violet))
                                 .text_color(rgb(c.white))
                                 .cursor_pointer()
-                                .focusable()
+                                .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                 .aria_label("Export the selected audio range")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.page = Page::Exports;
@@ -3632,7 +3649,7 @@ impl Workspace {
                                     c.paper
                                 }))
                                 .cursor_pointer()
-                                .focusable()
+                                .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                 .aria_label(if self.loop_range_enabled {
                                     "Stop looping selected range"
                                 } else {
@@ -3662,7 +3679,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
-                                .focusable()
+                                .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                 .aria_label("Review transcript segments in selected range")
                                 .on_click(cx.listener(|this, _, _, cx| this.review_audio_range(cx)))
                                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3680,7 +3697,7 @@ impl Workspace {
                                 .bg(rgb(c.violet))
                                 .text_color(rgb(c.white))
                                 .cursor_pointer()
-                                .focusable()
+                                .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                 .aria_label("Transcribe selected audio range")
                                 .on_click(cx.listener(|this, _, _, cx| this.start_audio_range_run(cx)))
                                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3702,7 +3719,7 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
-                                    .focusable()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label("Clear selected audio range")
                                     .on_click(cx.listener(|this, _, _, cx| this.clear_audio_range(cx)))
                                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3935,7 +3952,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(if active { c.blue } else { c.line }))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(accessible_name)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_export_revision = Some(revision_id.clone());
@@ -3973,7 +3990,7 @@ impl Workspace {
                                     .border_color(rgb(if enabled { c.blue } else { c.line }))
                                     .bg(rgb(if enabled { c.selected } else { c.white }))
                                     .cursor_pointer()
-                                    .focusable()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label(format!(
                                         "{} export format, {}",
                                         label,
@@ -4020,7 +4037,7 @@ impl Workspace {
                             .bg(rgb(if can_export { c.blue } else { c.line }))
                             .text_color(rgb(c.white))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label("Export selected transcript revision")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.perform_export(
@@ -4101,7 +4118,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(format!("Reveal export {} in file explorer", export.id.as_str()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Err(error) = reveal_path(&reveal_target) {
@@ -4127,7 +4144,7 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
-                            .focusable()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(format!("Re-export job {}", export.id.as_str()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 match reexport(&project_path, &export_id) {
@@ -4320,7 +4337,7 @@ impl Workspace {
                                     .border_color(rgb(if active { c.blue } else { c.line }))
                                     .bg(rgb(if active { c.selected } else { c.white }))
                                     .cursor_pointer()
-                                    .focusable()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label(format!("Preview {} profile", profile.name))
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_profile_preview(&project_path, &name, cx)))
                                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -4339,7 +4356,7 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(if self.selected_profile.is_none() { c.blue } else { c.line }))
                                     .cursor_pointer()
-                                    .focusable()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label("Show project defaults and enable editing")
                                     .on_click(cx.listener(move |this, _, _, cx| this.show_project_defaults(&project_path, cx)))
                                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -4399,7 +4416,7 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Persian normalization")
                                                 .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::PersianNormalization, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4417,7 +4434,7 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Word timestamps")
                                                 .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::WordTimestamps, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4435,7 +4452,7 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Chunk target")
                                                 .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::ChunkTarget, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4453,7 +4470,7 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Parallel chunks")
                                                 .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Parallelism, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4471,7 +4488,7 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                                .focusable()
+                                                .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                                 .aria_label("Device preference")
                                                 .on_click(cx.listener(move |this, _, _, cx| this.activate_device_setting(&device_choices, cx)))
                                                 .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
@@ -4520,7 +4537,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Denoise")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Denoise, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4538,7 +4555,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Noise reduction")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::DenoiseStrength, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4556,7 +4573,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Loudness")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Loudness, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4574,7 +4591,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Chunk speech detection")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::VadBackend, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4614,7 +4631,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Language hint")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Language, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4632,7 +4649,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Task")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Task, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4650,7 +4667,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Remove fillers")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Fillers, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4668,7 +4685,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Collapse repeats")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Repeats, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4686,7 +4703,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Persian digits")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::PersianDigits, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4704,7 +4721,7 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .focusable()
+                                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                             .aria_label("Persian half-space")
                                             .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::HalfSpace, cx)))
                                             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -4742,7 +4759,7 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
-                                    .focusable()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label(format!("Sort diagnostic devices by {}", self.diagnostic_sort.next().label()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.diagnostic_sort = this.diagnostic_sort.next();
@@ -4978,6 +4995,7 @@ impl Workspace {
                             }))
                             .cursor_pointer()
                             .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(*label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.run_palette_command(command, cx);
