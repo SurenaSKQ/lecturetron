@@ -4,8 +4,11 @@ use gpui::{
     WindowOptions, div, px, rgb, size,
 };
 use gpui_platform::application;
-use lecturetron_ops::{WorkspaceSnapshot, list_projects, workspace_snapshot};
-use lecturetron_project::ProjectSummary;
+use lecturetron_ops::{
+    RunDetailSnapshot, WorkspaceSnapshot, list_projects, list_runs, run_detail_snapshot,
+    workspace_snapshot,
+};
+use lecturetron_project::{ProjectSummary, RunSummary};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +46,8 @@ struct Workspace {
     projects: Vec<ProjectSummary>,
     selected: Option<PathBuf>,
     snapshot: Option<WorkspaceSnapshot>,
+    runs: Vec<RunSummary>,
+    selected_run: Option<RunDetailSnapshot>,
     error: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
@@ -68,6 +73,8 @@ impl Workspace {
     }
 
     fn load_snapshot(&mut self) {
+        self.runs.clear();
+        self.selected_run = None;
         self.snapshot = self
             .selected
             .as_ref()
@@ -78,6 +85,12 @@ impl Workspace {
                     None
                 }
             });
+        if let Some(path) = &self.selected {
+            match list_runs(path) {
+                Ok(runs) => self.runs = runs,
+                Err(error) => self.error = Some(format!("Could not load run history: {error}")),
+            }
+        }
     }
 
     fn palette(&self) -> Palette {
@@ -165,7 +178,7 @@ impl Render for Workspace {
                     .when(self.explorer_open, |this| {
                         this.child(self.render_explorer(colors, cx))
                     })
-                    .child(self.render_page(colors))
+                    .child(self.render_page(colors, cx))
                     .when(self.inspector_open, |this| {
                         this.child(self.render_inspector(colors))
                     }),
@@ -365,13 +378,13 @@ impl Workspace {
         pane
     }
 
-    fn render_page(&self, c: Palette) -> impl IntoElement {
+    fn render_page(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
             Page::Projects => self.projects_page(c),
             Page::Overview => self.overview_page(c),
             Page::Transcript => self.placeholder_page(c, "Transcript editor", "Revision editing, confidence review, and synchronized selection will live here.").into_any_element(),
             Page::Audio => self.placeholder_page(c, "Audio workspace", "Waveform, speech regions, chunks, and range selection will share one timeline.").into_any_element(),
-            Page::Runs => self.placeholder_page(c, "Run center", "Active jobs, resumable checkpoints, history, and chunk diagnostics.").into_any_element(),
+            Page::Runs => self.runs_page(c, cx),
             Page::Exports => self.placeholder_page(c, "Export center", "Choose a revision, range, formats, and output location.").into_any_element(),
             Page::Settings => self.placeholder_page(c, "Settings and diagnostics", "Profiles, model fit, backends, preparation, and effective configuration.").into_any_element(),
         };
@@ -595,6 +608,97 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn runs_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(project_path) = self.selected.as_ref() else {
+            return self
+                .placeholder_page(c, "Run center", "Choose a project to inspect its runs.")
+                .into_any_element();
+        };
+        if self.runs.is_empty() {
+            return self
+                .placeholder_page(
+                    c,
+                    "Run center",
+                    "No transcription runs have been recorded for this project.",
+                )
+                .into_any_element();
+        }
+        let project_path = project_path.clone();
+        div()
+            .id("runs-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(24.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Run center"),
+            )
+            .child(
+                div()
+                    .text_color(rgb(c.muted))
+                    .child("Persisted run history · select a run to inspect its chunk diagnostics"),
+            )
+            .children(self.runs.iter().map(|run| {
+                let project_path = project_path.clone();
+                let run_id = run.id.as_str().to_owned();
+                let active = self
+                    .selected_run
+                    .as_ref()
+                    .is_some_and(|detail| detail.run.id == run.id);
+                let model = run.model_id.as_deref().unwrap_or("model not recorded");
+                let profile = run.profile.as_deref().unwrap_or("custom profile");
+                let elapsed = run
+                    .elapsed_ms
+                    .map_or_else(|| "in progress".to_owned(), format_millis);
+                div()
+                    .id(format!("run-{}", run.id.as_str()))
+                    .w_full()
+                    .p(px(14.))
+                    .border_1()
+                    .border_color(rgb(if active { c.blue } else { c.line }))
+                    .bg(rgb(c.white))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match run_detail_snapshot(&project_path, &run_id) {
+                            Ok(detail) => {
+                                this.selected_run = Some(detail);
+                                this.error = None;
+                            }
+                            Err(error) => {
+                                this.error = Some(format!("Could not load run details: {error}"));
+                            }
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("{} · {}", model, profile)),
+                            )
+                            .child(status_badge(&run.state, c)),
+                    )
+                    .child(div().mt(px(6.)).text_color(rgb(c.muted)).child(format!(
+                        "{} / {} chunks · {} failed · {} reused · {} elapsed",
+                        run.chunks_done,
+                        run.chunks_total,
+                        run.chunks_failed,
+                        run.cache_reused,
+                        elapsed
+                    )))
+            }))
+            .into_any_element()
+    }
+
     fn placeholder_page(
         &self,
         c: Palette,
@@ -627,6 +731,52 @@ impl Workspace {
     }
 
     fn render_inspector(&self, c: Palette) -> impl IntoElement {
+        let detail =
+            if let Some(detail) = &self.selected_run {
+                let chunks =
+                    detail.chunks.iter().take(60).map(|chunk| {
+                        div()
+                            .py(px(5.))
+                            .border_b_1()
+                            .border_color(rgb(c.line))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .child(format!("Chunk {} · {}", chunk.ordinal + 1, chunk.state))
+                                    .child(chunk.realtime_factor.map_or_else(
+                                        || "—".to_owned(),
+                                        |factor| format!("{factor:.2}×"),
+                                    )),
+                            )
+                            .child(div().text_size(px(10.)).text_color(rgb(c.muted)).child(
+                                format!(
+                                    "{} segments · {} words · {} retries",
+                                    chunk.segment_count.unwrap_or(0),
+                                    chunk.word_count.unwrap_or(0),
+                                    chunk.retry_count
+                                ),
+                            ))
+                    });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(format!("Run {}", detail.run.id.as_str()))
+                    .children(chunks)
+                    .into_any_element()
+            } else {
+                div()
+                    .p(px(12.))
+                    .text_color(rgb(c.muted))
+                    .child(if self.selected.is_some() {
+                        "Select a run to inspect its chunk timings and diagnostics."
+                    } else {
+                        "Select a project, segment, chunk, run, or export to inspect it."
+                    })
+                    .into_any_element()
+            };
         div()
             .w(px(284.))
             .flex()
@@ -645,16 +795,7 @@ impl Workspace {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("INSPECTOR"),
             )
-            .child(
-                div()
-                    .p(px(12.))
-                    .text_color(rgb(c.muted))
-                    .child(if self.selected.is_some() {
-                        "Project context and current workspace selection."
-                    } else {
-                        "Select a project, segment, chunk, run, or export to inspect it."
-                    }),
-            )
+            .child(detail)
     }
 
     fn render_status(&self, c: Palette) -> impl IntoElement {
@@ -786,6 +927,8 @@ fn main() {
                         projects: Vec::new(),
                         selected: None,
                         snapshot: None,
+                        runs: Vec::new(),
+                        selected_run: None,
                         error: None,
                         explorer_open: true,
                         inspector_open: true,
