@@ -20,6 +20,26 @@ The preparation script also writes `manifest-noisy-10db.toml`, which uses
 deterministic additive white noise at a target 10 dB SNR. That variant is a
 controlled synthetic stress test, not a classroom-noise recording.
 
+## Local smoke results
+
+The following runs used Qwen3-ASR Q8_0 through Wavo on a Windows AMD Radeon
+RX 5700 XT with the Vulkan adapter selected explicitly. Scores are
+reference-weighted over these eight utterances only.
+
+| Model | Clean CER | Clean WER | Synthetic 10 dB CER | Synthetic 10 dB WER |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen3-ASR 0.6B Q8_0 | 34.04% | 63.13% | 38.42% | 66.67% |
+| Qwen3-ASR 1.7B Q8_0 | 30.04% | 54.55% | 29.79% | 54.55% |
+
+The 1.7B artifact was 2,185,030,624 bytes with SHA-256
+`9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7`.
+The synthetic-noise aggregate is nearly unchanged from clean audio, but
+individual utterances vary substantially; this does not establish noise
+robustness. These results are diagnostic smoke evidence, not representative
+quality measurements, model rankings, or 4 GB/8 GB VRAM qualification. The
+GPU memory observation available for this machine was system-wide and cannot
+be attributed precisely to this model.
+
 After preparing the audio and generating hypotheses with `lecturetron eval
 transcribe`, score an output directory with:
 
