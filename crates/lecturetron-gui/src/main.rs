@@ -2,7 +2,11 @@ mod audio_playback;
 mod design;
 
 use audio_playback::AudioPlayback;
-use design::{Palette, stat_card, status_badge};
+use design::{
+    BAR_HEIGHT, CONTROL_HEIGHT, CONTROL_LARGE_HEIGHT, CONTROL_SMALL_HEIGHT, EXPLORER_WIDTH,
+    FOOTER_HEIGHT, Palette, RAIL_WIDTH, ROW_HEIGHT, TYPE_BODY, TYPE_META, TYPE_MICRO, TYPE_READING,
+    TYPE_SECTION, WorkspaceLayout, stat_card, status_badge,
+};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Entity, FontWeight, IntoElement, KeyDownEvent, PathPromptOptions, Render,
@@ -1889,27 +1893,6 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct WorkspaceLayout {
-    compact: bool,
-    overview_columns: u16,
-    inspector_width: f32,
-    stack_overview_sections: bool,
-}
-
-impl WorkspaceLayout {
-    fn for_width(width: f32) -> Self {
-        let compact = width <= 820.0;
-        let narrow = width <= 1080.0;
-        Self {
-            compact,
-            overview_columns: if narrow { 2 } else { 5 },
-            inspector_width: if narrow { 244.0 } else { 284.0 },
-            stack_overview_sections: narrow,
-        }
-    }
-}
-
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.palette();
@@ -1927,6 +1910,7 @@ impl Render for Workspace {
             .flex_col()
             .bg(rgb(colors.paper))
             .text_color(rgb(colors.ink))
+            .text_size(px(TYPE_BODY))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" && this.command_palette_open {
                     cx.stop_propagation();
@@ -2077,7 +2061,7 @@ impl Render for Workspace {
                 }
             }))
             .child(self.render_topbar(colors, title, layout, cx))
-            .child(div().h(px(1.)).bg(rgb(colors.line)))
+            .child(div().h(px(1.)).bg(rgb(colors.rule)))
             .child(
                 div()
                     .flex_1()
@@ -2108,7 +2092,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
-            .h(px(42.))
+            .h(px(BAR_HEIGHT))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -2128,14 +2112,15 @@ impl Workspace {
                 div()
                     .id("new-project-action")
                     .px(px(9.))
-                    .py(px(5.))
+                    .h(px(CONTROL_HEIGHT))
+                    .items_center()
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
                     .focusable()
                     .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label("Create project")
-                    .text_size(px(11.))
+                    .text_size(px(TYPE_MICRO))
                     .on_click(cx.listener(|this, _, _, cx| this.create_empty_project(cx)))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -2148,14 +2133,15 @@ impl Workspace {
                 div()
                     .id("add-audio-action")
                     .px(px(9.))
-                    .py(px(5.))
+                    .h(px(CONTROL_HEIGHT))
+                    .items_center()
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
                     .focusable()
                     .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label("Add audio")
-                    .text_size(px(11.))
+                    .text_size(px(TYPE_MICRO))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_audio_files(cx)))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -2169,7 +2155,8 @@ impl Workspace {
                 div()
                     .id("toggle-theme")
                     .px(px(9.))
-                    .py(px(5.))
+                    .h(px(CONTROL_SMALL_HEIGHT))
+                    .items_center()
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
@@ -2180,7 +2167,7 @@ impl Workspace {
                     } else {
                         "Switch to dark theme"
                     })
-                    .text_size(px(11.))
+                    .text_size(px(TYPE_MICRO))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dark = !this.dark;
                         cx.notify();
@@ -2209,7 +2196,7 @@ impl Workspace {
                         } else {
                             "Show projects panel"
                         })
-                        .text_size(px(11.))
+                        .text_size(px(TYPE_MICRO))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.explorer_open = !this.explorer_open;
                             cx.notify();
@@ -2243,7 +2230,7 @@ impl Workspace {
                         } else {
                             "Show inspector"
                         })
-                        .text_size(px(11.))
+                        .text_size(px(TYPE_MICRO))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.inspector_open = !this.inspector_open;
                             cx.notify();
@@ -2265,7 +2252,7 @@ impl Workspace {
 
     fn render_rail(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(46.))
+            .w(px(RAIL_WIDTH))
             .flex()
             .flex_col()
             .items_center()
@@ -2278,8 +2265,8 @@ impl Workspace {
                 let active = self.page == page;
                 div()
                     .id(format!("nav-{label}"))
-                    .w(px(38.))
-                    .h(px(38.))
+                    .w(px(CONTROL_LARGE_HEIGHT))
+                    .h(px(CONTROL_LARGE_HEIGHT))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -2290,6 +2277,7 @@ impl Workspace {
                     .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label(label)
                     .bg(rgb(if active { c.selected } else { c.rail }))
+                    .when(!active, |this| this.hover(|style| style.bg(rgb(c.hover))))
                     .text_color(rgb(if active { c.blue } else { c.muted }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate_to(page, cx);
@@ -2302,7 +2290,7 @@ impl Workspace {
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(11.))
+                            .text_size(px(TYPE_MICRO))
                             .child(icon),
                     )
                     .child(div().text_size(px(8.)).child(label))
@@ -2312,7 +2300,7 @@ impl Workspace {
     fn render_explorer(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut pane = div()
             .debug_selector(|| "workspace-explorer".to_owned())
-            .w(px(232.))
+            .w(px(EXPLORER_WIDTH))
             .flex()
             .flex_col()
             .bg(rgb(c.pane))
@@ -2320,7 +2308,7 @@ impl Workspace {
             .border_color(rgb(c.line))
             .child(
                 div()
-                    .h(px(42.))
+                    .h(px(BAR_HEIGHT))
                     .px(px(12.))
                     .flex()
                     .items_center()
@@ -2330,15 +2318,46 @@ impl Workspace {
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("PROJECTS"))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TYPE_MICRO))
                             .text_color(rgb(c.muted))
                             .child(format!("{}", self.projects.len())),
                     ),
             );
         if self.projects.is_empty() {
-            pane = pane.child(div().p(px(14.)).text_color(rgb(c.muted)).child(
-                "No projects yet. Create one from the CLI or add project creation here next.",
-            ));
+            pane = pane.child(
+                div()
+                    .p(px(14.))
+                    .text_color(rgb(c.muted))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child("No projects yet")
+                    .child("Create a project and optionally add its audio in one step.")
+                    .child(
+                        div()
+                            .id("explorer-create-first-project")
+                            .self_start()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .bg(rgb(c.blue))
+                            .hover(|style| style.bg(rgb(c.blue_hover)))
+                            .active(|style| style.bg(rgb(c.blue_active)))
+                            .text_color(rgb(c.on_accent))
+                            .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label("Create the first project")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.create_empty_project(cx);
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.create_empty_project(cx);
+                                }
+                            }))
+                            .child("Create project"),
+                    ),
+            );
         } else {
             pane = pane.children(self.projects.iter().map(|project| {
                 let selected = self.selected.as_ref() == Some(&project.path);
@@ -2355,6 +2374,7 @@ impl Workspace {
                     .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                     .aria_label(label)
                     .bg(rgb(if selected { c.selected } else { c.pane }))
+                    .when(!selected, |this| this.hover(|style| style.bg(rgb(c.hover))))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_project(click_path.clone(), cx);
                     }))
@@ -2371,7 +2391,7 @@ impl Workspace {
                     .child(
                         div()
                             .mt(px(3.))
-                            .text_size(px(11.))
+                            .text_size(px(TYPE_MICRO))
                             .text_color(rgb(c.muted))
                             .child(format!(
                                 "{} sources · {}",
@@ -2425,7 +2445,7 @@ impl Workspace {
             .gap(px(12.))
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(TYPE_SECTION))
                     .font_weight(FontWeight::BOLD)
                     .child("Projects"),
             )
@@ -2445,9 +2465,11 @@ impl Workspace {
                         let selected = self.selected.as_ref() == Some(&project.path);
                         div()
                             .id(format!("project-{}", project.id.as_str()))
-                            .py(px(7.))
+                            .h(px(ROW_HEIGHT))
                             .px(px(8.))
+                            .items_center()
                             .bg(rgb(if selected { c.selected } else { c.white }))
+                            .when(!selected, |this| this.hover(|style| style.bg(rgb(c.hover))))
                             .cursor_pointer()
                             .focusable()
                             .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
@@ -2479,7 +2501,7 @@ impl Workspace {
             .gap(px(14.))
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(TYPE_SECTION))
                     .font_weight(FontWeight::BOLD)
                     .child("Create project"),
             )
@@ -2635,7 +2657,9 @@ impl Workspace {
                                     .px(px(12.))
                                     .py(px(7.))
                                     .bg(rgb(c.blue))
-                                    .text_color(rgb(0xffffff))
+                                    .hover(|style| style.bg(rgb(c.blue_hover)))
+                                    .active(|style| style.bg(rgb(c.blue_active)))
+                                    .text_color(rgb(c.on_accent))
                                     .cursor_pointer()
                                     .focusable()
                                     .focus_visible(|style| {
@@ -2745,7 +2769,7 @@ impl Workspace {
                         )))
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(TYPE_MICRO))
                                 .text_color(rgb(c.muted))
                                 .child(export.output_dir.clone()),
                         )
@@ -2772,8 +2796,11 @@ impl Workspace {
                                 .flex_col()
                                 .gap(px(2.))
                                 .child(item.summary.clone())
-                                .child(div().text_size(px(11.)).text_color(rgb(c.muted)).child(
-                                    format!(
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_MICRO))
+                                        .text_color(rgb(c.muted))
+                                        .child(format!(
                                         "{} · {}",
                                         match item.kind {
                                             lecturetron_ops::WorkspaceActivityKind::Source => {
@@ -2787,12 +2814,12 @@ impl Workspace {
                                                 "Export",
                                         },
                                         item.state
-                                    ),
-                                )),
+                                    )),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(TYPE_MICRO))
                                 .text_color(rgb(c.muted))
                                 .child(format_activity_age(item.timestamp)),
                         )
@@ -2808,7 +2835,7 @@ impl Workspace {
             .overflow_y_scroll()
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(TYPE_SECTION))
                     .font_weight(FontWeight::BOLD)
                     .child(snapshot.project.title.clone()),
             )
@@ -2867,7 +2894,7 @@ impl Workspace {
                     .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TYPE_MICRO))
                             .text_color(rgb(c.muted))
                             .child("LATEST RUN"),
                     )
@@ -2994,7 +3021,8 @@ impl Workspace {
                                         .px(px(10.))
                                         .py(px(6.))
                                         .bg(rgb(c.teal))
-                                        .text_color(rgb(0xffffff))
+                                        .hover(|style| style.bg(rgb(c.hover)))
+                                        .text_color(rgb(c.on_accent))
                                         .cursor_pointer()
                                         .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                         .aria_label("Publish selected transcript revision")
@@ -3123,7 +3151,7 @@ impl Workspace {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TYPE_MICRO))
                                     .text_color(rgb(c.muted))
                                     .child("Compare the selected revision with immutable engine output."),
                             )
@@ -3167,7 +3195,7 @@ impl Workspace {
                             let content = format!("{before} → {after}");
                             div()
                                 .mt(px(4.))
-                                .text_size(px(11.))
+                                .text_size(px(TYPE_MICRO))
                                 .when(is_rtl_text(&content, None), |this| this.text_right())
                                 .child(format!(
                                     "{} · {:?} · {}{}{}{}",
@@ -3198,7 +3226,7 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TYPE_MICRO))
                             .text_color(rgb(c.muted))
                             .child(format!(
                                 "{} review candidates · confidence below 70% or unavailable",
@@ -3301,7 +3329,7 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TYPE_MICRO))
                             .text_color(rgb(c.muted))
                             .child(format!(
                                 "Segments {}–{} of {}",
@@ -3399,6 +3427,9 @@ impl Workspace {
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
                                     .bg(rgb(if selected { c.selected } else { c.paper }))
+                                    .when(!selected, |this| {
+                                        this.hover(|style| style.bg(rgb(c.hover)))
+                                    })
                                     .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                     .aria_label(format!(
                                         "Select transcript segment at {}, {}",
@@ -3417,7 +3448,7 @@ impl Workspace {
                                         div()
                                             .w(px(88.))
                                             .flex_none()
-                                            .text_size(px(11.))
+                                            .text_size(px(TYPE_MICRO))
                                             .text_color(rgb(c.muted))
                                             .child(format!(
                                                 "{} – {}",
@@ -3428,7 +3459,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .text_size(px(15.))
+                                            .text_size(px(TYPE_READING))
                                             .when(
                                                 is_rtl_text(
                                                     &segment.text,
@@ -3441,7 +3472,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .w(px(48.))
-                                            .text_size(px(11.))
+                                            .text_size(px(TYPE_MICRO))
                                             .text_color(rgb(c.muted))
                                             .child(segment.confidence.map_or_else(
                                                 || "—".to_owned(),
@@ -3578,7 +3609,7 @@ impl Workspace {
                 .gap(px(12.))
                 .child(
                     div()
-                        .text_size(px(22.))
+                        .text_size(px(TYPE_SECTION))
                         .font_weight(FontWeight::BOLD)
                         .child("Audio workspace"),
                 )
@@ -3681,6 +3712,9 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(if selected { c.blue } else { c.line }))
                                 .bg(rgb(if selected { c.selected } else { c.paper }))
+                                .when(!selected, |this| {
+                                    this.hover(|style| style.bg(rgb(c.hover)))
+                                })
                                 .cursor_pointer()
                                 .focusable()
                                 .focus_visible(|style| {
@@ -4032,8 +4066,10 @@ impl Workspace {
                                             c.violet
                                         } else if active {
                                             c.blue
+                                        } else if amplitude > 0.01 {
+                                            c.wave_speech
                                         } else {
-                                            c.teal
+                                            c.wave_silence
                                         }))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -4179,6 +4215,9 @@ impl Workspace {
                                     .border_b_1()
                                     .border_color(rgb(c.line))
                                     .bg(rgb(if selected { c.selected } else { c.paper }))
+                                    .when(!selected, |this| {
+                                        this.hover(|style| style.bg(rgb(c.hover)))
+                                    })
                                     .cursor_pointer()
                                     .focusable()
                                     .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
@@ -4198,7 +4237,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .w(px(88.))
-                                            .text_size(px(11.))
+                                            .text_size(px(TYPE_MICRO))
                                             .text_color(rgb(c.muted))
                                             .child(format_timestamp(segment.start_seconds)),
                                     )
@@ -4266,7 +4305,7 @@ impl Workspace {
             .overflow_y_scroll()
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(TYPE_SECTION))
                     .font_weight(FontWeight::BOLD)
                     .child("Export center"),
             )
@@ -4364,13 +4403,13 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(TYPE_META))
                             .text_color(rgb(c.muted))
                             .child(format!("Output folder: {}", export_directory.display())),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(TYPE_META))
                             .text_color(rgb(c.muted))
                             .child(range_ms.map_or_else(
                                 || "Range: full transcript".to_owned(),
@@ -4453,7 +4492,7 @@ impl Workspace {
                             .flex_col()
                             .gap(px(4.))
                             .child(format!("{} · {}", export.state, export.formats.join(", ")))
-                            .child(div().text_size(px(11.)).text_color(rgb(c.muted)).child(format!(
+                            .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(format!(
                                 "Revision {} · {} file(s) · {}",
                                 export.revision_id.as_str(),
                                 export.files.len(),
@@ -4657,7 +4696,7 @@ impl Workspace {
             .overflow_y_scroll()
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(TYPE_SECTION))
                     .font_weight(FontWeight::BOLD)
                     .child("Settings and diagnostics"),
             )
@@ -5183,7 +5222,9 @@ impl Workspace {
                                                 .px(px(9.))
                                                 .py(px(5.))
                                                 .bg(rgb(c.blue))
-                                                .text_color(rgb(0xffffff))
+                                                .hover(|style| style.bg(rgb(c.blue_hover)))
+                                                .active(|style| style.bg(rgb(c.blue_active)))
+                                                .text_color(rgb(c.on_accent))
                                                 .cursor_pointer()
                                                 .focusable()
                                                 .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
@@ -5382,7 +5423,7 @@ impl Workspace {
                 div()
                     .px(px(8.))
                     .py(px(7.))
-                    .text_size(px(11.))
+                    .text_size(px(TYPE_MICRO))
                     .text_color(rgb(c.muted))
                     .child(format!(
                         "COMMAND PALETTE · {} · Ctrl/⌘ P to close",
@@ -5482,7 +5523,7 @@ impl Workspace {
             .overflow_y_scroll()
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(TYPE_SECTION))
                     .font_weight(FontWeight::BOLD)
                     .child("Run center"),
             )
@@ -5685,7 +5726,7 @@ impl Workspace {
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(TYPE_MICRO))
                         .text_color(rgb(c.muted))
                         .child("Completed chunks are reused; failed and incomplete chunks run again."),
                 )
@@ -5859,7 +5900,7 @@ impl Workspace {
             .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(22.))
+                    .text_size(px(TYPE_SECTION))
                     .font_weight(FontWeight::BOLD)
                     .child(title),
             )
@@ -5900,8 +5941,8 @@ impl Workspace {
                             div()
                                 .p(px(8.))
                                 .border_1()
-                                .border_color(rgb(c.line))
-                                .bg(rgb(c.white))
+                                .border_color(rgb(c.control))
+                                .bg(rgb(c.surface_field))
                                 .child(Input::new(buffer)),
                         )
                         .child(
@@ -5915,7 +5956,7 @@ impl Workspace {
                                         .px(px(10.))
                                         .py(px(6.))
                                         .bg(rgb(if dirty { c.teal } else { c.pane }))
-                                        .text_color(rgb(if dirty { 0xffffff } else { c.muted }))
+                                        .text_color(rgb(if dirty { c.on_accent } else { c.muted }))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.save_selected_segment(window, cx);
@@ -6003,7 +6044,12 @@ impl Workspace {
                                     item.kind,
                                     if item.resolved { "resolved" } else { "open" }
                                 ))
-                                .child(div().mt(px(3.)).text_size(px(11.)).child(item.body.clone()))
+                                .child(
+                                    div()
+                                        .mt(px(3.))
+                                        .text_size(px(TYPE_MICRO))
+                                        .child(item.body.clone()),
+                                )
                         }),
                 )
                 .when(is_draft, |this| {
@@ -6089,7 +6135,7 @@ impl Workspace {
                             .gap(px(5.))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TYPE_MICRO))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("REVIEW NOTE"),
                             )
@@ -6097,8 +6143,8 @@ impl Workspace {
                                 div()
                                     .p(px(6.))
                                     .border_1()
-                                    .border_color(rgb(c.line))
-                                    .bg(rgb(c.white))
+                                    .border_color(rgb(c.control))
+                                    .bg(rgb(c.surface_field))
                                     .child(Input::new(&self.review_note_input)),
                             )
                             .child(
@@ -6133,7 +6179,7 @@ impl Workspace {
                 })
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(TYPE_MICRO))
                         .text_color(rgb(c.muted))
                         .child(format!(
                             "{} – {} · {} words · confidence {}",
@@ -6213,7 +6259,7 @@ impl Workspace {
             .border_color(rgb(c.line))
             .child(
                 div()
-                    .h(px(42.))
+                    .h(px(BAR_HEIGHT))
                     .px(px(12.))
                     .flex()
                     .items_center()
@@ -6227,7 +6273,7 @@ impl Workspace {
 
     fn render_status(&self, c: Palette) -> impl IntoElement {
         div()
-            .h(px(28.))
+            .h(px(FOOTER_HEIGHT))
             .flex()
             .items_center()
             .px(px(10.))
@@ -6236,7 +6282,7 @@ impl Workspace {
             } else {
                 c.chrome
             }))
-            .text_size(px(11.))
+            .text_size(px(TYPE_MICRO))
             .child(if let Some(error) = &self.error {
                 div().text_color(rgb(c.red)).child(error.clone())
             } else {
@@ -6264,7 +6310,7 @@ fn section_card(
         .gap(px(10.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(TYPE_MICRO))
                 .text_color(rgb(c.muted))
                 .child(content_title),
         )
