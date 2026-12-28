@@ -188,7 +188,7 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
-    fn pick_model_and_start_run(&mut self, cx: &mut Context<Self>) {
+    fn pick_model_and_start_run(&mut self, resume_run_id: Option<String>, cx: &mut Context<Self>) {
         if self.run_active {
             self.error = Some("A transcription run is already active.".to_owned());
             cx.notify();
@@ -205,7 +205,7 @@ impl Workspace {
             let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| match result {
                 Ok(Ok(Some(paths))) => {
                     if let Some(model_path) = paths.into_iter().next() {
-                        workspace.start_run(model_path, cx);
+                        workspace.start_run(model_path, resume_run_id, cx);
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -222,7 +222,12 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
-    fn start_run(&mut self, model_path: PathBuf, cx: &mut Context<Self>) {
+    fn start_run(
+        &mut self,
+        model_path: PathBuf,
+        resume_run_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(project_path) = self.selected.clone() else {
             self.error = Some("Create or select a project before starting a run.".to_owned());
             cx.notify();
@@ -295,7 +300,7 @@ impl Workspace {
                             profile: profile.as_deref(),
                             language_override: None,
                             device,
-                            resume_run_id: None,
+                            resume_run_id: resume_run_id.as_deref(),
                         },
                         &control,
                     )
@@ -2256,6 +2261,11 @@ impl Workspace {
                 .into_any_element();
         };
         let project_path = project_path.clone();
+        let resumable_run = self
+            .runs
+            .iter()
+            .find(|run| matches!(run.state.as_str(), "failed" | "paused" | "cancelled"))
+            .map(|run| (run.id.as_str().to_owned(), run.state.clone()));
         div()
             .id("runs-scroll")
             .size_full()
@@ -2290,7 +2300,7 @@ impl Workspace {
                             .text_color(rgb(c.white))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_model_and_start_run(cx)
+                                this.pick_model_and_start_run(None, cx)
                             }))
                             .child(if self.run_active { "Run active" } else { "Start run · choose model" }),
                     )
@@ -2334,6 +2344,29 @@ impl Workspace {
                         this.child(div().text_color(rgb(c.muted)).child("Preparing model and audio…"))
                     }),
             )
+            .when_some(resumable_run, |this, (run_id, state)| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().text_color(rgb(c.muted)).child(format!("Latest resumable run: {state}")))
+                        .child(
+                            div()
+                                .id("resume-run-action")
+                                .px(px(10.))
+                                .py(px(7.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_model_and_start_run(Some(run_id.clone()), cx)
+                                }))
+                                .child("Resume · choose model"),
+                        ),
+                )
+            })
             .when(self.runs.is_empty(), |this| {
                 this.child(div().text_color(rgb(c.muted)).child("No transcription runs have been recorded for this project."))
             })
