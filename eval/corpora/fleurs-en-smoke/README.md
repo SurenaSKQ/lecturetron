@@ -34,6 +34,24 @@ The model file SHA-256 was
 Per-item hypotheses and run journals remain in ignored `tmp/`; the shared
 corpus manifests and references let another backend reproduce the comparison.
 
+### Same-artifact Wavo CPU/Vulkan spot check
+
+The first item (`6873447881355850328`, 5.64 seconds) was also run with the
+Wavo Whisper tiny Q8_0 GGUF on CPU and on the AMD Radeon RX 5700 XT through
+Vulkan. Both Wavo runs produced byte-identical hypothesis files and scored
+20.78% CER / 19.05% WER on this item.
+
+| Backend | Recorded run time | Actual device |
+| --- | ---: | --- |
+| Wavo CPU | 27,101 ms | CPU |
+| Wavo Vulkan | 1,118 ms | AMD Radeon RX 5700 XT |
+
+The shared GGUF artifact SHA-256 was
+`325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834`.
+This one-item result checks CPU/Vulkan output parity and execution only; it
+does not establish general accuracy or performance. Run records and hypotheses
+remain in ignored `tmp/fleurs-en-one/`.
+
 To score a fresh run, use `lecturetron eval transcribe` with the
 `whisper-cpp` feature and then `lecturetron eval corpus`. For example:
 
