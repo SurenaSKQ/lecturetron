@@ -33,7 +33,7 @@ use lecturetron_infer_wavo::{
 };
 use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
-use lecturetron_language::PersianNormalizer;
+use lecturetron_language::{PersianNormalizer, split_sentences};
 use lecturetron_models::{
     ModelAdapter, ModelError, ModelQualification, ModelVariant, RuntimeCapability,
     compatible_variants, runtime_capabilities, validate_selection, verify_variant_artifact,
@@ -1300,9 +1300,12 @@ pub fn create_normalized_revision(
     let mut project = ProjectStore::open(project_path)?;
     let revision_id = project.create_draft_revision(&source_revision_id, name, author_label)?;
     let config = project_effective_config(project.path(), None)?;
+    let sentence_split = config.postprocess.sentence_split;
+    let sentence_max_chars = config.postprocess.sentence_max_chars as usize;
     let normalizer = PersianNormalizer::with_settings(config.postprocess);
     let snapshot = project.revision_snapshot(&revision_id)?;
     let mut delete_segments = Vec::new();
+    let mut sentence_splits = Vec::new();
     let mut text_edits = Vec::new();
     for segment in snapshot.segments {
         let normalized = normalizer.normalize(&segment.text);
@@ -1310,12 +1313,39 @@ pub fn create_normalized_revision(
             delete_segments.push(segment.id);
             continue;
         }
-        if normalized != segment.text {
+        let pieces = if sentence_split && normalized.chars().count() > sentence_max_chars {
+            split_sentences(&normalized, sentence_max_chars)
+        } else {
+            vec![normalized.clone()]
+        };
+        if pieces.len() > 1 {
+            sentence_splits.push((
+                segment.id,
+                segment.start_seconds,
+                segment.end_seconds,
+                pieces,
+            ));
+        } else if normalized != segment.text {
             text_edits.push((segment.id, normalized));
         }
     }
     for segment_id in delete_segments {
         project.delete_segment(&revision_id, &segment_id)?;
+    }
+    for (segment_id, start_seconds, end_seconds, pieces) in sentence_splits {
+        let span = end_seconds - start_seconds;
+        let mut current_id = segment_id;
+        for (index, piece) in pieces.iter().enumerate().take(pieces.len() - 1) {
+            let split_seconds = start_seconds + span * (index + 1) as f64 / pieces.len() as f64;
+            let right_text = pieces[index + 1..].join(" ");
+            current_id = project.split_segment(
+                &revision_id,
+                &current_id,
+                split_seconds,
+                piece,
+                &right_text,
+            )?;
+        }
     }
     for (segment_id, text) in text_edits {
         project.edit_segment_text(&revision_id, &segment_id, &text)?;
@@ -2271,6 +2301,102 @@ mod tests {
                 .segments
                 .iter()
                 .all(|segment| segment.id != raw.segments[0].id)
+        );
+    }
+
+    #[test]
+    fn normalized_revision_splits_long_text_and_preserves_total_timing() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Sentence splitting").expect("project");
+        let mut config = EffectiveConfig::default();
+        config.postprocess.sentence_max_chars = 20;
+        set_project_config(&project.path, &config).expect("sentence settings save");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("whisper-tiny"),
+                model_artifact_path: None,
+                engine_id: Some("test"),
+                actual_device_json: Some("{\"kind\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "plan-fingerprint",
+            })
+            .expect("run starts");
+        let source = Segment {
+            id: SegmentId::new("long-segment").expect("segment identifier"),
+            start_seconds: 5.0,
+            end_seconds: 11.0,
+            text: "Hello world. This sentence is long enough to split".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: Some(0.9),
+            words: vec![Word {
+                text: "Hello".to_owned(),
+                start_seconds: 5.0,
+                end_seconds: 5.4,
+                confidence: Some(0.9),
+            }],
+        };
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 5.0,
+                    end_seconds: 11.0,
+                    segments: std::slice::from_ref(&source),
+                    elapsed_ms: 500,
+                    error: None,
+                    cache_key: "chunk-key-split",
+                },
+            )
+            .expect("chunk saves");
+        store
+            .finish_run(&run_id, "complete", 500, None)
+            .expect("run completes");
+        let engine_revision = store.runs().expect("run history")[0]
+            .output_revision_id
+            .clone()
+            .expect("engine revision exists");
+        drop(store);
+
+        let draft_id = create_normalized_revision(
+            &project.path,
+            engine_revision.as_str(),
+            "Split transcript",
+            "test",
+        )
+        .expect("normalized revision is created");
+        let store = ProjectStore::open(&project.path).expect("project reopens");
+        let raw = store
+            .revision_snapshot(&engine_revision)
+            .expect("engine output remains");
+        let draft = store
+            .revision_snapshot(&draft_id)
+            .expect("split draft loads");
+        assert_eq!(raw.segments, vec![source]);
+        assert_eq!(draft.segments.len(), 3);
+        assert_eq!(
+            draft
+                .segments
+                .iter()
+                .map(|segment| segment.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Hello world.", "This sentence is", "long enough to split"]
+        );
+        assert_eq!(draft.segments[0].start_seconds, 5.0);
+        assert_eq!(draft.segments[0].end_seconds, 7.0);
+        assert_eq!(draft.segments[1].start_seconds, 7.0);
+        assert_eq!(draft.segments[1].end_seconds, 9.0);
+        assert_eq!(draft.segments[2].start_seconds, 9.0);
+        assert_eq!(draft.segments[2].end_seconds, 11.0);
+        assert!(
+            draft
+                .segments
+                .iter()
+                .all(|segment| segment.words.is_empty())
         );
     }
 
