@@ -203,6 +203,23 @@ struct EditStep {
 }
 
 impl Workspace {
+    fn select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.selected = Some(path);
+        self.page = Page::Overview;
+        self.error = None;
+        self.load_snapshot();
+        cx.notify();
+    }
+
+    fn navigate_to(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        if page == Page::Audio {
+            self.edit_buffer = None;
+            self.load_waveform(cx);
+        }
+        cx.notify();
+    }
+
     fn fetch_model(&mut self, variant_id: String, cx: &mut Context<Self>) {
         if self.model_fetch_active {
             self.error = Some("A model download is already in progress.".to_owned());
@@ -1711,8 +1728,15 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
+                    .focusable()
+                    .aria_label("Create project")
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| this.create_empty_project(cx)))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.create_empty_project(cx);
+                        }
+                    }))
                     .child("New project"),
             )
             .child(
@@ -1723,8 +1747,15 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
+                    .focusable()
+                    .aria_label("Add audio")
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| this.pick_audio_files(cx)))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.pick_audio_files(cx);
+                        }
+                    }))
                     .child("Add audio"),
             )
             .child(div().flex_1())
@@ -1736,10 +1767,22 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
+                    .focusable()
+                    .aria_label(if self.dark {
+                        "Switch to light theme"
+                    } else {
+                        "Switch to dark theme"
+                    })
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dark = !this.dark;
                         cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.dark = !this.dark;
+                            cx.notify();
+                        }
                     }))
                     .child(if self.dark { "Light" } else { "Dark" }),
             )
@@ -1751,10 +1794,22 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
+                    .focusable()
+                    .aria_label(if self.explorer_open {
+                        "Hide projects panel"
+                    } else {
+                        "Show projects panel"
+                    })
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.explorer_open = !this.explorer_open;
                         cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.explorer_open = !this.explorer_open;
+                            cx.notify();
+                        }
                     }))
                     .child(if self.explorer_open {
                         "Hide projects"
@@ -1770,10 +1825,22 @@ impl Workspace {
                     .border_1()
                     .border_color(rgb(c.line))
                     .cursor_pointer()
+                    .focusable()
+                    .aria_label(if self.inspector_open {
+                        "Hide inspector"
+                    } else {
+                        "Show inspector"
+                    })
                     .text_size(px(11.))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.inspector_open = !this.inspector_open;
                         cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.inspector_open = !this.inspector_open;
+                            cx.notify();
+                        }
                     }))
                     .child(if self.inspector_open {
                         "Hide inspector"
@@ -1806,15 +1873,17 @@ impl Workspace {
                     .justify_center()
                     .gap(px(1.))
                     .cursor_pointer()
+                    .focusable()
+                    .aria_label(label)
                     .bg(rgb(if active { c.selected } else { c.rail }))
                     .text_color(rgb(if active { c.blue } else { c.muted }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = page;
-                        if page == Page::Audio {
-                            this.edit_buffer = None;
-                            this.load_waveform(cx);
+                        this.navigate_to(page, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.navigate_to(page, cx);
                         }
-                        cx.notify();
                     }))
                     .child(
                         div()
@@ -1858,20 +1927,25 @@ impl Workspace {
         } else {
             pane = pane.children(self.projects.iter().map(|project| {
                 let selected = self.selected.as_ref() == Some(&project.path);
-                let path = project.path.clone();
+                let click_path = project.path.clone();
+                let key_path = project.path.clone();
+                let label = format!("Open project {}", project.title);
                 div()
                     .id(format!("project-{:?}", project.id))
                     .mx(px(6.))
                     .my(px(2.))
                     .p(px(9.))
                     .cursor_pointer()
+                    .focusable()
+                    .aria_label(label)
                     .bg(rgb(if selected { c.selected } else { c.pane }))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = Some(path.clone());
-                        this.page = Page::Overview;
-                        this.error = None;
-                        this.load_snapshot();
-                        cx.notify();
+                        this.select_project(click_path.clone(), cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.select_project(key_path.clone(), cx);
+                        }
                     }))
                     .child(
                         div()
@@ -1944,7 +2018,9 @@ impl Workspace {
                     .bg(rgb(c.white))
                     .p(px(12.))
                     .children(self.projects.iter().map(|project| {
-                        let path = project.path.clone();
+                        let click_path = project.path.clone();
+                        let key_path = project.path.clone();
+                        let label = format!("Open project {}", project.title);
                         let selected = self.selected.as_ref() == Some(&project.path);
                         div()
                             .id(format!("project-{}", project.id.as_str()))
@@ -1952,11 +2028,15 @@ impl Workspace {
                             .px(px(8.))
                             .bg(rgb(if selected { c.selected } else { c.white }))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected = Some(path.clone());
-                                this.page = Page::Overview;
-                                this.load_snapshot();
-                                cx.notify();
+                                this.select_project(click_path.clone(), cx);
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.select_project(key_path.clone(), cx);
+                                }
                             }))
                             .child(format!(
                                 "{}   ·   {} sources   ·   {}",
@@ -2016,9 +2096,21 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.blue))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .aria_label("Browse for audio files")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pick_project_creation_files(cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.pick_project_creation_files(cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Browse files…"),
                             ),
                     )
@@ -2086,12 +2178,27 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .aria_label("Cancel project creation")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.project_creation_open = false;
                                         this.project_audio_files.clear();
                                         this.error = None;
                                         cx.notify();
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.project_creation_open = false;
+                                                this.project_audio_files.clear();
+                                                this.error = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
                                     .child("Cancel"),
                             )
                             .child(
@@ -2102,9 +2209,21 @@ impl Workspace {
                                     .bg(rgb(c.blue))
                                     .text_color(rgb(0xffffff))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .aria_label("Create project")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.create_project_from_form(cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.create_project_from_form(cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Create project"),
                             ),
                     ),
@@ -3995,14 +4114,7 @@ impl Workspace {
                 }
                 cx.notify();
             }
-            PaletteCommand::Page(page) => {
-                self.page = page;
-                if page == Page::Audio {
-                    self.edit_buffer = None;
-                    self.load_waveform(cx);
-                }
-                cx.notify();
-            }
+            PaletteCommand::Page(page) => self.navigate_to(page, cx),
         }
     }
 
