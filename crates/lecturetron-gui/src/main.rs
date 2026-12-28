@@ -3526,6 +3526,12 @@ impl Workspace {
         let range_ms = self.selected_range_ms();
         let can_export =
             selected_revision_id.is_some() && self.export_formats.iter().any(|enabled| *enabled);
+        let click_revision_id = selected_revision_id.clone();
+        let key_revision_id = selected_revision_id.clone();
+        let click_project_path = export_project_path.clone();
+        let key_project_path = export_project_path.clone();
+        let click_output_dir = export_directory.clone();
+        let key_output_dir = export_directory.clone();
         div()
             .id("exports-workspace")
             .size_full()
@@ -3561,6 +3567,11 @@ impl Workspace {
                     )
                     .children(self.revisions.iter().map(|revision| {
                         let revision_id = revision.id.as_str().to_owned();
+                        let key_revision_id = revision_id.clone();
+                        let accessible_name = format!(
+                            "Select transcript revision {}, {}",
+                            revision.name, revision.status
+                        );
                         let active = selected_revision_id.as_deref() == Some(revision.id.as_str());
                         div()
                             .id(format!("export-revision-{}", revision.id.as_str()))
@@ -3570,9 +3581,17 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(if active { c.blue } else { c.line }))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label(accessible_name)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.selected_export_revision = Some(revision_id.clone());
                                 cx.notify();
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.selected_export_revision = Some(key_revision_id.clone());
+                                    cx.notify();
+                                }
                             }))
                             .child(format!(
                                 "{} · {} · {}",
@@ -3600,9 +3619,21 @@ impl Workspace {
                                     .border_color(rgb(if enabled { c.blue } else { c.line }))
                                     .bg(rgb(if enabled { c.selected } else { c.white }))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .aria_label(format!(
+                                        "{} export format, {}",
+                                        label,
+                                        if enabled { "selected" } else { "not selected" }
+                                    ))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.export_formats[index] = !this.export_formats[index];
                                         cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                            this.export_formats[index] = !this.export_formats[index];
+                                            cx.notify();
+                                        }
                                     }))
                                     .child(label)
                             })),
@@ -3635,44 +3666,27 @@ impl Workspace {
                             .bg(rgb(if can_export { c.blue } else { c.line }))
                             .text_color(rgb(c.white))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label("Export selected transcript revision")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(revision_id) = selected_revision_id.clone() else {
-                                    this.error = Some("Create or import a transcript revision before exporting.".to_owned());
-                                    cx.notify();
-                                    return;
-                                };
-                                let formats: Vec<_> = [
-                                    ExportFormat::Text,
-                                    ExportFormat::Srt,
-                                    ExportFormat::Vtt,
-                                    ExportFormat::Json,
-                                    ExportFormat::Markdown,
-                                    ExportFormat::Docx,
-                                ]
-                                .into_iter()
-                                .zip(this.export_formats)
-                                .filter_map(|(format, enabled)| enabled.then_some(format))
-                                .collect();
-                                let request = ExportRequest {
-                                    project_path: &export_project_path,
-                                    revision_id: &revision_id,
-                                    output_dir: &export_directory,
-                                    formats: &formats,
+                                this.perform_export(
+                                    &click_project_path,
+                                    &click_output_dir,
+                                    click_revision_id.as_deref(),
                                     range_ms,
-                                };
-                                match export_revision(request) {
-                                    Ok(_) => {
-                                        match export_history(&export_project_path) {
-                                            Ok(exports) => {
-                                                this.exports = exports;
-                                                this.error = None;
-                                            }
-                                            Err(error) => this.error = Some(format!("Export completed but history refresh failed: {error}")),
-                                        }
-                                    }
-                                    Err(error) => this.error = Some(format!("Export failed: {error}")),
+                                    cx,
+                                );
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.perform_export(
+                                        &key_project_path,
+                                        &key_output_dir,
+                                        key_revision_id.as_deref(),
+                                        range_ms,
+                                        cx,
+                                    );
                                 }
-                                cx.notify();
                             }))
                             .child("Export revision"),
                     ),
@@ -3694,6 +3708,9 @@ impl Workspace {
                     .first()
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from(&export.output_dir));
+                let key_reveal_target = reveal_target.clone();
+                let reexport_project_path = project_path.clone();
+                let reexport_id = export_id.clone();
                 div()
                     .flex()
                     .flex_row()
@@ -3730,8 +3747,18 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label(format!("Reveal export {} in file explorer", export.id.as_str()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Err(error) = reveal_path(&reveal_target) {
+                                    this.error = Some(format!("Could not reveal export path: {error}"));
+                                    cx.notify();
+                                }
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                    && let Err(error) = reveal_path(&key_reveal_target)
+                                {
                                     this.error = Some(format!("Could not reveal export path: {error}"));
                                     cx.notify();
                                 }
@@ -3746,6 +3773,8 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
+                            .focusable()
+                            .aria_label(format!("Re-export job {}", export.id.as_str()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 match reexport(&project_path, &export_id) {
                                     Ok(_) => match export_history(&project_path) {
@@ -3759,10 +3788,74 @@ impl Workspace {
                                 }
                                 cx.notify();
                             }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    match reexport(&reexport_project_path, &reexport_id) {
+                                        Ok(_) => match export_history(&reexport_project_path) {
+                                            Ok(exports) => {
+                                                this.exports = exports;
+                                                this.error = None;
+                                            }
+                                            Err(error) => this.error = Some(format!("Export completed but history refresh failed: {error}")),
+                                        },
+                                        Err(error) => this.error = Some(format!("Could not repeat export: {error}")),
+                                    }
+                                    cx.notify();
+                                }
+                            }))
                             .child("Re-export"),
                     )
             }))
             .into_any_element()
+    }
+
+    fn perform_export(
+        &mut self,
+        project_path: &std::path::Path,
+        output_dir: &std::path::Path,
+        revision_id: Option<&str>,
+        range_ms: Option<(i64, i64)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(revision_id) = revision_id else {
+            self.error =
+                Some("Create or import a transcript revision before exporting.".to_owned());
+            cx.notify();
+            return;
+        };
+        let formats: Vec<_> = [
+            ExportFormat::Text,
+            ExportFormat::Srt,
+            ExportFormat::Vtt,
+            ExportFormat::Json,
+            ExportFormat::Markdown,
+            ExportFormat::Docx,
+        ]
+        .into_iter()
+        .zip(self.export_formats)
+        .filter_map(|(format, enabled)| enabled.then_some(format))
+        .collect();
+        match export_revision(ExportRequest {
+            project_path,
+            revision_id,
+            output_dir,
+            formats: &formats,
+            range_ms,
+        }) {
+            Ok(_) => match export_history(project_path) {
+                Ok(exports) => {
+                    self.exports = exports;
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.error = Some(format!(
+                        "Export completed but history refresh failed: {error}"
+                    ));
+                }
+            },
+            Err(error) => self.error = Some(format!("Export failed: {error}")),
+        }
+        cx.notify();
     }
 
     fn settings_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
