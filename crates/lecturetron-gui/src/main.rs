@@ -19,8 +19,8 @@ use lecturetron_ops::{
     compare_revisions, create_draft_revision, create_project, delete_revision_segment,
     doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     fetch_model_variant_with_progress, list_projects, list_runs, merge_revision_segments,
-    model_catalog, profile_catalog, project_effective_config, project_source_path,
-    project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
+    model_catalog, model_variants_for_device, profile_catalog, project_effective_config,
+    project_source_path, project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
     resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
     set_project_config, split_revision_segment, transcribe_range_with_control,
@@ -361,6 +361,12 @@ impl Workspace {
         cx.notify();
     }
 
+    fn select_project_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
+        self.update_project_config(cx, |config| {
+            config.model.model_id = Some(model_id.to_owned());
+        });
+    }
+
     fn load_projects(&mut self) {
         match list_projects("projects") {
             Ok(projects) => {
@@ -611,6 +617,7 @@ impl Workspace {
         });
         let model_id = catalog_entry
             .map(|variant| variant.id.clone())
+            .or_else(|| config.model.model_id.clone())
             .or_else(|| {
                 model_path
                     .file_stem()
@@ -4259,6 +4266,10 @@ impl Workspace {
         };
         let mut devices = diagnostics.devices.clone();
         sort_diagnostic_devices(&mut devices, self.diagnostic_sort);
+        let compatible_model_ids: Vec<_> = model_variants_for_device(&config.model.device)
+            .into_iter()
+            .map(|variant| variant.id)
+            .collect();
         let model_name = config.model.model_id.as_deref().unwrap_or("Automatic");
         let device_name = format!("{:?}", config.model.device);
         let profile_name = self
@@ -4842,6 +4853,12 @@ impl Workspace {
                         }))
                         .children(catalog.variants.iter().take(48).map(|variant| {
                             let variant_id = variant.id.clone();
+                            let keyboard_variant_id = variant.id.clone();
+                            let selected_model_id = variant.id.clone();
+                            let keyboard_model_id = variant.id.clone();
+                            let selected = config.model.model_id.as_deref() == Some(&variant.id);
+                            let device_compatible =
+                                compatible_model_ids.iter().any(|id| id == &variant.id);
                             let runtime = catalog
                                 .runtimes
                                 .iter()
@@ -4884,18 +4901,70 @@ impl Workspace {
                                 ))
                                 .child(
                                     div()
+                                        .id(format!("select-model-{}", variant.id))
+                                        .ml(px(10.))
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(if selected { c.teal } else { c.line }))
+                                        .aria_label(format!("Select {} as the project model", variant.id))
+                                        .when(editing_enabled && device_compatible, |this| {
+                                            this.cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| {
+                                                    style.border_2().border_color(rgb(c.blue))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_project_model(&selected_model_id, cx);
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.select_project_model(&keyboard_model_id, cx);
+                                                    }
+                                                }))
+                                        })
+                                        .child(if selected && !device_compatible {
+                                            "Selected · unavailable for device"
+                                        } else if selected {
+                                            "Selected"
+                                        } else if !editing_enabled {
+                                            "Preview only"
+                                        } else if !device_compatible {
+                                            "Unavailable for device"
+                                        } else {
+                                            "Select"
+                                        }),
+                                )
+                                .child(
+                                    div()
                                         .id(format!("fetch-model-{}", variant.id))
                                         .ml(px(10.))
                                         .px(px(9.))
                                         .py(px(5.))
                                         .border_1()
                                         .border_color(rgb(c.blue))
-                                        .cursor_pointer()
                                         .when(self.model_fetch_active, |this| this.text_color(rgb(c.muted)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.fetch_model(variant_id.clone(), cx);
-                                        }))
-                                        .child(if self.model_fetch_active { "Busy" } else { "Download" }),
+                                        .aria_label(format!("Download model {}", variant.id))
+                                        .when(device_compatible && runtime.is_some_and(|runtime| runtime.build_enabled), |this| {
+                                            this.cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.fetch_model(variant_id.clone(), cx);
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.fetch_model(keyboard_variant_id.clone(), cx);
+                                                    }
+                                                }))
+                                        })
+                                        .child(if self.model_fetch_active {
+                                            "Busy"
+                                        } else if device_compatible && runtime.is_some_and(|runtime| runtime.build_enabled) {
+                                            "Download"
+                                        } else {
+                                            "Unavailable"
+                                        }),
                                 )
                         })),
                 )
