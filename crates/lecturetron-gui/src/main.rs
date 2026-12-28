@@ -14,16 +14,17 @@ use lecturetron_domain::DevicePreference;
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ModelFetchProgress,
-    ProfileSummary, RevisionDiff, RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot,
-    WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
-    create_draft_revision, create_project, delete_revision_segment, doctor_report,
-    edit_revision_segment, effective_config, export_history, export_revision,
+    ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl, RunDetailSnapshot,
+    RunRequest, WaveformSnapshot, WorkspaceSnapshot, add_audio_source, add_revision_review_item,
+    compare_revisions, create_draft_revision, create_project, delete_revision_segment,
+    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     fetch_model_variant_with_progress, list_projects, list_runs, merge_revision_segments,
     model_catalog, profile_catalog, project_effective_config, project_source_path,
-    project_waveform_snapshot, publish_revision, reexport, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
-    run_detail_snapshot, set_project_config, split_revision_segment,
-    transcribe_source_with_control, workspace_snapshot,
+    project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
+    set_project_config, split_revision_segment, transcribe_source_with_control, undo_revision_edit,
+    workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -176,8 +177,7 @@ struct Workspace {
     explorer_open: bool,
     inspector_open: bool,
     dark: bool,
-    undo_stack: Vec<EditStep>,
-    redo_stack: Vec<EditStep>,
+    edit_history: RevisionEditHistoryState,
     command_palette_open: bool,
     command_palette_index: usize,
     command_palette_query: String,
@@ -195,15 +195,20 @@ struct Workspace {
     project_audio_files: Vec<PathBuf>,
 }
 
-#[derive(Clone)]
-struct EditStep {
-    revision_id: String,
-    segment_id: String,
-    before: String,
-    after: String,
-}
-
 impl Workspace {
+    fn refresh_edit_history(&mut self, path: &std::path::Path, revision_id: &str) {
+        match revision_edit_history_state(path, revision_id) {
+            Ok(history) => self.edit_history = history,
+            Err(error) => {
+                self.edit_history = RevisionEditHistoryState {
+                    can_undo: false,
+                    can_redo: false,
+                };
+                self.error = Some(format!("Could not load edit history: {error}"));
+            }
+        }
+    }
+
     fn select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.selected = Some(path);
         self.page = Page::Overview;
@@ -677,8 +682,10 @@ impl Workspace {
         self.selected_segment_id = None;
         self.segment_offset = 0;
         self.edit_buffer = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        self.edit_history = RevisionEditHistoryState {
+            can_undo: false,
+            can_redo: false,
+        };
         self.waveform = None;
         self.waveform_path = None;
         self.waveform_loading = false;
@@ -752,6 +759,14 @@ impl Workspace {
                 }
             }
         }
+        if let (Some(path), Some(revision_id)) = (
+            self.selected.clone(),
+            self.transcript
+                .as_ref()
+                .map(|snapshot| snapshot.revision.id.as_str().to_owned()),
+        ) {
+            self.refresh_edit_history(&path, &revision_id);
+        }
     }
 
     fn update_project_config(
@@ -823,14 +838,8 @@ impl Workspace {
                 Ok(snapshot) => {
                     self.transcript = Some(snapshot);
                     self.revision_diff = None;
-                    self.undo_stack.push(EditStep {
-                        revision_id,
-                        segment_id,
-                        before: before_text,
-                        after: text.clone(),
-                    });
-                    self.redo_stack.clear();
                     self.error = None;
+                    self.refresh_edit_history(&path, &revision_id);
                     buffer.update(cx, |state, cx| state.set_value(text, window, cx));
                 }
                 Err(error) => {
@@ -844,40 +853,40 @@ impl Workspace {
     }
 
     fn undo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(step) = self.undo_stack.pop() else {
-            return;
-        };
         let Some(project_path) = self.selected.clone() else {
-            self.undo_stack.push(step);
             return;
         };
-        match edit_revision_segment(
-            &project_path,
-            &step.revision_id,
-            &step.segment_id,
-            &step.before,
-        ) {
-            Ok(()) => match revision_snapshot(&project_path, &step.revision_id) {
+        let Some(revision_id) = self
+            .transcript
+            .as_ref()
+            .map(|snapshot| snapshot.revision.id.as_str().to_owned())
+        else {
+            return;
+        };
+        match undo_revision_edit(&project_path, &revision_id) {
+            Ok(Some(segment_id)) => match revision_snapshot(&project_path, &revision_id) {
                 Ok(snapshot) => {
-                    self.transcript = Some(snapshot);
-                    self.revision_diff = None;
-                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str())
+                    if self.selected_segment_id.as_deref() == Some(segment_id.as_str())
+                        && let Some(text) = snapshot
+                            .segments
+                            .iter()
+                            .find(|segment| segment.id == segment_id)
+                            .map(|segment| segment.text.clone())
                         && let Some(buffer) = &self.edit_buffer
                     {
-                        buffer.update(cx, |state, cx| {
-                            state.set_value(step.before.clone(), window, cx)
-                        });
+                        buffer.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
-                    self.redo_stack.push(step);
+                    self.transcript = Some(snapshot);
+                    self.revision_diff = None;
                     self.error = None;
+                    self.refresh_edit_history(&project_path, &revision_id);
                 }
                 Err(error) => {
-                    self.undo_stack.push(step);
                     self.error = Some(format!("Undid text but could not reload revision: {error}"));
                 }
             },
+            Ok(None) => self.refresh_edit_history(&project_path, &revision_id),
             Err(error) => {
-                self.undo_stack.push(step);
                 self.error = Some(format!("Could not undo transcript edit: {error}"));
             }
         }
@@ -885,40 +894,40 @@ impl Workspace {
     }
 
     fn redo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(step) = self.redo_stack.pop() else {
-            return;
-        };
         let Some(project_path) = self.selected.clone() else {
-            self.redo_stack.push(step);
             return;
         };
-        match edit_revision_segment(
-            &project_path,
-            &step.revision_id,
-            &step.segment_id,
-            &step.after,
-        ) {
-            Ok(()) => match revision_snapshot(&project_path, &step.revision_id) {
+        let Some(revision_id) = self
+            .transcript
+            .as_ref()
+            .map(|snapshot| snapshot.revision.id.as_str().to_owned())
+        else {
+            return;
+        };
+        match redo_revision_edit(&project_path, &revision_id) {
+            Ok(Some(segment_id)) => match revision_snapshot(&project_path, &revision_id) {
                 Ok(snapshot) => {
-                    self.transcript = Some(snapshot);
-                    self.revision_diff = None;
-                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str())
+                    if self.selected_segment_id.as_deref() == Some(segment_id.as_str())
+                        && let Some(text) = snapshot
+                            .segments
+                            .iter()
+                            .find(|segment| segment.id == segment_id)
+                            .map(|segment| segment.text.clone())
                         && let Some(buffer) = &self.edit_buffer
                     {
-                        buffer.update(cx, |state, cx| {
-                            state.set_value(step.after.clone(), window, cx)
-                        });
+                        buffer.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
-                    self.undo_stack.push(step);
+                    self.transcript = Some(snapshot);
+                    self.revision_diff = None;
                     self.error = None;
+                    self.refresh_edit_history(&project_path, &revision_id);
                 }
                 Err(error) => {
-                    self.redo_stack.push(step);
                     self.error = Some(format!("Redid text but could not reload revision: {error}"));
                 }
             },
+            Ok(None) => self.refresh_edit_history(&project_path, &revision_id),
             Err(error) => {
-                self.redo_stack.push(step);
                 self.error = Some(format!("Could not redo transcript edit: {error}"));
             }
         }
@@ -955,12 +964,11 @@ impl Workspace {
                     };
                     self.transcript = Some(snapshot);
                     self.revision_diff = None;
-                    self.undo_stack.clear();
-                    self.redo_stack.clear();
                     if let Some(buffer) = &self.edit_buffer {
                         buffer.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
                     self.error = None;
+                    self.refresh_edit_history(&path, &revision_id);
                 }
                 Err(error) => {
                     self.error = Some(format!(
@@ -2687,8 +2695,7 @@ impl Workspace {
                                         this.segment_offset = 0;
                                         this.edit_buffer = None;
                                         this.selected_run = None;
-                                        this.undo_stack.clear();
-                                        this.redo_stack.clear();
+                                        this.refresh_edit_history(&path, &id);
                                     }
                                     Err(error) => {
                                         this.error =
@@ -4681,7 +4688,7 @@ impl Workspace {
                                         }))
                                         .child("Restore engine text"),
                                 )
-                                .when(!self.undo_stack.is_empty() && !dirty, |this| {
+                                .when(self.edit_history.can_undo && !dirty, |this| {
                                     this.child(
                                         div()
                                             .id("undo-segment-edit")
@@ -4696,7 +4703,7 @@ impl Workspace {
                                             .child("Undo"),
                                     )
                                 })
-                                .when(!self.redo_stack.is_empty() && !dirty, |this| {
+                                .when(self.edit_history.can_redo && !dirty, |this| {
                                     this.child(
                                         div()
                                             .id("redo-segment-edit")
@@ -5200,8 +5207,10 @@ fn main() {
                         explorer_open: true,
                         inspector_open: true,
                         dark: false,
-                        undo_stack: Vec::new(),
-                        redo_stack: Vec::new(),
+                        edit_history: RevisionEditHistoryState {
+                            can_undo: false,
+                            can_redo: false,
+                        },
                         command_palette_open: false,
                         command_palette_index: 0,
                         command_palette_query: String::new(),

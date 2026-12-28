@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const DATABASE_NAME: &str = "project.sqlite3";
-const CURRENT_SCHEMA_VERSION: u32 = 2;
+const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE projects (
@@ -240,6 +240,13 @@ pub struct RevisionSummary {
 pub struct RevisionSnapshot {
     pub revision: RevisionSummary,
     pub segments: Vec<Segment>,
+}
+
+/// Durable text-edit history availability for one draft revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct RevisionEditHistoryState {
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 /// Review flag or note attached to a draft segment.
@@ -1324,21 +1331,154 @@ impl ProjectStore {
             .ok_or_else(|| {
                 ProjectError::InvalidRunData("segment was not found in revision".to_owned())
             })?;
+        let before_payload = payload.clone();
         let mut segment: Segment = serde_json::from_str(&payload)
             .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
-        if segment.text != text {
-            segment.text = text.to_owned();
-            segment.words.clear();
-            segment.confidence = None;
+        if segment.text == text {
+            return Ok(());
         }
+        segment.text = text.to_owned();
+        segment.words.clear();
+        segment.confidence = None;
         let payload = serde_json::to_string(&segment)
             .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        transaction.execute(
+            "DELETE FROM revision_edit_commands WHERE revision_id=?1 AND undone=1",
+            [revision_id.as_str()],
+        )?;
         transaction.execute(
             "UPDATE revision_segments SET payload_json=?1 WHERE revision_id=?2 AND segment_id=?3",
             params![payload, revision_id.as_str(), segment_id.as_str()],
         )?;
+        transaction.execute(
+            "INSERT INTO revision_edit_commands(revision_id, segment_id, before_json, after_json, created_at) \
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![
+                revision_id.as_str(),
+                segment_id.as_str(),
+                before_payload,
+                payload,
+                unix_time()?
+            ],
+        )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Reports whether a draft revision has durable text edits to undo or redo.
+    pub fn revision_edit_history_state(
+        &self,
+        revision_id: &RevisionId,
+    ) -> Result<RevisionEditHistoryState, ProjectError> {
+        let can_undo = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision_edit_commands WHERE revision_id=?1 AND undone=0)",
+            [revision_id.as_str()],
+            |row| row.get(0),
+        )?;
+        let can_redo = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revision_edit_commands WHERE revision_id=?1 AND undone=1)",
+            [revision_id.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(RevisionEditHistoryState { can_undo, can_redo })
+    }
+
+    /// Reverts the newest applied text edit and returns its segment identifier.
+    pub fn undo_segment_text_edit(
+        &mut self,
+        revision_id: &RevisionId,
+    ) -> Result<Option<SegmentId>, ProjectError> {
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let command = transaction
+            .query_row(
+                "SELECT id, segment_id, before_json, after_json FROM revision_edit_commands \
+                 WHERE revision_id=?1 AND undone=0 ORDER BY id DESC LIMIT 1",
+                [revision_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((command_id, segment_id, before, after)) = command else {
+            return Ok(None);
+        };
+        let current: String = transaction.query_row(
+            "SELECT payload_json FROM revision_segments WHERE revision_id=?1 AND segment_id=?2",
+            params![revision_id.as_str(), segment_id],
+            |row| row.get(0),
+        )?;
+        if current != after {
+            return Err(ProjectError::InvalidRunData(
+                "text edit history no longer matches the revision".to_owned(),
+            ));
+        }
+        transaction.execute(
+            "UPDATE revision_segments SET payload_json=?1 WHERE revision_id=?2 AND segment_id=?3",
+            params![before, revision_id.as_str(), segment_id],
+        )?;
+        transaction.execute(
+            "UPDATE revision_edit_commands SET undone=1 WHERE id=?1",
+            [command_id],
+        )?;
+        transaction.commit()?;
+        SegmentId::new(segment_id)
+            .map(Some)
+            .ok_or(ProjectError::InvalidIdentifier)
+    }
+
+    /// Reapplies the earliest reverted text edit and returns its segment identifier.
+    pub fn redo_segment_text_edit(
+        &mut self,
+        revision_id: &RevisionId,
+    ) -> Result<Option<SegmentId>, ProjectError> {
+        let transaction = self.connection.transaction()?;
+        ensure_draft(&transaction, revision_id)?;
+        let command = transaction
+            .query_row(
+                "SELECT id, segment_id, before_json, after_json FROM revision_edit_commands \
+                 WHERE revision_id=?1 AND undone=1 ORDER BY id ASC LIMIT 1",
+                [revision_id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((command_id, segment_id, before, after)) = command else {
+            return Ok(None);
+        };
+        let current: String = transaction.query_row(
+            "SELECT payload_json FROM revision_segments WHERE revision_id=?1 AND segment_id=?2",
+            params![revision_id.as_str(), segment_id],
+            |row| row.get(0),
+        )?;
+        if current != before {
+            return Err(ProjectError::InvalidRunData(
+                "text edit history no longer matches the revision".to_owned(),
+            ));
+        }
+        transaction.execute(
+            "UPDATE revision_segments SET payload_json=?1 WHERE revision_id=?2 AND segment_id=?3",
+            params![after, revision_id.as_str(), segment_id],
+        )?;
+        transaction.execute(
+            "UPDATE revision_edit_commands SET undone=0 WHERE id=?1",
+            [command_id],
+        )?;
+        transaction.commit()?;
+        SegmentId::new(segment_id)
+            .map(Some)
+            .ok_or(ProjectError::InvalidIdentifier)
     }
 
     /// Removes a segment from a draft and compacts the segment order.
@@ -1349,6 +1489,7 @@ impl ProjectStore {
     ) -> Result<(), ProjectError> {
         let transaction = self.connection.transaction()?;
         ensure_draft(&transaction, revision_id)?;
+        clear_revision_edit_history(&transaction, revision_id)?;
         let mut segments = load_revision_segments(&transaction, revision_id)?;
         let original_len = segments.len();
         segments.retain(|segment| segment.id != *segment_id);
@@ -1374,6 +1515,7 @@ impl ProjectStore {
     ) -> Result<(), ProjectError> {
         let transaction = self.connection.transaction()?;
         ensure_draft(&transaction, revision_id)?;
+        clear_revision_edit_history(&transaction, revision_id)?;
         let source_revision_id: String = transaction
             .query_row(
                 "SELECT source_revision_id FROM revisions WHERE id=?1",
@@ -1429,6 +1571,7 @@ impl ProjectStore {
         }
         let transaction = self.connection.transaction()?;
         ensure_draft(&transaction, revision_id)?;
+        clear_revision_edit_history(&transaction, revision_id)?;
         let mut segments = load_revision_segments(&transaction, revision_id)?;
         let index = segments
             .iter()
@@ -1469,6 +1612,7 @@ impl ProjectStore {
     ) -> Result<(), ProjectError> {
         let transaction = self.connection.transaction()?;
         ensure_draft(&transaction, revision_id)?;
+        clear_revision_edit_history(&transaction, revision_id)?;
         let mut segments = load_revision_segments(&transaction, revision_id)?;
         let left_index = segments
             .iter()
@@ -1856,6 +2000,25 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         )?;
         transaction.pragma_update(None, "user_version", 2)?;
         transaction.commit()?;
+        version = 2;
+    }
+    if version == 2 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(
+            "CREATE TABLE revision_edit_commands (\
+                id INTEGER PRIMARY KEY AUTOINCREMENT,\
+                revision_id TEXT NOT NULL REFERENCES revisions(id) ON DELETE CASCADE,\
+                segment_id TEXT NOT NULL,\
+                before_json TEXT NOT NULL,\
+                after_json TEXT NOT NULL,\
+                undone INTEGER NOT NULL DEFAULT 0 CHECK(undone IN (0, 1)),\
+                created_at INTEGER NOT NULL\
+            );\
+            CREATE INDEX revision_edit_commands_revision_idx \
+                ON revision_edit_commands(revision_id, id);",
+        )?;
+        transaction.pragma_update(None, "user_version", 3)?;
+        transaction.commit()?;
     }
     Ok(())
 }
@@ -1987,6 +2150,17 @@ fn ensure_draft(transaction: &Transaction<'_>, id: &RevisionId) -> Result<(), Pr
     Ok(())
 }
 
+fn clear_revision_edit_history(
+    transaction: &Transaction<'_>,
+    revision_id: &RevisionId,
+) -> Result<(), ProjectError> {
+    transaction.execute(
+        "DELETE FROM revision_edit_commands WHERE revision_id=?1",
+        [revision_id.as_str()],
+    )?;
+    Ok(())
+}
+
 fn load_revision_segments(
     transaction: &Transaction<'_>,
     revision_id: &RevisionId,
@@ -2095,7 +2269,7 @@ mod tests {
         let project = ProjectStore::create(root.path(), "هفته سوم").expect("project creation");
         let store = ProjectStore::open(&project.path).expect("published project opens");
 
-        assert_eq!(store.schema_version().expect("schema version"), 2);
+        assert_eq!(store.schema_version().expect("schema version"), 3);
         assert_eq!(project.name, "هفته سوم");
         assert!(project.path.join("audio").is_dir());
         assert!(project.path.join("transcripts").is_dir());
@@ -2145,7 +2319,7 @@ mod tests {
 
         let store = ProjectStore::open(&path).expect("schema-one project migrates");
         let summary = store.summary().expect("project remains readable");
-        assert_eq!(store.schema_version().expect("schema version"), 2);
+        assert_eq!(store.schema_version().expect("schema version"), 3);
         assert_eq!(summary.name, "Existing project");
         assert_eq!(summary.title, "Existing title");
         assert_eq!(store.project_config_json().expect("default config"), "{}");
@@ -2357,6 +2531,52 @@ mod tests {
         assert_eq!(draft.segments[0].end_seconds, 2.0);
         assert!(draft.segments[0].words.is_empty());
         assert_eq!(draft.segments[0].confidence, None);
+        assert!(
+            store
+                .revision_edit_history_state(&draft_id)
+                .expect("edit history is available")
+                .can_undo
+        );
+        let project_path = store.path().to_path_buf();
+        drop(store);
+        let mut store = ProjectStore::open(project_path).expect("edit history survives reopen");
+        assert!(
+            store
+                .revision_edit_history_state(&draft_id)
+                .expect("persisted history loads")
+                .can_undo
+        );
+        assert_eq!(
+            store
+                .undo_segment_text_edit(&draft_id)
+                .expect("persisted edit undoes"),
+            Some(output_segments[0].id.clone())
+        );
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("undo snapshot")
+                .segments[0]
+                .text,
+            output_segments[0].text
+        );
+        assert!(
+            store
+                .revision_edit_history_state(&draft_id)
+                .expect("redo is available")
+                .can_redo
+        );
+        store
+            .redo_segment_text_edit(&draft_id)
+            .expect("persisted edit redoes");
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("redo snapshot")
+                .segments[0]
+                .text,
+            "سلام lecture reviewed"
+        );
         let right_id = store
             .split_segment(&draft_id, &output_segments[0].id, 1.5, "سلام", "lecture")
             .expect("segment split");

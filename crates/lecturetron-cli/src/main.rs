@@ -12,10 +12,12 @@ use lecturetron_ops::{
     create_project, delete_revision_segment, doctor_report, edit_revision_segment,
     effective_config, export_history, export_revision, fetch_model_variant_with_control,
     import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
-    preview_source_plan, profile_catalog, project_effective_config, publish_revision, reexport,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
-    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
-    transcribe_source_with_control, validate_model_selection, workspace_snapshot,
+    preview_source_plan, profile_catalog, project_effective_config, publish_revision,
+    redo_revision_edit, reexport, resolve_revision_review_item, restore_engine_segment,
+    revision_catalog, revision_edit_history_state, revision_review_items, revision_snapshot,
+    run_detail_snapshot, set_project_config, split_revision_segment,
+    transcribe_source_with_control, undo_revision_edit, validate_model_selection,
+    workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -236,6 +238,18 @@ enum ProjectCommand {
         segment_id: String,
         text: String,
     },
+    UndoEdit {
+        project: std::path::PathBuf,
+        revision_id: String,
+    },
+    RedoEdit {
+        project: std::path::PathBuf,
+        revision_id: String,
+    },
+    EditHistory {
+        project: std::path::PathBuf,
+        revision_id: String,
+    },
     SplitSegment {
         project: std::path::PathBuf,
         revision_id: String,
@@ -390,6 +404,8 @@ enum Output {
     Transcript(RevisionSnapshot),
     RevisionDiff(RevisionDiff),
     Revision(lecturetron_domain::RevisionId),
+    RevisionEdit(Option<lecturetron_domain::SegmentId>),
+    RevisionEditHistory(lecturetron_ops::RevisionEditHistoryState),
     Segment(lecturetron_domain::SegmentId),
     ReviewItemId(String),
     ReviewItems(Vec<ReviewItemSummary>),
@@ -765,6 +781,27 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     .ok_or(CliError::RevisionIdentifier)?,
             )
         }
+        Command::Project {
+            command:
+                ProjectCommand::UndoEdit {
+                    project,
+                    revision_id,
+                },
+        } => Output::RevisionEdit(undo_revision_edit(&project, &revision_id)?),
+        Command::Project {
+            command:
+                ProjectCommand::RedoEdit {
+                    project,
+                    revision_id,
+                },
+        } => Output::RevisionEdit(redo_revision_edit(&project, &revision_id)?),
+        Command::Project {
+            command:
+                ProjectCommand::EditHistory {
+                    project,
+                    revision_id,
+                },
+        } => Output::RevisionEditHistory(revision_edit_history_state(&project, &revision_id)?),
         Command::Project {
             command:
                 ProjectCommand::SplitSegment {
@@ -1314,6 +1351,14 @@ fn print_text(output: Output) {
         Output::Revision(revision_id) => {
             println!("Revision: {}", revision_id.as_str());
         }
+        Output::RevisionEdit(segment_id) => match segment_id {
+            Some(segment_id) => println!("Edited segment: {}", segment_id.as_str()),
+            None => println!("No text edit is available."),
+        },
+        Output::RevisionEditHistory(history) => println!(
+            "Undo available: {}; redo available: {}",
+            history.can_undo, history.can_redo
+        ),
         Output::Segment(segment_id) => {
             println!("Segment: {}", segment_id.as_str());
         }
@@ -1870,6 +1915,45 @@ mod tests {
                 }
             } if item_id == "review-1"
         ));
+    }
+
+    #[test]
+    fn parses_persisted_revision_edit_history_commands() {
+        for (command, expected) in [
+            ("undo-edit", "undo"),
+            ("redo-edit", "redo"),
+            ("edit-history", "history"),
+        ] {
+            let cli = Cli::try_parse_from([
+                "lecturetron",
+                "project",
+                command,
+                "projects/project-1",
+                "draft-1",
+            ])
+            .expect("revision history command is valid");
+            match (expected, cli.command) {
+                (
+                    "undo",
+                    Command::Project {
+                        command: ProjectCommand::UndoEdit { revision_id, .. },
+                    },
+                )
+                | (
+                    "redo",
+                    Command::Project {
+                        command: ProjectCommand::RedoEdit { revision_id, .. },
+                    },
+                )
+                | (
+                    "history",
+                    Command::Project {
+                        command: ProjectCommand::EditHistory { revision_id, .. },
+                    },
+                ) => assert_eq!(revision_id, "draft-1"),
+                _ => panic!("wrong command parsed for {expected}"),
+            }
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@ pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
     export_revision, reexport,
 };
-pub use lecturetron_project::ReviewItemSummary;
+pub use lecturetron_project::{ReviewItemSummary, RevisionEditHistoryState};
 pub use legacy_import::{LegacyImportSummary, import_python_project};
 pub use model_fetch::{
     ModelFetchError, ModelFetchPhase, ModelFetchProgress, ModelFetchSummary, fetch_model_variant,
@@ -1174,6 +1174,36 @@ pub fn edit_revision_segment(
     Ok(project.edit_segment_text(&revision_id, &segment_id, text)?)
 }
 
+/// Reports the durable text-edit undo/redo state for one draft revision.
+pub fn revision_edit_history_state(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+) -> Result<RevisionEditHistoryState, OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let project = ProjectStore::open(project_path)?;
+    Ok(project.revision_edit_history_state(&revision_id)?)
+}
+
+/// Undoes the newest persisted text edit and returns the affected segment ID.
+pub fn undo_revision_edit(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+) -> Result<Option<SegmentId>, OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.undo_segment_text_edit(&revision_id)?)
+}
+
+/// Redoes the next persisted text edit and returns the affected segment ID.
+pub fn redo_revision_edit(
+    project_path: impl AsRef<Path>,
+    revision_id: &str,
+) -> Result<Option<SegmentId>, OpsError> {
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    Ok(project.redo_segment_text_edit(&revision_id)?)
+}
+
 /// Deletes one segment from a draft revision.
 pub fn delete_revision_segment(
     project_path: impl AsRef<Path>,
@@ -1811,6 +1841,30 @@ mod tests {
         assert!(diff.changes[0].word_alignment_changed);
         assert_eq!(diff.changes[0].before_text.as_deref(), Some("كتابها"));
         assert_eq!(diff.changes[0].after_text.as_deref(), Some("کتاب‌ها"));
+        assert!(
+            revision_edit_history_state(&project.path, normalized_revision.as_str())
+                .expect("normalized edit history loads")
+                .can_undo
+        );
+        assert_eq!(
+            undo_revision_edit(&project.path, normalized_revision.as_str())
+                .expect("normalization can be undone")
+                .as_ref(),
+            Some(&raw.segments[0].id)
+        );
+        assert_eq!(
+            revision_snapshot(&project.path, normalized_revision.as_str())
+                .expect("undo restores prior segment text")
+                .segments[0]
+                .text,
+            "كتابها"
+        );
+        assert_eq!(
+            redo_revision_edit(&project.path, normalized_revision.as_str())
+                .expect("normalization can be redone")
+                .as_ref(),
+            Some(&raw.segments[0].id)
+        );
 
         let right_id = split_revision_segment(
             &project.path,
