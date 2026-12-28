@@ -289,6 +289,7 @@ impl Workspace {
         self.error = None;
         cx.notify();
         let refresh_project_path = project_path.clone();
+        self.poll_run_history(project_path.clone(), cx);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -332,6 +333,37 @@ impl Workspace {
                 cx.notify();
             });
             update_result?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn poll_run_history(&self, project_path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(400))
+                    .await;
+                let path = project_path.clone();
+                let runs = cx.background_spawn(async move { list_runs(path) }).await;
+                let keep_polling = this.update(cx, |workspace, cx| {
+                    if !workspace.run_active {
+                        return false;
+                    }
+                    match runs {
+                        Ok(runs) => workspace.runs = runs,
+                        Err(error) => {
+                            workspace.error =
+                                Some(format!("Could not refresh active run status: {error}"))
+                        }
+                    }
+                    cx.notify();
+                    true
+                })?;
+                if !keep_polling {
+                    break;
+                }
+            }
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
@@ -2374,6 +2406,18 @@ impl Workspace {
             .iter()
             .find(|run| matches!(run.state.as_str(), "failed" | "paused" | "cancelled"))
             .map(|run| (run.id.as_str().to_owned(), run.state.clone()));
+        let active_run = self
+            .runs
+            .iter()
+            .find(|run| run.state == "running")
+            .map(|run| {
+                (
+                    run.state.clone(),
+                    run.chunks_done,
+                    run.chunks_total,
+                    run.chunks_failed,
+                )
+            });
         div()
             .id("runs-scroll")
             .size_full()
@@ -2452,6 +2496,21 @@ impl Workspace {
                         this.child(div().text_color(rgb(c.muted)).child("Preparing model and audio…"))
                     }),
             )
+            .when_some(active_run, |this, (state, done, total, failed)| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(12.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(status_badge(&state, c))
+                        .child(format!("{done} / {total} chunks · {failed} failed")),
+                )
+            })
             .when_some(resumable_run, |this, (run_id, state)| {
                 this.child(
                     div()
