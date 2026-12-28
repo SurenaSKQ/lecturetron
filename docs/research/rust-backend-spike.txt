@@ -107,8 +107,10 @@ hypotheses, and run journals remain local under ignored `tmp/`.
      same fixtures before selecting the release adapter matrix.
   5. Review source, runtime, and model-artifact licenses for every selected
      combination.
-  6. Provide/install a Vulkan SDK for Windows `whisper-rs` builds, then verify
-     ggml `VkCompute` on AMD; qualify CUDA separately on NVIDIA hardware.
+  6. The Windows CI workflow now checksum-pins and installs a Vulkan SDK before
+     compiling/testing the feature-gated `whisper-vulkan` adapter. That hosted
+     job has not run yet. Verify ggml `VkCompute` on AMD after the compile gate;
+     qualify CUDA separately on NVIDIA hardware.
 
 The Phase 0 gate remains open. This implementation is an AMD Vulkan candidate,
 not a final decision for the Rust rewrite.
