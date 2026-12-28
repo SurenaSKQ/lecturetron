@@ -1,8 +1,8 @@
-//! Memory-bounded Persian transcript scoring for model evaluation.
+//! Memory-bounded multilingual transcript scoring for model evaluation.
 
 use lecturetron_language::{normalize_digits, normalize_letters};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -64,12 +64,31 @@ pub struct ItemScore {
     pub cer: f64,
 }
 
+impl ItemScore {
+    /// Total character-level edits in this item.
+    pub fn distance(self) -> usize {
+        self.substitutions + self.deletions + self.insertions
+    }
+}
+
 /// Scores for available corpus hypotheses and their reference-weighted mean.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CorpusScore {
     pub name: String,
     pub items: Vec<NamedItemScore>,
     pub skipped_items: Vec<String>,
+    pub language_scores: Vec<LanguageScore>,
+    pub mean_cer: f64,
+    pub mean_wer: f64,
+}
+
+/// Reference-weighted aggregate for one language in a corpus.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LanguageScore {
+    pub language: String,
+    pub items: usize,
+    pub reference_chars: usize,
+    pub reference_words: usize,
     pub mean_cer: f64,
     pub mean_wer: f64,
 }
@@ -257,33 +276,58 @@ pub fn score_corpus(
     if items.is_empty() {
         return Err(EvalError::NoScores);
     }
-    let reference_chars: usize = items.iter().map(|item| item.score.reference_chars).sum();
-    let total_distance: usize = items
+    let mut by_language: BTreeMap<String, Vec<&NamedItemScore>> = BTreeMap::new();
+    for item in &items {
+        by_language
+            .entry(item.language.clone())
+            .or_default()
+            .push(item);
+    }
+    let language_scores: Vec<LanguageScore> = by_language
         .iter()
-        .map(|item| item.score.substitutions + item.score.deletions + item.score.insertions)
-        .sum();
-    let mean_cer = if reference_chars == 0 {
-        0.0
-    } else {
-        total_distance as f64 / reference_chars as f64
-    };
-    let reference_words: usize = items
-        .iter()
-        .map(|item| item.word_score.reference_words)
-        .sum();
-    let word_distance: usize = items.iter().map(|item| item.word_score.distance()).sum();
-    let mean_wer = if reference_words == 0 {
-        0.0
-    } else {
-        word_distance as f64 / reference_words as f64
-    };
+        .map(|(language, language_items)| {
+            let (reference_chars, character_distance, reference_words, word_distance) =
+                aggregate_counts(language_items);
+            LanguageScore {
+                language: language.clone(),
+                items: language_items.len(),
+                reference_chars,
+                reference_words,
+                mean_cer: rate(character_distance, reference_chars),
+                mean_wer: rate(word_distance, reference_words),
+            }
+        })
+        .collect();
+    let all_items: Vec<&NamedItemScore> = items.iter().collect();
+    let (reference_chars, character_distance, reference_words, word_distance) =
+        aggregate_counts(&all_items);
     Ok(CorpusScore {
         name: corpus.name.clone(),
         items,
         skipped_items,
-        mean_cer,
-        mean_wer,
+        language_scores,
+        mean_cer: rate(character_distance, reference_chars),
+        mean_wer: rate(word_distance, reference_words),
     })
+}
+
+fn aggregate_counts(items: &[&NamedItemScore]) -> (usize, usize, usize, usize) {
+    items.iter().fold((0, 0, 0, 0), |totals, item| {
+        (
+            totals.0 + item.score.reference_chars,
+            totals.1 + item.score.distance(),
+            totals.2 + item.word_score.reference_words,
+            totals.3 + item.word_score.distance(),
+        )
+    })
+}
+
+fn rate(distance: usize, reference: usize) -> f64 {
+    if reference == 0 {
+        0.0
+    } else {
+        distance as f64 / reference as f64
+    }
 }
 
 /// Character edit counts and normalized lengths for one reference/hypothesis pair.
@@ -304,7 +348,7 @@ impl CerScore {
     }
 }
 
-/// Applies the shared Persian scoring rules without editing transcript output.
+/// Applies the shared multilingual scoring rules without editing transcript output.
 ///
 /// Compatibility forms are folded first. Arabic/Persian letter and digit
 /// variants, diacritics, punctuation, spaces, invisible controls, tatweel,
@@ -574,6 +618,49 @@ reference = "items/other-reference.txt"
         assert_eq!(scores.items.len(), 1);
         assert_eq!(scores.skipped_items, vec!["two"]);
         assert_eq!(scores.mean_cer, 0.0);
+    }
+
+    #[test]
+    fn reports_reference_weighted_scores_per_language() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let manifest = directory.path().join("manifest.toml");
+        let references = directory.path().join("references");
+        let hypotheses = directory.path().join("hypotheses");
+        fs::create_dir_all(&references).expect("reference directory");
+        fs::create_dir_all(&hypotheses).expect("hypothesis directory");
+        fs::write(
+            &manifest,
+            r#"name = "mixed-language"
+[[item]]
+id = "fa-item"
+audio = "fa.wav"
+reference = "references/fa.txt"
+language = "fa"
+[[item]]
+id = "en-item"
+audio = "en.wav"
+reference = "references/en.txt"
+language = "en"
+"#,
+        )
+        .expect("write mixed-language manifest");
+        fs::write(references.join("fa.txt"), "سلام").expect("write Persian reference");
+        fs::write(references.join("en.txt"), "cat").expect("write English reference");
+        fs::write(hypotheses.join("fa-item.txt"), "سلا").expect("write Persian hypothesis");
+        fs::write(hypotheses.join("en-item.txt"), "cat").expect("write English hypothesis");
+
+        let corpus = load_eval_set(&manifest).expect("load mixed-language manifest");
+        let scores = score_corpus(&corpus, &hypotheses, None).expect("score mixed-language items");
+
+        assert_eq!(scores.language_scores.len(), 2);
+        assert_eq!(scores.language_scores[0].language, "en");
+        assert_eq!(scores.language_scores[0].mean_cer, 0.0);
+        assert_eq!(scores.language_scores[0].mean_wer, 0.0);
+        assert_eq!(scores.language_scores[1].language, "fa");
+        assert_eq!(scores.language_scores[1].mean_cer, 0.25);
+        assert_eq!(scores.language_scores[1].mean_wer, 1.0);
+        assert_eq!(scores.mean_cer, 1.0 / 7.0);
+        assert_eq!(scores.mean_wer, 0.5);
     }
 
     #[test]

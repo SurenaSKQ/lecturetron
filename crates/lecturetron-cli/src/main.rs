@@ -1547,8 +1547,19 @@ fn print_text(output: Output) {
                     item.word_score.insertions,
                 );
             }
+            if corpus.language_scores.len() > 1 {
+                for language in &corpus.language_scores {
+                    println!(
+                        "{}: reference-weighted CER {:.2}% and WER {:.2}% over {} item(s)",
+                        language.language,
+                        language.mean_cer * 100.0,
+                        language.mean_wer * 100.0,
+                        language.items,
+                    );
+                }
+            }
             println!(
-                "{}: reference-weighted CER {:.2}% and WER {:.2}% over {} item(s)",
+                "Combined corpus {}: reference-weighted CER {:.2}% and WER {:.2}% over {} item(s)",
                 corpus.name,
                 corpus.mean_cer * 100.0,
                 corpus.mean_wer * 100.0,
