@@ -5,10 +5,10 @@ use gpui::{
 };
 use gpui_platform::application;
 use lecturetron_ops::{
-    RunDetailSnapshot, WorkspaceSnapshot, list_projects, list_runs, run_detail_snapshot,
-    workspace_snapshot,
+    RunDetailSnapshot, WorkspaceSnapshot, list_projects, list_runs, revision_catalog,
+    revision_snapshot, run_detail_snapshot, workspace_snapshot,
 };
-use lecturetron_project::{ProjectSummary, RunSummary};
+use lecturetron_project::{ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +48,10 @@ struct Workspace {
     snapshot: Option<WorkspaceSnapshot>,
     runs: Vec<RunSummary>,
     selected_run: Option<RunDetailSnapshot>,
+    revisions: Vec<RevisionSummary>,
+    transcript: Option<RevisionSnapshot>,
+    selected_segment_id: Option<String>,
+    segment_offset: usize,
     error: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
@@ -75,6 +79,10 @@ impl Workspace {
     fn load_snapshot(&mut self) {
         self.runs.clear();
         self.selected_run = None;
+        self.revisions.clear();
+        self.transcript = None;
+        self.selected_segment_id = None;
+        self.segment_offset = 0;
         self.snapshot = self
             .selected
             .as_ref()
@@ -89,6 +97,22 @@ impl Workspace {
             match list_runs(path) {
                 Ok(runs) => self.runs = runs,
                 Err(error) => self.error = Some(format!("Could not load run history: {error}")),
+            }
+            match revision_catalog(path) {
+                Ok(revisions) => {
+                    self.revisions = revisions;
+                    if let Some(revision) = self.revisions.first() {
+                        match revision_snapshot(path, revision.id.as_str()) {
+                            Ok(snapshot) => self.transcript = Some(snapshot),
+                            Err(error) => {
+                                self.error = Some(format!("Could not load transcript: {error}"))
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not load transcript revisions: {error}"))
+                }
             }
         }
     }
@@ -382,7 +406,7 @@ impl Workspace {
         let body = match self.page {
             Page::Projects => self.projects_page(c),
             Page::Overview => self.overview_page(c),
-            Page::Transcript => self.placeholder_page(c, "Transcript editor", "Revision editing, confidence review, and synchronized selection will live here.").into_any_element(),
+            Page::Transcript => self.transcript_page(c, cx),
             Page::Audio => self.placeholder_page(c, "Audio workspace", "Waveform, speech regions, chunks, and range selection will share one timeline.").into_any_element(),
             Page::Runs => self.runs_page(c, cx),
             Page::Exports => self.placeholder_page(c, "Export center", "Choose a revision, range, formats, and output location.").into_any_element(),
@@ -608,6 +632,247 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn transcript_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(project_path) = self.selected.as_ref() else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Transcript",
+                    "Choose a project to review its transcript.",
+                )
+                .into_any_element();
+        };
+        let Some(transcript) = &self.transcript else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Transcript",
+                    "No transcript revision is available yet. Run transcription to create engine output.",
+                )
+                .into_any_element();
+        };
+        let project_path = project_path.clone();
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        let visible_limit = 200;
+        let segment_start = self.segment_offset.min(transcript.segments.len());
+        let segment_end = segment_start
+            .saturating_add(visible_limit)
+            .min(transcript.segments.len());
+        div()
+            .id("transcript-workspace")
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(
+                div()
+                    .p(px(18.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(21.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Transcript"),
+                            )
+                            .child(div().text_color(rgb(c.muted)).child(format!(
+                                "{} · {} · {} segments",
+                                transcript.revision.name,
+                                transcript.revision.status,
+                                transcript.segments.len()
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted))
+                            .child("Engine output is preserved · revision editing is next"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("transcript-revisions")
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .children(self.revisions.iter().map(|revision| {
+                        let path = project_path.clone();
+                        let id = revision.id.as_str().to_owned();
+                        let active = revision.id.as_str() == revision_id;
+                        div()
+                            .id(format!("revision-{}", revision.id.as_str()))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(2.))
+                            .cursor_pointer()
+                            .bg(rgb(if active { c.selected } else { c.pane }))
+                            .text_color(rgb(if active { c.blue } else { c.ink }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match revision_snapshot(&path, &id) {
+                                    Ok(snapshot) => {
+                                        this.transcript = Some(snapshot);
+                                        this.selected_segment_id = None;
+                                        this.segment_offset = 0;
+                                        this.selected_run = None;
+                                        this.error = None;
+                                    }
+                                    Err(error) => {
+                                        this.error =
+                                            Some(format!("Could not load revision: {error}"))
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(format!("{} · {}", revision.name, revision.status))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "Segments {}–{} of {}",
+                                if transcript.segments.is_empty() {
+                                    0
+                                } else {
+                                    segment_start + 1
+                                },
+                                segment_end,
+                                transcript.segments.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .when(segment_start > 0, |this| {
+                                this.child(
+                                    div()
+                                        .id("transcript-page-previous")
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.segment_offset =
+                                                this.segment_offset.saturating_sub(200);
+                                            cx.notify();
+                                        }))
+                                        .child("Previous"),
+                                )
+                            })
+                            .when(segment_end < transcript.segments.len(), |this| {
+                                this.child(
+                                    div()
+                                        .id("transcript-page-next")
+                                        .px(px(8.))
+                                        .py(px(4.))
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.segment_offset =
+                                                this.segment_offset.saturating_add(200);
+                                            cx.notify();
+                                        }))
+                                        .child("Next"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("transcript-segments")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(
+                        transcript
+                            .segments
+                            .iter()
+                            .skip(segment_start)
+                            .take(visible_limit)
+                            .map(|segment| {
+                                let selected = self.selected_segment_id.as_deref()
+                                    == Some(segment.id.as_str());
+                                let segment_id = segment.id.as_str().to_owned();
+                                div()
+                                    .id(format!("segment-{}", segment.id.as_str()))
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(12.))
+                                    .px(px(14.))
+                                    .py(px(10.))
+                                    .border_b_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .bg(rgb(if selected { c.selected } else { c.paper }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.selected_segment_id = Some(segment_id.clone());
+                                        this.selected_run = None;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(88.))
+                                            .flex_none()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(c.muted))
+                                            .child(format!(
+                                                "{} – {}",
+                                                format_timestamp(segment.start_seconds),
+                                                format_timestamp(segment.end_seconds)
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .text_size(px(15.))
+                                            .child(segment.text.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(48.))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(c.muted))
+                                            .child(segment.confidence.map_or_else(
+                                                || "—".to_owned(),
+                                                |value| {
+                                                    format!("{value:.0}%", value = value * 100.)
+                                                },
+                                            )),
+                                    )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn runs_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(project_path) = self.selected.as_ref() else {
             return self
@@ -732,7 +997,35 @@ impl Workspace {
 
     fn render_inspector(&self, c: Palette) -> impl IntoElement {
         let detail =
-            if let Some(detail) = &self.selected_run {
+            if let Some(segment) = self.transcript.as_ref().and_then(|transcript| {
+                transcript.segments.iter().find(|segment| {
+                    self.selected_segment_id.as_deref() == Some(segment.id.as_str())
+                })
+            }) {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("SEGMENT"))
+                    .child(div().text_color(rgb(c.ink)).child(segment.text.clone()))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "{} – {} · {} words · confidence {}",
+                                format_timestamp(segment.start_seconds),
+                                format_timestamp(segment.end_seconds),
+                                segment.words.len(),
+                                segment.confidence.map_or_else(
+                                    || "unknown".to_owned(),
+                                    |value| format!("{:.0}%", value * 100.)
+                                )
+                            )),
+                    )
+                    .into_any_element()
+            } else if let Some(detail) = &self.selected_run {
                 let chunks =
                     detail.chunks.iter().take(60).map(|chunk| {
                         div()
@@ -912,6 +1205,16 @@ fn format_duration(duration_ms: i64) -> String {
     )
 }
 
+fn format_timestamp(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as u64;
+    format!(
+        "{:02}:{:02}:{:02}",
+        total / 3600,
+        (total / 60) % 60,
+        total % 60
+    )
+}
+
 fn main() {
     application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -929,6 +1232,10 @@ fn main() {
                         snapshot: None,
                         runs: Vec::new(),
                         selected_run: None,
+                        revisions: Vec::new(),
+                        transcript: None,
+                        selected_segment_id: None,
+                        segment_offset: 0,
                         error: None,
                         explorer_open: true,
                         inspector_open: true,
