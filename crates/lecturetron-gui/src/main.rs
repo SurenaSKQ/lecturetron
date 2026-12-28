@@ -7,13 +7,16 @@ use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
 use lecturetron_ops::{
-    RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot, create_draft_revision,
-    edit_revision_segment, list_projects, list_runs, project_waveform_snapshot, publish_revision,
-    restore_engine_segment, revision_catalog, revision_snapshot, run_detail_snapshot,
-    workspace_snapshot,
+    ExportFormat, ExportRequest, RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot,
+    create_draft_revision, edit_revision_segment, export_history, export_revision, list_projects,
+    list_runs, project_waveform_snapshot, publish_revision, reexport, restore_engine_segment,
+    revision_catalog, revision_snapshot, run_detail_snapshot, workspace_snapshot,
 };
-use lecturetron_project::{ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary};
+use lecturetron_project::{
+    ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
+};
 use std::path::PathBuf;
+use std::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -52,6 +55,9 @@ struct Workspace {
     snapshot: Option<WorkspaceSnapshot>,
     runs: Vec<RunSummary>,
     selected_run: Option<RunDetailSnapshot>,
+    exports: Vec<ExportSummary>,
+    export_formats: [bool; 4],
+    selected_export_revision: Option<String>,
     revisions: Vec<RevisionSummary>,
     transcript: Option<RevisionSnapshot>,
     selected_segment_id: Option<String>,
@@ -88,6 +94,8 @@ impl Workspace {
     fn load_snapshot(&mut self) {
         self.runs.clear();
         self.selected_run = None;
+        self.exports.clear();
+        self.selected_export_revision = None;
         self.revisions.clear();
         self.transcript = None;
         self.selected_segment_id = None;
@@ -112,9 +120,19 @@ impl Workspace {
                 Ok(runs) => self.runs = runs,
                 Err(error) => self.error = Some(format!("Could not load run history: {error}")),
             }
+            match export_history(path) {
+                Ok(exports) => self.exports = exports,
+                Err(error) => self.error = Some(format!("Could not load export history: {error}")),
+            }
             match revision_catalog(path) {
                 Ok(revisions) => {
                     self.revisions = revisions;
+                    self.selected_export_revision = self
+                        .revisions
+                        .iter()
+                        .find(|revision| revision.status == "published")
+                        .or_else(|| self.revisions.first())
+                        .map(|revision| revision.id.as_str().to_owned());
                     if let Some(revision) = self.revisions.first() {
                         match revision_snapshot(path, revision.id.as_str()) {
                             Ok(snapshot) => self.transcript = Some(snapshot),
@@ -586,13 +604,7 @@ impl Workspace {
             Page::Transcript => self.transcript_page(c, cx),
             Page::Audio => self.audio_page(c, cx),
             Page::Runs => self.runs_page(c, cx),
-            Page::Exports => self
-                .placeholder_page(
-                    c,
-                    "Export center",
-                    "Choose a revision, range, formats, and output location.",
-                )
-                .into_any_element(),
+            Page::Exports => self.exports_page(c, cx),
             Page::Settings => self
                 .placeholder_page(
                     c,
@@ -1320,6 +1332,257 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn exports_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(project_path) = self.selected.clone() else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Export center",
+                    "Choose a project to export its transcript.",
+                )
+                .into_any_element();
+        };
+        let formats = [
+            (ExportFormat::Text, "TXT", 0),
+            (ExportFormat::Srt, "SRT", 1),
+            (ExportFormat::Vtt, "VTT", 2),
+            (ExportFormat::Json, "JSON", 3),
+        ];
+        let selected_revision_id = self.selected_export_revision.clone().or_else(|| {
+            self.revisions
+                .iter()
+                .find(|revision| revision.status == "published")
+                .or_else(|| self.revisions.first())
+                .map(|revision| revision.id.as_str().to_owned())
+        });
+        let export_directory = project_path.join("exports");
+        let export_project_path = project_path.clone();
+        let can_export =
+            selected_revision_id.is_some() && self.export_formats.iter().any(|enabled| *enabled);
+        div()
+            .id("exports-workspace")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(24.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Export center"),
+            )
+            .child(
+                div()
+                    .text_color(rgb(c.muted))
+                    .child("Export a saved transcript revision and keep each generated job in project history."),
+            )
+            .child(
+                div()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Transcript revision"),
+                    )
+                    .children(self.revisions.iter().map(|revision| {
+                        let revision_id = revision.id.as_str().to_owned();
+                        let active = selected_revision_id.as_deref() == Some(revision.id.as_str());
+                        div()
+                            .id(format!("export-revision-{}", revision.id.as_str()))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .bg(rgb(if active { c.selected } else { c.white }))
+                            .border_1()
+                            .border_color(rgb(if active { c.blue } else { c.line }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_export_revision = Some(revision_id.clone());
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{} · {} · {}",
+                                revision.name, revision.status, revision.author_label
+                            ))
+                    }))
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Formats"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .children(formats.into_iter().map(|(_, label, index)| {
+                                let enabled = self.export_formats[index];
+                                div()
+                                    .id(format!("export-format-{label}"))
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .border_1()
+                                    .border_color(rgb(if enabled { c.blue } else { c.line }))
+                                    .bg(rgb(if enabled { c.selected } else { c.white }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.export_formats[index] = !this.export_formats[index];
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(c.muted))
+                            .child(format!("Output folder: {}", export_directory.display())),
+                    )
+                    .child(
+                        div()
+                            .id("export-selected-revision")
+                            .mt(px(4.))
+                            .px(px(12.))
+                            .py(px(8.))
+                            .bg(rgb(if can_export { c.blue } else { c.line }))
+                            .text_color(rgb(c.white))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(revision_id) = selected_revision_id.clone() else {
+                                    this.error = Some("Create or import a transcript revision before exporting.".to_owned());
+                                    cx.notify();
+                                    return;
+                                };
+                                let formats: Vec<_> = [
+                                    ExportFormat::Text,
+                                    ExportFormat::Srt,
+                                    ExportFormat::Vtt,
+                                    ExportFormat::Json,
+                                ]
+                                .into_iter()
+                                .zip(this.export_formats)
+                                .filter_map(|(format, enabled)| enabled.then_some(format))
+                                .collect();
+                                let request = ExportRequest {
+                                    project_path: &export_project_path,
+                                    revision_id: &revision_id,
+                                    output_dir: &export_directory,
+                                    formats: &formats,
+                                    range_ms: None,
+                                };
+                                match export_revision(request) {
+                                    Ok(_) => {
+                                        match export_history(&export_project_path) {
+                                            Ok(exports) => {
+                                                this.exports = exports;
+                                                this.error = None;
+                                            }
+                                            Err(error) => this.error = Some(format!("Export completed but history refresh failed: {error}")),
+                                        }
+                                    }
+                                    Err(error) => this.error = Some(format!("Export failed: {error}")),
+                                }
+                                cx.notify();
+                            }))
+                            .child("Export revision"),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Export history"),
+            )
+            .when(self.exports.is_empty(), |this| {
+                this.child(div().text_color(rgb(c.muted)).child("No exports yet."))
+            })
+            .children(self.exports.iter().map(|export| {
+                let project_path = project_path.clone();
+                let export_id = export.id.as_str().to_owned();
+                let reveal_target = export
+                    .files
+                    .first()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&export.output_dir));
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .p(px(12.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(format!("{} · {}", export.state, export.formats.join(", ")))
+                            .child(div().text_size(px(11.)).text_color(rgb(c.muted)).child(format!(
+                                "Revision {} · {} file(s) · {}",
+                                export.revision_id.as_str(),
+                                export.files.len(),
+                                export.output_dir
+                            )))
+                            .when_some(export.error.as_ref(), |this, error| {
+                                this.child(div().text_color(rgb(c.teal)).child(error.clone()))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id(format!("reveal-export-{}", export.id.as_str()))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Err(error) = reveal_path(&reveal_target) {
+                                    this.error = Some(format!("Could not reveal export path: {error}"));
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Reveal file"),
+                    )
+                    .child(
+                        div()
+                            .id(format!("reexport-{}", export.id.as_str()))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match reexport(&project_path, &export_id) {
+                                    Ok(_) => match export_history(&project_path) {
+                                        Ok(exports) => {
+                                            this.exports = exports;
+                                            this.error = None;
+                                        }
+                                        Err(error) => this.error = Some(format!("Export completed but history refresh failed: {error}")),
+                                    },
+                                    Err(error) => this.error = Some(format!("Could not repeat export: {error}")),
+                                }
+                                cx.notify();
+                            }))
+                            .child("Re-export"),
+                    )
+            }))
+            .into_any_element()
+    }
+
     fn runs_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(project_path) = self.selected.as_ref() else {
             return self
@@ -1728,6 +1991,28 @@ fn format_timestamp(seconds: f64) -> String {
     )
 }
 
+fn reveal_path(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let result = {
+        if path.is_dir() {
+            Command::new("explorer").arg(path).spawn().map(|_| ())
+        } else {
+            Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn()
+                .map(|_| ())
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let result = Command::new("open").arg("-R").arg(path).spawn().map(|_| ());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(path))
+        .spawn()
+        .map(|_| ());
+    result.map_err(|error| error.to_string())
+}
+
 fn main() {
     application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -1745,6 +2030,9 @@ fn main() {
                         snapshot: None,
                         runs: Vec::new(),
                         selected_run: None,
+                        exports: Vec::new(),
+                        export_formats: [true, true, false, false],
+                        selected_export_revision: None,
                         revisions: Vec::new(),
                         transcript: None,
                         selected_segment_id: None,
