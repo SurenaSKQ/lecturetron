@@ -1882,36 +1882,23 @@ impl Render for Workspace {
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                 if !command {
                     if this.page == Page::Audio {
+                        let duration = this
+                            .waveform
+                            .as_ref()
+                            .map_or(0.0, |waveform| waveform.duration_seconds);
+                        if let Some(seconds) = audio_seek_target(
+                            event.keystroke.key.as_str(),
+                            this.playhead_seconds,
+                            duration,
+                        ) {
+                            cx.stop_propagation();
+                            this.select_audio_position(seconds, window, cx);
+                            return;
+                        }
                         match event.keystroke.key.as_str() {
                             "space" => {
                                 cx.stop_propagation();
                                 this.toggle_playback(cx);
-                                return;
-                            }
-                            "arrowleft" => {
-                                cx.stop_propagation();
-                                this.select_audio_position(this.playhead_seconds - 5.0, window, cx);
-                                return;
-                            }
-                            "arrowright" => {
-                                cx.stop_propagation();
-                                this.select_audio_position(this.playhead_seconds + 5.0, window, cx);
-                                return;
-                            }
-                            "home" => {
-                                cx.stop_propagation();
-                                this.select_audio_position(0.0, window, cx);
-                                return;
-                            }
-                            "end" => {
-                                cx.stop_propagation();
-                                if let Some(duration) = this
-                                    .waveform
-                                    .as_ref()
-                                    .map(|waveform| waveform.duration_seconds)
-                                {
-                                    this.select_audio_position(duration, window, cx);
-                                }
                                 return;
                             }
                             "[" => {
@@ -3465,7 +3452,15 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label("Retry waveform analysis")
                             .on_click(cx.listener(|this, _, _, cx| this.load_waveform(cx)))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.load_waveform(cx);
+                                }
+                            }))
                             .child("Retry waveform"),
                     )
                 })
@@ -3789,6 +3784,26 @@ impl Workspace {
                             .bg(rgb(c.white))
                             .border_1()
                             .border_color(rgb(c.line))
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label(format!(
+                                "Audio waveform at {}; use left and right arrows to seek five seconds, Home and End to jump",
+                                format_timestamp(self.playhead_seconds)
+                            ))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                                let duration = this
+                                    .waveform
+                                    .as_ref()
+                                    .map_or(0.0, |waveform| waveform.duration_seconds);
+                                if let Some(seconds) = audio_seek_target(
+                                    event.keystroke.key.as_str(),
+                                    this.playhead_seconds,
+                                    duration,
+                                ) {
+                                    cx.stop_propagation();
+                                    this.select_audio_position(seconds, window, cx);
+                                }
+                            }))
                             .children(waveform.buckets.chunks(stride).enumerate().map(
                                 |(index, buckets)| {
                                     let amplitude = buckets
@@ -3860,6 +3875,8 @@ impl Workspace {
                                 let selected = self.selected_segment_id.as_deref()
                                     == Some(segment.id.as_str());
                                 let seek_to = segment.start_seconds;
+                                let segment_id = segment.id.as_str().to_owned();
+                                let key_segment_id = segment_id.clone();
                                 div()
                                     .id(format!("audio-segment-{}", segment.id.as_str()))
                                     .flex()
@@ -3871,8 +3888,20 @@ impl Workspace {
                                     .border_color(rgb(c.line))
                                     .bg(rgb(if selected { c.selected } else { c.paper }))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label(format!(
+                                        "Select audio segment at {}, {}",
+                                        format_timestamp(seek_to),
+                                        compact_diff_text(Some(&segment.text))
+                                    ))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_audio_position(seek_to, window, cx);
+                                        this.select_transcript_segment(&segment_id, seek_to, window, cx);
+                                    }))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.select_transcript_segment(&key_segment_id, seek_to, window, cx);
+                                        }
                                     }))
                                     .child(
                                         div()
@@ -4854,6 +4883,7 @@ impl Workspace {
                                     .child(status.clone())
                                     .when_some(self.downloaded_model.as_ref(), |this, (_, path)| {
                                         let path = path.clone();
+                                        let keyboard_path = path.clone();
                                         this.child(
                                             div()
                                                 .id("start-downloaded-model")
@@ -4863,8 +4893,16 @@ impl Workspace {
                                                 .bg(rgb(c.blue))
                                                 .text_color(rgb(0xffffff))
                                                 .cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                                .aria_label("Start a transcription run with the downloaded model")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.start_run(path.clone(), None, None, cx);
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.start_run(keyboard_path.clone(), None, None, cx);
+                                                    }
                                                 }))
                                                 .child("Start run with this model"),
                                         )
@@ -5767,9 +5805,23 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label(
+                                        "Add a review note to the selected transcript segment",
+                                    )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_note_selected_segment(window, cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, window, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.add_note_selected_segment(window, cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Add note"),
                             ),
                     )
@@ -6037,6 +6089,16 @@ fn compute_api_key(api: &ComputeApi) -> &'static str {
 
 fn is_activation_key(key: &str) -> bool {
     matches!(key, "enter" | "space")
+}
+
+fn audio_seek_target(key: &str, playhead_seconds: f64, duration_seconds: f64) -> Option<f64> {
+    match key {
+        "arrowleft" => Some((playhead_seconds - 5.0).max(0.0)),
+        "arrowright" => Some((playhead_seconds + 5.0).min(duration_seconds.max(0.0))),
+        "home" => Some(0.0),
+        "end" => Some(duration_seconds.max(0.0)),
+        _ => None,
+    }
 }
 
 fn format_action(action: lecturetron_ops::WorkspaceNextAction) -> &'static str {
@@ -6308,6 +6370,15 @@ mod tests {
         assert!(is_activation_key("space"));
         assert!(!is_activation_key("escape"));
         assert!(!is_activation_key("tab"));
+    }
+
+    #[test]
+    fn waveform_keyboard_seeking_stays_inside_audio_duration() {
+        assert_eq!(audio_seek_target("arrowleft", 2.0, 90.0), Some(0.0));
+        assert_eq!(audio_seek_target("arrowright", 88.0, 90.0), Some(90.0));
+        assert_eq!(audio_seek_target("home", 42.0, 90.0), Some(0.0));
+        assert_eq!(audio_seek_target("end", 42.0, 90.0), Some(90.0));
+        assert_eq!(audio_seek_target("tab", 42.0, 90.0), None);
     }
 
     #[test]
