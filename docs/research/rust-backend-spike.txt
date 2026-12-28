@@ -84,8 +84,21 @@ JSON result output clean for scripts and future GUI job views.
 OPEN GATES
 ==========
 
+As of 28 December 2026, the shared English FLEURS-R eight-item smoke subset
+has been run clean and with synthetic 10 dB additive white noise. Whisper tiny
+Q8_0 through whisper.cpp CPU scored 18.63%/24.86% CER/WER clean and
+30.16%/45.41% on the synthetic variant. Wavo Whisper tiny Q8_0 through the
+AMD RX 5700 XT Vulkan adapter scored 19.90%/25.95% and 24.59%/36.22% under
+those conditions. The GGML and GGUF model files differ, so this is not a
+same-bytes backend comparison. On one shared 5.64-second item with the same
+Wavo GGUF, CPU and Vulkan produced byte-identical hypotheses and identical
+20.78%/19.05% CER/WER; recorded run times were 27,101 ms CPU and 1,118 ms
+Vulkan. All are smoke results, not model-quality qualification. WAVs,
+hypotheses, and run journals remain local under ignored `tmp/`.
+
   1. Compare CPU and Vulkan on the same licensed or user-consented Persian,
-     mixed-script, noisy, and long-form fixtures using `backend_benchmark`.
+     mixed-script, real-noise, and long-form fixtures. Current full-corpus
+     English evidence is short read speech with synthetic noise only.
   2. Measure load time, peak VRAM, realtime factor, transcript timing, and
      quality on the physical AMD adapter.
   3. Run the CUDA path on physical NVIDIA hardware. This wavo adapter does not
