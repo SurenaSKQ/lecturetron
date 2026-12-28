@@ -178,6 +178,7 @@ pub struct RunSummary {
     pub model_artifact_path: Option<String>,
     pub engine_id: Option<String>,
     pub actual_device_json: Option<String>,
+    pub effective_config_json: String,
     pub output_revision_id: Option<RevisionId>,
     pub source_digest: String,
     pub plan_fingerprint: String,
@@ -1052,7 +1053,8 @@ impl ProjectStore {
             "SELECT id, state, profile, model_id, model_artifact_path, engine_id, actual_device_json, \
              (SELECT id FROM revisions r WHERE r.source_run_id=runs.id AND r.status='engine' LIMIT 1), \
              source_digest, plan_fingerprint, chunks_total, chunks_done, chunks_failed, \
-             cache_reused, elapsed_ms, error, started_at, finished_at, range_start_ms, range_end_ms \
+             cache_reused, elapsed_ms, error, started_at, finished_at, range_start_ms, range_end_ms, \
+             effective_config_json \
              FROM runs WHERE project_id=(SELECT id FROM projects LIMIT 1) \
              ORDER BY started_at DESC, id DESC",
         )?;
@@ -1078,6 +1080,7 @@ impl ProjectStore {
                 row.get::<_, Option<i64>>(17)?,
                 row.get::<_, Option<i64>>(18)?,
                 row.get::<_, Option<i64>>(19)?,
+                row.get::<_, String>(20)?,
             ))
         })?;
         rows.map(|row| -> Result<RunSummary, ProjectError> {
@@ -1102,6 +1105,7 @@ impl ProjectStore {
                 finished_at,
                 range_start_ms,
                 range_end_ms,
+                effective_config_json,
             ) = row?;
             let range_ms = match (range_start_ms, range_end_ms) {
                 (None, None) => None,
@@ -1120,6 +1124,7 @@ impl ProjectStore {
                 model_artifact_path,
                 engine_id,
                 actual_device_json,
+                effective_config_json,
                 output_revision_id: match output_revision_id {
                     Some(id) => Some(RevisionId::new(id).ok_or(ProjectError::InvalidIdentifier)?),
                     None => None,
@@ -2896,6 +2901,7 @@ mod tests {
 
         let run = &store.runs().expect("run history")[0];
         assert_eq!(run.state, "complete");
+        assert_eq!(run.effective_config_json, "{\"language\":\"fa\"}");
         assert_eq!(
             run.model_artifact_path.as_deref(),
             Some("D:/models/whisper-tiny.gguf")

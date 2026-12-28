@@ -23,7 +23,9 @@ use lecturetron_config::{
     apply_profile, profiles, validate,
 };
 use lecturetron_domain::RunId;
-use lecturetron_domain::{ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId};
+use lecturetron_domain::{
+    ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId,
+};
 use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{
     WavoModelSummary, available_devices as wavo_available_devices, available_models,
@@ -843,34 +845,7 @@ fn transcribe_source_in_range_with_control(
             "run was stopped before model loading began".to_owned(),
         ));
     }
-    let mut config = project_effective_config(request.project_path, request.profile)?;
-    apply_run_overrides(
-        &mut config,
-        request.model_id,
-        &request.device,
-        request.language_override,
-    );
-    validate(&config)?;
-    validate_vad_backend(&config)?;
-    let effective_config_json =
-        serde_json::to_string(&config).map_err(|error| OpsError::Run(error.to_string()))?;
-
-    let model_id = ModelId::new(request.model_id)
-        .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
-    validate_model_selection(
-        request.model_path,
-        request.backend,
-        &request.device,
-        request.model_id,
-    )?;
-    let model_artifact_path = request.model_path.canonicalize().map_err(|error| {
-        OpsError::Run(format!("could not resolve model artifact path: {error}"))
-    })?;
-    let model_artifact_path_text = model_artifact_path.to_string_lossy().into_owned();
-    let mut engine = build_engine(request.backend, model_id, request.device);
-    engine.load(&model_artifact_path)?;
     let mut project = ProjectStore::open(request.project_path)?;
-    let sources = project.sources()?;
     let resume_run = if let Some(resume_id) = request.resume_run_id {
         let resume_id = RunId::new(resume_id).ok_or(OpsError::EmptyIdentifier)?;
         Some(
@@ -883,6 +858,43 @@ fn transcribe_source_in_range_with_control(
     } else {
         None
     };
+    let config = resolve_run_config(
+        request.project_path,
+        request.profile,
+        request.model_id,
+        &request.device,
+        request.language_override,
+        resume_run
+            .as_ref()
+            .map(|run| run.effective_config_json.as_str()),
+    )?;
+    validate(&config)?;
+    validate_vad_backend(&config)?;
+    let effective_config_json =
+        serde_json::to_string(&config).map_err(|error| OpsError::Run(error.to_string()))?;
+
+    let model_id_text = resume_run
+        .as_ref()
+        .and_then(|run| run.model_id.as_deref())
+        .unwrap_or(request.model_id);
+    let backend = resume_run
+        .as_ref()
+        .and_then(|run| saved_run_backend(run.engine_id.as_deref()))
+        .unwrap_or(request.backend);
+    let device = resume_run
+        .as_ref()
+        .and_then(|run| saved_run_device_preference(run.actual_device_json.as_deref()))
+        .unwrap_or_else(|| request.device.clone());
+    let model_id = ModelId::new(model_id_text)
+        .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
+    validate_model_selection(request.model_path, backend, &device, model_id_text)?;
+    let model_artifact_path = request.model_path.canonicalize().map_err(|error| {
+        OpsError::Run(format!("could not resolve model artifact path: {error}"))
+    })?;
+    let model_artifact_path_text = model_artifact_path.to_string_lossy().into_owned();
+    let mut engine = build_engine(backend, model_id, device);
+    engine.load(&model_artifact_path)?;
+    let sources = project.sources()?;
     let range_ms = range_ms.or_else(|| resume_run.as_ref().and_then(|run| run.range_ms));
     let resume_source_digest = resume_run.as_ref().map(|run| run.source_digest.as_str());
     let source = match request.source_id {
@@ -940,7 +952,7 @@ fn transcribe_source_in_range_with_control(
             project.resume_run(
                 &run_id,
                 RunResume {
-                    model_id: request.model_id,
+                    model_id: model_id_text,
                     model_artifact_path: Some(&model_artifact_path_text),
                     engine_id: &engine_id,
                     actual_device_json: &actual_device_json,
@@ -954,7 +966,7 @@ fn transcribe_source_in_range_with_control(
         None => project.start_run_with_range(
             RunStart {
                 profile: request.profile,
-                model_id: Some(request.model_id),
+                model_id: Some(model_id_text),
                 model_artifact_path: Some(&model_artifact_path_text),
                 engine_id: Some(&engine_id),
                 actual_device_json: Some(&actual_device_json),
@@ -1034,6 +1046,25 @@ fn apply_run_overrides(
     }
 }
 
+fn resolve_run_config(
+    project_path: &Path,
+    profile: Option<&str>,
+    model_id: &str,
+    device: &DevicePreference,
+    language: Option<&str>,
+    saved_effective_config_json: Option<&str>,
+) -> Result<EffectiveConfig, OpsError> {
+    if let Some(saved) = saved_effective_config_json {
+        return serde_json::from_str(saved).map_err(|error| {
+            OpsError::Run(format!("saved run configuration is invalid: {error}"))
+        });
+    }
+
+    let mut config = project_effective_config(project_path, profile)?;
+    apply_run_overrides(&mut config, model_id, device, language);
+    Ok(config)
+}
+
 fn validate_vad_backend(config: &EffectiveConfig) -> Result<(), OpsError> {
     if config.model.vad_filter && config.chunking.vad_backend == VadBackend::Silero {
         return Err(OpsError::Run(
@@ -1053,6 +1084,24 @@ fn build_engine(
         AsrBackend::Wavo => Box::new(WavoEngine::new(model_id, device)),
         AsrBackend::WhisperCpp => Box::new(WhisperCppEngine::new(model_id, device)),
     }
+}
+
+fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
+    match engine_id {
+        Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
+        Some("wavo") => Some(AsrBackend::Wavo),
+        _ => None,
+    }
+}
+
+fn saved_run_device_preference(actual_device_json: Option<&str>) -> Option<DevicePreference> {
+    let api: ComputeApi = serde_json::from_str(actual_device_json?).ok()?;
+    Some(match api {
+        ComputeApi::Cpu => DevicePreference::Cpu,
+        ComputeApi::Cuda { device_index } => DevicePreference::Cuda { device_index },
+        ComputeApi::Vulkan { adapter_id } => DevicePreference::Vulkan { adapter_id },
+        _ => DevicePreference::Auto,
+    })
 }
 
 fn digest_file(path: &Path) -> Result<String, OpsError> {
@@ -1768,6 +1817,29 @@ mod tests {
             config.model.device,
             lecturetron_domain::DevicePreference::Auto
         );
+    }
+
+    #[test]
+    fn run_resume_uses_its_saved_effective_configuration() {
+        let mut saved = EffectiveConfig::default();
+        saved.model.beam_size = 2;
+        saved.chunking.target_seconds = 17.0;
+        saved.model.language = Some("en".to_owned());
+        let saved_json = serde_json::to_string(&saved).expect("saved config serializes");
+
+        let resolved = resolve_run_config(
+            Path::new("project-no-longer-needed"),
+            Some("accurate"),
+            "new-model-selection",
+            &DevicePreference::Vulkan {
+                adapter_id: Some("different-gpu".to_owned()),
+            },
+            Some("fa"),
+            Some(&saved_json),
+        )
+        .expect("run configuration restores");
+
+        assert_eq!(resolved, saved);
     }
 
     #[test]
