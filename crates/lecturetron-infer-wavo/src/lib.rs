@@ -273,7 +273,7 @@ impl AsrEngine for WavoEngine {
             compute_apis: vec![actual_compute_api.clone()],
             language: LanguageSupport {
                 multilingual: model.languages().len() > 1,
-                detection: false,
+                detection: model.languages().len() > 1 && !model.takes_language(),
                 language_tags: model.languages().to_vec(),
             },
             timing: model_timing_support(self.model_id.as_str()),
@@ -312,7 +312,8 @@ impl AsrEngine for WavoEngine {
         }
         let model = self.model.as_ref().ok_or(InferenceError::NotLoaded)?;
         let mut runtime_options = Options::default();
-        runtime_options.language.clone_from(&options.language_hint);
+        runtime_options.language =
+            applicable_language_hint(options.language_hint.as_deref(), model.takes_language());
         runtime_options.hotwords.clone_from(&options.hotwords);
         let transcript = model
             .transcribe_with(&audio.samples, &runtime_options)
@@ -360,6 +361,14 @@ impl AsrEngine for WavoEngine {
                 .as_ref()
                 .map(|descriptor| format!("loaded on {:?}", descriptor.actual_compute_api)),
         }
+    }
+}
+
+fn applicable_language_hint(language_hint: Option<&str>, takes_language: bool) -> Option<String> {
+    if takes_language {
+        language_hint.map(str::to_owned)
+    } else {
+        None
     }
 }
 
@@ -450,6 +459,16 @@ mod tests {
         let result = engine.load(Path::new("models/not-present.gguf"));
 
         assert!(matches!(result, Err(InferenceError::ModelNotFound(_))));
+    }
+
+    #[test]
+    fn language_detecting_models_ignore_hints_while_selectable_models_keep_them() {
+        assert_eq!(applicable_language_hint(Some("en"), false), None);
+        assert_eq!(
+            applicable_language_hint(Some("fa"), true),
+            Some("fa".to_owned())
+        );
+        assert_eq!(applicable_language_hint(None, true), None);
     }
 
     #[test]
