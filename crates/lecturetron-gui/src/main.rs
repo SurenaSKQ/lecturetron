@@ -138,6 +138,9 @@ struct Workspace {
     model_fetch_status: Option<String>,
     model_fetch_active: bool,
     downloaded_model: Option<(String, PathBuf)>,
+    project_creation_open: bool,
+    project_name_input: Entity<InputState>,
+    project_audio_files: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -257,20 +260,88 @@ impl Workspace {
     }
 
     fn create_empty_project(&mut self, cx: &mut Context<Self>) {
-        let name = format!("Lecture project {}", self.projects.len() + 1);
-        match create_project("projects", &name) {
-            Ok(project) => {
-                self.selected = Some(project.path);
-                self.page = Page::Overview;
-                self.error = None;
-                self.load_projects();
+        self.project_creation_open = true;
+        self.project_audio_files.clear();
+        self.page = Page::Projects;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn pick_project_creation_files(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Browse for lecture audio files".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver.await;
+            this.update(cx, |workspace, cx| {
+                match picked {
+                    Ok(Ok(Some(paths))) => {
+                        for path in paths {
+                            if path.is_file() && !workspace.project_audio_files.contains(&path) {
+                                workspace.project_audio_files.push(path);
+                            }
+                        }
+                        workspace.error = None;
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        workspace.error = Some(format!("Could not open audio picker: {error}"));
+                    }
+                    Err(error) => {
+                        workspace.error = Some(format!("Could not read audio selection: {error}"));
+                    }
+                }
                 cx.notify();
-            }
-            Err(error) => {
-                self.error = Some(format!("Could not create project: {error}"));
-                cx.notify();
-            }
+            })?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn create_project_from_form(&mut self, cx: &mut Context<Self>) {
+        let name = self.project_name_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Enter a project name before creating the project.".to_owned());
+            cx.notify();
+            return;
         }
+        let audio_files = self.project_audio_files.clone();
+        let project_name = name.clone();
+        self.error = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let project = create_project("projects", &project_name)
+                        .map_err(|error| error.to_string())?;
+                    for path in audio_files {
+                        add_audio_source(&project.path, path, true)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok::<PathBuf, String>(project.path)
+                })
+                .await;
+            this.update(cx, |workspace, cx| {
+                match result {
+                    Ok(path) => {
+                        workspace.selected = Some(path);
+                        workspace.page = Page::Overview;
+                        workspace.project_creation_open = false;
+                        workspace.project_audio_files.clear();
+                        workspace.error = None;
+                        workspace.load_projects();
+                    }
+                    Err(error) => {
+                        workspace.error = Some(format!("Could not create project: {error}"));
+                    }
+                }
+                cx.notify();
+            })?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn pick_audio_files(&mut self, cx: &mut Context<Self>) {
@@ -1647,6 +1718,9 @@ impl Workspace {
     }
 
     fn projects_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.project_creation_open {
+            return self.project_creation_page(c, cx);
+        }
         let sub = if self.projects.is_empty() {
             "Create or import a project to begin the local workflow."
         } else {
@@ -1693,6 +1767,151 @@ impl Workspace {
                                 project.title, project.source_count, project.state
                             ))
                     })),
+            )
+            .into_any_element()
+    }
+
+    fn project_creation_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .id("project-creation")
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(24.))
+            .gap(px(14.))
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Create project"),
+            )
+            .child(
+                div()
+                    .text_color(rgb(c.muted))
+                    .child("Name the project and optionally add one or more lecture recordings."),
+            )
+            .child(
+                div()
+                    .max_w(px(640.))
+                    .p(px(16.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .bg(rgb(c.white))
+                    .child(
+                        div()
+                            .mb(px(6.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Project name"),
+                    )
+                    .child(Input::new(&self.project_name_input))
+                    .child(
+                        div()
+                            .mt(px(16.))
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Audio files"))
+                            .child(
+                                div()
+                                    .id("browse-project-audio")
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.blue))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_project_creation_files(cx);
+                                    }))
+                                    .child("Browse files…"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .when(self.project_audio_files.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .py(px(10.))
+                                        .text_color(rgb(c.muted))
+                                        .child("No audio selected. You can add recordings later."),
+                                )
+                            })
+                            .children(self.project_audio_files.iter().enumerate().map(
+                                |(index, path)| {
+                                    let file_name = path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| path.display().to_string());
+                                    div()
+                                        .id(format!("project-audio-{index}"))
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .child(file_name)
+                                        .child(
+                                            div()
+                                                .id(format!("remove-project-audio-{index}"))
+                                                .ml(px(10.))
+                                                .px(px(7.))
+                                                .cursor_pointer()
+                                                .text_color(rgb(c.red))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if index < this.project_audio_files.len() {
+                                                        this.project_audio_files.remove(index);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("Remove"),
+                                        )
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .mt(px(18.))
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("cancel-project-creation")
+                                    .px(px(11.))
+                                    .py(px(7.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.project_creation_open = false;
+                                        this.project_audio_files.clear();
+                                        this.error = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("create-project-submit")
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .bg(rgb(c.blue))
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.create_project_from_form(cx);
+                                    }))
+                                    .child("Create project"),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -4027,8 +4246,10 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| {
-                cx.new(|_| {
+            |window, cx| {
+                cx.new(|cx| {
+                    let project_name_input =
+                        cx.new(|cx| InputState::new(window, cx).default_value("New Lecture"));
                     let mut workspace = Workspace {
                         page: Page::Projects,
                         projects: Vec::new(),
@@ -4075,6 +4296,9 @@ fn main() {
                         model_fetch_status: None,
                         model_fetch_active: false,
                         downloaded_model: None,
+                        project_creation_open: false,
+                        project_name_input,
+                        project_audio_files: Vec::new(),
                     };
                     workspace.load_projects();
                     workspace
