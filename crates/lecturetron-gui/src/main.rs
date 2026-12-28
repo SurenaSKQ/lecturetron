@@ -107,6 +107,7 @@ struct Workspace {
     undo_stack: Vec<EditStep>,
     redo_stack: Vec<EditStep>,
     command_palette_open: bool,
+    transcript_review_filter: bool,
 }
 
 #[derive(Clone)]
@@ -1705,10 +1706,22 @@ impl Workspace {
         let is_draft = transcript.revision.status == "draft";
         let draft_name = format!("{} review", transcript.revision.name);
         let visible_limit = 200;
-        let segment_start = self.segment_offset.min(transcript.segments.len());
+        let review_candidate_count = transcript
+            .segments
+            .iter()
+            .filter(|segment| segment.confidence.is_none_or(|value| value < 0.7))
+            .count();
+        let filtered_segments: Vec<_> = transcript
+            .segments
+            .iter()
+            .filter(|segment| {
+                !self.transcript_review_filter || segment.confidence.is_none_or(|value| value < 0.7)
+            })
+            .collect();
+        let segment_start = self.segment_offset.min(filtered_segments.len());
         let segment_end = segment_start
             .saturating_add(visible_limit)
-            .min(transcript.segments.len());
+            .min(filtered_segments.len());
         div()
             .id("transcript-workspace")
             .size_full()
@@ -1856,6 +1869,55 @@ impl Workspace {
             )
             .child(
                 div()
+                    .id("transcript-review-filter")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "{} review candidates · confidence below 70% or unavailable",
+                                review_candidate_count
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("transcript-filter-low-confidence")
+                            .px(px(9.))
+                            .py(px(5.))
+                            .border_1()
+                            .border_color(rgb(if self.transcript_review_filter {
+                                c.blue
+                            } else {
+                                c.line
+                            }))
+                            .bg(rgb(if self.transcript_review_filter {
+                                c.selected
+                            } else {
+                                c.paper
+                            }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.transcript_review_filter = !this.transcript_review_filter;
+                                this.segment_offset = 0;
+                                cx.notify();
+                            }))
+                            .child(if self.transcript_review_filter {
+                                "Show all segments"
+                            } else {
+                                "Show review candidates"
+                            }),
+                    ),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1876,7 +1938,7 @@ impl Workspace {
                                     segment_start + 1
                                 },
                                 segment_end,
-                                transcript.segments.len()
+                                filtered_segments.len()
                             )),
                     )
                     .child(
@@ -1901,7 +1963,7 @@ impl Workspace {
                                         .child("Previous"),
                                 )
                             })
-                            .when(segment_end < transcript.segments.len(), |this| {
+                            .when(segment_end < filtered_segments.len(), |this| {
                                 this.child(
                                     div()
                                         .id("transcript-page-next")
@@ -1927,8 +1989,7 @@ impl Workspace {
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(
-                        transcript
-                            .segments
+                        filtered_segments
                             .iter()
                             .skip(segment_start)
                             .take(visible_limit)
@@ -3750,6 +3811,7 @@ fn main() {
                         undo_stack: Vec::new(),
                         redo_stack: Vec::new(),
                         command_palette_open: false,
+                        transcript_review_filter: false,
                     };
                     workspace.load_projects();
                     workspace
