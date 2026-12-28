@@ -1,0 +1,67 @@
+name = "fleurs-r-en_us-test-synthetic-noise-10db"
+
+# Deterministic additive white noise at a target 10 dB SNR; not room noise.
+
+[[item]]
+id = "6873447881355850328"
+reference = "references/6873447881355850328.txt"
+language = "en"
+seconds = 5.640000
+audio = "audio-noisy-10db/6873447881355850328.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
+
+[[item]]
+id = "13130060533227294993"
+reference = "references/13130060533227294993.txt"
+language = "en"
+seconds = 8.040000
+audio = "audio-noisy-10db/13130060533227294993.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
+
+[[item]]
+id = "8756381645087147947"
+reference = "references/8756381645087147947.txt"
+language = "en"
+seconds = 12.120000
+audio = "audio-noisy-10db/8756381645087147947.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
+
+[[item]]
+id = "4060670580459188209"
+reference = "references/4060670580459188209.txt"
+language = "en"
+seconds = 10.440000
+audio = "audio-noisy-10db/4060670580459188209.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
+
+[[item]]
+id = "4807942348083346744"
+reference = "references/4807942348083346744.txt"
+language = "en"
+seconds = 8.960000
+audio = "audio-noisy-10db/4807942348083346744.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
+
+[[item]]
+id = "14836289886440749215"
+reference = "references/14836289886440749215.txt"
+language = "en"
+seconds = 8.600000
+audio = "audio-noisy-10db/14836289886440749215.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
+
+[[item]]
+id = "1043394666292127188"
+reference = "references/1043394666292127188.txt"
+language = "en"
+seconds = 15.560000
+audio = "audio-noisy-10db/1043394666292127188.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
+
+[[item]]
+id = "9492244844910613453"
+reference = "references/9492244844910613453.txt"
+language = "en"
+seconds = 6.840000
+audio = "audio-noisy-10db/9492244844910613453.wav"
+notes = "FLEURS-R clean read speech with deterministic 10 dB additive white noise; synthetic stress test."
