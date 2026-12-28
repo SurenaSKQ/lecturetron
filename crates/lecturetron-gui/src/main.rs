@@ -10,6 +10,7 @@ use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
 use lecturetron_config::EffectiveConfig;
+use lecturetron_domain::DevicePreference;
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ProfileSummary,
@@ -18,7 +19,7 @@ use lecturetron_ops::{
     effective_config, export_history, export_revision, list_projects, list_runs, model_catalog,
     profile_catalog, project_effective_config, project_source_path, project_waveform_snapshot,
     publish_revision, reexport, restore_engine_segment, revision_catalog, revision_snapshot,
-    run_detail_snapshot, transcribe_source_with_control, workspace_snapshot,
+    run_detail_snapshot, set_project_config, transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -70,6 +71,7 @@ struct Workspace {
     model_catalog: Option<ModelCatalogReport>,
     profiles: Vec<ProfileSummary>,
     effective_config: Option<EffectiveConfig>,
+    project_config: Option<EffectiveConfig>,
     global_defaults: Option<EffectiveConfig>,
     selected_profile: Option<String>,
     run_active: bool,
@@ -375,6 +377,7 @@ impl Workspace {
         self.exports.clear();
         self.selected_export_revision = None;
         self.effective_config = None;
+        self.project_config = None;
         self.global_defaults = effective_config(None).ok();
         self.revisions.clear();
         self.transcript = None;
@@ -410,6 +413,12 @@ impl Workspace {
                     ))
                 }
             }
+            match project_effective_config(path, None) {
+                Ok(config) => self.project_config = Some(config),
+                Err(error) => {
+                    self.error = Some(format!("Could not load project overrides: {error}"))
+                }
+            }
             match list_runs(path) {
                 Ok(runs) => self.runs = runs,
                 Err(error) => self.error = Some(format!("Could not load run history: {error}")),
@@ -441,6 +450,40 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    fn update_project_config(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut EffectiveConfig),
+    ) {
+        let Some(project_path) = self.selected.clone() else {
+            self.error = Some("Select a project before changing its settings.".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(mut config) = self.project_config.clone() else {
+            self.error = Some("Project settings are not available.".to_owned());
+            cx.notify();
+            return;
+        };
+        update(&mut config);
+        match set_project_config(&project_path, &config) {
+            Ok(()) => {
+                self.project_config = Some(config.clone());
+                self.error = None;
+                match project_effective_config(&project_path, self.selected_profile.as_deref()) {
+                    Ok(effective) => self.effective_config = Some(effective),
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "Saved override but profile resolution failed: {error}"
+                        ))
+                    }
+                }
+            }
+            Err(error) => self.error = Some(format!("Could not save project setting: {error}")),
+        }
+        cx.notify();
     }
 
     fn save_selected_segment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2260,6 +2303,30 @@ impl Workspace {
             .as_deref()
             .unwrap_or("Project defaults");
         let global_defaults = self.global_defaults.as_ref();
+        let editing_enabled = self.selected_profile.is_none();
+        let mut device_choices = vec![DevicePreference::Auto, DevicePreference::Cpu];
+        if self.model_catalog.as_ref().is_some_and(|catalog| {
+            catalog.runtimes.iter().any(|runtime| {
+                runtime.build_enabled
+                    && runtime
+                        .compute_apis
+                        .iter()
+                        .any(|api| api.to_ascii_lowercase().contains("vulkan"))
+            })
+        }) {
+            device_choices.push(DevicePreference::Vulkan { adapter_id: None });
+        }
+        if self.model_catalog.as_ref().is_some_and(|catalog| {
+            catalog.runtimes.iter().any(|runtime| {
+                runtime.build_enabled
+                    && runtime
+                        .compute_apis
+                        .iter()
+                        .any(|api| api.to_ascii_lowercase().contains("cuda"))
+            })
+        }) {
+            device_choices.push(DevicePreference::Cuda { device_index: 0 });
+        }
         div()
             .id("settings-workspace")
             .size_full()
@@ -2364,7 +2431,134 @@ impl Workspace {
                     .child(div().mt(px(3.)).child(format!("Batch {} · Beam {} · Word timestamps {} · VAD filter {}", config.model.batch_size, config.model.beam_size, config.model.word_timestamps, config.model.vad_filter)))
                     .child(div().mt(px(3.)).child(format!("Chunk target {:.0}s · max {:.0}s · parallel {} · VAD {:?}", config.chunking.target_seconds, config.chunking.max_seconds, config.chunking.parallel_chunks, config.chunking.vad_backend)))
                     .child(div().mt(px(3.)).child(format!("Denoise {} · method {:?} · loudness {:?}", config.denoise.enabled, config.denoise.method, config.denoise.loudness)))
-                    .child(div().mt(px(3.)).child(format!("Persian normalization {} · digits {} · half-space {} · cache {}", config.postprocess.persian_normalize, config.postprocess.persian_digits, config.postprocess.fix_half_space, config.use_cache))),
+                    .child(div().mt(px(3.)).child(format!("Persian normalization {} · digits {} · half-space {} · cache {}", config.postprocess.persian_normalize, config.postprocess.persian_digits, config.postprocess.fix_half_space, config.use_cache)))
+                    .when_some(self.project_config.as_ref(), |this, project_config| {
+                        let denoise = project_config.denoise.enabled;
+                        let persian = project_config.postprocess.persian_normalize;
+                        let word_timestamps = project_config.model.word_timestamps;
+                        let chunk_target = project_config.chunking.target_seconds;
+                        let parallel = project_config.chunking.parallel_chunks;
+                        let selected_device = format!("{:?}", project_config.model.device);
+                        let device_choices = device_choices.clone();
+                        this.child(div().mt(px(12.)).font_weight(FontWeight::SEMIBOLD).child("Project overrides · saved immediately"))
+                            .when(editing_enabled, |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(7.))
+                                        .mt(px(7.))
+                                        .child(
+                                            div()
+                                                .id("setting-denoise-toggle")
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_project_config(cx, |config| {
+                                                        config.denoise.enabled = !config.denoise.enabled;
+                                                    });
+                                                }))
+                                                .child(format!("Denoise: {}", if denoise { "On" } else { "Off" })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("setting-persian-normalization-toggle")
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_project_config(cx, |config| {
+                                                        config.postprocess.persian_normalize = !config.postprocess.persian_normalize;
+                                                    });
+                                                }))
+                                                .child(format!("Persian normalization: {}", if persian { "On" } else { "Off" })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("setting-word-timestamps-toggle")
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_project_config(cx, |config| {
+                                                        config.model.word_timestamps = !config.model.word_timestamps;
+                                                    });
+                                                }))
+                                                .child(format!("Word timestamps: {}", if word_timestamps { "On" } else { "Off" })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("setting-chunk-target-cycle")
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_project_config(cx, |config| {
+                                                        let target: f64 = if config.chunking.target_seconds < 45.0 {
+                                                            60.0
+                                                        } else if config.chunking.target_seconds < 75.0 {
+                                                            90.0
+                                                        } else {
+                                                            30.0
+                                                        };
+                                                        config.chunking.target_seconds =
+                                                            target.min(config.chunking.max_seconds);
+                                                    });
+                                                }))
+                                                .child(format!("Chunk target: {:.0}s", chunk_target)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("setting-parallelism-cycle")
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.update_project_config(cx, |config| {
+                                                        config.chunking.parallel_chunks = match config.chunking.parallel_chunks { 0 | 1 => 2, 2 => 4, _ => 1 };
+                                                    });
+                                                }))
+                                                .child(format!("Parallel chunks: {parallel}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("setting-device-cycle")
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.update_project_config(cx, |config| {
+                                                        let current = device_choices
+                                                            .iter()
+                                                            .position(|device| device == &config.model.device)
+                                                            .unwrap_or(0);
+                                                        config.model.device = device_choices
+                                                            [(current + 1) % device_choices.len()]
+                                                            .clone();
+                                                    });
+                                                }))
+                                                .child(format!("Device: {selected_device}")),
+                                        ),
+                                )
+                            })
+                            .when(!editing_enabled, |this| {
+                                this.child(div().mt(px(5.)).text_color(rgb(c.muted)).child("Select Project defaults to edit saved overrides; named profiles stay as previews."))
+                            })
+                    }),
             )
             .child(
                 div()
@@ -2999,6 +3193,7 @@ fn main() {
                         model_catalog: None,
                         profiles: Vec::new(),
                         effective_config: None,
+                        project_config: None,
                         global_defaults: None,
                         selected_profile: None,
                         run_active: false,
