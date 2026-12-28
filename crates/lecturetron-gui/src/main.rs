@@ -37,7 +37,7 @@ use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary,
     RunSummary, SourceSummary,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -733,6 +733,40 @@ impl Workspace {
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn pause_active_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = &self.run_control {
+            control.pause();
+            self.error = Some(
+                "Pause requested; it will take effect after the current chunk is saved.".to_owned(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn cancel_active_run(&mut self, cx: &mut Context<Self>) {
+        if let Some(control) = &self.run_control {
+            control.cancel();
+            self.error = Some(
+                "Cancellation requested; it will take effect after the current chunk is saved."
+                    .to_owned(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn inspect_run(&mut self, project_path: &Path, run_id: &str, cx: &mut Context<Self>) {
+        match run_detail_snapshot(project_path, run_id) {
+            Ok(detail) => {
+                self.selected_run = Some(detail);
+                self.error = None;
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not load run details: {error}"));
+            }
+        }
+        cx.notify();
     }
 
     fn start_run(
@@ -2592,13 +2626,20 @@ impl Workspace {
                                         .py(px(6.))
                                         .border_1()
                                         .border_color(rgb(c.line))
-                                        .child(file_name)
+                                        .child(file_name.clone())
                                         .child(
                                             div()
                                                 .id(format!("remove-project-audio-{index}"))
                                                 .ml(px(10.))
                                                 .px(px(7.))
                                                 .cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| {
+                                                    style.border_2().border_color(rgb(c.blue))
+                                                })
+                                                .aria_label(format!(
+                                                    "Remove {file_name} from project"
+                                                ))
                                                 .text_color(rgb(c.red))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if index < this.project_audio_files.len() {
@@ -2606,6 +2647,17 @@ impl Workspace {
                                                     }
                                                     cx.notify();
                                                 }))
+                                                .on_key_down(cx.listener(
+                                                    move |this, event: &KeyDownEvent, _, cx| {
+                                                        if is_activation_key(&event.keystroke.key)
+                                                            && index
+                                                                < this.project_audio_files.len()
+                                                        {
+                                                            this.project_audio_files.remove(index);
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
                                                 .child("Remove"),
                                         )
                                 },
@@ -5545,12 +5597,34 @@ impl Workspace {
                             .px(px(12.))
                             .py(px(8.))
                             .bg(rgb(if self.run_active { c.line } else { c.blue }))
-                            .text_color(rgb(c.white))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_model_and_start_run(None, None, cx)
-                            }))
-                            .child(if self.run_active { "Run active" } else { "Start run · choose model" }),
+                            .text_color(rgb(c.on_accent))
+                            .aria_label(if self.run_active {
+                                "A transcription run is already active"
+                            } else {
+                                "Start a transcription run and choose a model"
+                            })
+                            .when(!self.run_active, |this| {
+                                this.cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_model_and_start_run(None, None, cx)
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.pick_model_and_start_run(None, None, cx);
+                                            }
+                                        },
+                                    ))
+                            })
+                            .child(if self.run_active {
+                                "Run active"
+                            } else {
+                                "Start run · choose model"
+                            }),
                     )
                     .when(self.run_active, |this| {
                         this.child(
@@ -5561,12 +5635,16 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
+                                .focusable()
+                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                .aria_label("Pause the active run after its current chunk")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(control) = &this.run_control {
-                                        control.pause();
-                                        this.error = Some("Pause requested; it will take effect after the current chunk is saved.".to_owned());
+                                    this.pause_active_run(cx);
+                                }))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if is_activation_key(&event.keystroke.key) {
+                                        this.pause_active_run(cx);
                                     }
-                                    cx.notify();
                                 }))
                                 .child("Pause after chunk"),
                         )
@@ -5578,18 +5656,26 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
+                                .focusable()
+                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                .aria_label("Cancel the active run after its current chunk")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(control) = &this.run_control {
-                                        control.cancel();
-                                        this.error = Some("Cancellation requested; it will take effect after the current chunk is saved.".to_owned());
+                                    this.cancel_active_run(cx);
+                                }))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if is_activation_key(&event.keystroke.key) {
+                                        this.cancel_active_run(cx);
                                     }
-                                    cx.notify();
                                 }))
                                 .child("Cancel run"),
                         )
                     })
                     .when(self.run_active, |this| {
-                        this.child(div().text_color(rgb(c.muted)).child("Preparing model and audio…"))
+                        this.child(
+                            div()
+                                .text_color(rgb(c.muted))
+                                .child("Preparing model and audio…"),
+                        )
                     }),
             )
             .child(
@@ -5598,15 +5684,11 @@ impl Workspace {
                     .flex_row()
                     .justify_between()
                     .items_center()
-                    .child(
-                        div()
-                            .text_color(rgb(c.muted))
-                            .child(format!(
-                                "Showing {} of {} runs",
-                                filtered_runs.len(),
-                                self.runs.len()
-                            )),
-                    )
+                    .child(div().text_color(rgb(c.muted)).child(format!(
+                        "Showing {} of {} runs",
+                        filtered_runs.len(),
+                        self.runs.len()
+                    )))
                     .child(
                         div()
                             .id("run-history-filter")
@@ -5615,15 +5697,31 @@ impl Workspace {
                             .border_1()
                             .border_color(rgb(c.line))
                             .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label(format!(
+                                "Cycle run history filter; current filter is {}",
+                                self.run_filter.label()
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_filter = this.run_filter.next();
                                 cx.notify();
                             }))
-                            .child(format!("Filter: {} · click to change", self.run_filter.label())),
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.run_filter = this.run_filter.next();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(format!(
+                                "Filter: {} · click to change",
+                                self.run_filter.label()
+                            )),
                     ),
             )
             .when_some(self.selected_run.as_ref(), |this, detail| {
                 let run_id = detail.run.id.as_str().to_owned();
+                let keyboard_run_id = run_id.clone();
                 this.child(
                     div()
                         .flex()
@@ -5638,10 +5736,21 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
+                                .focusable()
+                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                .aria_label("Use the selected run as the comparison baseline")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.run_compare_id = Some(run_id.clone());
                                     cx.notify();
                                 }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.run_compare_id = Some(keyboard_run_id.clone());
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
                                 .child("Use selected run as comparison baseline"),
                         )
                         .when_some(self.run_compare_id.as_ref(), |this, baseline| {
@@ -5654,10 +5763,23 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label("Clear the run comparison baseline")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.run_compare_id = None;
                                         cx.notify();
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.run_compare_id = None;
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
                                     .child(format!("Clear baseline {short_id}")),
                             )
                         }),
@@ -5692,7 +5814,11 @@ impl Workspace {
                         .flex_row()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().text_color(rgb(c.muted)).child(format!("Latest resumable run: {state}")))
+                        .child(
+                            div()
+                                .text_color(rgb(c.muted))
+                                .child(format!("Latest resumable run: {state}")),
+                        )
                         .child(
                             div()
                                 .id("resume-run-action")
@@ -5702,9 +5828,7 @@ impl Workspace {
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
                                 .focusable()
-                                .focus_visible(|style| {
-                                    style.border_2().border_color(rgb(c.blue))
-                                })
+                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                                 .aria_label(action_label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pick_model_and_start_run(
@@ -5713,15 +5837,17 @@ impl Workspace {
                                         cx,
                                     )
                                 }))
-                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                    if is_activation_key(&event.keystroke.key) {
-                                        this.pick_model_and_start_run(
-                                            Some(keyboard_run_id.clone()),
-                                            None,
-                                            cx,
-                                        );
-                                    }
-                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.pick_model_and_start_run(
+                                                Some(keyboard_run_id.clone()),
+                                                None,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
                                 .child(action_label),
                         ),
                 )
@@ -5729,7 +5855,9 @@ impl Workspace {
                     div()
                         .text_size(px(TYPE_MICRO))
                         .text_color(rgb(c.muted))
-                        .child("Completed chunks are reused; failed and incomplete chunks run again."),
+                        .child(
+                            "Completed chunks are reused; failed and incomplete chunks run again.",
+                        ),
                 )
             })
             .when_some(run_comparison, |this, (baseline, current)| {
@@ -5762,14 +5890,22 @@ impl Workspace {
                     ),
                     (
                         "Engine",
-                        baseline.engine_id.as_deref().unwrap_or("unknown").to_owned(),
+                        baseline
+                            .engine_id
+                            .as_deref()
+                            .unwrap_or("unknown")
+                            .to_owned(),
                         current.engine_id.as_deref().unwrap_or("unknown").to_owned(),
                     ),
                     ("Device", device_label(&baseline), device_label(&current)),
                     (
                         "Elapsed",
-                        baseline.elapsed_ms.map_or_else(|| "—".to_owned(), format_millis),
-                        current.elapsed_ms.map_or_else(|| "—".to_owned(), format_millis),
+                        baseline
+                            .elapsed_ms
+                            .map_or_else(|| "—".to_owned(), format_millis),
+                        current
+                            .elapsed_ms
+                            .map_or_else(|| "—".to_owned(), format_millis),
                     ),
                     (
                         "Range",
@@ -5786,7 +5922,11 @@ impl Workspace {
                         baseline.chunks_failed.to_string(),
                         current.chunks_failed.to_string(),
                     ),
-                    ("Output revision", revision_label(&baseline), revision_label(&current)),
+                    (
+                        "Output revision",
+                        revision_label(&baseline),
+                        revision_label(&current),
+                    ),
                 ];
                 let baseline_short = &baseline.id.as_str()[..8.min(baseline.id.as_str().len())];
                 let current_short = &current.id.as_str()[..8.min(current.id.as_str().len())];
@@ -5797,7 +5937,9 @@ impl Workspace {
                         .bg(rgb(c.white))
                         .border_1()
                         .border_color(rgb(c.blue))
-                        .child(format!("Run comparison · {baseline_short} → {current_short}"))
+                        .child(format!(
+                            "Run comparison · {baseline_short} → {current_short}"
+                        ))
                         .children(fields.into_iter().map(|(label, baseline, current)| {
                             div()
                                 .mt(px(5.))
@@ -5811,7 +5953,11 @@ impl Workspace {
                 )
             })
             .when(self.runs.is_empty(), |this| {
-                this.child(div().text_color(rgb(c.muted)).child("No transcription runs have been recorded for this project."))
+                this.child(
+                    div()
+                        .text_color(rgb(c.muted))
+                        .child("No transcription runs have been recorded for this project."),
+                )
             })
             .when(!self.runs.is_empty() && filtered_runs.is_empty(), |this| {
                 this.child(
@@ -5824,6 +5970,8 @@ impl Workspace {
             .children(filtered_runs.into_iter().map(|run| {
                 let project_path = project_path.clone();
                 let run_id = run.id.as_str().to_owned();
+                let keyboard_project_path = project_path.clone();
+                let keyboard_run_id = run_id.clone();
                 let active = self
                     .selected_run
                     .as_ref()
@@ -5842,17 +5990,16 @@ impl Workspace {
                     .border_color(rgb(if active { c.blue } else { c.line }))
                     .bg(rgb(c.white))
                     .cursor_pointer()
+                    .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                    .aria_label(format!("Inspect run {} · {}", run.id.as_str(), run.state))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        match run_detail_snapshot(&project_path, &run_id) {
-                            Ok(detail) => {
-                                this.selected_run = Some(detail);
-                                this.error = None;
-                            }
-                            Err(error) => {
-                                this.error = Some(format!("Could not load run details: {error}"));
-                            }
+                        this.inspect_run(&project_path, &run_id, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if is_activation_key(&event.keystroke.key) {
+                            this.inspect_run(&keyboard_project_path, &keyboard_run_id, cx);
                         }
-                        cx.notify();
                     }))
                     .child(
                         div()
@@ -5875,14 +6022,9 @@ impl Workspace {
                         elapsed
                     )))
                     .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(range))
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_color(rgb(c.muted))
-                            .child(artifact_digest_summary(
-                                run.model_artifact_digest.as_deref(),
-                            )),
-                    )
+                    .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(
+                        artifact_digest_summary(run.model_artifact_digest.as_deref()),
+                    ))
             }))
             .into_any_element()
     }
@@ -5959,10 +6101,27 @@ impl Workspace {
                                         .bg(rgb(if dirty { c.teal } else { c.pane }))
                                         .text_color(rgb(if dirty { c.on_accent } else { c.muted }))
                                         .cursor_pointer()
+                                        .focusable()
+                                        .focus_visible(|style| {
+                                            style.border_2().border_color(rgb(c.blue))
+                                        })
+                                        .aria_label(if dirty {
+                                            "Save segment edit"
+                                        } else {
+                                            "Segment edit saved"
+                                        })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.save_selected_segment(window, cx);
                                             cx.notify();
                                         }))
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, window, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.save_selected_segment(window, cx);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
                                         .child(if dirty { "Save segment" } else { "Saved" }),
                                 )
                                 .child(
@@ -5973,10 +6132,23 @@ impl Workspace {
                                         .border_1()
                                         .border_color(rgb(c.line))
                                         .cursor_pointer()
+                                        .focusable()
+                                        .focus_visible(|style| {
+                                            style.border_2().border_color(rgb(c.blue))
+                                        })
+                                        .aria_label("Restore engine transcript text")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.restore_selected_segment(window, cx);
                                             cx.notify();
                                         }))
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, window, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.restore_selected_segment(window, cx);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
                                         .child("Restore engine text"),
                                 )
                                 .when(self.edit_history.can_undo && !dirty, |this| {
@@ -5988,9 +6160,21 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| {
+                                                style.border_2().border_color(rgb(c.blue))
+                                            })
+                                            .aria_label("Undo segment edit")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.undo_edit(window, cx);
                                             }))
+                                            .on_key_down(cx.listener(
+                                                |this, event: &KeyDownEvent, window, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.undo_edit(window, cx);
+                                                    }
+                                                },
+                                            ))
                                             .child("Undo"),
                                     )
                                 })
@@ -6003,9 +6187,21 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| {
+                                                style.border_2().border_color(rgb(c.blue))
+                                            })
+                                            .aria_label("Redo segment edit")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.redo_edit(window, cx);
                                             }))
+                                            .on_key_down(cx.listener(
+                                                |this, event: &KeyDownEvent, window, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.redo_edit(window, cx);
+                                                    }
+                                                },
+                                            ))
                                             .child("Redo"),
                                     )
                                 }),
@@ -6068,9 +6264,21 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label("Split selected segment")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.split_selected_segment(cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.split_selected_segment(cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Split"),
                             )
                             .child(
@@ -6081,9 +6289,21 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label("Merge selected segment with the next segment")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.merge_selected_with_next(cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.merge_selected_with_next(cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Merge next"),
                             )
                             .child(
@@ -6094,9 +6314,21 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label("Flag selected segment for review")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.flag_selected_segment(cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.flag_selected_segment(cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Flag"),
                             )
                             .child(
@@ -6107,9 +6339,21 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label("Resolve review items for selected segment")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.resolve_selected_review_items(cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.resolve_selected_review_items(cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Resolve review"),
                             )
                             .child(
@@ -6121,9 +6365,21 @@ impl Workspace {
                                     .border_color(rgb(c.red))
                                     .text_color(rgb(c.red))
                                     .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.red))
+                                    })
+                                    .aria_label("Delete selected segment")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.delete_selected_segment(cx);
                                     }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.delete_selected_segment(cx);
+                                            }
+                                        },
+                                    ))
                                     .child("Delete"),
                             ),
                     )
