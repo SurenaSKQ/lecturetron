@@ -93,6 +93,45 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum RunFilter {
+    #[default]
+    All,
+    Running,
+    NeedsAction,
+    Complete,
+}
+
+impl RunFilter {
+    const ALL: [Self; 4] = [Self::All, Self::Running, Self::NeedsAction, Self::Complete];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All states",
+            Self::Running => "Running",
+            Self::NeedsAction => "Paused or failed",
+            Self::Complete => "Complete",
+        }
+    }
+
+    fn matches(self, state: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => state == "running",
+            Self::NeedsAction => matches!(state, "paused" | "failed" | "cancelled"),
+            Self::Complete => state == "complete",
+        }
+    }
+
+    fn next(self) -> Self {
+        let index = Self::ALL
+            .iter()
+            .position(|filter| *filter as u8 == self as u8)
+            .unwrap_or(0);
+        Self::ALL[(index + 1) % Self::ALL.len()]
+    }
+}
+
 struct Workspace {
     page: Page,
     projects: Vec<ProjectSummary>,
@@ -100,6 +139,7 @@ struct Workspace {
     snapshot: Option<WorkspaceSnapshot>,
     runs: Vec<RunSummary>,
     selected_run: Option<RunDetailSnapshot>,
+    run_filter: RunFilter,
     exports: Vec<ExportSummary>,
     export_formats: [bool; 4],
     selected_export_revision: Option<String>,
@@ -3980,6 +4020,11 @@ impl Workspace {
                 .into_any_element();
         };
         let project_path = project_path.clone();
+        let filtered_runs: Vec<_> = self
+            .runs
+            .iter()
+            .filter(|run| self.run_filter.matches(&run.state))
+            .collect();
         let resumable_run = self
             .runs
             .iter()
@@ -4075,6 +4120,36 @@ impl Workspace {
                         this.child(div().text_color(rgb(c.muted)).child("Preparing model and audio…"))
                     }),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "Showing {} of {} runs",
+                                filtered_runs.len(),
+                                self.runs.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("run-history-filter")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_filter = this.run_filter.next();
+                                cx.notify();
+                            }))
+                            .child(format!("Filter: {} · click to change", self.run_filter.label())),
+                    ),
+            )
             .when_some(active_run, |this, (state, done, total, failed)| {
                 this.child(
                     div()
@@ -4116,7 +4191,15 @@ impl Workspace {
             .when(self.runs.is_empty(), |this| {
                 this.child(div().text_color(rgb(c.muted)).child("No transcription runs have been recorded for this project."))
             })
-            .children(self.runs.iter().map(|run| {
+            .when(!self.runs.is_empty() && filtered_runs.is_empty(), |this| {
+                this.child(
+                    div()
+                        .p(px(14.))
+                        .text_color(rgb(c.muted))
+                        .child("No runs match the selected state filter."),
+                )
+            })
+            .children(filtered_runs.into_iter().map(|run| {
                 let project_path = project_path.clone();
                 let run_id = run.id.as_str().to_owned();
                 let active = self
@@ -4734,6 +4817,7 @@ fn main() {
                         snapshot: None,
                         runs: Vec::new(),
                         selected_run: None,
+                        run_filter: RunFilter::All,
                         exports: Vec::new(),
                         export_formats: [true, true, false, false],
                         selected_export_revision: None,
