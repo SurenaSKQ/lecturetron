@@ -285,10 +285,11 @@ impl AsrEngine for WavoEngine {
         let id = SegmentId::new(format!("{}:wavo:0", audio.block_id)).ok_or_else(|| {
             InferenceError::InvalidAudioBlock("block identifier is empty".to_owned())
         })?;
-        let words = if self
-            .descriptor
-            .as_ref()
-            .is_some_and(|descriptor| descriptor.capabilities.timing == TimingSupport::Word)
+        let words = if options.word_timestamps
+            && self
+                .descriptor
+                .as_ref()
+                .is_some_and(|descriptor| descriptor.capabilities.timing == TimingSupport::Word)
         {
             timed_words(&transcript, audio)
         } else {

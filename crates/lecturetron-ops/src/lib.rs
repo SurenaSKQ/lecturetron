@@ -1063,6 +1063,7 @@ fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
         language_hint: config.model.language.clone(),
         translate_to_english: config.model.task == Task::TranslateToEnglish,
         hotwords: config.model.hotwords.clone(),
+        word_timestamps: config.model.word_timestamps,
     }
 }
 
@@ -1900,6 +1901,9 @@ mod tests {
         assert!(options.translate_to_english);
         assert_eq!(options.language_hint.as_deref(), Some("fa"));
         assert_eq!(options.hotwords, ["lecturetron"]);
+        assert!(options.word_timestamps);
+        config.model.word_timestamps = false;
+        assert!(!decode_options(&config).word_timestamps);
     }
 
     #[test]

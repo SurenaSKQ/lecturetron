@@ -50,6 +50,8 @@ pub struct DecodeOptions {
     pub language_hint: Option<String>,
     pub translate_to_english: bool,
     pub hotwords: Vec<String>,
+    /// Requests word-level times from adapters that can provide them for this model.
+    pub word_timestamps: bool,
 }
 
 /// Health information from an adapter after loading.
