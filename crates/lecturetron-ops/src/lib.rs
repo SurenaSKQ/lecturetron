@@ -798,6 +798,28 @@ pub fn transcribe_source_with_control(
     request: RunRequest<'_>,
     control: &RunControl,
 ) -> Result<RunExecutionSummary, OpsError> {
+    transcribe_source_in_range_with_control(request, None, control)
+}
+
+/// Runs transcription only for an absolute millisecond range of the source.
+pub fn transcribe_range_with_control(
+    request: RunRequest<'_>,
+    range_ms: (i64, i64),
+    control: &RunControl,
+) -> Result<RunExecutionSummary, OpsError> {
+    transcribe_source_in_range_with_control(request, Some(range_ms), control)
+}
+
+fn transcribe_source_in_range_with_control(
+    request: RunRequest<'_>,
+    range_ms: Option<(i64, i64)>,
+    control: &RunControl,
+) -> Result<RunExecutionSummary, OpsError> {
+    if range_ms.is_some_and(|(start, end)| start < 0 || end <= start) {
+        return Err(OpsError::Run(
+            "transcription range must have non-negative start and end after start".to_owned(),
+        ));
+    }
     if control.is_stopped() {
         return Err(OpsError::Run(
             "run was stopped before model loading began".to_owned(),
@@ -827,29 +849,41 @@ pub fn transcribe_source_with_control(
     engine.load(request.model_path)?;
     let mut project = ProjectStore::open(request.project_path)?;
     let sources = project.sources()?;
-    let resume_source_digest = if let Some(resume_id) = request.resume_run_id {
+    let resume_run = if let Some(resume_id) = request.resume_run_id {
         let resume_id = RunId::new(resume_id).ok_or(OpsError::EmptyIdentifier)?;
         Some(
             project
                 .runs()?
                 .into_iter()
                 .find(|run| run.id == resume_id)
-                .ok_or_else(|| OpsError::Run("run to resume was not found".to_owned()))?
-                .source_digest,
+                .ok_or_else(|| OpsError::Run("run to resume was not found".to_owned()))?,
         )
     } else {
         None
     };
+    let range_ms = range_ms.or_else(|| resume_run.as_ref().and_then(|run| run.range_ms));
+    let resume_source_digest = resume_run.as_ref().map(|run| run.source_digest.as_str());
     let source = match request.source_id {
         Some(source_id) => sources
             .iter()
             .find(|source| source.id.as_str() == source_id),
         None if resume_source_digest.is_some() => sources
             .iter()
-            .find(|source| Some(source.digest.as_str()) == resume_source_digest.as_deref()),
+            .find(|source| Some(source.digest.as_str()) == resume_source_digest),
         None => sources.first(),
     }
     .ok_or_else(|| OpsError::Run("requested audio source was not found".to_owned()))?;
+    let range_ms = range_ms.map(|(start, end)| {
+        (
+            start,
+            source.duration_ms.map_or(end, |duration| end.min(duration)),
+        )
+    });
+    if range_ms.is_some_and(|(start, end)| end <= start) {
+        return Err(OpsError::Run(
+            "transcription range does not overlap the source duration".to_owned(),
+        ));
+    }
     let source_path = PathBuf::from(&source.path);
     let source_path = if source_path.is_absolute() {
         source_path
@@ -864,6 +898,10 @@ pub fn transcribe_source_with_control(
     let actual_device_json = serde_json::to_string(&descriptor.actual_compute_api)
         .map_err(|error| OpsError::Run(error.to_string()))?;
     let model_artifact_digest = digest_file(request.model_path)?;
+    let range_fingerprint = range_ms.map_or_else(
+        || "full-source".to_owned(),
+        |(start, end)| format!("range-{start}-{end}"),
+    );
     let plan_fingerprint = fingerprint(&[
         &source.digest,
         &model_artifact_digest,
@@ -872,6 +910,7 @@ pub fn transcribe_source_with_control(
         engine_id.as_str(),
         engine_version.as_str(),
         "energy-vad-chunk-planner-denoise-v1",
+        range_fingerprint.as_str(),
     ]);
     let run_id = match request.resume_run_id {
         Some(value) => {
@@ -889,15 +928,18 @@ pub fn transcribe_source_with_control(
             )?;
             run_id
         }
-        None => project.start_run(RunStart {
-            profile: request.profile,
-            model_id: Some(request.model_id),
-            engine_id: Some(&engine_id),
-            actual_device_json: Some(&actual_device_json),
-            effective_config_json: &effective_config_json,
-            source_digest: &source.digest,
-            plan_fingerprint: &plan_fingerprint,
-        })?,
+        None => project.start_run_with_range(
+            RunStart {
+                profile: request.profile,
+                model_id: Some(request.model_id),
+                engine_id: Some(&engine_id),
+                actual_device_json: Some(&actual_device_json),
+                effective_config_json: &effective_config_json,
+                source_digest: &source.digest,
+                plan_fingerprint: &plan_fingerprint,
+            },
+            range_ms,
+        )?,
     };
     let run_started = Instant::now();
     let decode_options = decode_options(&config);
@@ -906,7 +948,7 @@ pub fn transcribe_source_with_control(
         .target_seconds
         .round()
         .clamp(1.0, f64::from(DEFAULT_BLOCK_SECONDS)) as u32;
-    let streamed = transcribe_speech_regions(
+    let streamed = transcribe_speech_regions_in_range(
         &source_path,
         block_seconds,
         &plan_fingerprint,
@@ -915,6 +957,7 @@ pub fn transcribe_source_with_control(
         config.model.vad_filter,
         &config.denoise,
         &config.chunking,
+        range_ms,
         engine.as_mut(),
         &mut project,
         control,
@@ -1304,6 +1347,7 @@ pub fn publish_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Re
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn transcribe_speech_regions(
     source_path: &Path,
     block_seconds: u32,
@@ -1313,6 +1357,37 @@ fn transcribe_speech_regions(
     vad_filter: bool,
     denoise_settings: &DenoiseSettings,
     chunking: &ChunkingSettings,
+    engine: &mut dyn AsrEngine,
+    project: &mut ProjectStore,
+    control: &RunControl,
+) -> Result<(), AudioError> {
+    transcribe_speech_regions_in_range(
+        source_path,
+        block_seconds,
+        plan_fingerprint,
+        run_id,
+        decode_options,
+        vad_filter,
+        denoise_settings,
+        chunking,
+        None,
+        engine,
+        project,
+        control,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transcribe_speech_regions_in_range(
+    source_path: &Path,
+    block_seconds: u32,
+    plan_fingerprint: &str,
+    run_id: &RunId,
+    decode_options: &DecodeOptions,
+    vad_filter: bool,
+    denoise_settings: &DenoiseSettings,
+    chunking: &ChunkingSettings,
+    range_ms: Option<(i64, i64)>,
     engine: &mut dyn AsrEngine,
     project: &mut ProjectStore,
     control: &RunControl,
@@ -1328,13 +1403,25 @@ fn transcribe_speech_regions(
     if duration <= 0.0 {
         return Ok(());
     }
-    let plan = plan_chunks(
+    let mut plan = plan_chunks(
         &regions,
         duration,
         chunking,
         f64::from(DEFAULT_BLOCK_SECONDS),
     )
     .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    if let Some((range_start_ms, range_end_ms)) = range_ms {
+        let range_start = range_start_ms as f64 / 1000.0;
+        let range_end = (range_end_ms as f64 / 1000.0).min(duration);
+        if range_start >= range_end {
+            return Err(AudioError::Consumer(
+                "transcription range does not overlap the source duration".to_owned(),
+            ));
+        }
+        plan.chunks.retain(|chunk| {
+            chunk.core_end_seconds > range_start && chunk.core_start_seconds < range_end
+        });
+    }
 
     let mut denoiser = AudioDenoiser::new(denoise_settings.clone(), 16_000)
         .map_err(|error| AudioError::Consumer(error.to_string()))?;
@@ -2038,6 +2125,44 @@ mod tests {
             .find(|run| run.id == run_id)
             .expect("run exists");
         assert_eq!(run.chunks_done, 1);
+
+        let range_run = store
+            .start_run_with_range(
+                RunStart {
+                    profile: Some("balanced"),
+                    model_id: Some("fake"),
+                    engine_id: Some("fake"),
+                    actual_device_json: Some("{\"api\":\"cpu\"}"),
+                    effective_config_json: "{}",
+                    source_digest: "audio",
+                    plan_fingerprint: "range-plan",
+                },
+                Some((0, 1_000)),
+            )
+            .expect("range run starts");
+        let mut ranged_engine = RecordingEngine::default();
+        let mut range_chunking = no_vad_config.chunking.clone();
+        range_chunking.target_seconds = 1.0;
+        range_chunking.min_seconds = 0.5;
+        range_chunking.max_seconds = 1.0;
+        transcribe_speech_regions_in_range(
+            &audio_path,
+            2,
+            "range-plan",
+            &range_run,
+            &DecodeOptions::default(),
+            false,
+            &no_vad_config.denoise,
+            &range_chunking,
+            Some((0, 1_000)),
+            &mut ranged_engine,
+            &mut store,
+            &RunControl::default(),
+        )
+        .expect("selected range is transcribed");
+        assert_eq!(ranged_engine.blocks.len(), 1);
+        assert_eq!(ranged_engine.blocks[0].start_seconds, 0.0);
+        assert!(ranged_engine.blocks[0].duration_seconds() <= 1.0);
     }
 
     #[test]

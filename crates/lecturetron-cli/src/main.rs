@@ -15,7 +15,7 @@ use lecturetron_ops::{
     preview_source_plan, profile_catalog, project_effective_config, publish_revision,
     redo_revision_edit, reexport, resolve_revision_review_item, restore_engine_segment,
     revision_catalog, revision_edit_history_state, revision_review_items, revision_snapshot,
-    run_detail_snapshot, set_project_config, split_revision_segment,
+    run_detail_snapshot, set_project_config, split_revision_segment, transcribe_range_with_control,
     transcribe_source_with_control, undo_revision_edit, validate_model_selection,
     workspace_snapshot,
 };
@@ -170,6 +170,10 @@ enum ProjectCommand {
         source_id: Option<String>,
         #[arg(long)]
         profile: Option<String>,
+        #[arg(long, requires = "end_ms")]
+        start_ms: Option<i64>,
+        #[arg(long, requires = "start_ms")]
+        end_ms: Option<i64>,
         #[arg(
             long,
             help = "Force CPU inference; otherwise the adapter selects a device"
@@ -656,6 +660,8 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     backend,
                     source_id,
                     profile,
+                    start_ms,
+                    end_ms,
                     cpu,
                     cuda_device,
                     vulkan,
@@ -667,17 +673,25 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .and_then(std::ffi::OsStr::to_str)
                 .ok_or(CliError::ModelIdentifier)?;
             let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
-            Output::Run(transcribe_with_interrupt(RunRequest {
-                project_path: &project,
-                source_id: source_id.as_deref(),
-                model_path: &model,
-                model_id,
-                backend: backend.into(),
-                profile: profile.as_deref(),
-                language_override: None,
-                device,
-                resume_run_id: None,
-            })?)
+            let range_ms = match (start_ms, end_ms) {
+                (None, None) => None,
+                (Some(start), Some(end)) => Some((start, end)),
+                _ => return Err(CliError::RangePair),
+            };
+            Output::Run(transcribe_with_interrupt(
+                RunRequest {
+                    project_path: &project,
+                    source_id: source_id.as_deref(),
+                    model_path: &model,
+                    model_id,
+                    backend: backend.into(),
+                    profile: profile.as_deref(),
+                    language_override: None,
+                    device,
+                    resume_run_id: None,
+                },
+                range_ms,
+            )?)
         }
         Command::Project {
             command:
@@ -698,17 +712,20 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .and_then(std::ffi::OsStr::to_str)
                 .ok_or(CliError::ModelIdentifier)?;
             let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
-            Output::Run(transcribe_with_interrupt(RunRequest {
-                project_path: &project,
-                source_id: None,
-                model_path: &model,
-                model_id,
-                backend: backend.into(),
-                profile: profile.as_deref(),
-                language_override: None,
-                device,
-                resume_run_id: Some(&run_id),
-            })?)
+            Output::Run(transcribe_with_interrupt(
+                RunRequest {
+                    project_path: &project,
+                    source_id: None,
+                    model_path: &model,
+                    model_id,
+                    backend: backend.into(),
+                    profile: profile.as_deref(),
+                    language_override: None,
+                    device,
+                    resume_run_id: Some(&run_id),
+                },
+                None,
+            )?)
         }
         Command::Project {
             command: ProjectCommand::Runs { project },
@@ -960,11 +977,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
     Ok(())
 }
 
-fn transcribe_with_interrupt(request: RunRequest<'_>) -> Result<RunExecutionSummary, CliError> {
+fn transcribe_with_interrupt(
+    request: RunRequest<'_>,
+    range_ms: Option<(i64, i64)>,
+) -> Result<RunExecutionSummary, CliError> {
     let control = RunControl::default();
     ctrlc::set_handler(cancel_handler(control.clone()))?;
     eprintln!("Press Ctrl+C to cancel after the active chunk is saved.");
-    Ok(transcribe_source_with_control(request, &control)?)
+    match range_ms {
+        Some(range_ms) => Ok(transcribe_range_with_control(request, range_ms, &control)?),
+        None => Ok(transcribe_source_with_control(request, &control)?),
+    }
 }
 
 fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliError> {
@@ -1970,6 +1993,10 @@ mod tests {
             "whisper-cpp",
             "--profile",
             "lecture",
+            "--start-ms",
+            "12500",
+            "--end-ms",
+            "42000",
             "--cpu",
         ])
         .expect("transcription command is valid");
@@ -1981,11 +2008,28 @@ mod tests {
                     source_id: Some(source),
                     backend: BackendArg::WhisperCpp,
                     profile: Some(profile),
+                    start_ms: Some(start_ms),
+                    end_ms: Some(end_ms),
                     cpu: true,
                     ..
                 }
-            } if source == "source-1" && profile == "lecture"
+            } if source == "source-1" && profile == "lecture" && start_ms == 12_500 && end_ms == 42_000
         ));
+    }
+
+    #[test]
+    fn rejects_range_transcription_when_only_one_boundary_is_set() {
+        let result = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "transcribe",
+            "projects/project-1",
+            "models/whisper-tiny.gguf",
+            "--start-ms",
+            "1000",
+        ]);
+
+        assert!(result.is_err());
     }
 
     #[test]

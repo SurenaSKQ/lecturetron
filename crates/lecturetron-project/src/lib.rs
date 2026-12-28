@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const DATABASE_NAME: &str = "project.sqlite3";
-const CURRENT_SCHEMA_VERSION: u32 = 3;
+const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE projects (
@@ -188,6 +188,7 @@ pub struct RunSummary {
     pub error: Option<String>,
     pub started_at: i64,
     pub finished_at: Option<i64>,
+    pub range_ms: Option<(i64, i64)>,
 }
 
 /// Immutable inputs captured when a run begins.
@@ -763,6 +764,20 @@ impl ProjectStore {
 
     /// Creates a durable running record with the exact effective configuration.
     pub fn start_run(&mut self, input: RunStart<'_>) -> Result<RunId, ProjectError> {
+        self.start_run_with_range(input, None)
+    }
+
+    /// Creates a durable run scoped to an optional absolute source time range.
+    pub fn start_run_with_range(
+        &mut self,
+        input: RunStart<'_>,
+        range_ms: Option<(i64, i64)>,
+    ) -> Result<RunId, ProjectError> {
+        if range_ms.is_some_and(|(start, end)| start < 0 || end <= start) {
+            return Err(ProjectError::InvalidRunData(
+                "run range must have non-negative start and end after start".to_owned(),
+            ));
+        }
         if let Some(device) = input.actual_device_json {
             let _: serde_json::Value = serde_json::from_str(device)
                 .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
@@ -774,8 +789,9 @@ impl ProjectStore {
         let project_id = self.summary()?.id;
         self.connection.execute(
             "INSERT INTO runs(id, project_id, state, profile, model_id, engine_id, \
-             actual_device_json, effective_config_json, plan_fingerprint, source_digest, started_at) \
-             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             actual_device_json, effective_config_json, plan_fingerprint, source_digest, started_at, \
+             range_start_ms, range_end_ms) \
+             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id.as_str(),
                 project_id.as_str(),
@@ -786,7 +802,9 @@ impl ProjectStore {
                 input.effective_config_json,
                 input.plan_fingerprint,
                 input.source_digest,
-                now
+                now,
+                range_ms.map(|range| range.0),
+                range_ms.map(|range| range.1)
             ],
         )?;
         Ok(id)
@@ -1029,7 +1047,7 @@ impl ProjectStore {
             "SELECT id, state, profile, model_id, engine_id, actual_device_json, \
              (SELECT id FROM revisions r WHERE r.source_run_id=runs.id AND r.status='engine' LIMIT 1), \
              source_digest, plan_fingerprint, chunks_total, chunks_done, chunks_failed, \
-             cache_reused, elapsed_ms, error, started_at, finished_at \
+             cache_reused, elapsed_ms, error, started_at, finished_at, range_start_ms, range_end_ms \
              FROM runs WHERE project_id=(SELECT id FROM projects LIMIT 1) \
              ORDER BY started_at DESC, id DESC",
         )?;
@@ -1052,9 +1070,11 @@ impl ProjectStore {
                 row.get::<_, Option<String>>(14)?,
                 row.get::<_, i64>(15)?,
                 row.get::<_, Option<i64>>(16)?,
+                row.get::<_, Option<i64>>(17)?,
+                row.get::<_, Option<i64>>(18)?,
             ))
         })?;
-        rows.map(|row| {
+        rows.map(|row| -> Result<RunSummary, ProjectError> {
             let (
                 id,
                 state,
@@ -1073,7 +1093,18 @@ impl ProjectStore {
                 error,
                 started_at,
                 finished_at,
+                range_start_ms,
+                range_end_ms,
             ) = row?;
+            let range_ms = match (range_start_ms, range_end_ms) {
+                (None, None) => None,
+                (Some(start), Some(end)) if start >= 0 && end > start => Some((start, end)),
+                _ => {
+                    return Err(ProjectError::InvalidRunData(
+                        "invalid persisted run range".to_owned(),
+                    ));
+                }
+            };
             Ok(RunSummary {
                 id: RunId::new(id).ok_or(ProjectError::InvalidIdentifier)?,
                 state,
@@ -1095,6 +1126,7 @@ impl ProjectStore {
                 error,
                 started_at,
                 finished_at,
+                range_ms,
             })
         })
         .collect()
@@ -2019,6 +2051,16 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         )?;
         transaction.pragma_update(None, "user_version", 3)?;
         transaction.commit()?;
+        version = 3;
+    }
+    if version == 3 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(
+            "ALTER TABLE runs ADD COLUMN range_start_ms INTEGER;\
+            ALTER TABLE runs ADD COLUMN range_end_ms INTEGER;",
+        )?;
+        transaction.pragma_update(None, "user_version", 4)?;
+        transaction.commit()?;
     }
     Ok(())
 }
@@ -2269,7 +2311,7 @@ mod tests {
         let project = ProjectStore::create(root.path(), "هفته سوم").expect("project creation");
         let store = ProjectStore::open(&project.path).expect("published project opens");
 
-        assert_eq!(store.schema_version().expect("schema version"), 3);
+        assert_eq!(store.schema_version().expect("schema version"), 4);
         assert_eq!(project.name, "هفته سوم");
         assert!(project.path.join("audio").is_dir());
         assert!(project.path.join("transcripts").is_dir());
@@ -2319,7 +2361,7 @@ mod tests {
 
         let store = ProjectStore::open(&path).expect("schema-one project migrates");
         let summary = store.summary().expect("project remains readable");
-        assert_eq!(store.schema_version().expect("schema version"), 3);
+        assert_eq!(store.schema_version().expect("schema version"), 4);
         assert_eq!(summary.name, "Existing project");
         assert_eq!(summary.title, "Existing title");
         assert_eq!(store.project_config_json().expect("default config"), "{}");
@@ -2440,15 +2482,18 @@ mod tests {
             ProjectStore::create(root.path(), "Run persistence").expect("project creation");
         let mut store = ProjectStore::open(&project.path).expect("project opens");
         let run_id = store
-            .start_run(RunStart {
-                profile: Some("lecture"),
-                model_id: Some("whisper-tiny"),
-                engine_id: Some("wavo"),
-                actual_device_json: Some("{\"kind\":\"cpu\"}"),
-                effective_config_json: "{}",
-                source_digest: "source-digest",
-                plan_fingerprint: "plan-fingerprint",
-            })
+            .start_run_with_range(
+                RunStart {
+                    profile: Some("lecture"),
+                    model_id: Some("whisper-tiny"),
+                    engine_id: Some("wavo"),
+                    actual_device_json: Some("{\"kind\":\"cpu\"}"),
+                    effective_config_json: "{}",
+                    source_digest: "source-digest",
+                    plan_fingerprint: "plan-fingerprint",
+                },
+                Some((12_000, 42_000)),
+            )
             .expect("run starts");
         let output_segments = [Segment {
             id: SegmentId::new("engine-segment-1").expect("segment identifier"),
@@ -2496,6 +2541,7 @@ mod tests {
         assert_eq!(runs[0].chunks_total, 1);
         assert_eq!(runs[0].chunks_done, 1);
         assert_eq!(runs[0].elapsed_ms, Some(1500));
+        assert_eq!(runs[0].range_ms, Some((12_000, 42_000)));
         let engine_revision = runs[0]
             .output_revision_id
             .as_ref()

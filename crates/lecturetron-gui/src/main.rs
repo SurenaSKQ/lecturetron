@@ -23,8 +23,8 @@ use lecturetron_ops::{
     project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
     resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
-    set_project_config, split_revision_segment, transcribe_source_with_control, undo_revision_edit,
-    workspace_snapshot,
+    set_project_config, split_revision_segment, transcribe_range_with_control,
+    transcribe_source_with_control, undo_revision_edit, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -487,7 +487,12 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
-    fn pick_model_and_start_run(&mut self, resume_run_id: Option<String>, cx: &mut Context<Self>) {
+    fn pick_model_and_start_run(
+        &mut self,
+        resume_run_id: Option<String>,
+        range_ms: Option<(i64, i64)>,
+        cx: &mut Context<Self>,
+    ) {
         if self.run_active {
             self.error = Some("A transcription run is already active.".to_owned());
             cx.notify();
@@ -504,7 +509,7 @@ impl Workspace {
             let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| match result {
                 Ok(Ok(Some(paths))) => {
                     if let Some(model_path) = paths.into_iter().next() {
-                        workspace.start_run(model_path, resume_run_id, cx);
+                        workspace.start_run(model_path, resume_run_id, range_ms, cx);
                     }
                 }
                 Ok(Ok(None)) => {}
@@ -525,6 +530,7 @@ impl Workspace {
         &mut self,
         model_path: PathBuf,
         resume_run_id: Option<String>,
+        range_ms: Option<(i64, i64)>,
         cx: &mut Context<Self>,
     ) {
         let Some(project_path) = self.selected.clone() else {
@@ -590,20 +596,23 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    transcribe_source_with_control(
-                        RunRequest {
-                            project_path: &project_path,
-                            source_id: Some(&source_id),
-                            model_path: &model_path,
-                            model_id: &model_id,
-                            backend,
-                            profile: profile.as_deref(),
-                            language_override: None,
-                            device,
-                            resume_run_id: resume_run_id.as_deref(),
-                        },
-                        &control,
-                    )
+                    let request = RunRequest {
+                        project_path: &project_path,
+                        source_id: Some(&source_id),
+                        model_path: &model_path,
+                        model_id: &model_id,
+                        backend,
+                        profile: profile.as_deref(),
+                        language_override: None,
+                        device,
+                        resume_run_id: resume_run_id.as_deref(),
+                    };
+                    match range_ms {
+                        Some(range_ms) => {
+                            transcribe_range_with_control(request, range_ms, &control)
+                        }
+                        None => transcribe_source_with_control(request, &control),
+                    }
                     .map(|summary| summary.run)
                     .map_err(|error| error.to_string())
                 })
@@ -3285,6 +3294,20 @@ impl Workspace {
                                 }))
                                 .child("Review range"),
                         )
+                        .child(
+                            div()
+                                .id("transcribe-selected-range")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .bg(rgb(c.violet))
+                                .text_color(rgb(c.white))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.page = Page::Runs;
+                                    this.pick_model_and_start_run(None, range_ms, cx);
+                                }))
+                                .child("Transcribe range"),
+                        )
                     })
                     .when(
                         self.range_start_seconds.is_some() || self.range_end_seconds.is_some(),
@@ -4061,7 +4084,7 @@ impl Workspace {
                                                 .text_color(rgb(0xffffff))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.start_run(path.clone(), None, cx);
+                                                    this.start_run(path.clone(), None, None, cx);
                                                 }))
                                                 .child("Start run with this model"),
                                         )
@@ -4144,7 +4167,7 @@ impl Workspace {
             PaletteCommand::AddAudio => self.pick_audio_files(cx),
             PaletteCommand::StartRun => {
                 self.page = Page::Runs;
-                self.pick_model_and_start_run(None, cx);
+                self.pick_model_and_start_run(None, None, cx);
             }
             PaletteCommand::PauseRun => {
                 if let Some(control) = &self.run_control {
@@ -4308,7 +4331,7 @@ impl Workspace {
                             .text_color(rgb(c.white))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_model_and_start_run(None, cx)
+                                this.pick_model_and_start_run(None, None, cx)
                             }))
                             .child(if self.run_active { "Run active" } else { "Start run · choose model" }),
                     )
@@ -4455,7 +4478,7 @@ impl Workspace {
                                 .border_color(rgb(c.line))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_model_and_start_run(Some(run_id.clone()), cx)
+                                    this.pick_model_and_start_run(Some(run_id.clone()), None, cx)
                                 }))
                                 .child("Resume · choose model"),
                         ),
@@ -4494,6 +4517,11 @@ impl Workspace {
                         "Elapsed",
                         baseline.elapsed_ms.map_or_else(|| "—".to_owned(), format_millis),
                         current.elapsed_ms.map_or_else(|| "—".to_owned(), format_millis),
+                    ),
+                    (
+                        "Range",
+                        format_run_range(baseline.range_ms),
+                        format_run_range(current.range_ms),
                     ),
                     (
                         "Cache reused",
@@ -4552,6 +4580,7 @@ impl Workspace {
                 let elapsed = run
                     .elapsed_ms
                     .map_or_else(|| "in progress".to_owned(), format_millis);
+                let range = format_run_range(run.range_ms);
                 div()
                     .id(format!("run-{}", run.id.as_str()))
                     .w_full()
@@ -4592,6 +4621,7 @@ impl Workspace {
                         run.cache_reused,
                         elapsed
                     )))
+                    .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(range))
             }))
             .into_any_element()
     }
@@ -5046,6 +5076,13 @@ fn format_millis(milliseconds: i64) -> String {
     } else {
         format!("{}m {:02}s", seconds / 60, seconds % 60)
     }
+}
+
+fn format_run_range(range_ms: Option<(i64, i64)>) -> String {
+    range_ms.map_or_else(
+        || "Full source".to_owned(),
+        |(start, end)| format!("Range {}–{}", format_millis(start), format_millis(end)),
+    )
 }
 
 fn format_action(action: lecturetron_ops::WorkspaceNextAction) -> &'static str {
