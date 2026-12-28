@@ -16,6 +16,9 @@ references. Source: <https://huggingface.co/datasets/google/fleurs-r>.
 These are clean read utterances. This subset helps catch Persian model,
 normalization, and evaluation regressions; it does not represent noisy
 classroom recordings, long-form lectures, or a quality qualification gate.
+The preparation script also writes `manifest-noisy-10db.toml`, which uses
+deterministic additive white noise at a target 10 dB SNR. That variant is a
+controlled synthetic stress test, not a classroom-noise recording.
 
 After preparing the audio and generating hypotheses with `lecturetron eval
 transcribe`, score an output directory with:
@@ -23,5 +26,5 @@ transcribe`, score an output directory with:
 ```powershell
 cargo run -p lecturetron-cli -- eval corpus `
   --manifest eval/corpora/fleurs-fa-smoke/manifest.toml `
-  --hypothesis-dir tmp/fleurs-fa-smoke/hypotheses
+  --hypothesis-dir tmp/fleurs-fa-smoke/hypotheses/qwen3-vulkan
 ```
