@@ -332,6 +332,8 @@ enum ExportFormatArg {
     Srt,
     Vtt,
     Json,
+    #[value(alias = "md")]
+    Markdown,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -376,6 +378,7 @@ impl From<ExportFormatArg> for ExportFormat {
             ExportFormatArg::Srt => Self::Srt,
             ExportFormatArg::Vtt => Self::Vtt,
             ExportFormatArg::Json => Self::Json,
+            ExportFormatArg::Markdown => Self::Markdown,
         }
     }
 }
@@ -2216,7 +2219,7 @@ mod tests {
             "--output-dir",
             "out",
             "--format",
-            "srt,vtt",
+            "srt,markdown",
             "--start-ms",
             "1000",
             "--end-ms",
@@ -2234,7 +2237,7 @@ mod tests {
                     formats,
                     ..
                 }
-            } if revision_id == "revision-1" && formats.len() == 2
+            } if revision_id == "revision-1" && formats.len() == 2 && formats.iter().any(|format| matches!(format, ExportFormatArg::Markdown))
         ));
         assert!(
             Cli::try_parse_from([

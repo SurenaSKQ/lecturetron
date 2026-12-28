@@ -17,6 +17,7 @@ pub enum ExportFormat {
     Srt,
     Vtt,
     Json,
+    Markdown,
 }
 
 impl ExportFormat {
@@ -26,6 +27,7 @@ impl ExportFormat {
             Self::Srt => "srt",
             Self::Vtt => "vtt",
             Self::Json => "json",
+            Self::Markdown => "md",
         }
     }
 
@@ -35,6 +37,7 @@ impl ExportFormat {
             Self::Srt => "srt",
             Self::Vtt => "vtt",
             Self::Json => "json",
+            Self::Markdown => "markdown",
         }
     }
 }
@@ -225,6 +228,7 @@ pub fn reexport(
             "srt" => Ok(ExportFormat::Srt),
             "vtt" => Ok(ExportFormat::Vtt),
             "json" => Ok(ExportFormat::Json),
+            "md" | "markdown" => Ok(ExportFormat::Markdown),
             other => Err(ExportError::UnsupportedStoredFormat(other.to_owned())),
         })
         .collect::<Result<_, _>>()?;
@@ -286,6 +290,25 @@ fn render(
             segments: segments.to_vec(),
         })
         .map_err(|failure| ExportError::Serialization(failure.to_string())),
+        ExportFormat::Markdown => {
+            let mut output = format!(
+                "# {}\n\n_Revision: {} · {}_\n\n| Time | Transcript |\n| --- | --- |\n",
+                snapshot.revision.name, snapshot.revision.status, snapshot.revision.author_label
+            );
+            for segment in segments {
+                let text = segment
+                    .text
+                    .replace('|', "\\|")
+                    .replace(['\r', '\n'], "<br>");
+                output.push_str(&format!(
+                    "| {}–{} | {} |\n",
+                    timestamp(segment.start_seconds, '.'),
+                    timestamp(segment.end_seconds, '.'),
+                    text
+                ));
+            }
+            Ok(output)
+        }
     }
 }
 
@@ -353,6 +376,17 @@ mod tests {
     }
 
     #[test]
+    fn markdown_export_keeps_persian_text_and_escapes_table_pipes() {
+        let mut snapshot = snapshot();
+        snapshot.segments[0].text = "سلام | lecture\ncontinued".to_owned();
+        let markdown = render(ExportFormat::Markdown, &snapshot, &snapshot.segments)
+            .expect("Markdown renders");
+
+        assert!(markdown.starts_with("# Reviewed\n\n_Revision: published · test_"));
+        assert!(markdown.contains("| 00:00:03.125–00:00:04.500 | سلام \\| lecture<br>continued |"));
+    }
+
+    #[test]
     fn export_writes_a_selected_revision_range_and_records_history() {
         let root = tempfile::tempdir().expect("temporary root");
         let project_summary = ProjectStore::create(root.path().join("projects"), "Export test")
@@ -398,7 +432,11 @@ mod tests {
             .and_then(|run| run.output_revision_id)
             .expect("engine revision exists");
         let output_dir = root.path().join("exports");
-        let formats = [ExportFormat::Text, ExportFormat::Srt];
+        let formats = [
+            ExportFormat::Text,
+            ExportFormat::Srt,
+            ExportFormat::Markdown,
+        ];
 
         let result = export_revision(ExportRequest {
             project_path: &project_summary.path,
@@ -410,7 +448,7 @@ mod tests {
         .expect("export succeeds");
 
         assert_eq!(result.segment_count, 1);
-        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files.len(), 3);
         let text_path = result
             .files
             .iter()
@@ -427,6 +465,16 @@ mod tests {
             .expect("SRT output exists");
         let srt = fs::read_to_string(srt_path).expect("SRT reads");
         assert!(srt.contains("00:00:05,000 --> 00:00:06,000"));
+        let markdown_path = result
+            .files
+            .iter()
+            .find(|path| path.extension().is_some_and(|extension| extension == "md"))
+            .expect("Markdown output exists");
+        assert!(
+            fs::read_to_string(markdown_path)
+                .expect("Markdown reads")
+                .contains("سلام lecture")
+        );
         assert_eq!(result.export.state, "complete");
         assert_eq!(
             export_history(&project_summary.path)
@@ -441,8 +489,8 @@ mod tests {
         assert_eq!(repeated.export.revision_id, result.export.revision_id);
         assert_eq!(repeated.export.start_ms, Some(4000));
         assert_eq!(repeated.export.end_ms, Some(7000));
-        assert_eq!(repeated.export.formats, vec!["txt", "srt"]);
-        assert_eq!(repeated.files.len(), 2);
+        assert_eq!(repeated.export.formats, vec!["txt", "srt", "markdown"]);
+        assert_eq!(repeated.files.len(), 3);
         assert!(repeated.files.iter().all(|path| path.exists()));
         assert_eq!(
             export_history(&project_summary.path)
