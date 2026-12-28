@@ -125,6 +125,7 @@ struct Workspace {
     playback_speed: f32,
     range_start_seconds: Option<f64>,
     range_end_seconds: Option<f64>,
+    loop_range_enabled: bool,
     error: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
@@ -620,6 +621,7 @@ impl Workspace {
         self.playback = None;
         self.range_start_seconds = None;
         self.range_end_seconds = None;
+        self.loop_range_enabled = false;
         self.snapshot = self
             .selected
             .as_ref()
@@ -1251,6 +1253,13 @@ impl Workspace {
                     start_seconds,
                     self.playback_speed,
                 ));
+                if self.loop_range_enabled {
+                    if let Some((start, end)) = self.selected_range_seconds() {
+                        if let Some(playback) = &self.playback {
+                            playback.set_loop_range(Some((start, end)));
+                        }
+                    }
+                }
                 self.playhead_seconds = start_seconds;
                 self.error = None;
                 cx.notify();
@@ -1269,6 +1278,28 @@ impl Workspace {
             playback.set_speed(self.playback_speed);
         }
         cx.notify();
+    }
+
+    fn toggle_range_loop(&mut self, cx: &mut Context<Self>) {
+        let Some(range) = self.selected_range_seconds() else {
+            self.error =
+                Some("Mark both ends of a valid audio range before looping it.".to_owned());
+            cx.notify();
+            return;
+        };
+        self.loop_range_enabled = !self.loop_range_enabled;
+        if let Some(playback) = &self.playback {
+            playback.set_loop_range(self.loop_range_enabled.then_some(range));
+        }
+        self.error = None;
+        cx.notify();
+    }
+
+    fn selected_range_seconds(&self) -> Option<(f64, f64)> {
+        let (first, second) = (self.range_start_seconds?, self.range_end_seconds?);
+        let start = first.min(second).max(0.0);
+        let end = first.max(second);
+        (end > start).then_some((start, end))
     }
 
     fn selected_range_ms(&self) -> Option<(i64, i64)> {
@@ -1534,6 +1565,11 @@ impl Render for Workspace {
                             "]" => {
                                 cx.stop_propagation();
                                 this.adjust_playback_speed(0.25, cx);
+                                return;
+                            }
+                            "l" => {
+                                cx.stop_propagation();
+                                this.toggle_range_loop(cx);
                                 return;
                             }
                             _ => {}
@@ -2895,6 +2931,10 @@ impl Workspace {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.range_start_seconds = Some(this.playhead_seconds);
+                                this.loop_range_enabled = false;
+                                if let Some(playback) = &this.playback {
+                                    playback.set_loop_range(None);
+                                }
                                 cx.notify();
                             }))
                             .child("Mark in"),
@@ -2909,6 +2949,10 @@ impl Workspace {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.range_end_seconds = Some(this.playhead_seconds);
+                                this.loop_range_enabled = false;
+                                if let Some(playback) = &this.playback {
+                                    playback.set_loop_range(None);
+                                }
                                 cx.notify();
                             }))
                             .child("Mark out"),
@@ -2929,6 +2973,34 @@ impl Workspace {
                                 .child("Export range"),
                         )
                     })
+                    .when(range_ms.is_some(), |this| {
+                        this.child(
+                            div()
+                                .id("audio-loop-range")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .border_1()
+                                .border_color(rgb(if self.loop_range_enabled {
+                                    c.blue
+                                } else {
+                                    c.line
+                                }))
+                                .bg(rgb(if self.loop_range_enabled {
+                                    c.selected
+                                } else {
+                                    c.paper
+                                }))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_range_loop(cx);
+                                }))
+                                .child(if self.loop_range_enabled {
+                                    "Stop range loop"
+                                } else {
+                                    "Loop range"
+                                }),
+                        )
+                    })
                     .when(
                         self.range_start_seconds.is_some() || self.range_end_seconds.is_some(),
                         |this| {
@@ -2943,6 +3015,10 @@ impl Workspace {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.range_start_seconds = None;
                                         this.range_end_seconds = None;
+                                        this.loop_range_enabled = false;
+                                        if let Some(playback) = &this.playback {
+                                            playback.set_loop_range(None);
+                                        }
                                         cx.notify();
                                     }))
                                     .child("Clear range"),
@@ -2956,7 +3032,7 @@ impl Workspace {
                     .py(px(4.))
                     .text_size(px(10.))
                     .text_color(rgb(c.muted))
-                    .child("Space play/pause · ←/→ seek 5 seconds · Home/End jump · [ / ] playback speed"),
+                    .child("Space play/pause · ←/→ seek 5s · Home/End jump · [ / ] speed · L loop range"),
             )
             .child(
                 div()
@@ -4617,6 +4693,7 @@ fn main() {
                         playback_speed: 1.0,
                         range_start_seconds: None,
                         range_end_seconds: None,
+                        loop_range_enabled: false,
                         error: None,
                         explorer_open: true,
                         inspector_open: true,

@@ -11,6 +11,7 @@ enum Command {
     Pause,
     Seek(Duration),
     Speed(f32),
+    LoopRange(Option<(Duration, Duration)>),
     Stop,
 }
 
@@ -77,6 +78,7 @@ impl AudioPlayback {
                     *shared_error = Some(format!("Could not seek audio source: {error}"));
                 }
                 player.play();
+                let mut loop_range = None;
                 loop {
                     match receiver.recv_timeout(Duration::from_millis(40)) {
                         Ok(Command::Play) => {
@@ -95,8 +97,21 @@ impl AudioPlayback {
                             }
                         }
                         Ok(Command::Speed(speed)) => player.set_speed(speed.clamp(0.5, 2.0)),
+                        Ok(Command::LoopRange(range)) => loop_range = range,
                         Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    let current_position = player.get_pos();
+                    if worker_playing.load(Ordering::Acquire)
+                        && let Some((start, end)) = loop_range
+                        && current_position >= end
+                    {
+                        if let Err(error) = player.try_seek(start)
+                            && let Ok(mut shared_error) = worker_error.lock()
+                        {
+                            *shared_error = Some(format!("Could not loop audio range: {error}"));
+                            loop_range = None;
+                        }
                     }
                     worker_position
                         .store(player.get_pos().as_secs_f64().to_bits(), Ordering::Release);
@@ -158,6 +173,18 @@ impl AudioPlayback {
 
     pub fn set_speed(&self, speed: f32) {
         let _ = self.commands.send(Command::Speed(speed));
+    }
+
+    pub fn set_loop_range(&self, range: Option<(f64, f64)>) {
+        let range = range.and_then(|(start, end)| {
+            (start.is_finite() && end.is_finite() && end > start).then(|| {
+                (
+                    Duration::from_secs_f64(start.max(0.0)),
+                    Duration::from_secs_f64(end.max(0.0)),
+                )
+            })
+        });
+        let _ = self.commands.send(Command::LoopRange(range));
     }
 }
 
