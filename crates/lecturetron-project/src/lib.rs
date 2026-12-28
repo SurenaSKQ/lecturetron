@@ -295,6 +295,13 @@ pub struct ChunkSave<'a> {
     pub cache_key: &'a str,
 }
 
+/// Completed chunk payloads in the order stored by the project journal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkTranscript {
+    pub ordinal: u32,
+    pub segments: Vec<Segment>,
+}
+
 /// Review note or flag supplied while importing a transcript revision.
 pub struct ImportedReviewItem<'a> {
     pub segment_id: &'a SegmentId,
@@ -948,6 +955,29 @@ impl ProjectStore {
         })
     }
 
+    /// Reads the durable raw output for completed chunks in ordinal order.
+    pub fn chunk_transcripts(&self, run_id: &RunId) -> Result<Vec<ChunkTranscript>, ProjectError> {
+        let mut statement = self.connection.prepare(
+            "SELECT ordinal, output_json FROM chunks WHERE run_id=?1 AND state='complete' \
+             AND output_json IS NOT NULL ORDER BY ordinal",
+        )?;
+        let rows = statement.query_map([run_id.as_str()], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| -> Result<ChunkTranscript, ProjectError> {
+            let (ordinal, output_json) = row?;
+            let ordinal = u32::try_from(ordinal).map_err(|_| {
+                ProjectError::InvalidRunData(
+                    "chunk ordinal is outside the supported range".to_owned(),
+                )
+            })?;
+            let segments = serde_json::from_str(&output_json)
+                .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+            Ok(ChunkTranscript { ordinal, segments })
+        })
+        .collect()
+    }
+
     /// Atomically saves one completed or failed chunk and its engine segments.
     pub fn save_chunk(&mut self, run_id: &RunId, chunk: ChunkSave<'_>) -> Result<(), ProjectError> {
         if !chunk.start_seconds.is_finite()
@@ -1066,6 +1096,19 @@ impl ProjectStore {
         elapsed_ms: u64,
         error: Option<&str>,
     ) -> Result<(), ProjectError> {
+        self.finish_run_with_segments(run_id, state, elapsed_ms, error, None)
+    }
+
+    /// Finishes a run and materializes the supplied merged output as its engine revision.
+    /// Raw per-chunk engine output remains stored separately for recovery and diagnostics.
+    pub fn finish_run_with_segments(
+        &mut self,
+        run_id: &RunId,
+        state: &str,
+        elapsed_ms: u64,
+        error: Option<&str>,
+        merged_segments: Option<&[Segment]>,
+    ) -> Result<(), ProjectError> {
         if !matches!(state, "complete" | "failed" | "cancelled" | "paused") {
             return Err(ProjectError::InvalidRunData(format!(
                 "unsupported terminal run state: {state}"
@@ -1084,7 +1127,7 @@ impl ProjectStore {
             ));
         }
         if state == "complete" {
-            materialize_engine_revision(&transaction, run_id)?;
+            materialize_engine_revision(&transaction, run_id, merged_segments)?;
         }
         transaction.commit()?;
         Ok(())
@@ -2163,6 +2206,7 @@ fn seconds_to_millis(seconds: f64) -> Result<i64, ProjectError> {
 fn materialize_engine_revision(
     transaction: &Transaction<'_>,
     run_id: &RunId,
+    merged_segments: Option<&[Segment]>,
 ) -> Result<RevisionId, ProjectError> {
     let (project_id, model_id): (String, Option<String>) = transaction.query_row(
         "SELECT project_id, model_id FROM runs WHERE id=?1 AND state='complete'",
@@ -2181,7 +2225,20 @@ fn materialize_engine_revision(
          VALUES(?1, ?2, ?3, ?4, 'LectureTron engine', 'engine', ?5)",
         params![revision_id.as_str(), project_id, run_id.as_str(), name, now],
     )?;
-    let payloads = {
+    let payloads = if let Some(segments) = merged_segments {
+        for segment in segments {
+            segment
+                .validate()
+                .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
+        }
+        segments
+            .iter()
+            .map(|segment| {
+                serde_json::to_string(segment)
+                    .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
         let mut statement = transaction.prepare(
             "SELECT payload_json FROM engine_segments WHERE run_id=?1 ORDER BY start_ms, segment_id",
         )?;
@@ -2868,6 +2925,76 @@ mod tests {
             store.edit_segment_text(&draft_id, &output_segments[0].id, "late edit"),
             Err(ProjectError::InvalidRunData(_))
         ));
+    }
+
+    #[test]
+    fn merged_engine_revision_keeps_raw_chunk_output_recoverable() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Merged output").expect("project");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("lecture"),
+                model_id: Some("whisper-tiny"),
+                model_artifact_path: None,
+                engine_id: Some("test"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "merge-fingerprint",
+            })
+            .expect("run starts");
+        let raw = [Segment {
+            id: SegmentId::new("raw-chunk-segment").expect("raw ID"),
+            start_seconds: 0.0,
+            end_seconds: 2.0,
+            text: "raw chunk text".to_owned(),
+            language_tag: Some("fa".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }];
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    segments: &raw,
+                    elapsed_ms: 20,
+                    error: None,
+                    cache_key: "merge-key",
+                },
+            )
+            .expect("raw chunk persists");
+        let merged = [Segment {
+            id: SegmentId::new("merged-segment").expect("merged ID"),
+            start_seconds: 0.2,
+            end_seconds: 1.4,
+            text: "merged transcript".to_owned(),
+            language_tag: Some("fa".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }];
+
+        let chunks = store.chunk_transcripts(&run_id).expect("raw chunks load");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].segments, raw);
+        store
+            .finish_run_with_segments(&run_id, "complete", 40, None, Some(&merged))
+            .expect("run completes with merged revision");
+
+        assert_eq!(store.engine_segment_count(&run_id).expect("raw count"), 1);
+        let revision_id = store.runs().expect("runs")[0]
+            .output_revision_id
+            .clone()
+            .expect("engine revision exists");
+        let snapshot = store
+            .revision_snapshot(&revision_id)
+            .expect("revision loads");
+        assert_eq!(snapshot.segments, merged);
     }
 
     #[test]

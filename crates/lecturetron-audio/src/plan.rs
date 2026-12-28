@@ -314,6 +314,7 @@ mod tests {
             max_gap_seconds: 4.0,
             align_to_silence: true,
             keep_silence_chunks: false,
+            overlap_dedup_tokens: 24,
             parallel_chunks: 1,
             vad_backend: lecturetron_config::VadBackend::Energy,
             vad_threshold: 0.5,

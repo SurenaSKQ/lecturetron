@@ -2,6 +2,7 @@
 
 mod exports;
 mod legacy_import;
+mod merge;
 mod model_fetch;
 pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
@@ -24,7 +25,7 @@ use lecturetron_config::{
 };
 use lecturetron_domain::RunId;
 use lecturetron_domain::{
-    ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, SegmentId,
+    ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, Segment, SegmentId,
 };
 use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{
@@ -1018,8 +1019,14 @@ fn transcribe_source_in_range_with_control(
         control,
     );
     let elapsed_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (state, error) = terminal_run_state(streamed);
-    project.finish_run(&run_id, state, elapsed_ms, error.as_deref())?;
+    let (state, error, merged_segments) = terminal_run_state(streamed);
+    project.finish_run_with_segments(
+        &run_id,
+        state,
+        elapsed_ms,
+        error.as_deref(),
+        merged_segments.as_deref(),
+    )?;
     engine.unload()?;
     if let Some(error) = error {
         return Err(OpsError::Run(error));
@@ -1030,17 +1037,24 @@ fn transcribe_source_in_range_with_control(
         .find(|run| run.id == run_id)
         .ok_or_else(|| OpsError::Run("completed run was not found in history".to_owned()))?;
     Ok(RunExecutionSummary {
+        segment_count: match &run.output_revision_id {
+            Some(revision_id) => project.revision_snapshot(revision_id)?.segments.len(),
+            None => project.engine_segment_count(&run_id)?,
+        },
         run,
-        segment_count: project.engine_segment_count(&run_id)?,
     })
 }
 
-fn terminal_run_state(result: Result<(), AudioError>) -> (&'static str, Option<String>) {
+fn terminal_run_state<T>(
+    result: Result<T, AudioError>,
+) -> (&'static str, Option<String>, Option<T>) {
     match result {
-        Ok(()) => ("complete", None),
-        Err(AudioError::Consumer(detail)) if detail == RUN_CANCELLED_MARKER => ("cancelled", None),
-        Err(AudioError::Consumer(detail)) if detail == RUN_PAUSED_MARKER => ("paused", None),
-        Err(error) => ("failed", Some(error.to_string())),
+        Ok(value) => ("complete", None, Some(value)),
+        Err(AudioError::Consumer(detail)) if detail == RUN_CANCELLED_MARKER => {
+            ("cancelled", None, None)
+        }
+        Err(AudioError::Consumer(detail)) if detail == RUN_PAUSED_MARKER => ("paused", None, None),
+        Err(error) => ("failed", Some(error.to_string()), None),
     }
 }
 
@@ -1467,6 +1481,7 @@ fn transcribe_speech_regions(
         project,
         control,
     )
+    .map(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1483,7 +1498,7 @@ fn transcribe_speech_regions_in_range(
     engine: &mut dyn AsrEngine,
     project: &mut ProjectStore,
     control: &RunControl,
-) -> Result<(), AudioError> {
+) -> Result<Vec<Segment>, AudioError> {
     let (duration, regions) = analyze_audio_source(
         source_path,
         block_seconds,
@@ -1493,7 +1508,7 @@ fn transcribe_speech_regions_in_range(
         control,
     )?;
     if duration <= 0.0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut plan = plan_chunks(
         &regions,
@@ -1584,7 +1599,18 @@ fn transcribe_speech_regions_in_range(
             "audio stream ended before all speech regions were read".to_owned(),
         ));
     }
-    Ok(())
+    let chunk_results: BTreeMap<_, _> = project
+        .chunk_transcripts(run_id)
+        .map_err(|error| AudioError::Consumer(error.to_string()))?
+        .into_iter()
+        .map(|chunk| (chunk.ordinal, chunk.segments))
+        .collect();
+    let (merged, _report) = merge::merge_chunk_results(
+        &chunk_results,
+        &plan.chunks,
+        chunking.overlap_dedup_tokens as usize,
+    );
+    Ok(merged)
 }
 
 fn analyze_audio_source(
@@ -1809,20 +1835,21 @@ mod tests {
 
     #[test]
     fn run_control_markers_map_to_persisted_terminal_states() {
-        assert_eq!(terminal_run_state(Ok(())), ("complete", None));
+        assert_eq!(terminal_run_state(Ok(())), ("complete", None, Some(())));
         assert_eq!(
-            terminal_run_state(Err(AudioError::Consumer(RUN_PAUSED_MARKER.to_owned()))),
-            ("paused", None)
+            terminal_run_state::<()>(Err(AudioError::Consumer(RUN_PAUSED_MARKER.to_owned()))),
+            ("paused", None, None)
         );
         assert_eq!(
-            terminal_run_state(Err(AudioError::Consumer(RUN_CANCELLED_MARKER.to_owned()))),
-            ("cancelled", None)
+            terminal_run_state::<()>(Err(AudioError::Consumer(RUN_CANCELLED_MARKER.to_owned()))),
+            ("cancelled", None, None)
         );
         assert_eq!(
-            terminal_run_state(Err(AudioError::Consumer("decoder failed".to_owned()))),
+            terminal_run_state::<()>(Err(AudioError::Consumer("decoder failed".to_owned()))),
             (
                 "failed",
-                Some("audio stream consumer failed: decoder failed".to_owned())
+                Some("audio stream consumer failed: decoder failed".to_owned()),
+                None
             )
         );
     }

@@ -98,6 +98,8 @@ pub struct ChunkingSettings {
     pub align_to_silence: bool,
     #[serde(default)]
     pub keep_silence_chunks: bool,
+    #[serde(default = "default_overlap_dedup_tokens")]
+    pub overlap_dedup_tokens: u32,
     pub parallel_chunks: u32,
     pub vad_backend: VadBackend,
     pub vad_threshold: f32,
@@ -119,6 +121,10 @@ fn default_max_gap_seconds() -> f64 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_overlap_dedup_tokens() -> u32 {
+    24
 }
 
 fn default_vad_energy_floor_db() -> f32 {
@@ -246,6 +252,7 @@ impl Default for EffectiveConfig {
                 max_gap_seconds: default_max_gap_seconds(),
                 align_to_silence: true,
                 keep_silence_chunks: false,
+                overlap_dedup_tokens: default_overlap_dedup_tokens(),
                 parallel_chunks: 1,
                 vad_backend: VadBackend::Energy,
                 vad_threshold: 0.5,
@@ -312,6 +319,7 @@ pub struct ProfilePatch {
     pub max_gap_seconds: Option<f64>,
     pub align_to_silence: Option<bool>,
     pub keep_silence_chunks: Option<bool>,
+    pub overlap_dedup_tokens: Option<u32>,
     pub parallel_chunks: Option<u32>,
     pub vad_backend: Option<VadBackend>,
     pub vad_threshold: Option<f32>,
@@ -389,6 +397,10 @@ impl ProfilePatch {
         assign!(
             config.chunking.keep_silence_chunks,
             self.keep_silence_chunks
+        );
+        assign!(
+            config.chunking.overlap_dedup_tokens,
+            self.overlap_dedup_tokens
         );
         assign!(config.chunking.parallel_chunks, self.parallel_chunks);
         assign!(config.chunking.vad_backend, self.vad_backend);
@@ -823,6 +835,7 @@ mod tests {
         chunking.remove("max_gap_seconds");
         chunking.remove("align_to_silence");
         chunking.remove("keep_silence_chunks");
+        chunking.remove("overlap_dedup_tokens");
         for field in [
             "vad_energy_floor_db",
             "vad_energy_relative_db",
@@ -854,6 +867,7 @@ mod tests {
         assert_eq!(decoded.chunking.max_gap_seconds, 6.0);
         assert!(decoded.chunking.align_to_silence);
         assert!(!decoded.chunking.keep_silence_chunks);
+        assert_eq!(decoded.chunking.overlap_dedup_tokens, 24);
         assert_eq!(decoded.chunking.vad_energy_floor_db, -45.0);
         assert_eq!(decoded.chunking.vad_energy_relative_db, 8.0);
         assert_eq!(decoded.denoise.highpass_hz, 65.0);

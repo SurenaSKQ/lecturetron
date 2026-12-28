@@ -3467,6 +3467,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.24",
+ "unicode-normalization",
  "ureq",
  "uuid",
 ]
