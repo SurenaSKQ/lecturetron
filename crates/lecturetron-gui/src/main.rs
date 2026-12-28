@@ -4,9 +4,9 @@ mod design;
 use audio_playback::AudioPlayback;
 use design::{
     BAR_HEIGHT, CONTROL_HEIGHT, CONTROL_LARGE_HEIGHT, CONTROL_SMALL_HEIGHT, EXPLORER_WIDTH,
-    FOOTER_HEIGHT, Palette, RAIL_WIDTH, ROW_HEIGHT, SPACE_LABEL, SPACE_PAGE, SPACE_TIGHT,
-    TYPE_BODY, TYPE_META, TYPE_MICRO, TYPE_READING, TYPE_SECTION, WorkspaceLayout, section_card,
-    stat_card, status_badge,
+    FOOTER_HEIGHT, Palette, RAIL_WIDTH, ROW_HEIGHT, SPACE_CONTROL, SPACE_LABEL, SPACE_PAGE,
+    SPACE_TIGHT, TYPE_BODY, TYPE_META, TYPE_MICRO, TYPE_READING, TYPE_SECTION, WorkspaceLayout,
+    section_card, stat_card, status_badge,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -206,6 +206,7 @@ struct Workspace {
     exports: Vec<ExportSummary>,
     export_active: bool,
     export_status: Option<String>,
+    export_output_dir: Option<PathBuf>,
     export_formats: [bool; 6],
     selected_export_revision: Option<String>,
     diagnostics: Option<DoctorReport>,
@@ -271,6 +272,7 @@ impl Workspace {
             exports: Vec::new(),
             export_active: false,
             export_status: None,
+            export_output_dir: None,
             export_formats: [true, true, false, false, false, false],
             selected_export_revision: None,
             diagnostics: None,
@@ -386,6 +388,7 @@ impl Workspace {
         self.selected = Some(path);
         self.selected_source_id = None;
         self.export_status = None;
+        self.export_output_dir = None;
         self.page = Page::Overview;
         self.error = None;
         self.load_snapshot();
@@ -605,6 +608,7 @@ impl Workspace {
                 match result {
                     Ok((path, source_errors)) => {
                         workspace.selected = Some(path);
+                        workspace.export_output_dir = None;
                         workspace.page = Page::Overview;
                         workspace.project_creation_open = false;
                         workspace.project_audio_files.clear();
@@ -670,6 +674,9 @@ impl Workspace {
             let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
                 match outcome {
                     Ok(Some(project_path)) => {
+                        if workspace.selected.as_ref() != Some(&project_path) {
+                            workspace.export_output_dir = None;
+                        }
                         workspace.selected = Some(project_path);
                         workspace.page = Page::Overview;
                         workspace.error = None;
@@ -938,6 +945,50 @@ impl Workspace {
                     break;
                 }
             }
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn pick_export_output_dir(&mut self, cx: &mut Context<Self>) {
+        if self.export_active {
+            return;
+        }
+        let Some(expected_project) = self.selected.clone() else {
+            return;
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose transcript export folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver.await;
+            this.update(cx, |workspace, cx| {
+                if workspace.selected.as_ref() != Some(&expected_project) {
+                    return;
+                }
+                match picked {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            workspace.export_output_dir = Some(path);
+                            workspace.export_status = Some("Export folder updated.".to_owned());
+                            workspace.error = None;
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        workspace.error =
+                            Some(format!("Could not open export folder picker: {error}"));
+                    }
+                    Err(error) => {
+                        workspace.error =
+                            Some(format!("Could not read export folder selection: {error}"));
+                    }
+                }
+                cx.notify();
+            })?;
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
@@ -4342,7 +4393,10 @@ impl Workspace {
                 .or_else(|| self.revisions.first())
                 .map(|revision| revision.id.as_str().to_owned())
         });
-        let export_directory = project_path.join("exports");
+        let export_directory = self
+            .export_output_dir
+            .clone()
+            .unwrap_or_else(|| project_path.join("exports"));
         let export_project_path = project_path.clone();
         let range_ms = self.selected_range_ms();
         let export_active = self.export_active;
@@ -4476,9 +4530,41 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_size(px(TYPE_META))
-                            .text_color(rgb(c.muted))
-                            .child(format!("Output folder: {}", export_directory.display())),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(SPACE_CONTROL))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(TYPE_META))
+                                    .text_color(rgb(c.muted))
+                                    .child(format!("Output folder: {}", export_directory.display())),
+                            )
+                            .child(
+                                div()
+                                    .id("choose-export-folder")
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .aria_label("Choose export output folder")
+                                    .when(!export_active, |this| {
+                                        this.cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_export_output_dir(cx);
+                                            }))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.pick_export_output_dir(cx);
+                                                }
+                                            }))
+                                    })
+                                    .child("Browse…"),
+                            ),
                     )
                     .child(
                         div()
