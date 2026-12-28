@@ -49,6 +49,21 @@ enum PaletteCommand {
     Page(Page),
 }
 
+impl PaletteCommand {
+    const ALL: [(Self, &'static str); 10] = [
+        (Self::NewProject, "Create project"),
+        (Self::AddAudio, "Add or import audio"),
+        (Self::StartRun, "Start transcription run"),
+        (Self::Page(Page::Projects), "Go to Projects"),
+        (Self::Page(Page::Overview), "Go to Overview"),
+        (Self::Page(Page::Transcript), "Go to Transcript"),
+        (Self::Page(Page::Audio), "Go to Audio"),
+        (Self::Page(Page::Runs), "Go to Runs"),
+        (Self::Page(Page::Exports), "Go to Exports"),
+        (Self::Page(Page::Settings), "Go to Settings"),
+    ];
+}
+
 impl Page {
     const ALL: [(Self, &'static str, &'static str); 7] = [
         (Self::Projects, "PR", "Projects"),
@@ -107,6 +122,7 @@ struct Workspace {
     undo_stack: Vec<EditStep>,
     redo_stack: Vec<EditStep>,
     command_palette_open: bool,
+    command_palette_index: usize,
     transcript_review_filter: bool,
 }
 
@@ -1165,6 +1181,36 @@ impl Render for Workspace {
                     cx.notify();
                     return;
                 }
+                if this.command_palette_open {
+                    match event.keystroke.key.as_str() {
+                        "arrowdown" => {
+                            cx.stop_propagation();
+                            this.command_palette_index =
+                                (this.command_palette_index + 1) % PaletteCommand::ALL.len();
+                            cx.notify();
+                            return;
+                        }
+                        "arrowup" => {
+                            cx.stop_propagation();
+                            this.command_palette_index = this
+                                .command_palette_index
+                                .checked_sub(1)
+                                .unwrap_or(PaletteCommand::ALL.len() - 1);
+                            cx.notify();
+                            return;
+                        }
+                        "enter" => {
+                            cx.stop_propagation();
+                            if let Some((command, _)) =
+                                PaletteCommand::ALL.get(this.command_palette_index)
+                            {
+                                this.run_palette_command(*command, cx);
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let command =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                 if !command {
@@ -1196,6 +1242,7 @@ impl Render for Workspace {
                     "p" => {
                         cx.stop_propagation();
                         this.command_palette_open = !this.command_palette_open;
+                        this.command_palette_index = 0;
                         cx.notify();
                     }
                     _ => {}
@@ -3046,18 +3093,6 @@ impl Workspace {
     }
 
     fn render_command_palette(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let commands = [
-            (PaletteCommand::NewProject, "Create project"),
-            (PaletteCommand::AddAudio, "Add or import audio"),
-            (PaletteCommand::StartRun, "Start transcription run"),
-            (PaletteCommand::Page(Page::Projects), "Go to Projects"),
-            (PaletteCommand::Page(Page::Overview), "Go to Overview"),
-            (PaletteCommand::Page(Page::Transcript), "Go to Transcript"),
-            (PaletteCommand::Page(Page::Audio), "Go to Audio"),
-            (PaletteCommand::Page(Page::Runs), "Go to Runs"),
-            (PaletteCommand::Page(Page::Exports), "Go to Exports"),
-            (PaletteCommand::Page(Page::Settings), "Go to Settings"),
-        ];
         div()
             .id("command-palette")
             .absolute()
@@ -3077,18 +3112,30 @@ impl Workspace {
                     .text_color(rgb(c.muted))
                     .child("COMMAND PALETTE · Ctrl/⌘ P to close"),
             )
-            .children(commands.into_iter().map(|(command, label)| {
-                div()
-                    .id(format!("palette-command-{label}"))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(c.selected)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.run_palette_command(command, cx);
-                    }))
-                    .child(label)
-            }))
+            .children(
+                PaletteCommand::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (command, label))| {
+                        let command = *command;
+                        div()
+                            .id(format!("palette-command-{label}"))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .bg(rgb(if index == self.command_palette_index {
+                                c.selected
+                            } else {
+                                c.white
+                            }))
+                            .cursor_pointer()
+                            .focusable()
+                            .aria_label(*label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_palette_command(command, cx);
+                            }))
+                            .child(*label)
+                    }),
+            )
             .into_any_element()
     }
 
@@ -3811,6 +3858,7 @@ fn main() {
                         undo_stack: Vec::new(),
                         redo_stack: Vec::new(),
                         command_palette_open: false,
+                        command_palette_index: 0,
                         transcript_review_filter: false,
                     };
                     workspace.load_projects();
