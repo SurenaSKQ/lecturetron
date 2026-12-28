@@ -4,8 +4,9 @@ mod design;
 use audio_playback::AudioPlayback;
 use design::{
     BAR_HEIGHT, CONTROL_HEIGHT, CONTROL_LARGE_HEIGHT, CONTROL_SMALL_HEIGHT, EXPLORER_WIDTH,
-    FOOTER_HEIGHT, Palette, RAIL_WIDTH, ROW_HEIGHT, TYPE_BODY, TYPE_META, TYPE_MICRO, TYPE_READING,
-    TYPE_SECTION, WorkspaceLayout, stat_card, status_badge,
+    FOOTER_HEIGHT, Palette, RAIL_WIDTH, ROW_HEIGHT, SPACE_LABEL, SPACE_PAGE, SPACE_TIGHT,
+    TYPE_BODY, TYPE_META, TYPE_MICRO, TYPE_READING, TYPE_SECTION, WorkspaceLayout, section_card,
+    stat_card, status_badge,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -2256,7 +2257,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(4.))
+            .gap(px(SPACE_TIGHT))
             .py(px(8.))
             .bg(rgb(c.rail))
             .border_r_1()
@@ -2441,7 +2442,7 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(24.))
+            .p(px(SPACE_PAGE))
             .gap(px(12.))
             .child(
                 div()
@@ -2497,7 +2498,7 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(24.))
+            .p(px(SPACE_PAGE))
             .gap(px(14.))
             .child(
                 div()
@@ -2566,7 +2567,7 @@ impl Workspace {
                             .mt(px(8.))
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(SPACE_TIGHT))
                             .when(self.project_audio_files.is_empty(), |this| {
                                 this.child(
                                     div()
@@ -2831,7 +2832,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .p(px(24.))
+            .p(px(SPACE_PAGE))
             .overflow_y_scroll()
             .child(
                 div()
@@ -2991,7 +2992,7 @@ impl Workspace {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(SPACE_TIGHT))
                             .child(
                                 div()
                                     .text_size(px(21.))
@@ -3097,7 +3098,7 @@ impl Workspace {
                     .id("transcript-revisions")
                     .flex()
                     .flex_row()
-                    .gap(px(6.))
+                    .gap(px(SPACE_LABEL))
                     .px(px(14.))
                     .py(px(8.))
                     .border_b_1()
@@ -3346,7 +3347,7 @@ impl Workspace {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(6.))
+                            .gap(px(SPACE_LABEL))
                             .when(segment_start > 0, |this| {
                                 this.child(
                                     div()
@@ -3605,7 +3606,7 @@ impl Workspace {
                 .size_full()
                 .flex()
                 .flex_col()
-                .p(px(24.))
+                .p(px(SPACE_PAGE))
                 .gap(px(12.))
                 .child(
                     div()
@@ -3670,7 +3671,7 @@ impl Workspace {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(SPACE_TIGHT))
                             .child(
                                 div()
                                     .text_size(px(21.))
@@ -4114,7 +4115,7 @@ impl Workspace {
                         div()
                             .flex()
                             .flex_row()
-                            .gap(px(6.))
+                            .gap(px(SPACE_LABEL))
                             .when(segment_start > 0, |this| {
                                 this.child(
                                     div()
@@ -4301,7 +4302,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .p(px(24.))
+            .p(px(SPACE_PAGE))
             .overflow_y_scroll()
             .child(
                 div()
@@ -4490,7 +4491,7 @@ impl Workspace {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(4.))
+                            .gap(px(SPACE_TIGHT))
                             .child(format!("{} · {}", export.state, export.formats.join(", ")))
                             .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(format!(
                                 "Revision {} · {} file(s) · {}",
@@ -4692,7 +4693,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .p(px(24.))
+            .p(px(SPACE_PAGE))
             .overflow_y_scroll()
             .child(
                 div()
@@ -5519,7 +5520,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .p(px(24.))
+            .p(px(SPACE_PAGE))
             .overflow_y_scroll()
             .child(
                 div()
@@ -5896,7 +5897,7 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .p(px(24.))
+            .p(px(SPACE_PAGE))
             .gap(px(10.))
             .child(
                 div()
@@ -5949,7 +5950,7 @@ impl Workspace {
                             div()
                                 .flex()
                                 .flex_row()
-                                .gap(px(6.))
+                                .gap(px(SPACE_LABEL))
                                 .child(
                                     div()
                                         .id("save-segment-edit")
@@ -6234,7 +6235,7 @@ impl Workspace {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(SPACE_TIGHT))
                 .child(format!("Run {}", detail.run.id.as_str()))
                 .children(chunks)
                 .into_any_element()
@@ -6291,30 +6292,6 @@ impl Workspace {
                     .child("Ready · local project workspace")
             })
     }
-}
-
-fn section_card(
-    content_title: &'static str,
-    content: impl IntoElement,
-    c: Palette,
-) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w_0()
-        .p(px(14.))
-        .border_1()
-        .border_color(rgb(c.line))
-        .bg(rgb(c.white))
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .child(
-            div()
-                .text_size(px(TYPE_MICRO))
-                .text_color(rgb(c.muted))
-                .child(content_title),
-        )
-        .child(content)
 }
 
 fn format_millis(milliseconds: i64) -> String {

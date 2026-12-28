@@ -3,6 +3,12 @@
 use gpui::prelude::*;
 use gpui::{FontWeight, div, px, rgb};
 
+pub(super) const SPACE_TIGHT: f32 = 4.0;
+pub(super) const SPACE_LABEL: f32 = 6.0;
+pub(super) const SPACE_CONTROL: f32 = 8.0;
+pub(super) const SPACE_CONTENT: f32 = 12.0;
+pub(super) const SPACE_PANEL: f32 = 14.0;
+pub(super) const SPACE_PAGE: f32 = 24.0;
 pub(super) const CONTROL_SMALL_HEIGHT: f32 = 24.0;
 pub(super) const CONTROL_HEIGHT: f32 = 28.0;
 pub(super) const CONTROL_LARGE_HEIGHT: f32 = 36.0;
@@ -141,7 +147,7 @@ impl Palette {
 
 pub(super) fn stat_card(label: &'static str, value: String, c: Palette) -> impl IntoElement {
     div()
-        .p(px(12.))
+        .p(px(SPACE_CONTENT))
         .border_1()
         .border_color(rgb(c.line))
         .bg(rgb(c.white))
@@ -153,11 +159,35 @@ pub(super) fn stat_card(label: &'static str, value: String, c: Palette) -> impl 
         )
         .child(
             div()
-                .mt(px(6.))
+                .mt(px(SPACE_LABEL))
                 .text_size(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(value),
         )
+}
+
+pub(super) fn section_card(
+    content_title: &'static str,
+    content: impl IntoElement,
+    c: Palette,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .p(px(SPACE_PANEL))
+        .border_1()
+        .border_color(rgb(c.line))
+        .bg(rgb(c.white))
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_CONTENT))
+        .child(
+            div()
+                .text_size(px(TYPE_MICRO))
+                .text_color(rgb(c.muted))
+                .child(content_title),
+        )
+        .child(content)
 }
 
 pub(super) fn status_badge(state: &str, c: Palette) -> impl IntoElement {
@@ -170,7 +200,7 @@ pub(super) fn status_badge(state: &str, c: Palette) -> impl IntoElement {
         _ => (c.muted, c.pane, state.to_owned()),
     };
     div()
-        .px(px(8.))
+        .px(px(SPACE_CONTROL))
         .py(px(3.))
         .border_1()
         .border_color(rgb(color))
