@@ -6,11 +6,14 @@ use gpui::{
 use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
+use lecturetron_config::EffectiveConfig;
 use lecturetron_ops::{
-    ExportFormat, ExportRequest, RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot,
-    create_draft_revision, edit_revision_segment, export_history, export_revision, list_projects,
-    list_runs, project_waveform_snapshot, publish_revision, reexport, restore_engine_segment,
-    revision_catalog, revision_snapshot, run_detail_snapshot, workspace_snapshot,
+    DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ProfileSummary,
+    RunDetailSnapshot, WaveformSnapshot, WorkspaceSnapshot, create_draft_revision, doctor_report,
+    edit_revision_segment, effective_config, export_history, export_revision, list_projects,
+    list_runs, model_catalog, profile_catalog, project_effective_config, project_waveform_snapshot,
+    publish_revision, reexport, restore_engine_segment, revision_catalog, revision_snapshot,
+    run_detail_snapshot, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -58,6 +61,12 @@ struct Workspace {
     exports: Vec<ExportSummary>,
     export_formats: [bool; 4],
     selected_export_revision: Option<String>,
+    diagnostics: Option<DoctorReport>,
+    model_catalog: Option<ModelCatalogReport>,
+    profiles: Vec<ProfileSummary>,
+    effective_config: Option<EffectiveConfig>,
+    global_defaults: Option<EffectiveConfig>,
+    selected_profile: Option<String>,
     revisions: Vec<RevisionSummary>,
     transcript: Option<RevisionSnapshot>,
     selected_segment_id: Option<String>,
@@ -96,6 +105,8 @@ impl Workspace {
         self.selected_run = None;
         self.exports.clear();
         self.selected_export_revision = None;
+        self.effective_config = None;
+        self.global_defaults = effective_config(None).ok();
         self.revisions.clear();
         self.transcript = None;
         self.selected_segment_id = None;
@@ -116,6 +127,17 @@ impl Workspace {
                 }
             });
         if let Some(path) = &self.selected {
+            self.diagnostics = Some(doctor_report());
+            self.model_catalog = Some(model_catalog());
+            self.profiles = profile_catalog();
+            match project_effective_config(path, self.selected_profile.as_deref()) {
+                Ok(config) => self.effective_config = Some(config),
+                Err(error) => {
+                    self.error = Some(format!(
+                        "Could not resolve effective configuration: {error}"
+                    ))
+                }
+            }
             match list_runs(path) {
                 Ok(runs) => self.runs = runs,
                 Err(error) => self.error = Some(format!("Could not load run history: {error}")),
@@ -605,13 +627,7 @@ impl Workspace {
             Page::Audio => self.audio_page(c, cx),
             Page::Runs => self.runs_page(c, cx),
             Page::Exports => self.exports_page(c, cx),
-            Page::Settings => self
-                .placeholder_page(
-                    c,
-                    "Settings and diagnostics",
-                    "Profiles, model fit, backends, preparation, and effective configuration.",
-                )
-                .into_any_element(),
+            Page::Settings => self.settings_page(c, cx),
         };
         div()
             .id("workspace-page")
@@ -1583,6 +1599,200 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn settings_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(project_path) = self.selected.clone() else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Settings and diagnostics",
+                    "Choose a project to inspect its settings.",
+                )
+                .into_any_element();
+        };
+        let Some(diagnostics) = self.diagnostics.as_ref() else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Machine diagnostics",
+                    "Diagnostics are not available yet.",
+                )
+                .into_any_element();
+        };
+        let Some(config) = self.effective_config.as_ref() else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Effective configuration",
+                    "The saved project configuration could not be resolved.",
+                )
+                .into_any_element();
+        };
+        let model_name = config.model.model_id.as_deref().unwrap_or("Automatic");
+        let device_name = format!("{:?}", config.model.device);
+        let profile_name = self
+            .selected_profile
+            .as_deref()
+            .unwrap_or("Project defaults");
+        let global_defaults = self.global_defaults.as_ref();
+        div()
+            .id("settings-workspace")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(24.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Settings and diagnostics"),
+            )
+            .child(
+                div()
+                    .text_color(rgb(c.muted))
+                    .child("Project overrides are loaded from this project. Select a profile to preview the configuration for the next run."),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Profile preview"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .mt(px(8.))
+                            .children(self.profiles.iter().map(|profile| {
+                                let name = profile.name.clone();
+                                let active = self.selected_profile.as_deref() == Some(profile.name.as_str());
+                                let project_path = project_path.clone();
+                                div()
+                                    .id(format!("settings-profile-{}", profile.name))
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(if active { c.blue } else { c.line }))
+                                    .bg(rgb(if active { c.selected } else { c.white }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let next_profile = if this.selected_profile.as_deref() == Some(name.as_str()) { None } else { Some(name.clone()) };
+                                        match project_effective_config(&project_path, next_profile.as_deref()) {
+                                            Ok(config) => {
+                                                this.selected_profile = next_profile;
+                                                this.effective_config = Some(config);
+                                                this.error = None;
+                                            }
+                                            Err(error) => this.error = Some(format!("Could not apply profile preview: {error}")),
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(profile.name.clone())
+                            }))
+                            .child(
+                                div()
+                                    .id("settings-profile-default")
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(if self.selected_profile.is_none() { c.blue } else { c.line }))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match project_effective_config(&project_path, None) {
+                                            Ok(config) => {
+                                                this.selected_profile = None;
+                                                this.effective_config = Some(config);
+                                                this.error = None;
+                                            }
+                                            Err(error) => this.error = Some(format!("Could not load project defaults: {error}")),
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Project defaults"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Effective configuration"))
+                    .child(div().mt(px(6.)).child(format!("Profile: {profile_name}")))
+                    .when_some(global_defaults, |this, global| {
+                        this.child(div().mt(px(3.)).text_color(rgb(c.muted)).child(format!(
+                            "Global defaults: model {} · device {:?} · chunk target {:.0}s · parallel {}",
+                            global.model.model_id.as_deref().unwrap_or("automatic"),
+                            global.model.device,
+                            global.chunking.target_seconds,
+                            global.chunking.parallel_chunks
+                        )))
+                    })
+                    .child(div().mt(px(3.)).child(format!("Model: {model_name} · Runtime: {:?} · Device: {device_name}", config.model.runtime)))
+                    .child(div().mt(px(3.)).child(format!("Quantization: {} · Precision: {:?} · VRAM budget: {}", config.model.quantization.as_deref().unwrap_or("automatic"), config.model.dtype, config.model.max_vram_gb.map(|budget| format!("{budget:.1} GB")).unwrap_or_else(|| "automatic".to_owned()))))
+                    .child(div().mt(px(3.)).child(format!("Batch {} · Beam {} · Word timestamps {} · VAD filter {}", config.model.batch_size, config.model.beam_size, config.model.word_timestamps, config.model.vad_filter)))
+                    .child(div().mt(px(3.)).child(format!("Chunk target {:.0}s · max {:.0}s · parallel {} · VAD {:?}", config.chunking.target_seconds, config.chunking.max_seconds, config.chunking.parallel_chunks, config.chunking.vad_backend)))
+                    .child(div().mt(px(3.)).child(format!("Denoise {} · method {:?} · loudness {:?}", config.denoise.enabled, config.denoise.method, config.denoise.loudness)))
+                    .child(div().mt(px(3.)).child(format!("Persian normalization {} · digits {} · half-space {} · cache {}", config.postprocess.persian_normalize, config.postprocess.persian_digits, config.postprocess.fix_half_space, config.use_cache))),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Machine diagnostics"))
+                    .child(div().mt(px(6.)).child(format!("{} · {} · CPU inference {}", diagnostics.operating_system, diagnostics.architecture, if diagnostics.cpu_available { "available" } else { "unavailable" })))
+                    .when_some(diagnostics.device_probe_error.as_ref(), |this, error| {
+                        this.child(div().mt(px(4.)).text_color(rgb(0x992f31)).child(format!("Device probe: {error}")))
+                    })
+                    .when(diagnostics.devices.is_empty(), |this| {
+                        this.child(div().mt(px(4.)).text_color(rgb(c.muted)).child("No GPU runtime reported a usable device."))
+                    })
+                    .children(diagnostics.devices.iter().map(|device| {
+                        let memory = device.total_memory_bytes.map(|bytes| format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "memory unknown".to_owned());
+                        div()
+                            .mt(px(6.))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .child(format!("{} · {:?} · {:?} · {} · {}", device.name, device.kind, device.api, memory, device.driver))
+                    })),
+            )
+            .when_some(self.model_catalog.as_ref(), |this, catalog| {
+                this.child(
+                    div()
+                        .p(px(14.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Model and backend catalog"))
+                        .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(format!("{} model variants · runtime build capability and qualification are shown separately", catalog.variants.len())))
+                        .children(catalog.runtimes.iter().map(|runtime| {
+                            div()
+                                .mt(px(5.))
+                                .child(format!("{:?} · APIs {} · build {} · hardware qualified {}", runtime.adapter, runtime.compute_apis.join(", "), runtime.build_enabled, runtime.hardware_qualified))
+                        }))
+                        .children(catalog.variants.iter().take(48).map(|variant| {
+                            div()
+                                .mt(px(5.))
+                                .px(px(9.))
+                                .py(px(5.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .child(format!("{} · {:?} · {:?} · {:?} · {} MB", variant.id, variant.adapter, variant.qualification, variant.artifact_format, variant.artifact_bytes / 1_000_000))
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     fn runs_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(project_path) = self.selected.as_ref() else {
             return self
@@ -2033,6 +2243,12 @@ fn main() {
                         exports: Vec::new(),
                         export_formats: [true, true, false, false],
                         selected_export_revision: None,
+                        diagnostics: None,
+                        model_catalog: None,
+                        profiles: Vec::new(),
+                        effective_config: None,
+                        global_defaults: None,
+                        selected_profile: None,
                         revisions: Vec::new(),
                         transcript: None,
                         selected_segment_id: None,

@@ -15,3 +15,4 @@ gpui-base = "=1.1.0"
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
 lecturetron-ops = { path = "../lecturetron-ops" }
 lecturetron-project = { path = "../lecturetron-project" }
+lecturetron-config = { path = "../lecturetron-config" }
