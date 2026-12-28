@@ -26,7 +26,7 @@ use lecturetron_ops::{
     transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
-    ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
+    ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary, RunSummary,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -136,6 +136,8 @@ struct Workspace {
     command_palette_query: String,
     transcript_review_filter: bool,
     revision_diff: Option<RevisionDiff>,
+    review_items: Vec<ReviewItemSummary>,
+    review_note_input: Entity<InputState>,
     model_fetch_progress: Option<ModelFetchProgress>,
     model_fetch_status: Option<String>,
     model_fetch_active: bool,
@@ -604,6 +606,7 @@ impl Workspace {
         self.global_defaults = effective_config(None).ok();
         self.revisions.clear();
         self.revision_diff = None;
+        self.review_items.clear();
         self.transcript = None;
         self.selected_segment_id = None;
         self.segment_offset = 0;
@@ -667,6 +670,12 @@ impl Workspace {
                             Ok(snapshot) => self.transcript = Some(snapshot),
                             Err(error) => {
                                 self.error = Some(format!("Could not load transcript: {error}"))
+                            }
+                        }
+                        match revision_review_items(path, revision.id.as_str()) {
+                            Ok(items) => self.review_items = items,
+                            Err(error) => {
+                                self.error = Some(format!("Could not load review notes: {error}"))
                             }
                         }
                     }
@@ -1071,6 +1080,43 @@ impl Workspace {
                 }
             }
             Err(error) => self.error = Some(format!("Could not load review items: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn add_note_selected_segment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let note = self.review_note_input.read(cx).value().trim().to_owned();
+        if note.is_empty() {
+            self.error = Some("Enter a note before adding it to this segment.".to_owned());
+            cx.notify();
+            return;
+        }
+        let (Some(project_path), Some(transcript), Some(segment_id)) = (
+            self.selected.clone(),
+            self.transcript.as_ref(),
+            self.selected_segment_id.clone(),
+        ) else {
+            return;
+        };
+        if transcript.revision.status != "draft" {
+            self.error = Some("Create a draft revision before adding review notes.".to_owned());
+            cx.notify();
+            return;
+        }
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        match add_revision_review_item(&project_path, &revision_id, &segment_id, "note", &note) {
+            Ok(_) => {
+                self.error = None;
+                match revision_review_items(&project_path, &revision_id) {
+                    Ok(items) => self.review_items = items,
+                    Err(error) => {
+                        self.error = Some(format!("Note was saved but could not reload: {error}"))
+                    }
+                }
+                self.review_note_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            Err(error) => self.error = Some(format!("Could not add review note: {error}")),
         }
         cx.notify();
     }
@@ -2314,13 +2360,21 @@ impl Workspace {
                                     Ok(snapshot) => {
                                         this.transcript = Some(snapshot);
                                         this.revision_diff = None;
+                                        this.error = None;
+                                        match revision_review_items(&path, &id) {
+                                            Ok(items) => this.review_items = items,
+                                            Err(error) => {
+                                                this.error = Some(format!(
+                                                    "Could not load review notes: {error}"
+                                                ));
+                                            }
+                                        }
                                         this.selected_segment_id = None;
                                         this.segment_offset = 0;
                                         this.edit_buffer = None;
                                         this.selected_run = None;
                                         this.undo_stack.clear();
                                         this.redo_stack.clear();
-                                        this.error = None;
                                     }
                                     Err(error) => {
                                         this.error =
@@ -3946,253 +4000,310 @@ impl Workspace {
     }
 
     fn render_inspector(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let detail =
-            if let Some(segment) = self.transcript.as_ref().and_then(|transcript| {
-                transcript.segments.iter().find(|segment| {
-                    self.selected_segment_id.as_deref() == Some(segment.id.as_str())
-                })
-            }) {
-                let is_rtl = is_rtl_text(&segment.text, segment.language_tag.as_deref());
-                let is_draft = self
-                    .transcript
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.revision.status == "draft");
-                let editor = if is_draft {
-                    if let Some(buffer) = &self.edit_buffer {
-                        let dirty = buffer.read(cx).value().as_ref() != segment.text;
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .when(is_rtl, |this| this.text_right().font_family("Vazirmatn"))
-                            .child(
-                                div()
-                                    .p(px(8.))
-                                    .border_1()
-                                    .border_color(rgb(c.line))
-                                    .bg(rgb(c.white))
-                                    .child(Input::new(buffer)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap(px(6.))
-                                    .child(
+        let detail = if let Some(segment) = self.transcript.as_ref().and_then(|transcript| {
+            transcript
+                .segments
+                .iter()
+                .find(|segment| self.selected_segment_id.as_deref() == Some(segment.id.as_str()))
+        }) {
+            let is_rtl = is_rtl_text(&segment.text, segment.language_tag.as_deref());
+            let is_draft = self
+                .transcript
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.revision.status == "draft");
+            let editor = if is_draft {
+                if let Some(buffer) = &self.edit_buffer {
+                    let dirty = buffer.read(cx).value().as_ref() != segment.text;
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .when(is_rtl, |this| this.text_right().font_family("Vazirmatn"))
+                        .child(
+                            div()
+                                .p(px(8.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .bg(rgb(c.white))
+                                .child(Input::new(buffer)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("save-segment-edit")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .bg(rgb(if dirty { c.teal } else { c.pane }))
+                                        .text_color(rgb(if dirty { 0xffffff } else { c.muted }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_selected_segment(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(if dirty { "Save segment" } else { "Saved" }),
+                                )
+                                .child(
+                                    div()
+                                        .id("restore-engine-segment")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.restore_selected_segment(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Restore engine text"),
+                                )
+                                .when(!self.undo_stack.is_empty() && !dirty, |this| {
+                                    this.child(
                                         div()
-                                            .id("save-segment-edit")
-                                            .px(px(10.))
-                                            .py(px(6.))
-                                            .bg(rgb(if dirty { c.teal } else { c.pane }))
-                                            .text_color(rgb(if dirty { 0xffffff } else { c.muted }))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_selected_segment(window, cx);
-                                                cx.notify();
-                                            }))
-                                            .child(if dirty { "Save segment" } else { "Saved" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("restore-engine-segment")
+                                            .id("undo-segment-edit")
                                             .px(px(10.))
                                             .py(px(6.))
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.restore_selected_segment(window, cx);
-                                                cx.notify();
+                                                this.undo_edit(window, cx);
                                             }))
-                                            .child("Restore engine text"),
+                                            .child("Undo"),
                                     )
-                                    .when(!self.undo_stack.is_empty() && !dirty, |this| {
-                                        this.child(
-                                            div()
-                                                .id("undo-segment-edit")
-                                                .px(px(10.))
-                                                .py(px(6.))
-                                                .border_1()
-                                                .border_color(rgb(c.line))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.undo_edit(window, cx);
-                                                }))
-                                                .child("Undo"),
-                                        )
-                                    })
-                                    .when(!self.redo_stack.is_empty() && !dirty, |this| {
-                                        this.child(
-                                            div()
-                                                .id("redo-segment-edit")
-                                                .px(px(10.))
-                                                .py(px(6.))
-                                                .border_1()
-                                                .border_color(rgb(c.line))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.redo_edit(window, cx);
-                                                }))
-                                                .child("Redo"),
-                                        )
-                                    }),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_color(rgb(c.muted))
-                            .child("Select this segment again to edit its text.")
-                            .into_any_element()
-                    }
+                                })
+                                .when(!self.redo_stack.is_empty() && !dirty, |this| {
+                                    this.child(
+                                        div()
+                                            .id("redo-segment-edit")
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.redo_edit(window, cx);
+                                            }))
+                                            .child("Redo"),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
                 } else {
                     div()
-                        .text_color(rgb(c.ink))
-                        .child("Create a draft revision to edit this engine or published segment.")
+                        .text_color(rgb(c.muted))
+                        .child("Select this segment again to edit its text.")
                         .into_any_element()
-                };
+                }
+            } else {
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("SEGMENT"))
-                    .child(editor)
-                    .when(is_draft, |this| {
-                        this.child(
+                    .text_color(rgb(c.ink))
+                    .child("Create a draft revision to edit this engine or published segment.")
+                    .into_any_element()
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .p(px(12.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("SEGMENT"))
+                .child(editor)
+                .children(
+                    self.review_items
+                        .iter()
+                        .filter(|item| item.segment_id.as_str() == segment.id.as_str())
+                        .map(|item| {
+                            div()
+                                .px(px(7.))
+                                .py(px(6.))
+                                .border_1()
+                                .border_color(rgb(if item.resolved { c.line } else { c.amber }))
+                                .child(format!(
+                                    "{} · {}",
+                                    item.kind,
+                                    if item.resolved { "resolved" } else { "open" }
+                                ))
+                                .child(div().mt(px(3.)).text_size(px(11.)).child(item.body.clone()))
+                        }),
+                )
+                .when(is_draft, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .id("split-segment")
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.split_selected_segment(cx);
+                                    }))
+                                    .child("Split"),
+                            )
+                            .child(
+                                div()
+                                    .id("merge-next-segment")
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.merge_selected_with_next(cx);
+                                    }))
+                                    .child("Merge next"),
+                            )
+                            .child(
+                                div()
+                                    .id("flag-segment")
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.flag_selected_segment(cx);
+                                    }))
+                                    .child("Flag"),
+                            )
+                            .child(
+                                div()
+                                    .id("resolve-segment-review")
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.resolve_selected_review_items(cx);
+                                    }))
+                                    .child("Resolve review"),
+                            )
+                            .child(
+                                div()
+                                    .id("delete-segment")
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.red))
+                                    .text_color(rgb(c.red))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.delete_selected_segment(cx);
+                                    }))
+                                    .child("Delete"),
+                            ),
+                    )
+                })
+                .when(is_draft, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("REVIEW NOTE"),
+                            )
+                            .child(
+                                div()
+                                    .p(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .bg(rgb(c.white))
+                                    .child(Input::new(&self.review_note_input)),
+                            )
+                            .child(
+                                div()
+                                    .id("add-segment-review-note")
+                                    .self_start()
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_note_selected_segment(window, cx);
+                                    }))
+                                    .child("Add note"),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(c.muted))
+                        .child(format!(
+                            "{} – {} · {} words · confidence {}",
+                            format_timestamp(segment.start_seconds),
+                            format_timestamp(segment.end_seconds),
+                            segment.words.len(),
+                            segment.confidence.map_or_else(
+                                || "unknown".to_owned(),
+                                |value| format!("{:.0}%", value * 100.)
+                            )
+                        )),
+                )
+                .into_any_element()
+        } else if let Some(detail) = &self.selected_run {
+            let chunks =
+                detail.chunks.iter().take(60).map(|chunk| {
+                    div()
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(rgb(c.line))
+                        .child(
                             div()
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .id("split-segment")
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(c.line))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.split_selected_segment(cx);
-                                        }))
-                                        .child("Split"),
-                                )
-                                .child(
-                                    div()
-                                        .id("merge-next-segment")
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(c.line))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.merge_selected_with_next(cx);
-                                        }))
-                                        .child("Merge next"),
-                                )
-                                .child(
-                                    div()
-                                        .id("flag-segment")
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(c.line))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.flag_selected_segment(cx);
-                                        }))
-                                        .child("Flag"),
-                                )
-                                .child(
-                                    div()
-                                        .id("resolve-segment-review")
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(c.line))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.resolve_selected_review_items(cx);
-                                        }))
-                                        .child("Resolve flags"),
-                                )
-                                .child(
-                                    div()
-                                        .id("delete-segment")
-                                        .px(px(8.))
-                                        .py(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(c.red))
-                                        .text_color(rgb(c.red))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.delete_selected_segment(cx);
-                                        }))
-                                        .child("Delete"),
-                                ),
+                                .justify_between()
+                                .child(format!("Chunk {} · {}", chunk.ordinal + 1, chunk.state))
+                                .child(chunk.realtime_factor.map_or_else(
+                                    || "—".to_owned(),
+                                    |factor| format!("{factor:.2}×"),
+                                )),
                         )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(c.muted))
-                            .child(format!(
-                                "{} – {} · {} words · confidence {}",
-                                format_timestamp(segment.start_seconds),
-                                format_timestamp(segment.end_seconds),
-                                segment.words.len(),
-                                segment.confidence.map_or_else(
-                                    || "unknown".to_owned(),
-                                    |value| format!("{:.0}%", value * 100.)
-                                )
-                            )),
-                    )
-                    .into_any_element()
-            } else if let Some(detail) = &self.selected_run {
-                let chunks =
-                    detail.chunks.iter().take(60).map(|chunk| {
-                        div()
-                            .py(px(5.))
-                            .border_b_1()
-                            .border_color(rgb(c.line))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .child(format!("Chunk {} · {}", chunk.ordinal + 1, chunk.state))
-                                    .child(chunk.realtime_factor.map_or_else(
-                                        || "—".to_owned(),
-                                        |factor| format!("{factor:.2}×"),
-                                    )),
-                            )
-                            .child(div().text_size(px(10.)).text_color(rgb(c.muted)).child(
-                                format!(
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(c.muted))
+                                .child(format!(
                                     "{} segments · {} words · {} retries",
                                     chunk.segment_count.unwrap_or(0),
                                     chunk.word_count.unwrap_or(0),
                                     chunk.retry_count
-                                ),
-                            ))
-                    });
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(format!("Run {}", detail.run.id.as_str()))
-                    .children(chunks)
-                    .into_any_element()
-            } else {
-                div()
-                    .p(px(12.))
-                    .text_color(rgb(c.muted))
-                    .child(if self.selected.is_some() {
-                        "Select a run to inspect its chunk timings and diagnostics."
-                    } else {
-                        "Select a project, segment, chunk, run, or export to inspect it."
-                    })
-                    .into_any_element()
-            };
+                                )),
+                        )
+                });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(format!("Run {}", detail.run.id.as_str()))
+                .children(chunks)
+                .into_any_element()
+        } else {
+            div()
+                .p(px(12.))
+                .text_color(rgb(c.muted))
+                .child(if self.selected.is_some() {
+                    "Select a run to inspect its chunk timings and diagnostics."
+                } else {
+                    "Select a project, segment, chunk, run, or export to inspect it."
+                })
+                .into_any_element()
+        };
         div()
             .w(px(284.))
             .flex()
@@ -4455,6 +4566,8 @@ fn main() {
                         command_palette_query: String::new(),
                         transcript_review_filter: false,
                         revision_diff: None,
+                        review_items: Vec::new(),
+                        review_note_input: cx.new(|cx| InputState::new(window, cx)),
                         model_fetch_progress: None,
                         model_fetch_status: None,
                         model_fetch_active: false,
