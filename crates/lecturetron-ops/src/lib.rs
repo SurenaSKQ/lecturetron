@@ -443,6 +443,14 @@ pub fn project_waveform_snapshot(
     source_id: Option<&str>,
     bucket_ms: u32,
 ) -> Result<WaveformSnapshot, OpsError> {
+    waveform_snapshot(project_source_path(project_path, source_id)?, bucket_ms)
+}
+
+/// Resolves a project source path while keeping project storage details in ops.
+pub fn project_source_path(
+    project_path: impl AsRef<Path>,
+    source_id: Option<&str>,
+) -> Result<PathBuf, OpsError> {
     let project = ProjectStore::open(project_path)?;
     let sources = project.sources()?;
     let source = match source_id {
@@ -456,7 +464,13 @@ pub fn project_waveform_snapshot(
     } else {
         project.path().join(source_path)
     };
-    waveform_snapshot(source_path, bucket_ms)
+    if !source_path.is_file() {
+        return Err(OpsError::Run(format!(
+            "audio source file does not exist: {}",
+            source_path.display()
+        )));
+    }
+    Ok(source_path)
 }
 
 /// Analyzes a project source and previews the same VAD/chunking logic used by

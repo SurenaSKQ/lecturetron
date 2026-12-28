@@ -17,3 +17,4 @@ lecturetron-ops = { path = "../lecturetron-ops" }
 lecturetron-project = { path = "../lecturetron-project" }
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-models = { path = "../lecturetron-models" }
+rodio = { version = "=0.23.0", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }

@@ -1,3 +1,6 @@
+mod audio_playback;
+
+use audio_playback::AudioPlayback;
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Entity, FontWeight, IntoElement, PathPromptOptions, Render, SharedString,
@@ -13,9 +16,9 @@ use lecturetron_ops::{
     RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot,
     add_audio_source, create_draft_revision, create_project, doctor_report, edit_revision_segment,
     effective_config, export_history, export_revision, list_projects, list_runs, model_catalog,
-    profile_catalog, project_effective_config, project_waveform_snapshot, publish_revision,
-    reexport, restore_engine_segment, revision_catalog, revision_snapshot, run_detail_snapshot,
-    transcribe_source_with_control, workspace_snapshot,
+    profile_catalog, project_effective_config, project_source_path, project_waveform_snapshot,
+    publish_revision, reexport, restore_engine_segment, revision_catalog, revision_snapshot,
+    run_detail_snapshot, transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary,
@@ -80,6 +83,8 @@ struct Workspace {
     waveform_path: Option<String>,
     waveform_loading: bool,
     playhead_seconds: f64,
+    playback: Option<AudioPlayback>,
+    playback_speed: f32,
     error: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
@@ -341,6 +346,7 @@ impl Workspace {
         self.waveform_path = None;
         self.waveform_loading = false;
         self.playhead_seconds = 0.0;
+        self.playback = None;
         self.snapshot = self
             .selected
             .as_ref()
@@ -528,13 +534,16 @@ impl Workspace {
 
     fn select_audio_position(&mut self, seconds: f64, window: &mut Window, cx: &mut Context<Self>) {
         self.playhead_seconds = seconds.max(0.0);
+        if let Some(playback) = &self.playback {
+            playback.seek(self.playhead_seconds);
+        }
         let selected = self.transcript.as_ref().and_then(|snapshot| {
             snapshot
                 .segments
                 .iter()
                 .find(|segment| {
                     segment.start_seconds <= self.playhead_seconds
-                        && self.playhead_seconds <= segment.end_seconds
+                        && self.playhead_seconds < segment.end_seconds
                 })
                 .map(|segment| {
                     (
@@ -554,6 +563,112 @@ impl Workspace {
             self.edit_buffer = None;
         }
         cx.notify();
+    }
+
+    fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if let Some(playback) = self.playback.as_ref()
+            && !playback.is_finished()
+        {
+            let resume = !playback.is_playing();
+            if !resume {
+                playback.pause();
+            } else {
+                playback.play();
+            }
+            cx.notify();
+            if resume {
+                self.poll_playback(cx);
+            }
+            return;
+        }
+        let Some(project_path) = self.selected.clone() else {
+            self.error = Some("Select a project before playing audio.".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(source_id) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.sources.first())
+            .map(|source| source.id.as_str().to_owned())
+        else {
+            self.error = Some("Add an audio source before playing audio.".to_owned());
+            cx.notify();
+            return;
+        };
+        match project_source_path(&project_path, Some(&source_id)) {
+            Ok(path) => {
+                let start_seconds = if self
+                    .playback
+                    .as_ref()
+                    .is_some_and(AudioPlayback::is_finished)
+                {
+                    0.0
+                } else {
+                    self.playhead_seconds
+                };
+                self.playback = Some(AudioPlayback::start(
+                    path,
+                    start_seconds,
+                    self.playback_speed,
+                ));
+                self.playhead_seconds = start_seconds;
+                self.error = None;
+                cx.notify();
+                self.poll_playback(cx);
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not resolve audio source: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn poll_playback(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let keep_polling = this.update(cx, |workspace, cx| {
+                    let Some(playback) = workspace.playback.as_ref() else {
+                        return false;
+                    };
+                    if let Some(error) = playback.error() {
+                        workspace.error = Some(error);
+                        workspace.playback = None;
+                        cx.notify();
+                        return false;
+                    }
+                    workspace.playhead_seconds = playback.position_seconds();
+                    let selected_segment = workspace.transcript.as_ref().and_then(|transcript| {
+                        transcript
+                            .segments
+                            .iter()
+                            .find(|segment| {
+                                segment.start_seconds <= workspace.playhead_seconds
+                                    && workspace.playhead_seconds < segment.end_seconds
+                            })
+                            .map(|segment| segment.id.as_str().to_owned())
+                    });
+                    if selected_segment != workspace.selected_segment_id
+                        && workspace.edit_buffer.is_none()
+                    {
+                        workspace.selected_segment_id = selected_segment;
+                        workspace.selected_run = None;
+                        workspace.edit_buffer = None;
+                    }
+                    let keep_polling = playback.is_playing() && !playback.is_finished();
+                    cx.notify();
+                    keep_polling
+                })?;
+                if !keep_polling {
+                    break;
+                }
+            }
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn palette(&self) -> Palette {
@@ -788,6 +903,7 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = page;
                         if page == Page::Audio {
+                            this.edit_buffer = None;
                             this.load_waveform(cx);
                         }
                         cx.notify();
@@ -1474,6 +1590,10 @@ impl Workspace {
         let duration = waveform.duration_seconds;
         let stride = (waveform.buckets.len().saturating_add(799) / 800).max(1);
         let transcript = self.transcript.as_ref();
+        let is_playing = self
+            .playback
+            .as_ref()
+            .is_some_and(AudioPlayback::is_playing);
         div()
             .id("audio-workspace")
             .size_full()
@@ -1511,6 +1631,77 @@ impl Workspace {
                         format_timestamp(self.playhead_seconds),
                         format_timestamp(duration)
                     ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(9.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .id("audio-play-toggle")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .bg(rgb(c.blue))
+                            .text_color(rgb(c.white))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx)))
+                            .child(if is_playing { "Pause" } else { "Play" }),
+                    )
+                    .child(
+                        div()
+                            .id("audio-seek-back")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_audio_position(this.playhead_seconds - 5.0, window, cx)
+                            }))
+                            .child("−5s"),
+                    )
+                    .child(
+                        div()
+                            .id("audio-seek-forward")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_audio_position(this.playhead_seconds + 5.0, window, cx)
+                            }))
+                            .child("+5s"),
+                    )
+                    .child(
+                        div()
+                            .id("audio-playback-speed")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.playback_speed = match this.playback_speed {
+                                    speed if speed < 1.0 => 1.0,
+                                    speed if speed < 1.25 => 1.25,
+                                    speed if speed < 1.5 => 1.5,
+                                    speed if speed < 2.0 => 2.0,
+                                    _ => 0.75,
+                                };
+                                if let Some(playback) = &this.playback {
+                                    playback.set_speed(this.playback_speed);
+                                }
+                                cx.notify();
+                            }))
+                            .child(format!("{}×", self.playback_speed)),
+                    ),
             )
             .child(
                 div()
@@ -2578,6 +2769,8 @@ fn main() {
                         waveform_path: None,
                         waveform_loading: false,
                         playhead_seconds: 0.0,
+                        playback: None,
+                        playback_speed: 1.0,
                         error: None,
                         explorer_open: true,
                         inspector_open: true,
