@@ -96,6 +96,16 @@ struct Workspace {
     explorer_open: bool,
     inspector_open: bool,
     dark: bool,
+    undo_stack: Vec<EditStep>,
+    redo_stack: Vec<EditStep>,
+}
+
+#[derive(Clone)]
+struct EditStep {
+    revision_id: String,
+    segment_id: String,
+    before: String,
+    after: String,
 }
 
 impl Workspace {
@@ -387,6 +397,8 @@ impl Workspace {
         self.selected_segment_id = None;
         self.segment_offset = 0;
         self.edit_buffer = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
         self.waveform = None;
         self.waveform_path = None;
         self.waveform_loading = false;
@@ -504,14 +516,32 @@ impl Workspace {
         let Some(segment_id) = self.selected_segment_id.clone() else {
             return;
         };
+        let Some(before_text) = transcript
+            .segments
+            .iter()
+            .find(|segment| segment.id.as_str() == segment_id)
+            .map(|segment| segment.text.clone())
+        else {
+            return;
+        };
         let Some(buffer) = self.edit_buffer.clone() else {
             return;
         };
         let text = buffer.read(cx).value().to_string();
+        if text == before_text {
+            return;
+        }
         match edit_revision_segment(&path, &revision_id, &segment_id, &text) {
             Ok(()) => match revision_snapshot(&path, &revision_id) {
                 Ok(snapshot) => {
                     self.transcript = Some(snapshot);
+                    self.undo_stack.push(EditStep {
+                        revision_id,
+                        segment_id,
+                        before: before_text,
+                        after: text.clone(),
+                    });
+                    self.redo_stack.clear();
                     self.error = None;
                     buffer.update(cx, |state, cx| state.set_value(text, window, cx));
                 }
@@ -523,6 +553,86 @@ impl Workspace {
             },
             Err(error) => self.error = Some(format!("Could not save segment: {error}")),
         }
+    }
+
+    fn undo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.undo_stack.pop() else {
+            return;
+        };
+        let Some(project_path) = self.selected.clone() else {
+            self.undo_stack.push(step);
+            return;
+        };
+        match edit_revision_segment(
+            &project_path,
+            &step.revision_id,
+            &step.segment_id,
+            &step.before,
+        ) {
+            Ok(()) => match revision_snapshot(&project_path, &step.revision_id) {
+                Ok(snapshot) => {
+                    self.transcript = Some(snapshot);
+                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str()) {
+                        if let Some(buffer) = &self.edit_buffer {
+                            buffer.update(cx, |state, cx| {
+                                state.set_value(step.before.clone(), window, cx)
+                            });
+                        }
+                    }
+                    self.redo_stack.push(step);
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.undo_stack.push(step);
+                    self.error = Some(format!("Undid text but could not reload revision: {error}"));
+                }
+            },
+            Err(error) => {
+                self.undo_stack.push(step);
+                self.error = Some(format!("Could not undo transcript edit: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn redo_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(step) = self.redo_stack.pop() else {
+            return;
+        };
+        let Some(project_path) = self.selected.clone() else {
+            self.redo_stack.push(step);
+            return;
+        };
+        match edit_revision_segment(
+            &project_path,
+            &step.revision_id,
+            &step.segment_id,
+            &step.after,
+        ) {
+            Ok(()) => match revision_snapshot(&project_path, &step.revision_id) {
+                Ok(snapshot) => {
+                    self.transcript = Some(snapshot);
+                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str()) {
+                        if let Some(buffer) = &self.edit_buffer {
+                            buffer.update(cx, |state, cx| {
+                                state.set_value(step.after.clone(), window, cx)
+                            });
+                        }
+                    }
+                    self.undo_stack.push(step);
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.redo_stack.push(step);
+                    self.error = Some(format!("Redid text but could not reload revision: {error}"));
+                }
+            },
+            Err(error) => {
+                self.redo_stack.push(step);
+                self.error = Some(format!("Could not redo transcript edit: {error}"));
+            }
+        }
+        cx.notify();
     }
 
     fn restore_selected_segment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -554,6 +664,8 @@ impl Workspace {
                         return;
                     };
                     self.transcript = Some(snapshot);
+                    self.undo_stack.clear();
+                    self.redo_stack.clear();
                     if let Some(buffer) = &self.edit_buffer {
                         buffer.update(cx, |state, cx| state.set_value(text, window, cx));
                     }
@@ -1673,6 +1785,8 @@ impl Workspace {
                                         this.segment_offset = 0;
                                         this.edit_buffer = None;
                                         this.selected_run = None;
+                                        this.undo_stack.clear();
+                                        this.redo_stack.clear();
                                         this.error = None;
                                     }
                                     Err(error) => {
@@ -3085,7 +3199,37 @@ impl Workspace {
                                                 cx.notify();
                                             }))
                                             .child("Restore engine text"),
-                                    ),
+                                    )
+                                    .when(!self.undo_stack.is_empty() && !dirty, |this| {
+                                        this.child(
+                                            div()
+                                                .id("undo-segment-edit")
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.undo_edit(window, cx);
+                                                }))
+                                                .child("Undo"),
+                                        )
+                                    })
+                                    .when(!self.redo_stack.is_empty() && !dirty, |this| {
+                                        this.child(
+                                            div()
+                                                .id("redo-segment-edit")
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.redo_edit(window, cx);
+                                                }))
+                                                .child("Redo"),
+                                        )
+                                    }),
                             )
                             .into_any_element()
                     } else {
@@ -3481,6 +3625,8 @@ fn main() {
                         explorer_open: true,
                         inspector_open: true,
                         dark: false,
+                        undo_stack: Vec::new(),
+                        redo_stack: Vec::new(),
                     };
                     workspace.load_projects();
                     workspace
