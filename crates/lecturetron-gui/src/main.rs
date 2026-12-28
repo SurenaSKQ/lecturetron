@@ -63,6 +63,14 @@ impl PaletteCommand {
         (Self::Page(Page::Exports), "Go to Exports"),
         (Self::Page(Page::Settings), "Go to Settings"),
     ];
+
+    fn matching(query: &str) -> Vec<(Self, &'static str)> {
+        let query = query.trim().to_lowercase();
+        Self::ALL
+            .into_iter()
+            .filter(|(_, label)| label.to_lowercase().contains(&query))
+            .collect()
+    }
 }
 
 impl Page {
@@ -124,6 +132,7 @@ struct Workspace {
     redo_stack: Vec<EditStep>,
     command_palette_open: bool,
     command_palette_index: usize,
+    command_palette_query: String,
     transcript_review_filter: bool,
     model_fetch_progress: Option<ModelFetchProgress>,
     model_fetch_status: Option<String>,
@@ -1280,30 +1289,66 @@ impl Render for Workspace {
                     match event.keystroke.key.as_str() {
                         "arrowdown" => {
                             cx.stop_propagation();
-                            this.command_palette_index =
-                                (this.command_palette_index + 1) % PaletteCommand::ALL.len();
+                            let command_count =
+                                PaletteCommand::matching(&this.command_palette_query).len();
+                            if command_count > 0 {
+                                this.command_palette_index =
+                                    (this.command_palette_index + 1) % command_count;
+                            }
                             cx.notify();
                             return;
                         }
                         "arrowup" => {
                             cx.stop_propagation();
-                            this.command_palette_index = this
-                                .command_palette_index
-                                .checked_sub(1)
-                                .unwrap_or(PaletteCommand::ALL.len() - 1);
+                            let command_count =
+                                PaletteCommand::matching(&this.command_palette_query).len();
+                            if command_count > 0 {
+                                this.command_palette_index = this
+                                    .command_palette_index
+                                    .checked_sub(1)
+                                    .unwrap_or(command_count - 1);
+                            }
                             cx.notify();
                             return;
                         }
                         "enter" => {
                             cx.stop_propagation();
                             if let Some((command, _)) =
-                                PaletteCommand::ALL.get(this.command_palette_index)
+                                PaletteCommand::matching(&this.command_palette_query)
+                                    .get(this.command_palette_index)
                             {
                                 this.run_palette_command(*command, cx);
                             }
                             return;
                         }
+                        "backspace" => {
+                            cx.stop_propagation();
+                            this.command_palette_query.pop();
+                            this.command_palette_index = 0;
+                            cx.notify();
+                            return;
+                        }
+                        "space"
+                            if !event.keystroke.modifiers.control
+                                && !event.keystroke.modifiers.platform =>
+                        {
+                            cx.stop_propagation();
+                            this.command_palette_query.push(' ');
+                            this.command_palette_index = 0;
+                            cx.notify();
+                            return;
+                        }
                         _ => {}
+                    }
+                    if !event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.platform
+                        && event.keystroke.key.chars().count() == 1
+                    {
+                        cx.stop_propagation();
+                        this.command_palette_query.push_str(&event.keystroke.key);
+                        this.command_palette_index = 0;
+                        cx.notify();
+                        return;
                     }
                 }
                 let command =
@@ -1338,6 +1383,7 @@ impl Render for Workspace {
                         cx.stop_propagation();
                         this.command_palette_open = !this.command_palette_open;
                         this.command_palette_index = 0;
+                        this.command_palette_query.clear();
                         cx.notify();
                     }
                     _ => {}
@@ -3220,6 +3266,7 @@ impl Workspace {
 
     fn run_palette_command(&mut self, command: PaletteCommand, cx: &mut Context<Self>) {
         self.command_palette_open = false;
+        self.command_palette_query.clear();
         match command {
             PaletteCommand::NewProject => self.create_empty_project(cx),
             PaletteCommand::AddAudio => self.pick_audio_files(cx),
@@ -3239,6 +3286,7 @@ impl Workspace {
     }
 
     fn render_command_palette(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let commands = PaletteCommand::matching(&self.command_palette_query);
         div()
             .id("command-palette")
             .absolute()
@@ -3256,10 +3304,26 @@ impl Workspace {
                     .py(px(7.))
                     .text_size(px(11.))
                     .text_color(rgb(c.muted))
-                    .child("COMMAND PALETTE · Ctrl/⌘ P to close"),
+                    .child(format!(
+                        "COMMAND PALETTE · {} · Ctrl/⌘ P to close",
+                        if self.command_palette_query.is_empty() {
+                            "Type to search".to_owned()
+                        } else {
+                            self.command_palette_query.clone()
+                        }
+                    )),
             )
+            .when(commands.is_empty(), |this| {
+                this.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(12.))
+                        .text_color(rgb(c.muted))
+                        .child("No matching command"),
+                )
+            })
             .children(
-                PaletteCommand::ALL
+                commands
                     .iter()
                     .enumerate()
                     .map(|(index, (command, label))| {
@@ -4005,6 +4069,7 @@ fn main() {
                         redo_stack: Vec::new(),
                         command_palette_open: false,
                         command_palette_index: 0,
+                        command_palette_query: String::new(),
                         transcript_review_filter: false,
                         model_fetch_progress: None,
                         model_fetch_status: None,
