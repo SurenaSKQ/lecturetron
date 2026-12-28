@@ -9,3 +9,6 @@ license.workspace = true
 lecturetron-config = { path = "../lecturetron-config" }
 regex.workspace = true
 unicode-normalization.workspace = true
+
+[dev-dependencies]
+serde_json = "1.0"

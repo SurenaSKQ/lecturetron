@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 from lecturetron.config import PostprocessConfig
 from lecturetron.postprocess import PersianNormalizer
 from lecturetron.postprocess.persian import (
@@ -19,6 +22,21 @@ from lecturetron.transcribe.timing import join_words
 from lecturetron.types import Segment, Word
 
 ZWNJ = "\u200c"
+
+
+def test_shared_persian_normalization_goldens_match_python() -> None:
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "testdata"
+        / "persian-normalization-golden-v1.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert fixture["schema_version"] == 1
+
+    for case in fixture["cases"]:
+        actual = _norm(case["input"])
+        assert actual == case["expected"], case["name"]
+        assert _norm(actual) == actual, case["name"]
 
 
 def _norm(text: str) -> str:

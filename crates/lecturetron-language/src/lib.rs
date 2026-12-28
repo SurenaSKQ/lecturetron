@@ -396,6 +396,29 @@ mod tests {
     }
 
     #[test]
+    fn shared_python_normalization_goldens_match_rust() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../testdata/persian-normalization-golden-v1.json"
+        ))
+        .expect("shared Persian normalization fixture is valid JSON");
+        assert_eq!(fixture["schema_version"].as_u64(), Some(1));
+        let normalizer = PersianNormalizer::default();
+
+        for case in fixture["cases"].as_array().expect("fixture cases") {
+            let name = case["name"].as_str().expect("case name");
+            let input = case["input"].as_str().expect("case input");
+            let expected = case["expected"].as_str().expect("expected output");
+            let actual = normalizer.normalize(input);
+            assert_eq!(actual, expected, "{name}");
+            assert_eq!(
+                normalizer.normalize(&actual),
+                actual,
+                "{name} is idempotent"
+            );
+        }
+    }
+
+    #[test]
     fn repairs_half_spaces_without_touching_latin_or_exceptions() {
         assert_eq!(fix_half_space("میرود"), "می‌رود");
         assert_eq!(fix_half_space("کتابها"), "کتاب‌ها");

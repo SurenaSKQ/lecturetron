@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "cases": [
+    { "name": "arabic_letters", "input": "كتاب كبير مكة أحمد ة", "expected": "کتاب کبیر مکه احمد ه" },
+    { "name": "preserve_distinct_persian_letters", "input": "بزرگ گربه غبار", "expected": "بزرگ گربه غبار" },
+    { "name": "persian_digits", "input": "سال ۱۴۰۳ و 2024 ٠١٢", "expected": "سال ۱۴۰۳ و ۲۰۲۴ ۰۱۲" },
+    { "name": "unicode_arabic_variants", "input": "مي روم به خانة ك", "expected": "می روم به خانه ک" },
+    { "name": "ascii_punctuation", "input": "سلام, خوب؟", "expected": "سلام، خوب؟" },
+    { "name": "ellipsis", "input": "سلام... خوبم", "expected": "سلام… خوبم" },
+    { "name": "filler_removal", "input": "یه این کتاب را خواندم", "expected": "این کتاب را خواندم" },
+    { "name": "repeated_character_and_word_collapse", "input": "موووود خوب خوب خوب خوب", "expected": "مود خوب" },
+    { "name": "fullwidth_punctuation", "input": "بله！ راستی。", "expected": "بله! راستی." },
+    { "name": "half_space_repair", "input": "میگردد", "expected": "می‌گردد" },
+    { "name": "mixed_half_space_spelling_collapse", "input": "میرود می‌رود", "expected": "می‌رود" },
+    { "name": "compound_half_space_repair", "input": "کتابها کتاب‌ها", "expected": "کتاب‌ها" },
+    { "name": "mixed_script_half_space", "input": "میABC", "expected": "میABC" },
+    { "name": "zwnj_between_digits_and_word", "input": "کووید‌۱۹", "expected": "کووید ۱۹" },
+    { "name": "zwnj_between_number_and_word", "input": "۲۰۲۴‌سال", "expected": "۲۰۲۴ سال" },
+    { "name": "remove_invisible_controls", "input": "سلام​ دنیا‮", "expected": "سلام دنیا" },
+    { "name": "preserve_alef_madda", "input": "آب آموزش", "expected": "آب آموزش" },
+    { "name": "punctuation_without_spacing", "input": "سلام،دنیا", "expected": "سلام،دنیا" }
+  ]
+}

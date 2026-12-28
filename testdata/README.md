@@ -10,3 +10,8 @@ semantics for these cases.
 merged transcript. The Python and Rust ops test suites consume the same cases
 for Persian spelling variants, punctuation between matched words, timing-based
 duplicate rejection, sentence blending, and clipping of timed padding words.
+
+`persian-normalization-golden-v1.json` records expected default Persian text
+normalization for Arabic letter variants, digits, punctuation, fillers,
+repetitions, mixed scripts, ZWNJ repair, and invisible controls. Both the Python
+and Rust language tests consume this file and check idempotence.
