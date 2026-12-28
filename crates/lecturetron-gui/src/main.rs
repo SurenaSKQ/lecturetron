@@ -204,6 +204,8 @@ struct Workspace {
     run_filter: RunFilter,
     diagnostic_sort: DiagnosticSort,
     exports: Vec<ExportSummary>,
+    export_active: bool,
+    export_status: Option<String>,
     export_formats: [bool; 6],
     selected_export_revision: Option<String>,
     diagnostics: Option<DoctorReport>,
@@ -267,6 +269,8 @@ impl Workspace {
             run_filter: RunFilter::All,
             diagnostic_sort: DiagnosticSort::Name,
             exports: Vec::new(),
+            export_active: false,
+            export_status: None,
             export_formats: [true, true, false, false, false, false],
             selected_export_revision: None,
             diagnostics: None,
@@ -381,6 +385,7 @@ impl Workspace {
     fn select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.selected = Some(path);
         self.selected_source_id = None;
+        self.export_status = None;
         self.page = Page::Overview;
         self.error = None;
         self.load_snapshot();
@@ -4340,8 +4345,12 @@ impl Workspace {
         let export_directory = project_path.join("exports");
         let export_project_path = project_path.clone();
         let range_ms = self.selected_range_ms();
-        let can_export =
-            selected_revision_id.is_some() && self.export_formats.iter().any(|enabled| *enabled);
+        let export_active = self.export_active;
+        let can_export = can_start_export(
+            export_active,
+            selected_revision_id.is_some(),
+            self.export_formats.iter().any(|enabled| *enabled),
+        );
         let click_revision_id = selected_revision_id.clone();
         let key_revision_id = selected_revision_id.clone();
         let click_project_path = export_project_path.clone();
@@ -4367,6 +4376,17 @@ impl Workspace {
                     .text_color(rgb(c.muted))
                     .child("Export a saved transcript revision and keep each generated job in project history."),
             )
+            .when_some(self.export_status.as_ref(), |this, status| {
+                this.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .bg(rgb(if export_active { c.selected } else { c.warn_bg }))
+                        .border_1()
+                        .border_color(rgb(if export_active { c.blue } else { c.line }))
+                        .child(status.clone()),
+                )
+            })
             .child(
                 div()
                     .p(px(16.))
@@ -4592,31 +4612,11 @@ impl Workspace {
                             .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
                             .aria_label(format!("Re-export job {}", export.id.as_str()))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                match reexport(&project_path, &export_id) {
-                                    Ok(_) => match export_history(&project_path) {
-                                        Ok(exports) => {
-                                            this.exports = exports;
-                                            this.error = None;
-                                        }
-                                        Err(error) => this.error = Some(format!("Export completed but history refresh failed: {error}")),
-                                    },
-                                    Err(error) => this.error = Some(format!("Could not repeat export: {error}")),
-                                }
-                                cx.notify();
+                                this.start_reexport(&project_path, &export_id, cx);
                             }))
                             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    match reexport(&reexport_project_path, &reexport_id) {
-                                        Ok(_) => match export_history(&reexport_project_path) {
-                                            Ok(exports) => {
-                                                this.exports = exports;
-                                                this.error = None;
-                                            }
-                                            Err(error) => this.error = Some(format!("Export completed but history refresh failed: {error}")),
-                                        },
-                                        Err(error) => this.error = Some(format!("Could not repeat export: {error}")),
-                                    }
-                                    cx.notify();
+                                    this.start_reexport(&reexport_project_path, &reexport_id, cx);
                                 }
                             }))
                             .child("Re-export"),
@@ -4639,6 +4639,9 @@ impl Workspace {
             cx.notify();
             return;
         };
+        if self.export_active {
+            return;
+        }
         let formats: Vec<_> = [
             ExportFormat::Text,
             ExportFormat::Srt,
@@ -4651,27 +4654,100 @@ impl Workspace {
         .zip(self.export_formats)
         .filter_map(|(format, enabled)| enabled.then_some(format))
         .collect();
-        match export_revision(ExportRequest {
-            project_path,
-            revision_id,
-            output_dir,
-            formats: &formats,
-            range_ms,
-        }) {
-            Ok(_) => match export_history(project_path) {
-                Ok(exports) => {
-                    self.exports = exports;
-                    self.error = None;
-                }
-                Err(error) => {
-                    self.error = Some(format!(
-                        "Export completed but history refresh failed: {error}"
-                    ));
-                }
-            },
-            Err(error) => self.error = Some(format!("Export failed: {error}")),
+        if formats.is_empty() {
+            self.error = Some("Select at least one export format.".to_owned());
+            cx.notify();
+            return;
         }
+        let project_path = project_path.to_owned();
+        let output_dir = output_dir.to_owned();
+        let revision_id = revision_id.to_owned();
+        self.export_active = true;
+        self.export_status = Some("Writing transcript files…".to_owned());
+        self.error = None;
+        let status_project_path = project_path.clone();
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let execution = export_revision(ExportRequest {
+                        project_path: &project_path,
+                        revision_id: &revision_id,
+                        output_dir: &output_dir,
+                        formats: &formats,
+                        range_ms,
+                    })
+                    .map_err(|error| format!("Export failed: {error}"))?;
+                    let exports = export_history(&project_path).map_err(|error| {
+                        format!("Export completed but history refresh failed: {error}")
+                    })?;
+                    Ok::<_, String>((exports, execution.files.len(), execution.segment_count))
+                })
+                .await;
+            this.update(cx, |workspace, cx| {
+                workspace.export_active = false;
+                if workspace.selected.as_ref() != Some(&status_project_path) {
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok((exports, file_count, segment_count)) => {
+                        workspace.exports = exports;
+                        workspace.export_status = Some(format!(
+                            "Export complete · {file_count} file(s) · {segment_count} segment(s)"
+                        ));
+                    }
+                    Err(error) => workspace.export_status = Some(error),
+                }
+                cx.notify();
+            })?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn start_reexport(&mut self, project_path: &Path, export_id: &str, cx: &mut Context<Self>) {
+        if self.export_active {
+            return;
+        }
+        let project_path = project_path.to_owned();
+        let export_id = export_id.to_owned();
+        self.export_active = true;
+        self.export_status = Some("Re-exporting saved job…".to_owned());
+        self.error = None;
+        let status_project_path = project_path.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let execution = reexport(&project_path, &export_id)
+                        .map_err(|error| format!("Could not repeat export: {error}"))?;
+                    let exports = export_history(&project_path).map_err(|error| {
+                        format!("Export completed but history refresh failed: {error}")
+                    })?;
+                    Ok::<_, String>((exports, execution.files.len(), execution.segment_count))
+                })
+                .await;
+            this.update(cx, |workspace, cx| {
+                workspace.export_active = false;
+                if workspace.selected.as_ref() != Some(&status_project_path) {
+                    cx.notify();
+                    return;
+                }
+                match outcome {
+                    Ok((exports, file_count, segment_count)) => {
+                        workspace.exports = exports;
+                        workspace.export_status = Some(format!(
+                            "Re-export complete · {file_count} file(s) · {segment_count} segment(s)"
+                        ));
+                    }
+                    Err(error) => workspace.export_status = Some(error),
+                }
+                cx.notify();
+            })?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn settings_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -6648,6 +6724,10 @@ fn is_activation_key(key: &str) -> bool {
     matches!(key, "enter" | "space")
 }
 
+fn can_start_export(is_active: bool, has_revision: bool, has_formats: bool) -> bool {
+    !is_active && has_revision && has_formats
+}
+
 fn audio_seek_target(key: &str, playhead_seconds: f64, duration_seconds: f64) -> Option<f64> {
     match key {
         "arrowleft" => Some((playhead_seconds - 5.0).max(0.0)),
@@ -6951,6 +7031,14 @@ mod tests {
         assert!(is_activation_key("space"));
         assert!(!is_activation_key("escape"));
         assert!(!is_activation_key("tab"));
+    }
+
+    #[test]
+    fn export_action_requires_a_revision_and_format_and_no_active_job() {
+        assert!(can_start_export(false, true, true));
+        assert!(!can_start_export(true, true, true));
+        assert!(!can_start_export(false, false, true));
+        assert!(!can_start_export(false, true, false));
     }
 
     #[test]
