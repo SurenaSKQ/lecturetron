@@ -1,11 +1,14 @@
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, FontWeight, IntoElement, Render, SharedString, Window, WindowBounds,
-    WindowOptions, div, px, rgb, size,
+    App, Bounds, Context, Entity, FontWeight, IntoElement, Render, SharedString, Window,
+    WindowBounds, WindowOptions, div, px, rgb, size,
 };
+use gpui_base::Input;
+use gpui_base::input::InputState;
 use gpui_platform::application;
 use lecturetron_ops::{
-    RunDetailSnapshot, WorkspaceSnapshot, list_projects, list_runs, revision_catalog,
+    RunDetailSnapshot, WorkspaceSnapshot, create_draft_revision, edit_revision_segment,
+    list_projects, list_runs, publish_revision, restore_engine_segment, revision_catalog,
     revision_snapshot, run_detail_snapshot, workspace_snapshot,
 };
 use lecturetron_project::{ProjectSummary, RevisionSnapshot, RevisionSummary, RunSummary};
@@ -52,6 +55,7 @@ struct Workspace {
     transcript: Option<RevisionSnapshot>,
     selected_segment_id: Option<String>,
     segment_offset: usize,
+    edit_buffer: Option<Entity<InputState>>,
     error: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
@@ -83,6 +87,7 @@ impl Workspace {
         self.transcript = None;
         self.selected_segment_id = None;
         self.segment_offset = 0;
+        self.edit_buffer = None;
         self.snapshot = self
             .selected
             .as_ref()
@@ -114,6 +119,86 @@ impl Workspace {
                     self.error = Some(format!("Could not load transcript revisions: {error}"))
                 }
             }
+        }
+    }
+
+    fn save_selected_segment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        let Some(transcript) = self.transcript.as_ref() else {
+            return;
+        };
+        if transcript.revision.status != "draft" {
+            self.error = Some("Create a draft revision before editing transcript text.".to_owned());
+            return;
+        }
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        let Some(segment_id) = self.selected_segment_id.clone() else {
+            return;
+        };
+        let Some(buffer) = self.edit_buffer.clone() else {
+            return;
+        };
+        let text = buffer.read(cx).value().to_string();
+        match edit_revision_segment(&path, &revision_id, &segment_id, &text) {
+            Ok(()) => match revision_snapshot(&path, &revision_id) {
+                Ok(snapshot) => {
+                    self.transcript = Some(snapshot);
+                    self.error = None;
+                    buffer.update(cx, |state, cx| state.set_value(text, window, cx));
+                }
+                Err(error) => {
+                    self.error = Some(format!(
+                        "Saved the segment but could not reload it: {error}"
+                    ))
+                }
+            },
+            Err(error) => self.error = Some(format!("Could not save segment: {error}")),
+        }
+    }
+
+    fn restore_selected_segment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        let Some(transcript) = self.transcript.as_ref() else {
+            return;
+        };
+        let revision_id = transcript.revision.id.as_str().to_owned();
+        if transcript.revision.status != "draft" {
+            self.error = Some("Only a draft revision can be restored.".to_owned());
+            return;
+        }
+        let Some(segment_id) = self.selected_segment_id.clone() else {
+            return;
+        };
+        match restore_engine_segment(&path, &revision_id, &segment_id) {
+            Ok(()) => match revision_snapshot(&path, &revision_id) {
+                Ok(snapshot) => {
+                    let Some(text) = snapshot
+                        .segments
+                        .iter()
+                        .find(|segment| segment.id.as_str() == segment_id)
+                        .map(|segment| segment.text.clone())
+                    else {
+                        self.error =
+                            Some("The engine segment was not present in this revision.".to_owned());
+                        return;
+                    };
+                    self.transcript = Some(snapshot);
+                    if let Some(buffer) = &self.edit_buffer {
+                        buffer.update(cx, |state, cx| state.set_value(text, window, cx));
+                    }
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.error = Some(format!(
+                        "Restored the segment but could not reload it: {error}"
+                    ))
+                }
+            },
+            Err(error) => self.error = Some(format!("Could not restore engine text: {error}")),
         }
     }
 
@@ -204,7 +289,7 @@ impl Render for Workspace {
                     })
                     .child(self.render_page(colors, cx))
                     .when(self.inspector_open, |this| {
-                        this.child(self.render_inspector(colors))
+                        this.child(self.render_inspector(colors, cx))
                     }),
             )
             .child(self.render_status(colors))
@@ -653,6 +738,8 @@ impl Workspace {
         };
         let project_path = project_path.clone();
         let revision_id = transcript.revision.id.as_str().to_owned();
+        let is_draft = transcript.revision.status == "draft";
+        let draft_name = format!("{} review", transcript.revision.name);
         let visible_limit = 200;
         let segment_start = self.segment_offset.min(transcript.segments.len());
         let segment_end = segment_start
@@ -693,9 +780,71 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(c.muted))
-                            .child("Engine output is preserved · revision editing is next"),
+                            .flex()
+                            .flex_row()
+                            .gap(px(8.))
+                            .when(is_draft, |this| {
+                                let path = project_path.clone();
+                                let id = revision_id.clone();
+                                this.child(
+                                    div()
+                                        .id("publish-revision")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .bg(rgb(c.teal))
+                                        .text_color(rgb(0xffffff))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match publish_revision(&path, &id) {
+                                                Ok(()) => {
+                                                    this.error = None;
+                                                    this.load_snapshot();
+                                                }
+                                                Err(error) => {
+                                                    this.error = Some(format!(
+                                                        "Could not publish revision: {error}"
+                                                    ))
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Publish revision"),
+                                )
+                            })
+                            .when(!is_draft, |this| {
+                                let path = project_path.clone();
+                                let id = revision_id.clone();
+                                let name = draft_name.clone();
+                                this.child(
+                                    div()
+                                        .id("create-draft-revision")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            match create_draft_revision(
+                                                &path,
+                                                &id,
+                                                &name,
+                                                "Local user",
+                                            ) {
+                                                Ok(_) => {
+                                                    this.error = None;
+                                                    this.load_snapshot();
+                                                }
+                                                Err(error) => {
+                                                    this.error = Some(format!(
+                                                        "Could not create draft: {error}"
+                                                    ))
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Create draft"),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -726,6 +875,7 @@ impl Workspace {
                                         this.transcript = Some(snapshot);
                                         this.selected_segment_id = None;
                                         this.segment_offset = 0;
+                                        this.edit_buffer = None;
                                         this.selected_run = None;
                                         this.error = None;
                                     }
@@ -821,6 +971,8 @@ impl Workspace {
                                 let selected = self.selected_segment_id.as_deref()
                                     == Some(segment.id.as_str());
                                 let segment_id = segment.id.as_str().to_owned();
+                                let segment_text = segment.text.clone();
+                                let editable = transcript.revision.status == "draft";
                                 div()
                                     .id(format!("segment-{}", segment.id.as_str()))
                                     .flex()
@@ -832,9 +984,17 @@ impl Workspace {
                                     .border_color(rgb(c.line))
                                     .cursor_pointer()
                                     .bg(rgb(if selected { c.selected } else { c.paper }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.selected_segment_id = Some(segment_id.clone());
                                         this.selected_run = None;
+                                        this.edit_buffer = if editable {
+                                            Some(cx.new(|cx| {
+                                                InputState::new(window, cx)
+                                                    .default_value(segment_text.clone())
+                                            }))
+                                        } else {
+                                            None
+                                        };
                                         cx.notify();
                                     }))
                                     .child(
@@ -995,20 +1155,86 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_inspector(&self, c: Palette) -> impl IntoElement {
+    fn render_inspector(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let detail =
             if let Some(segment) = self.transcript.as_ref().and_then(|transcript| {
                 transcript.segments.iter().find(|segment| {
                     self.selected_segment_id.as_deref() == Some(segment.id.as_str())
                 })
             }) {
+                let is_draft = self
+                    .transcript
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.revision.status == "draft");
+                let editor = if is_draft {
+                    if let Some(buffer) = &self.edit_buffer {
+                        let dirty = buffer.read(cx).value().as_ref() != segment.text;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .p(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .bg(rgb(c.white))
+                                    .child(Input::new(buffer)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id("save-segment-edit")
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .bg(rgb(if dirty { c.teal } else { c.pane }))
+                                            .text_color(rgb(if dirty { 0xffffff } else { c.muted }))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_selected_segment(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(if dirty { "Save segment" } else { "Saved" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("restore-engine-segment")
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.restore_selected_segment(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child("Restore engine text"),
+                                    ),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_color(rgb(c.muted))
+                            .child("Select this segment again to edit its text.")
+                            .into_any_element()
+                    }
+                } else {
+                    div()
+                        .text_color(rgb(c.ink))
+                        .child("Create a draft revision to edit this engine or published segment.")
+                        .into_any_element()
+                };
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .p(px(12.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("SEGMENT"))
-                    .child(div().text_color(rgb(c.ink)).child(segment.text.clone()))
+                    .child(editor)
                     .child(
                         div()
                             .text_size(px(11.))
@@ -1236,6 +1462,7 @@ fn main() {
                         transcript: None,
                         selected_segment_id: None,
                         segment_offset: 0,
+                        edit_buffer: None,
                         error: None,
                         explorer_open: true,
                         inspector_open: true,
