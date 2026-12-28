@@ -1,0 +1,655 @@
+use gpui::prelude::*;
+use gpui::{
+    App, Bounds, Context, FontWeight, IntoElement, Render, SharedString, Window, WindowBounds,
+    WindowOptions, div, px, rgb, size,
+};
+use gpui_platform::application;
+use lecturetron_ops::{WorkspaceSnapshot, list_projects, workspace_snapshot};
+use lecturetron_project::ProjectSummary;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Projects,
+    Overview,
+    Transcript,
+    Audio,
+    Runs,
+    Exports,
+    Settings,
+}
+
+impl Page {
+    const ALL: [(Self, &'static str, &'static str); 7] = [
+        (Self::Projects, "PR", "Projects"),
+        (Self::Overview, "OV", "Overview"),
+        (Self::Transcript, "TX", "Transcript"),
+        (Self::Audio, "AU", "Audio"),
+        (Self::Runs, "RN", "Runs"),
+        (Self::Exports, "EX", "Exports"),
+        (Self::Settings, "ST", "Settings"),
+    ];
+
+    fn title(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(page, _, _)| *page == self)
+            .map_or("Projects", |(_, _, title)| title)
+    }
+}
+
+struct Workspace {
+    page: Page,
+    projects: Vec<ProjectSummary>,
+    selected: Option<PathBuf>,
+    snapshot: Option<WorkspaceSnapshot>,
+    error: Option<String>,
+    explorer_open: bool,
+    inspector_open: bool,
+    dark: bool,
+}
+
+impl Workspace {
+    fn load_projects(&mut self) {
+        match list_projects("projects") {
+            Ok(projects) => {
+                self.projects = projects;
+                if self
+                    .selected
+                    .as_ref()
+                    .is_none_or(|path| !self.projects.iter().any(|p| &p.path == path))
+                {
+                    self.selected = self.projects.first().map(|project| project.path.clone());
+                }
+                self.load_snapshot();
+            }
+            Err(error) => self.error = Some(format!("Could not load projects: {error}")),
+        }
+    }
+
+    fn load_snapshot(&mut self) {
+        self.snapshot = self
+            .selected
+            .as_ref()
+            .and_then(|path| match workspace_snapshot(path) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    self.error = Some(format!("Could not load project overview: {error}"));
+                    None
+                }
+            });
+    }
+
+    fn palette(&self) -> Palette {
+        if self.dark {
+            Palette::dark()
+        } else {
+            Palette::light()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Palette {
+    chrome: u32,
+    pane: u32,
+    paper: u32,
+    rail: u32,
+    line: u32,
+    ink: u32,
+    muted: u32,
+    blue: u32,
+    selected: u32,
+    teal: u32,
+    white: u32,
+}
+
+impl Palette {
+    fn light() -> Self {
+        Self {
+            chrome: 0xe0e0e0,
+            pane: 0xebebeb,
+            paper: 0xf3f3f0,
+            rail: 0xd9dad8,
+            line: 0xbbbfbb,
+            ink: 0x242925,
+            muted: 0x555d58,
+            blue: 0x185887,
+            selected: 0xdae5ec,
+            teal: 0x086861,
+            white: 0xffffff,
+        }
+    }
+
+    fn dark() -> Self {
+        Self {
+            chrome: 0x242725,
+            pane: 0x2b2f2c,
+            paper: 0x202321,
+            rail: 0x303431,
+            line: 0x4a504b,
+            ink: 0xe5e8e4,
+            muted: 0xaab2ac,
+            blue: 0x83b9df,
+            selected: 0x34434b,
+            teal: 0x6fc1b6,
+            white: 0x171a18,
+        }
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.palette();
+        let title: SharedString = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.projects.iter().find(|project| &project.path == path))
+            .map(|project| project.title.clone().into())
+            .unwrap_or_else(|| "No project selected".into());
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(colors.paper))
+            .text_color(rgb(colors.ink))
+            .child(self.render_topbar(colors, title, cx))
+            .child(div().h(px(1.)).bg(rgb(colors.line)))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .min_h_0()
+                    .child(self.render_rail(colors, cx))
+                    .when(self.explorer_open, |this| {
+                        this.child(self.render_explorer(colors, cx))
+                    })
+                    .child(self.render_page(colors))
+                    .when(self.inspector_open, |this| {
+                        this.child(self.render_inspector(colors))
+                    }),
+            )
+            .child(self.render_status(colors))
+    }
+}
+
+impl Workspace {
+    fn render_topbar(
+        &self,
+        c: Palette,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .h(px(42.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .px(px(12.))
+            .bg(rgb(c.chrome))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(c.blue))
+                    .child("LECTURETRON"),
+            )
+            .child(div().w(px(1.)).h(px(20.)).bg(rgb(c.line)))
+            .child(div().text_color(rgb(c.muted)).child(title))
+            .child(div().w(px(1.)).h(px(20.)).bg(rgb(c.line)))
+            .child(div().child(self.page.title()))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("toggle-theme")
+                    .px(px(9.))
+                    .py(px(5.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dark = !this.dark;
+                        cx.notify();
+                    }))
+                    .child(if self.dark { "Light" } else { "Dark" }),
+            )
+            .child(
+                div()
+                    .id("toggle-explorer")
+                    .px(px(9.))
+                    .py(px(5.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.explorer_open = !this.explorer_open;
+                        cx.notify();
+                    }))
+                    .child(if self.explorer_open {
+                        "Hide projects"
+                    } else {
+                        "Show projects"
+                    }),
+            )
+            .child(
+                div()
+                    .id("toggle-inspector")
+                    .px(px(9.))
+                    .py(px(5.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .rounded(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.inspector_open = !this.inspector_open;
+                        cx.notify();
+                    }))
+                    .child(if self.inspector_open {
+                        "Hide inspector"
+                    } else {
+                        "Show inspector"
+                    }),
+            )
+    }
+
+    fn render_rail(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(46.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .py(px(8.))
+            .bg(rgb(c.rail))
+            .border_r_1()
+            .border_color(rgb(c.line))
+            .children(Page::ALL.into_iter().map(|(page, icon, label)| {
+                let active = self.page == page;
+                div()
+                    .id(format!("nav-{label}"))
+                    .w(px(38.))
+                    .h(px(38.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(1.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .bg(rgb(if active { c.selected } else { c.rail }))
+                    .text_color(rgb(if active { c.blue } else { c.muted }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.page = page;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(11.))
+                            .child(icon),
+                    )
+                    .child(div().text_size(px(8.)).child(label))
+            }))
+    }
+
+    fn render_explorer(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut pane = div()
+            .w(px(232.))
+            .flex()
+            .flex_col()
+            .bg(rgb(c.pane))
+            .border_r_1()
+            .border_color(rgb(c.line))
+            .child(
+                div()
+                    .h(px(42.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("PROJECTS"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted))
+                            .child(format!("{}", self.projects.len())),
+                    ),
+            );
+        if self.projects.is_empty() {
+            pane = pane.child(div().p(px(14.)).text_color(rgb(c.muted)).child(
+                "No projects yet. Create one from the CLI or add project creation here next.",
+            ));
+        } else {
+            pane = pane.children(self.projects.iter().map(|project| {
+                let selected = self.selected.as_ref() == Some(&project.path);
+                let path = project.path.clone();
+                div()
+                    .id(format!("project-{:?}", project.id))
+                    .mx(px(6.))
+                    .my(px(2.))
+                    .p(px(9.))
+                    .rounded(px(3.))
+                    .cursor_pointer()
+                    .bg(rgb(if selected { c.selected } else { c.pane }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(path.clone());
+                        this.page = Page::Overview;
+                        this.error = None;
+                        this.load_snapshot();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_color(rgb(if selected { c.blue } else { c.ink }))
+                            .child(project.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.))
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "{} sources · {}",
+                                project.source_count, project.state
+                            )),
+                    )
+            }));
+        }
+        pane
+    }
+
+    fn render_page(&self, c: Palette) -> impl IntoElement {
+        let body = match self.page {
+            Page::Projects => self.projects_page(c),
+            Page::Overview => self.overview_page(c),
+            Page::Transcript => self.placeholder_page(c, "Transcript editor", "Revision editing, confidence review, and synchronized selection will live here.").into_any_element(),
+            Page::Audio => self.placeholder_page(c, "Audio workspace", "Waveform, speech regions, chunks, and range selection will share one timeline.").into_any_element(),
+            Page::Runs => self.placeholder_page(c, "Run center", "Active jobs, resumable checkpoints, history, and chunk diagnostics.").into_any_element(),
+            Page::Exports => self.placeholder_page(c, "Export center", "Choose a revision, range, formats, and output location.").into_any_element(),
+            Page::Settings => self.placeholder_page(c, "Settings and diagnostics", "Profiles, model fit, backends, preparation, and effective configuration.").into_any_element(),
+        };
+        div()
+            .id("workspace-page")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(c.paper))
+            .child(body)
+    }
+
+    fn projects_page(&self, c: Palette) -> gpui::AnyElement {
+        let sub = if self.projects.is_empty() {
+            "Create or import a project to begin the local workflow."
+        } else {
+            "Choose a project to continue its audio and transcript workflow."
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(24.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Projects"),
+            )
+            .child(div().text_color(rgb(c.muted)).child(sub))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .bg(rgb(c.white))
+                    .p(px(12.))
+                    .children(self.projects.iter().map(|project| {
+                        div().py(px(7.)).child(format!(
+                            "{}   ·   {} sources   ·   {}",
+                            project.title, project.source_count, project.state
+                        ))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn overview_page(&self, c: Palette) -> gpui::AnyElement {
+        let Some(snapshot) = &self.snapshot else {
+            return self
+                .placeholder_page(
+                    c,
+                    "Project overview",
+                    "Choose a project to see its health, latest run, review queue, and next step.",
+                )
+                .into_any_element();
+        };
+        let duration = snapshot
+            .sources
+            .iter()
+            .filter_map(|source| source.duration_ms)
+            .sum::<i64>();
+        let action = format!("Next: {}", format_action(snapshot.next_action));
+        div()
+            .id("overview-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(24.))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(snapshot.project.title.clone()),
+            )
+            .child(div().text_color(rgb(c.muted)).child(format!(
+                "{} source files · project {}",
+                snapshot.sources.len(),
+                snapshot.project.state
+            )))
+            .child(
+                div()
+                    .p(px(16.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .bg(rgb(c.white))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .text_color(rgb(c.teal))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(action),
+                    ),
+            )
+            .child(div().flex().gap(px(10.)).children([
+                stat_card("Audio duration", format_duration(duration), c),
+                stat_card(
+                    "Review items",
+                    snapshot.unresolved_review_items.len().to_string(),
+                    c,
+                ),
+                stat_card(
+                    "Doubtful segments",
+                    snapshot.doubtful_segments.to_string(),
+                    c,
+                ),
+                stat_card(
+                    "Low confidence words",
+                    snapshot.low_confidence_words.to_string(),
+                    c,
+                ),
+            ]))
+            .child(
+                div()
+                    .p(px(14.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .bg(rgb(c.white))
+                    .child("LATEST RUN"),
+            )
+            .into_any_element()
+    }
+
+    fn placeholder_page(
+        &self,
+        c: Palette,
+        title: &'static str,
+        description: &'static str,
+    ) -> gpui::AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p(px(24.))
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+            .child(div().text_color(rgb(c.muted)).child(description))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(c.muted))
+                    .child("This workspace surface is being connected to the shared ops services."),
+            )
+            .into_any_element()
+    }
+
+    fn render_inspector(&self, c: Palette) -> impl IntoElement {
+        div()
+            .w(px(284.))
+            .flex()
+            .flex_col()
+            .bg(rgb(c.pane))
+            .border_l_1()
+            .border_color(rgb(c.line))
+            .child(
+                div()
+                    .h(px(42.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("INSPECTOR"),
+            )
+            .child(
+                div()
+                    .p(px(12.))
+                    .text_color(rgb(c.muted))
+                    .child(if self.selected.is_some() {
+                        "Project context and current workspace selection."
+                    } else {
+                        "Select a project, segment, chunk, run, or export to inspect it."
+                    }),
+            )
+    }
+
+    fn render_status(&self, c: Palette) -> impl IntoElement {
+        div()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .px(px(10.))
+            .bg(rgb(c.chrome))
+            .text_size(px(11.))
+            .child(if let Some(error) = &self.error {
+                div().text_color(rgb(0x992f31)).child(error.clone())
+            } else {
+                div()
+                    .text_color(rgb(c.muted))
+                    .child("Ready · local project workspace")
+            })
+    }
+}
+
+fn stat_card(label: &'static str, value: String, c: Palette) -> impl IntoElement {
+    div()
+        .flex_1()
+        .p(px(12.))
+        .border_1()
+        .border_color(rgb(c.line))
+        .bg(rgb(c.white))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(rgb(c.muted))
+                .child(label),
+        )
+        .child(
+            div()
+                .mt(px(6.))
+                .text_size(px(18.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(value),
+        )
+}
+
+fn format_action(action: lecturetron_ops::WorkspaceNextAction) -> &'static str {
+    use lecturetron_ops::WorkspaceNextAction as A;
+    match action {
+        A::ImportAudio => "import audio",
+        A::ConfigureRun => "configure a run",
+        A::ResumeRun => "resume the latest run",
+        A::MonitorRun => "monitor the active run",
+        A::ReviewTranscript => "review the transcript",
+        A::ExportTranscript => "export the transcript",
+    }
+}
+
+fn format_duration(duration_ms: i64) -> String {
+    let seconds = duration_ms.max(0) / 1000;
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
+}
+
+fn main() {
+    application().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|_| {
+                    let mut workspace = Workspace {
+                        page: Page::Projects,
+                        projects: Vec::new(),
+                        selected: None,
+                        snapshot: None,
+                        error: None,
+                        explorer_open: true,
+                        inspector_open: true,
+                        dark: false,
+                    };
+                    workspace.load_projects();
+                    workspace
+                })
+            },
+        )
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
