@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const DATABASE_NAME: &str = "project.sqlite3";
-const CURRENT_SCHEMA_VERSION: u32 = 4;
+const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE projects (
@@ -175,6 +175,7 @@ pub struct RunSummary {
     pub state: String,
     pub profile: Option<String>,
     pub model_id: Option<String>,
+    pub model_artifact_path: Option<String>,
     pub engine_id: Option<String>,
     pub actual_device_json: Option<String>,
     pub output_revision_id: Option<RevisionId>,
@@ -195,6 +196,7 @@ pub struct RunSummary {
 pub struct RunStart<'a> {
     pub profile: Option<&'a str>,
     pub model_id: Option<&'a str>,
+    pub model_artifact_path: Option<&'a str>,
     pub engine_id: Option<&'a str>,
     pub actual_device_json: Option<&'a str>,
     pub effective_config_json: &'a str,
@@ -202,9 +204,10 @@ pub struct RunStart<'a> {
     pub plan_fingerprint: &'a str,
 }
 
-/// Identity fields that must still match before a run can resume.
+/// Inputs that must still match before a run can resume, with an optional refreshed artifact path.
 pub struct RunResume<'a> {
     pub model_id: &'a str,
+    pub model_artifact_path: Option<&'a str>,
     pub engine_id: &'a str,
     pub actual_device_json: &'a str,
     pub effective_config_json: &'a str,
@@ -788,15 +791,16 @@ impl ProjectStore {
         let now = unix_time()?;
         let project_id = self.summary()?.id;
         self.connection.execute(
-            "INSERT INTO runs(id, project_id, state, profile, model_id, engine_id, \
+            "INSERT INTO runs(id, project_id, state, profile, model_id, model_artifact_path, engine_id, \
              actual_device_json, effective_config_json, plan_fingerprint, source_digest, started_at, \
              range_start_ms, range_end_ms) \
-             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id.as_str(),
                 project_id.as_str(),
                 input.profile,
                 input.model_id,
+                input.model_artifact_path,
                 input.engine_id,
                 input.actual_device_json,
                 input.effective_config_json,
@@ -852,8 +856,9 @@ impl ProjectStore {
             ));
         }
         self.connection.execute(
-            "UPDATE runs SET state='running', error=NULL, finished_at=NULL WHERE id=?1",
-            [run_id.as_str()],
+            "UPDATE runs SET state='running', error=NULL, finished_at=NULL, \
+             model_artifact_path=COALESCE(?2, model_artifact_path) WHERE id=?1",
+            params![run_id.as_str(), input.model_artifact_path],
         )?;
         Ok(())
     }
@@ -1044,7 +1049,7 @@ impl ProjectStore {
     /// Lists persisted runs with newest activity first.
     pub fn runs(&self) -> Result<Vec<RunSummary>, ProjectError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, state, profile, model_id, engine_id, actual_device_json, \
+            "SELECT id, state, profile, model_id, model_artifact_path, engine_id, actual_device_json, \
              (SELECT id FROM revisions r WHERE r.source_run_id=runs.id AND r.status='engine' LIMIT 1), \
              source_digest, plan_fingerprint, chunks_total, chunks_done, chunks_failed, \
              cache_reused, elapsed_ms, error, started_at, finished_at, range_start_ms, range_end_ms \
@@ -1060,18 +1065,19 @@ impl ProjectStore {
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<String>>(5)?,
                 row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(7)?,
                 row.get::<_, String>(8)?,
-                row.get::<_, i64>(9)?,
+                row.get::<_, String>(9)?,
                 row.get::<_, i64>(10)?,
                 row.get::<_, i64>(11)?,
                 row.get::<_, i64>(12)?,
-                row.get::<_, Option<i64>>(13)?,
-                row.get::<_, Option<String>>(14)?,
-                row.get::<_, i64>(15)?,
-                row.get::<_, Option<i64>>(16)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, Option<i64>>(14)?,
+                row.get::<_, Option<String>>(15)?,
+                row.get::<_, i64>(16)?,
                 row.get::<_, Option<i64>>(17)?,
                 row.get::<_, Option<i64>>(18)?,
+                row.get::<_, Option<i64>>(19)?,
             ))
         })?;
         rows.map(|row| -> Result<RunSummary, ProjectError> {
@@ -1080,6 +1086,7 @@ impl ProjectStore {
                 state,
                 profile,
                 model_id,
+                model_artifact_path,
                 engine_id,
                 actual_device_json,
                 output_revision_id,
@@ -1110,6 +1117,7 @@ impl ProjectStore {
                 state,
                 profile,
                 model_id,
+                model_artifact_path,
                 engine_id,
                 actual_device_json,
                 output_revision_id: match output_revision_id {
@@ -2061,6 +2069,13 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         )?;
         transaction.pragma_update(None, "user_version", 4)?;
         transaction.commit()?;
+        version = 4;
+    }
+    if version == 4 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_path TEXT;")?;
+        transaction.pragma_update(None, "user_version", 5)?;
+        transaction.commit()?;
     }
     Ok(())
 }
@@ -2311,7 +2326,7 @@ mod tests {
         let project = ProjectStore::create(root.path(), "هفته سوم").expect("project creation");
         let store = ProjectStore::open(&project.path).expect("published project opens");
 
-        assert_eq!(store.schema_version().expect("schema version"), 4);
+        assert_eq!(store.schema_version().expect("schema version"), 5);
         assert_eq!(project.name, "هفته سوم");
         assert!(project.path.join("audio").is_dir());
         assert!(project.path.join("transcripts").is_dir());
@@ -2357,14 +2372,25 @@ mod tests {
                 [],
             )
             .expect("existing project row is inserted");
+        connection
+            .execute(
+                "INSERT INTO runs(id, project_id, state, effective_config_json, started_at) \
+                 VALUES('run-v1', 'project-v1', 'failed', '{}', 11)",
+                [],
+            )
+            .expect("existing run row is inserted");
         drop(connection);
 
         let store = ProjectStore::open(&path).expect("schema-one project migrates");
         let summary = store.summary().expect("project remains readable");
-        assert_eq!(store.schema_version().expect("schema version"), 4);
+        assert_eq!(store.schema_version().expect("schema version"), 5);
         assert_eq!(summary.name, "Existing project");
         assert_eq!(summary.title, "Existing title");
         assert_eq!(store.project_config_json().expect("default config"), "{}");
+        assert_eq!(
+            store.runs().expect("existing run is preserved")[0].model_artifact_path,
+            None
+        );
     }
 
     #[test]
@@ -2486,6 +2512,7 @@ mod tests {
                 RunStart {
                     profile: Some("lecture"),
                     model_id: Some("whisper-tiny"),
+                    model_artifact_path: Some("C:/models/whisper-tiny.gguf"),
                     engine_id: Some("wavo"),
                     actual_device_json: Some("{\"kind\":\"cpu\"}"),
                     effective_config_json: "{}",
@@ -2693,6 +2720,7 @@ mod tests {
             store.start_run(RunStart {
                 profile: None,
                 model_id: None,
+                model_artifact_path: None,
                 engine_id: None,
                 actual_device_json: None,
                 effective_config_json: "not-json",
@@ -2712,6 +2740,7 @@ mod tests {
             .start_run(RunStart {
                 profile: None,
                 model_id: Some("whisper-tiny"),
+                model_artifact_path: None,
                 engine_id: Some("wavo"),
                 actual_device_json: None,
                 effective_config_json: "{}",
@@ -2787,6 +2816,7 @@ mod tests {
             .start_run(RunStart {
                 profile: Some("lecture"),
                 model_id: Some("whisper-tiny"),
+                model_artifact_path: Some("C:/models/whisper-tiny.gguf"),
                 engine_id: Some("wavo"),
                 actual_device_json: Some("{\"api\":\"cpu\"}"),
                 effective_config_json: "{\"language\":\"fa\"}",
@@ -2826,6 +2856,7 @@ mod tests {
                 &run_id,
                 RunResume {
                     model_id: "whisper-tiny",
+                    model_artifact_path: Some("C:/models/whisper-tiny.gguf"),
                     engine_id: "wavo",
                     actual_device_json: "{\"api\":\"cpu\"}",
                     effective_config_json: "{\"language\":\"fa\"}",
@@ -2840,6 +2871,7 @@ mod tests {
                 &run_id,
                 RunResume {
                     model_id: "whisper-tiny",
+                    model_artifact_path: Some("D:/models/whisper-tiny.gguf"),
                     engine_id: "wavo",
                     actual_device_json: "{\"api\":\"cpu\"}",
                     effective_config_json: "{\"language\":\"fa\"}",
@@ -2864,6 +2896,10 @@ mod tests {
 
         let run = &store.runs().expect("run history")[0];
         assert_eq!(run.state, "complete");
+        assert_eq!(
+            run.model_artifact_path.as_deref(),
+            Some("D:/models/whisper-tiny.gguf")
+        );
         assert_eq!(run.cache_reused, 1);
         assert_eq!(run.elapsed_ms, Some(1500));
         assert_eq!(

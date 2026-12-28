@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use lecturetron_config::EffectiveConfig;
-use lecturetron_domain::DevicePreference;
+use lecturetron_domain::{ComputeApi, DevicePreference};
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
     LegacyImportSummary, ModelCatalogReport, ModelFetchError, ModelFetchSummary, OpsError,
@@ -189,9 +189,13 @@ enum ProjectCommand {
     Resume {
         project: std::path::PathBuf,
         run_id: String,
-        model: std::path::PathBuf,
-        #[arg(long, value_enum, default_value_t = BackendArg::Wavo)]
-        backend: BackendArg,
+        #[arg(
+            required = false,
+            help = "Override the artifact path saved with the run"
+        )]
+        model: Option<std::path::PathBuf>,
+        #[arg(long, value_enum, help = "Override the backend saved with the run")]
+        backend: Option<BackendArg>,
         #[arg(long)]
         profile: Option<String>,
         #[arg(long, help = "Force CPU inference; the saved device must match")]
@@ -372,6 +376,16 @@ fn device_preference(
     }
 }
 
+fn saved_run_device_preference(actual_device_json: Option<&str>) -> Option<DevicePreference> {
+    let api: ComputeApi = serde_json::from_str(actual_device_json?).ok()?;
+    Some(match api {
+        ComputeApi::Cpu => DevicePreference::Cpu,
+        ComputeApi::Cuda { device_index } => DevicePreference::Cuda { device_index },
+        ComputeApi::Vulkan { adapter_id } => DevicePreference::Vulkan { adapter_id },
+        _ => DevicePreference::Auto,
+    })
+}
+
 impl From<ExportFormatArg> for ExportFormat {
     fn from(format: ExportFormatArg) -> Self {
         match format {
@@ -479,6 +493,8 @@ enum CliError {
     Io(#[from] std::io::Error),
     #[error("model path must have a UTF-8 file name")]
     ModelIdentifier,
+    #[error("run {0} has no saved model artifact path; pass the model path explicitly")]
+    RunModelPathMissing(String),
     #[error("revision identifier cannot be empty")]
     RevisionIdentifier,
     #[error(transparent)]
@@ -714,13 +730,53 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     vulkan_adapter,
                 },
         } => {
-            let backend: AsrBackend = backend.into();
+            let previous_run = list_runs(&project)?
+                .into_iter()
+                .find(|run| run.id.as_str() == run_id);
+            let model = model
+                .or_else(|| {
+                    previous_run
+                        .as_ref()
+                        .and_then(|run| run.model_artifact_path.as_ref())
+                        .map(std::path::PathBuf::from)
+                })
+                .ok_or_else(|| CliError::RunModelPathMissing(run_id.clone()))?;
+            let backend: AsrBackend = backend
+                .or_else(|| {
+                    previous_run
+                        .as_ref()
+                        .and_then(|run| match run.engine_id.as_deref() {
+                            Some("whisper.cpp") => Some(BackendArg::WhisperCpp),
+                            Some("wavo") => Some(BackendArg::Wavo),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(BackendArg::Wavo)
+                .into();
             let catalog_model_id = model_id_for_artifact_path(&model, backend);
             let model_id = catalog_model_id
                 .as_deref()
+                .or_else(|| {
+                    previous_run
+                        .as_ref()
+                        .and_then(|run| run.model_id.as_deref())
+                })
                 .or_else(|| model.file_stem().and_then(std::ffi::OsStr::to_str))
                 .ok_or(CliError::ModelIdentifier)?;
-            let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
+            let profile =
+                profile.or_else(|| previous_run.as_ref().and_then(|run| run.profile.clone()));
+            let has_device_override =
+                cpu || cuda_device.is_some() || vulkan || vulkan_adapter.is_some();
+            let device = if has_device_override {
+                device_preference(cpu, cuda_device, vulkan, vulkan_adapter)
+            } else {
+                saved_run_device_preference(
+                    previous_run
+                        .as_ref()
+                        .and_then(|run| run.actual_device_json.as_deref()),
+                )
+                .unwrap_or_default()
+            };
             Output::Run(transcribe_with_interrupt(
                 RunRequest {
                     project_path: &project,
@@ -2064,6 +2120,45 @@ mod tests {
                 }
             } if run_id == "run-1"
         ));
+    }
+
+    #[test]
+    fn parses_run_resume_without_a_model_override() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "resume",
+            "projects/project-1",
+            "run-1",
+        ])
+        .expect("resume can use the persisted artifact path");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Resume {
+                    run_id,
+                    model: None,
+                    backend: None,
+                    ..
+                }
+            } if run_id == "run-1"
+        ));
+    }
+
+    #[test]
+    fn resume_uses_the_last_reported_compute_api_when_no_override_is_given() {
+        assert_eq!(
+            saved_run_device_preference(Some("{\"api\":\"cpu\"}")),
+            Some(DevicePreference::Cpu)
+        );
+        assert_eq!(
+            saved_run_device_preference(Some("{\"api\":\"vulkan\",\"adapter_id\":\"amd-0\"}")),
+            Some(DevicePreference::Vulkan {
+                adapter_id: Some("amd-0".to_owned())
+            })
+        );
+        assert_eq!(saved_run_device_preference(Some("invalid")), None);
     }
 
     #[test]

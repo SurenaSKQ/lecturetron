@@ -863,8 +863,12 @@ fn transcribe_source_in_range_with_control(
         &request.device,
         request.model_id,
     )?;
+    let model_artifact_path = request.model_path.canonicalize().map_err(|error| {
+        OpsError::Run(format!("could not resolve model artifact path: {error}"))
+    })?;
+    let model_artifact_path_text = model_artifact_path.to_string_lossy().into_owned();
     let mut engine = build_engine(request.backend, model_id, request.device);
-    engine.load(request.model_path)?;
+    engine.load(&model_artifact_path)?;
     let mut project = ProjectStore::open(request.project_path)?;
     let sources = project.sources()?;
     let resume_run = if let Some(resume_id) = request.resume_run_id {
@@ -915,7 +919,7 @@ fn transcribe_source_in_range_with_control(
     let engine_version = descriptor.engine_version.clone();
     let actual_device_json = serde_json::to_string(&descriptor.actual_compute_api)
         .map_err(|error| OpsError::Run(error.to_string()))?;
-    let model_artifact_digest = digest_file(request.model_path)?;
+    let model_artifact_digest = digest_file(&model_artifact_path)?;
     let range_fingerprint = range_ms.map_or_else(
         || "full-source".to_owned(),
         |(start, end)| format!("range-{start}-{end}"),
@@ -937,6 +941,7 @@ fn transcribe_source_in_range_with_control(
                 &run_id,
                 RunResume {
                     model_id: request.model_id,
+                    model_artifact_path: Some(&model_artifact_path_text),
                     engine_id: &engine_id,
                     actual_device_json: &actual_device_json,
                     effective_config_json: &effective_config_json,
@@ -950,6 +955,7 @@ fn transcribe_source_in_range_with_control(
             RunStart {
                 profile: request.profile,
                 model_id: Some(request.model_id),
+                model_artifact_path: Some(&model_artifact_path_text),
                 engine_id: Some(&engine_id),
                 actual_device_json: Some(&actual_device_json),
                 effective_config_json: &effective_config_json,
@@ -1903,6 +1909,7 @@ mod tests {
             .start_run(RunStart {
                 profile: Some("persian"),
                 model_id: Some("whisper-tiny"),
+                model_artifact_path: None,
                 engine_id: Some("test"),
                 actual_device_json: Some("{\"kind\":\"cpu\"}"),
                 effective_config_json: "{}",
@@ -2111,6 +2118,7 @@ mod tests {
             .start_run(RunStart {
                 profile: Some("balanced"),
                 model_id: Some("fake"),
+                model_artifact_path: None,
                 engine_id: Some("fake"),
                 actual_device_json: Some("{\"api\":\"cpu\"}"),
                 effective_config_json: "{}",
@@ -2183,6 +2191,7 @@ mod tests {
                 RunStart {
                     profile: Some("balanced"),
                     model_id: Some("fake"),
+                    model_artifact_path: None,
                     engine_id: Some("fake"),
                     actual_device_json: Some("{\"api\":\"cpu\"}"),
                     effective_config_json: "{}",
@@ -2283,6 +2292,7 @@ mod tests {
             .start_run(RunStart {
                 profile: Some("balanced"),
                 model_id: Some("test-model"),
+                model_artifact_path: None,
                 engine_id: Some("fake"),
                 actual_device_json: Some("{\"api\":\"cpu\"}"),
                 effective_config_json: "{}",
@@ -2362,6 +2372,7 @@ mod tests {
             .start_run(RunStart {
                 profile: Some("balanced"),
                 model_id: Some("fake"),
+                model_artifact_path: None,
                 engine_id: Some("fake"),
                 actual_device_json: Some(device_json),
                 effective_config_json: config_json,
@@ -2411,6 +2422,7 @@ mod tests {
                 &run_id,
                 RunResume {
                     model_id: "fake",
+                    model_artifact_path: None,
                     engine_id: "fake",
                     actual_device_json: device_json,
                     effective_config_json: config_json,
@@ -2453,6 +2465,7 @@ mod tests {
             .start_run(RunStart {
                 profile: Some("balanced"),
                 model_id: Some("fake"),
+                model_artifact_path: None,
                 engine_id: Some("fake"),
                 actual_device_json: Some(device_json),
                 effective_config_json: config_json,
@@ -2489,6 +2502,7 @@ mod tests {
                 &paused_run_id,
                 RunResume {
                     model_id: "fake",
+                    model_artifact_path: None,
                     engine_id: "fake",
                     actual_device_json: device_json,
                     effective_config_json: config_json,
@@ -2538,6 +2552,7 @@ mod tests {
             .start_run(RunStart {
                 profile: Some("balanced"),
                 model_id: Some("fake"),
+                model_artifact_path: None,
                 engine_id: Some("fake"),
                 actual_device_json: Some("{\"api\":\"cpu\"}"),
                 effective_config_json: "{}",

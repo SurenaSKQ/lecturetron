@@ -455,6 +455,7 @@ mod tests {
             .start_run(RunStart {
                 profile: None,
                 model_id: Some("fixture"),
+                model_artifact_path: None,
                 engine_id: Some("fake"),
                 actual_device_json: None,
                 effective_config_json: "{}",

@@ -549,6 +549,18 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if let Some(run_id) = resume_run_id.as_deref()
+            && let Some(model_path) = self
+                .runs
+                .iter()
+                .find(|run| run.id.as_str() == run_id)
+                .and_then(|run| run.model_artifact_path.as_deref())
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+        {
+            self.start_run(model_path, resume_run_id, range_ms, cx);
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,

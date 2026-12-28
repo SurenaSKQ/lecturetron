@@ -224,6 +224,7 @@ pub fn import_python_project(
                 let run_id = store.start_run(RunStart {
                     profile: None,
                     model_id,
+                    model_artifact_path: None,
                     engine_id: Some("python-import"),
                     actual_device_json: None,
                     effective_config_json: "{}",
