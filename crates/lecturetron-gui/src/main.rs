@@ -13,15 +13,15 @@ use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::DevicePreference;
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
-    AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ProfileSummary,
-    RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot,
+    AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ModelFetchProgress,
+    ProfileSummary, RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot,
     add_audio_source, add_revision_review_item, create_draft_revision, create_project,
     delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revision, list_projects, list_runs, merge_revision_segments,
-    model_catalog, profile_catalog, project_effective_config, project_source_path,
-    project_waveform_snapshot, publish_revision, reexport, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
-    run_detail_snapshot, set_project_config, split_revision_segment,
+    export_history, export_revision, fetch_model_variant_with_progress, list_projects, list_runs,
+    merge_revision_segments, model_catalog, profile_catalog, project_effective_config,
+    project_source_path, project_waveform_snapshot, publish_revision, reexport,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
     transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
@@ -29,6 +29,7 @@ use lecturetron_project::{
 };
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -124,6 +125,9 @@ struct Workspace {
     command_palette_open: bool,
     command_palette_index: usize,
     transcript_review_filter: bool,
+    model_fetch_progress: Option<ModelFetchProgress>,
+    model_fetch_status: Option<String>,
+    model_fetch_active: bool,
 }
 
 #[derive(Clone)]
@@ -135,6 +139,94 @@ struct EditStep {
 }
 
 impl Workspace {
+    fn fetch_model(&mut self, variant_id: String, cx: &mut Context<Self>) {
+        if self.model_fetch_active {
+            self.error = Some("A model download is already in progress.".to_owned());
+            cx.notify();
+            return;
+        }
+        let progress = Arc::new(Mutex::new(None::<ModelFetchProgress>));
+        let result = Arc::new(Mutex::new(None::<Result<PathBuf, String>>));
+        self.model_fetch_active = true;
+        self.model_fetch_status = Some(format!("Preparing download for {variant_id}…"));
+        self.model_fetch_progress = None;
+        self.error = None;
+        let worker_progress = Arc::clone(&progress);
+        let worker_result = Arc::clone(&result);
+        cx.spawn(async move |this, cx| {
+            let worker_id = variant_id.clone();
+            let worker = cx.background_spawn(async move {
+                let outcome = fetch_model_variant_with_progress(&worker_id, "models", |snapshot| {
+                    if let Ok(mut latest) = worker_progress.lock() {
+                        *latest = Some(snapshot);
+                    }
+                })
+                .map(|summary| summary.path)
+                .map_err(|error| error.to_string());
+                if let Ok(mut final_result) = worker_result.lock() {
+                    *final_result = Some(outcome);
+                }
+            });
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(200))
+                    .await;
+                let latest = progress.lock().ok().and_then(|value| value.clone());
+                let finished = result.lock().is_ok_and(|value| value.is_some());
+                this.update(cx, |workspace, cx| {
+                    if let Some(latest) = latest {
+                        workspace.model_fetch_progress = Some(latest);
+                    }
+                    if let Some(snapshot) = workspace.model_fetch_progress.as_ref() {
+                        let total = snapshot.total_bytes.map_or_else(
+                            || format!("{} bytes", snapshot.received_bytes),
+                            |total| {
+                                format!(
+                                    "{} / {} bytes ({:.0}%)",
+                                    snapshot.received_bytes,
+                                    total,
+                                    snapshot.received_bytes as f64 / total.max(1) as f64 * 100.0
+                                )
+                            },
+                        );
+                        workspace.model_fetch_status = Some(format!(
+                            "{} · {:?} · {total}",
+                            snapshot.variant_id, snapshot.phase
+                        ));
+                    }
+                    cx.notify();
+                })?;
+                if finished {
+                    break;
+                }
+            }
+            worker.await;
+            let final_result = result.lock().ok().and_then(|mut value| value.take());
+            this.update(cx, |workspace, cx| {
+                workspace.model_fetch_active = false;
+                match final_result {
+                    Some(Ok(path)) => {
+                        workspace.model_fetch_status =
+                            Some(format!("Downloaded {} to {}", variant_id, path.display()));
+                        workspace.error = None;
+                    }
+                    Some(Err(error)) => {
+                        workspace.model_fetch_status = None;
+                        workspace.error = Some(format!("Could not download model: {error}"));
+                    }
+                    None => {
+                        workspace.model_fetch_status = None;
+                        workspace.error = Some("Model download ended without a result.".to_owned());
+                    }
+                }
+                cx.notify();
+            })?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+        cx.notify();
+    }
+
     fn load_projects(&mut self) {
         match list_projects("projects") {
             Ok(projects) => {
@@ -3053,19 +3145,49 @@ impl Workspace {
                         .border_color(rgb(c.line))
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Model and backend catalog"))
                         .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(format!("{} model variants · runtime build capability and qualification are shown separately", catalog.variants.len())))
+                        .when_some(self.model_fetch_status.as_ref(), |this, status| {
+                            this.child(
+                                div()
+                                    .mt(px(8.))
+                                    .px(px(9.))
+                                    .py(px(7.))
+                                    .bg(rgb(c.selected))
+                                    .child(status.clone()),
+                            )
+                        })
                         .children(catalog.runtimes.iter().map(|runtime| {
                             div()
                                 .mt(px(5.))
                                 .child(format!("{:?} · APIs {} · build {} · hardware qualified {}", runtime.adapter, runtime.compute_apis.join(", "), runtime.build_enabled, runtime.hardware_qualified))
                         }))
                         .children(catalog.variants.iter().take(48).map(|variant| {
+                            let variant_id = variant.id.clone();
                             div()
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .items_center()
                                 .mt(px(5.))
                                 .px(px(9.))
                                 .py(px(5.))
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .child(format!("{} · {:?} · {:?} · {:?} · {} MB", variant.id, variant.adapter, variant.qualification, variant.artifact_format, variant.artifact_bytes / 1_000_000))
+                                .child(
+                                    div()
+                                        .id(format!("fetch-model-{}", variant.id))
+                                        .ml(px(10.))
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.blue))
+                                        .cursor_pointer()
+                                        .when(self.model_fetch_active, |this| this.text_color(rgb(c.muted)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fetch_model(variant_id.clone(), cx);
+                                        }))
+                                        .child(if self.model_fetch_active { "Busy" } else { "Download" }),
+                                )
                         })),
                 )
             })
@@ -3860,6 +3982,9 @@ fn main() {
                         command_palette_open: false,
                         command_palette_index: 0,
                         transcript_review_filter: false,
+                        model_fetch_progress: None,
+                        model_fetch_status: None,
+                        model_fetch_active: false,
                     };
                     workspace.load_projects();
                     workspace
