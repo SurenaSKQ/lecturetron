@@ -243,6 +243,10 @@ impl AsrEngine for WhisperCppEngine {
     fn load(&mut self, model_path: &Path) -> Result<(), InferenceError> {
         #[cfg(feature = "whisper-cpp")]
         {
+            // whisper.cpp defaults to printing native model and token logs
+            // directly to stderr. Route them through whisper-rs; with no
+            // logging backend enabled this keeps workflow CLI output usable.
+            whisper_rs::install_logging_hooks();
             let (use_gpu, device_index, actual_compute_api) = self.resolve_device()?;
             if !model_path.is_file() {
                 return Err(InferenceError::ModelNotFound(
