@@ -509,6 +509,21 @@ mod tests {
     }
 
     #[test]
+    fn word_error_rate_normalizes_persian_variants_and_counts_token_edits() {
+        let equivalent = word_error_rate("كِتاب‌ها ٢٠٢٤", "کتاب‌ها 2024!");
+        assert_eq!(equivalent.wer, 0.0);
+        assert_eq!(equivalent.reference_words, 2);
+
+        let edited = word_error_rate("سلام به همه", "سلام جهان");
+        assert_eq!(edited.substitutions, 1);
+        assert_eq!(edited.deletions, 1);
+        assert_eq!(edited.insertions, 0);
+        assert_eq!(edited.reference_words, 3);
+        assert_eq!(edited.hypothesis_words, 2);
+        assert!((edited.wer - (2.0 / 3.0)).abs() < f64::EPSILON);
+    }
+
+    #[test]
     fn returns_the_expected_empty_reference_scores() {
         assert_eq!(character_error_rate("", "").cer, 0.0);
         assert_eq!(character_error_rate("", "سلام").cer, 1.0);
