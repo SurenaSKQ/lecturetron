@@ -91,6 +91,72 @@ impl PersianNormalizer {
     }
 }
 
+/// Splits sentence runs and long text at spaces, matching the Python export policy.
+pub fn split_sentences(text: &str, max_chars: usize) -> Vec<String> {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_whitespace() {
+            let sentence_ended = current
+                .trim_end()
+                .chars()
+                .last()
+                .is_some_and(|last| matches!(last, '.' | '!' | '?' | '؟' | '۔' | '…'));
+            let mut next = index;
+            while next < chars.len() && chars[next].is_whitespace() {
+                next += 1;
+            }
+            if sentence_ended && next < chars.len() {
+                let part = current.trim();
+                if !part.is_empty() {
+                    parts.push(part.to_owned());
+                }
+                current.clear();
+                index = next;
+                continue;
+            }
+        }
+        current.push(ch);
+        index += 1;
+    }
+    let part = current.trim();
+    if !part.is_empty() {
+        parts.push(part.to_owned());
+    }
+
+    let max_chars = max_chars.max(1);
+    let mut result = Vec::new();
+    for part in parts {
+        let mut remaining = part;
+        while remaining.chars().count() > max_chars {
+            let cut = remaining
+                .char_indices()
+                .take(max_chars)
+                .filter_map(|(byte_index, ch)| (ch == ' ').then_some(byte_index))
+                .last();
+            let Some(cut) = cut.filter(|cut| *cut > 0) else {
+                break;
+            };
+            let left = remaining[..cut].trim();
+            if !left.is_empty() {
+                result.push(left.to_owned());
+            }
+            remaining = remaining[cut..].trim().to_owned();
+        }
+        if !remaining.is_empty() {
+            result.push(remaining);
+        }
+    }
+    result
+}
+
 fn compile_patterns(patterns: &[String]) -> Vec<Regex> {
     patterns
         .iter()
@@ -574,5 +640,23 @@ mod tests {
         let normalizer = PersianNormalizer::with_settings(settings);
         assert!(normalizer.should_drop("Hi"));
         assert!(!normalizer.should_drop("Hello"));
+    }
+
+    #[test]
+    fn shared_python_sentence_split_goldens_match_rust() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../testdata/sentence-split-golden-v1.json"
+        ))
+        .expect("shared sentence split fixture is valid JSON");
+        assert_eq!(fixture["schema_version"].as_u64(), Some(1));
+
+        for case in fixture["cases"].as_array().expect("fixture cases") {
+            let name = case["name"].as_str().expect("case name");
+            let input = case["input"].as_str().expect("case input");
+            let max_chars = case["max_chars"].as_u64().expect("maximum length") as usize;
+            let expected: Vec<String> =
+                serde_json::from_value(case["expected"].clone()).expect("expected sentence pieces");
+            assert_eq!(split_sentences(input, max_chars), expected, "{name}");
+        }
     }
 }

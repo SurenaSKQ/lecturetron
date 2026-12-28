@@ -218,6 +218,8 @@ pub struct PostprocessSettings {
     #[serde(default = "default_min_segment_chars")]
     pub min_segment_chars: u32,
     pub sentence_split: bool,
+    #[serde(default = "default_sentence_max_chars")]
+    pub sentence_max_chars: u32,
     pub persian_normalize: bool,
     pub persian_digits: bool,
     pub fix_half_space: bool,
@@ -260,6 +262,10 @@ fn default_hallucination_patterns() -> Vec<String> {
 
 fn default_min_segment_chars() -> u32 {
     1
+}
+
+fn default_sentence_max_chars() -> u32 {
+    180
 }
 
 /// Full effective configuration used by a planned or active run.
@@ -339,6 +345,7 @@ impl Default for EffectiveConfig {
                 hallucination_patterns: default_hallucination_patterns(),
                 min_segment_chars: default_min_segment_chars(),
                 sentence_split: true,
+                sentence_max_chars: default_sentence_max_chars(),
                 persian_normalize: true,
                 persian_digits: true,
                 fix_half_space: true,
@@ -400,6 +407,7 @@ pub struct ProfilePatch {
     pub hallucination_patterns: Option<Vec<String>>,
     pub min_segment_chars: Option<u32>,
     pub sentence_split: Option<bool>,
+    pub sentence_max_chars: Option<u32>,
     pub persian_normalize: Option<bool>,
     pub persian_digits: Option<bool>,
     pub fix_half_space: Option<bool>,
@@ -506,6 +514,10 @@ impl ProfilePatch {
         );
         assign!(config.postprocess.min_segment_chars, self.min_segment_chars);
         assign!(config.postprocess.sentence_split, self.sentence_split);
+        assign!(
+            config.postprocess.sentence_max_chars,
+            self.sentence_max_chars
+        );
         assign!(config.postprocess.persian_normalize, self.persian_normalize);
         assign!(config.postprocess.persian_digits, self.persian_digits);
         assign!(config.postprocess.fix_half_space, self.fix_half_space);
@@ -759,6 +771,11 @@ pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
             "maximum repeated-character count must be at least two",
         ));
     }
+    if config.postprocess.sentence_max_chars < 20 {
+        return Err(ConfigError::InvalidValue(
+            "sentence maximum length must be at least twenty characters",
+        ));
+    }
     if config
         .postprocess
         .music_tag_patterns
@@ -961,6 +978,7 @@ mod tests {
         postprocess.remove("music_tag_patterns");
         postprocess.remove("hallucination_patterns");
         postprocess.remove("min_segment_chars");
+        postprocess.remove("sentence_max_chars");
 
         let decoded: EffectiveConfig = serde_json::from_value(value).expect("legacy config loads");
 
@@ -986,6 +1004,7 @@ mod tests {
             default_hallucination_patterns()
         );
         assert_eq!(decoded.postprocess.min_segment_chars, 1);
+        assert_eq!(decoded.postprocess.sentence_max_chars, 180);
     }
 
     #[test]
@@ -1034,6 +1053,19 @@ mod tests {
             validate(&config),
             Err(ConfigError::InvalidValue(
                 "post-processing filters must contain valid regular expressions"
+            ))
+        );
+    }
+
+    #[test]
+    fn validates_sentence_maximum_length() {
+        let mut config = EffectiveConfig::default();
+        config.postprocess.sentence_max_chars = 19;
+
+        assert_eq!(
+            validate(&config),
+            Err(ConfigError::InvalidValue(
+                "sentence maximum length must be at least twenty characters"
             ))
         );
     }

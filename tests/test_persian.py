@@ -40,6 +40,20 @@ def test_shared_persian_normalization_goldens_match_python() -> None:
         assert PersianNormalizer(config).normalize(actual) == actual, case["name"]
 
 
+def test_shared_sentence_split_goldens_match_python() -> None:
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "testdata"
+        / "sentence-split-golden-v1.json"
+    )
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert fixture["schema_version"] == 1
+
+    for case in fixture["cases"]:
+        actual = split_sentences(case["input"], case["max_chars"])
+        assert actual == case["expected"], case["name"]
+
+
 def _norm(text: str) -> str:
     return PersianNormalizer(PostprocessConfig()).normalize(text)
 

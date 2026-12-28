@@ -16,3 +16,7 @@ normalization for Arabic letter variants, digits, punctuation, fillers,
 repetitions, mixed scripts, ZWNJ repair, and invisible controls. Both the Python
 and Rust language tests consume this file, check idempotence, and exercise
 project overrides for filler terms and repeat thresholds.
+
+`sentence-split-golden-v1.json` records Persian and Latin sentence boundaries,
+space-based maximum-length splits, and the long-token/empty-input edges. The
+Python and Rust language tests consume the same cases.

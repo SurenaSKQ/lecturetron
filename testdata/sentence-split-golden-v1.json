@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "cases": [
+    { "name": "persian_sentence_marks", "input": "سلام. حال شما؟ خوبم", "max_chars": 180, "expected": ["سلام.", "حال شما؟", "خوبم"] },
+    { "name": "latin_sentence_marks", "input": "First part! Second part... Third part", "max_chars": 180, "expected": ["First part!", "Second part...", "Third part"] },
+    { "name": "long_text_splits_at_last_space", "input": "one two three four", "max_chars": 8, "expected": ["one two", "three", "four"] },
+    { "name": "long_unbroken_token_stays_whole", "input": "supercalifragilistic", "max_chars": 8, "expected": ["supercalifragilistic"] },
+    { "name": "empty_text_has_no_pieces", "input": "   ", "max_chars": 20, "expected": [] }
+  ]
+}
