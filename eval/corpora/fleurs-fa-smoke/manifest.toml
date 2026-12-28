@@ -1,0 +1,67 @@
+name = "fleurs-r-fa-ir-test-smoke"
+
+# Clean read Persian speech, extracted from the pinned FLEURS-R test split.
+
+[[item]]
+id = "11784126627551531848"
+audio = "audio/11784126627551531848.wav"
+reference = "references/11784126627551531848.txt"
+language = "fa"
+seconds = 12.600000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
+
+[[item]]
+id = "5057362077020954583"
+audio = "audio/5057362077020954583.wav"
+reference = "references/5057362077020954583.txt"
+language = "fa"
+seconds = 13.960000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
+
+[[item]]
+id = "14449889817068854503"
+audio = "audio/14449889817068854503.wav"
+reference = "references/14449889817068854503.txt"
+language = "fa"
+seconds = 16.560000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
+
+[[item]]
+id = "3281343886926939106"
+audio = "audio/3281343886926939106.wav"
+reference = "references/3281343886926939106.txt"
+language = "fa"
+seconds = 15.840000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
+
+[[item]]
+id = "552392292676989874"
+audio = "audio/552392292676989874.wav"
+reference = "references/552392292676989874.txt"
+language = "fa"
+seconds = 14.160000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
+
+[[item]]
+id = "997738202849214825"
+audio = "audio/997738202849214825.wav"
+reference = "references/997738202849214825.txt"
+language = "fa"
+seconds = 14.880000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
+
+[[item]]
+id = "2062363119545208058"
+audio = "audio/2062363119545208058.wav"
+reference = "references/2062363119545208058.txt"
+language = "fa"
+seconds = 18.760000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
+
+[[item]]
+id = "6552479959232018332"
+audio = "audio/6552479959232018332.wav"
+reference = "references/6552479959232018332.txt"
+language = "fa"
+seconds = 23.160000
+notes = "FLEURS-R test split; clean read speech; smoke subset."
