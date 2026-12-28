@@ -397,23 +397,26 @@ pub fn model_catalog() -> ModelCatalogReport {
     let models = available_models();
     let mut variants: Vec<_> = models
         .iter()
-        .map(|model| ModelVariant {
-            id: model.id.clone(),
-            family: model.family.clone(),
-            maker: model.maker.clone(),
-            adapter: ModelAdapter::Wavo,
-            artifact_format: lecturetron_models::ModelArtifactFormat::Gguf,
-            file_name: model.file_name.clone(),
-            repository: model.repository.clone(),
-            quantization: None,
-            source_revision: None,
-            source_sha256: None,
-            language_tags: model.language_tags.clone(),
-            artifact_bytes: model.artifact_bytes,
-            word_timing: model.word_timing,
-            hotwords: model.hotwords,
-            qualification: ModelQualification::Candidate,
-            memory_measurements: Vec::new(),
+        .map(|model| {
+            let (source_revision, source_sha256) = wavo_artifact_provenance(&model.id);
+            ModelVariant {
+                id: model.id.clone(),
+                family: model.family.clone(),
+                maker: model.maker.clone(),
+                adapter: ModelAdapter::Wavo,
+                artifact_format: lecturetron_models::ModelArtifactFormat::Gguf,
+                file_name: model.file_name.clone(),
+                repository: model.repository.clone(),
+                quantization: None,
+                source_revision: source_revision.map(str::to_owned),
+                source_sha256: source_sha256.map(str::to_owned),
+                language_tags: model.language_tags.clone(),
+                artifact_bytes: model.artifact_bytes,
+                word_timing: model.word_timing,
+                hotwords: model.hotwords,
+                qualification: ModelQualification::Candidate,
+                memory_measurements: Vec::new(),
+            }
         })
         .collect();
     variants.extend(whisper_cpp_variants());
@@ -427,6 +430,20 @@ pub fn model_catalog() -> ModelCatalogReport {
             cfg!(feature = "whisper-vulkan"),
         ),
         variants,
+    }
+}
+
+fn wavo_artifact_provenance(model_id: &str) -> (Option<&'static str>, Option<&'static str>) {
+    match model_id {
+        "qwen3-asr-0.6b" => (
+            None,
+            Some("f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8"),
+        ),
+        "qwen3-asr-1.7b" => (
+            Some("0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f"),
+            Some("9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7"),
+        ),
+        _ => (None, None),
     }
 }
 
@@ -1912,6 +1929,14 @@ mod tests {
             variant.id == "whisper-cpp-large-v3-turbo-q5_0"
                 && variant.adapter == ModelAdapter::WhisperCpp
                 && variant.source_sha256.is_some()
+        }));
+        assert!(report.variants.iter().any(|variant| {
+            variant.id == "qwen3-asr-1.7b"
+                && variant.adapter == ModelAdapter::Wavo
+                && variant.source_revision.as_deref()
+                    == Some("0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f")
+                && variant.source_sha256.as_deref()
+                    == Some("9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7")
         }));
         let vulkan_variants =
             model_variants_for_device(&DevicePreference::Vulkan { adapter_id: None });

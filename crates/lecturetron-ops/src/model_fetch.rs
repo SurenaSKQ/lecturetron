@@ -132,6 +132,7 @@ pub fn fetch_model_variant_with_control(
                 return Err(ModelFetchError::Cancelled);
             }
             let sha256 = file_sha256(&path)?;
+            verify_runtime_artifact_digest(&variant, &sha256)?;
             summary(&variant, path, None, sha256)?
         }
     };
@@ -316,6 +317,19 @@ fn file_sha256(path: &Path) -> Result<String, ModelFetchError> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn verify_runtime_artifact_digest(variant: &ModelVariant, actual: &str) -> Result<(), ModelError> {
+    let Some(expected) = variant.source_sha256.as_deref() else {
+        return Ok(());
+    };
+    if expected == actual {
+        return Ok(());
+    }
+    Err(ModelError::DigestMismatch {
+        expected: expected.to_owned(),
+        actual: actual.to_owned(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +501,21 @@ mod tests {
         ));
         assert!(partial.exists());
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn verifies_digest_reported_by_runtime_managed_artifacts() {
+        let mut variant = whisper_cpp_variants()
+            .into_iter()
+            .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
+            .expect("tiny variant");
+        variant.source_sha256 = Some("expected-digest".to_owned());
+
+        assert!(verify_runtime_artifact_digest(&variant, "expected-digest").is_ok());
+        assert!(matches!(
+            verify_runtime_artifact_digest(&variant, "changed-digest"),
+            Err(ModelError::DigestMismatch { expected, actual })
+                if expected == "expected-digest" && actual == "changed-digest"
+        ));
     }
 }
