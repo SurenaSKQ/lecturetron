@@ -14,14 +14,15 @@ use lecturetron_domain::DevicePreference;
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ModelFetchProgress,
-    ProfileSummary, RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot,
-    add_audio_source, add_revision_review_item, create_draft_revision, create_project,
-    delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revision, fetch_model_variant_with_progress, list_projects, list_runs,
-    merge_revision_segments, model_catalog, profile_catalog, project_effective_config,
-    project_source_path, project_waveform_snapshot, publish_revision, reexport,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
-    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    ProfileSummary, RevisionDiff, RunControl, RunDetailSnapshot, RunRequest, WaveformSnapshot,
+    WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
+    create_draft_revision, create_project, delete_revision_segment, doctor_report,
+    edit_revision_segment, effective_config, export_history, export_revision,
+    fetch_model_variant_with_progress, list_projects, list_runs, merge_revision_segments,
+    model_catalog, profile_catalog, project_effective_config, project_source_path,
+    project_waveform_snapshot, publish_revision, reexport, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_review_items, revision_snapshot,
+    run_detail_snapshot, set_project_config, split_revision_segment,
     transcribe_source_with_control, workspace_snapshot,
 };
 use lecturetron_project::{
@@ -134,6 +135,7 @@ struct Workspace {
     command_palette_index: usize,
     command_palette_query: String,
     transcript_review_filter: bool,
+    revision_diff: Option<RevisionDiff>,
     model_fetch_progress: Option<ModelFetchProgress>,
     model_fetch_status: Option<String>,
     model_fetch_active: bool,
@@ -601,6 +603,7 @@ impl Workspace {
         self.project_config = None;
         self.global_defaults = effective_config(None).ok();
         self.revisions.clear();
+        self.revision_diff = None;
         self.transcript = None;
         self.selected_segment_id = None;
         self.segment_offset = 0;
@@ -2119,6 +2122,11 @@ impl Workspace {
         let revision_id = transcript.revision.id.as_str().to_owned();
         let is_draft = transcript.revision.status == "draft";
         let draft_name = format!("{} review", transcript.revision.name);
+        let engine_revision_id = self
+            .revisions
+            .iter()
+            .find(|revision| revision.status == "engine")
+            .map(|revision| revision.id.as_str().to_owned());
         let visible_limit = 200;
         let review_candidate_count = transcript
             .segments
@@ -2235,7 +2243,45 @@ impl Workspace {
                                         }))
                                         .child("Create draft"),
                                 )
-                            }),
+                            })
+                            .when_some(
+                                engine_revision_id
+                                    .as_ref()
+                                    .filter(|engine_id| **engine_id != revision_id),
+                                |this, engine_id| {
+                                    let path = project_path.clone();
+                                    let id = engine_id.clone();
+                                    this.child(
+                                        div()
+                                            .id("revert-revision-to-engine")
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                match create_draft_revision(
+                                                    &path,
+                                                    &id,
+                                                    "Engine output review",
+                                                    "Local user",
+                                                ) {
+                                                    Ok(_) => {
+                                                        this.error = None;
+                                                        this.load_snapshot();
+                                                    }
+                                                    Err(error) => {
+                                                        this.error = Some(format!(
+                                                            "Could not create engine-based revision: {error}"
+                                                        ));
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Revert to engine output"),
+                                    )
+                                },
+                            ),
                     ),
             )
             .child(
@@ -2263,6 +2309,7 @@ impl Workspace {
                                 match revision_snapshot(&path, &id) {
                                     Ok(snapshot) => {
                                         this.transcript = Some(snapshot);
+                                        this.revision_diff = None;
                                         this.selected_segment_id = None;
                                         this.segment_offset = 0;
                                         this.edit_buffer = None;
@@ -2281,6 +2328,95 @@ impl Workspace {
                             .child(format!("{} · {}", revision.name, revision.status))
                     })),
             )
+            .when_some(
+                engine_revision_id
+                    .as_ref()
+                    .filter(|engine_id| **engine_id != revision_id),
+                |this, engine_id| {
+                    let path = project_path.clone();
+                    let base_id = engine_id.clone();
+                    let target_id = revision_id.clone();
+                    this.child(
+                        div()
+                            .id("compare-engine-revision")
+                            .px(px(14.))
+                            .py(px(7.))
+                            .border_b_1()
+                            .border_color(rgb(c.line))
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(c.muted))
+                                    .child("Compare the selected revision with immutable engine output."),
+                            )
+                            .child(
+                                div()
+                                    .id("compare-with-engine-action")
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        match compare_revisions(&path, &base_id, &target_id) {
+                                            Ok(diff) => {
+                                                this.revision_diff = Some(diff);
+                                                this.error = None;
+                                            }
+                                            Err(error) => {
+                                                this.error = Some(format!(
+                                                    "Could not compare revisions: {error}"
+                                                ));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Compare with engine"),
+                            ),
+                    )
+                },
+            )
+            .when_some(self.revision_diff.as_ref(), |this, diff| {
+                this.child(
+                    div()
+                        .id("revision-diff-summary")
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(rgb(c.pane))
+                        .border_b_1()
+                        .border_color(rgb(c.line))
+                        .child(format!(
+                            "Revision changes · {} added · {} removed · {} edited",
+                            diff.added, diff.removed, diff.edited
+                        ))
+                        .children(diff.changes.iter().take(40).map(|change| {
+                            let before = compact_diff_text(change.before_text.as_deref());
+                            let after = compact_diff_text(change.after_text.as_deref());
+                            let content = format!("{before} → {after}");
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(11.))
+                                .when(is_rtl_text(&content, None), |this| this.text_right())
+                                .child(format!(
+                                    "{} · {:?} · {}{}{}{}",
+                                    change.segment_id,
+                                    change.kind,
+                                    content,
+                                    if change.timing_changed { " · timing" } else { "" },
+                                    if change.word_alignment_changed {
+                                        " · word alignment"
+                                    } else {
+                                        ""
+                                    },
+                                    if change.metadata_changed { " · metadata" } else { "" }
+                                ))
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("transcript-review-filter")
@@ -4201,6 +4337,21 @@ fn format_timestamp(seconds: f64) -> String {
     )
 }
 
+fn compact_diff_text(text: Option<&str>) -> String {
+    let Some(text) = text else {
+        return "∅".to_owned();
+    };
+    let mut characters = text.chars();
+    let compact: String = characters.by_ref().take(100).collect();
+    if characters.next().is_some() {
+        format!("{compact}…")
+    } else if compact.is_empty() {
+        "∅".to_owned()
+    } else {
+        compact
+    }
+}
+
 fn is_rtl_text(text: &str, language_tag: Option<&str>) -> bool {
     let language_is_rtl = language_tag.is_some_and(|tag| {
         matches!(
@@ -4299,6 +4450,7 @@ fn main() {
                         command_palette_index: 0,
                         command_palette_query: String::new(),
                         transcript_review_filter: false,
+                        revision_diff: None,
                         model_fetch_progress: None,
                         model_fetch_status: None,
                         model_fetch_active: false,
