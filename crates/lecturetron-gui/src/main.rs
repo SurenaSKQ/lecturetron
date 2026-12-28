@@ -1842,6 +1842,27 @@ struct Palette {
     on_accent: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkspaceLayout {
+    compact: bool,
+    overview_columns: u16,
+    inspector_width: f32,
+    stack_overview_sections: bool,
+}
+
+impl WorkspaceLayout {
+    fn for_width(width: f32) -> Self {
+        let compact = width <= 820.0;
+        let narrow = width <= 1080.0;
+        Self {
+            compact,
+            overview_columns: if narrow { 2 } else { 5 },
+            inspector_width: if narrow { 244.0 } else { 284.0 },
+            stack_overview_sections: narrow,
+        }
+    }
+}
+
 impl Palette {
     fn light() -> Self {
         Self {
@@ -1889,8 +1910,9 @@ impl Palette {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.palette();
+        let layout = WorkspaceLayout::for_width(window.viewport_size().width.as_f32());
         let title: SharedString = self
             .selected
             .as_ref()
@@ -2053,7 +2075,7 @@ impl Render for Workspace {
                     _ => {}
                 }
             }))
-            .child(self.render_topbar(colors, title, cx))
+            .child(self.render_topbar(colors, title, layout, cx))
             .child(div().h(px(1.)).bg(rgb(colors.line)))
             .child(
                 div()
@@ -2061,12 +2083,12 @@ impl Render for Workspace {
                     .flex()
                     .min_h_0()
                     .child(self.render_rail(colors, cx))
-                    .when(self.explorer_open, |this| {
+                    .when(self.explorer_open && !layout.compact, |this| {
                         this.child(self.render_explorer(colors, cx))
                     })
-                    .child(self.render_page(colors, cx))
-                    .when(self.inspector_open, |this| {
-                        this.child(self.render_inspector(colors, cx))
+                    .child(self.render_page(colors, layout, cx))
+                    .when(self.inspector_open && !layout.compact, |this| {
+                        this.child(self.render_inspector(colors, layout.inspector_width, cx))
                     }),
             )
             .child(self.render_status(colors))
@@ -2081,6 +2103,7 @@ impl Workspace {
         &self,
         c: Palette,
         title: SharedString,
+        layout: WorkspaceLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
@@ -2169,70 +2192,74 @@ impl Workspace {
                     }))
                     .child(if self.dark { "Light" } else { "Dark" }),
             )
-            .child(
-                div()
-                    .id("toggle-explorer")
-                    .px(px(9.))
-                    .py(px(5.))
-                    .border_1()
-                    .border_color(rgb(c.line))
-                    .cursor_pointer()
-                    .focusable()
-                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                    .aria_label(if self.explorer_open {
-                        "Hide projects panel"
-                    } else {
-                        "Show projects panel"
-                    })
-                    .text_size(px(11.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.explorer_open = !this.explorer_open;
-                        cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            .when(!layout.compact, |this| {
+                this.child(
+                    div()
+                        .id("toggle-explorer")
+                        .px(px(9.))
+                        .py(px(5.))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .cursor_pointer()
+                        .focusable()
+                        .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                        .aria_label(if self.explorer_open {
+                            "Hide projects panel"
+                        } else {
+                            "Show projects panel"
+                        })
+                        .text_size(px(11.))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.explorer_open = !this.explorer_open;
                             cx.notify();
-                        }
-                    }))
-                    .child(if self.explorer_open {
-                        "Hide projects"
-                    } else {
-                        "Show projects"
-                    }),
-            )
-            .child(
-                div()
-                    .id("toggle-inspector")
-                    .px(px(9.))
-                    .py(px(5.))
-                    .border_1()
-                    .border_color(rgb(c.line))
-                    .cursor_pointer()
-                    .focusable()
-                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                    .aria_label(if self.inspector_open {
-                        "Hide inspector"
-                    } else {
-                        "Show inspector"
-                    })
-                    .text_size(px(11.))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.inspector_open = !this.inspector_open;
-                        cx.notify();
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        }))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.explorer_open = !this.explorer_open;
+                                cx.notify();
+                            }
+                        }))
+                        .child(if self.explorer_open {
+                            "Hide projects"
+                        } else {
+                            "Show projects"
+                        }),
+                )
+            })
+            .when(!layout.compact, |this| {
+                this.child(
+                    div()
+                        .id("toggle-inspector")
+                        .px(px(9.))
+                        .py(px(5.))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .cursor_pointer()
+                        .focusable()
+                        .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                        .aria_label(if self.inspector_open {
+                            "Hide inspector"
+                        } else {
+                            "Show inspector"
+                        })
+                        .text_size(px(11.))
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.inspector_open = !this.inspector_open;
                             cx.notify();
-                        }
-                    }))
-                    .child(if self.inspector_open {
-                        "Hide inspector"
-                    } else {
-                        "Show inspector"
-                    }),
-            )
+                        }))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.inspector_open = !this.inspector_open;
+                                cx.notify();
+                            }
+                        }))
+                        .child(if self.inspector_open {
+                            "Hide inspector"
+                        } else {
+                            "Show inspector"
+                        }),
+                )
+            })
     }
 
     fn render_rail(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2354,10 +2381,15 @@ impl Workspace {
         pane
     }
 
-    fn render_page(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_page(
+        &self,
+        c: Palette,
+        layout: WorkspaceLayout,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let body = match self.page {
             Page::Projects => self.projects_page(c, cx),
-            Page::Overview => self.overview_page(c),
+            Page::Overview => self.overview_page(c, layout),
             Page::Transcript => self.transcript_page(c, cx),
             Page::Audio => self.audio_page(c, cx),
             Page::Runs => self.runs_page(c, cx),
@@ -2628,7 +2660,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn overview_page(&self, c: Palette) -> gpui::AnyElement {
+    fn overview_page(&self, c: Palette, layout: WorkspaceLayout) -> gpui::AnyElement {
         let Some(snapshot) = &self.snapshot else {
             return self
                 .placeholder_page(
@@ -2797,25 +2829,31 @@ impl Workspace {
                             .child(action),
                     ),
             )
-            .child(div().flex().flex_row().gap(px(10.)).children([
-                stat_card("Audio duration", format_duration(duration), c),
-                stat_card("Sources", snapshot.sources.len().to_string(), c),
-                stat_card(
-                    "Review items",
-                    snapshot.unresolved_review_items.len().to_string(),
-                    c,
-                ),
-                stat_card(
-                    "Doubtful segments",
-                    snapshot.doubtful_segments.to_string(),
-                    c,
-                ),
-                stat_card(
-                    "Low confidence words",
-                    snapshot.low_confidence_words.to_string(),
-                    c,
-                ),
-            ]))
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(layout.overview_columns)
+                    .gap(px(10.))
+                    .children([
+                        stat_card("Audio duration", format_duration(duration), c),
+                        stat_card("Sources", snapshot.sources.len().to_string(), c),
+                        stat_card(
+                            "Review items",
+                            snapshot.unresolved_review_items.len().to_string(),
+                            c,
+                        ),
+                        stat_card(
+                            "Doubtful segments",
+                            snapshot.doubtful_segments.to_string(),
+                            c,
+                        ),
+                        stat_card(
+                            "Low confidence words",
+                            snapshot.low_confidence_words.to_string(),
+                            c,
+                        ),
+                    ]),
+            )
             .child(
                 div()
                     .p(px(14.))
@@ -2836,7 +2874,8 @@ impl Workspace {
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .when(layout.stack_overview_sections, |this| this.flex_col())
+                    .when(!layout.stack_overview_sections, |this| this.flex_row())
                     .gap(px(10.))
                     .child(section_card(
                         "CURRENT TRANSCRIPT",
@@ -5822,7 +5861,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn render_inspector(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_inspector(&self, c: Palette, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let detail = if let Some(segment) = self.transcript.as_ref().and_then(|transcript| {
             transcript
                 .segments
@@ -6150,7 +6189,7 @@ impl Workspace {
                 .into_any_element()
         };
         div()
-            .w(px(284.))
+            .w(px(width))
             .flex()
             .flex_col()
             .bg(rgb(c.pane))
@@ -6194,7 +6233,6 @@ impl Workspace {
 
 fn stat_card(label: &'static str, value: String, c: Palette) -> impl IntoElement {
     div()
-        .flex_1()
         .p(px(12.))
         .border_1()
         .border_color(rgb(c.line))
@@ -6667,6 +6705,25 @@ mod tests {
         assert_eq!(segment_page_offset(200, AUDIO_SEGMENT_PAGE_SIZE), 200);
         assert_eq!(segment_page_offset(401, AUDIO_SEGMENT_PAGE_SIZE), 400);
         assert_eq!(segment_page_offset(401, 0), 0);
+    }
+
+    #[test]
+    fn responsive_layout_matches_partow_breakpoints() {
+        let compact = WorkspaceLayout::for_width(800.0);
+        assert!(compact.compact);
+        assert_eq!(compact.overview_columns, 2);
+
+        let medium = WorkspaceLayout::for_width(900.0);
+        assert!(!medium.compact);
+        assert_eq!(medium.overview_columns, 2);
+        assert_eq!(medium.inspector_width, 244.0);
+        assert!(medium.stack_overview_sections);
+
+        let wide = WorkspaceLayout::for_width(1440.0);
+        assert!(!wide.compact);
+        assert_eq!(wide.overview_columns, 5);
+        assert_eq!(wide.inspector_width, 284.0);
+        assert!(!wide.stack_overview_sections);
     }
 
     #[test]
