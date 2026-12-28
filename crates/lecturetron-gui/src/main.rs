@@ -136,6 +136,7 @@ struct Workspace {
     command_palette_index: usize,
     command_palette_query: String,
     transcript_review_filter: bool,
+    transcript_range_filter: Option<(f64, f64)>,
     revision_diff: Option<RevisionDiff>,
     review_items: Vec<ReviewItemSummary>,
     review_note_input: Entity<InputState>,
@@ -607,6 +608,7 @@ impl Workspace {
         self.global_defaults = effective_config(None).ok();
         self.revisions.clear();
         self.revision_diff = None;
+        self.transcript_range_filter = None;
         self.review_items.clear();
         self.transcript = None;
         self.selected_segment_id = None;
@@ -2271,13 +2273,23 @@ impl Workspace {
         let review_candidate_count = transcript
             .segments
             .iter()
-            .filter(|segment| segment.confidence.is_none_or(|value| value < 0.7))
+            .filter(|segment| {
+                let overlaps_range = self.transcript_range_filter.is_none_or(|(start, end)| {
+                    segment.end_seconds > start && segment.start_seconds < end
+                });
+                overlaps_range && segment.confidence.is_none_or(|value| value < 0.7)
+            })
             .count();
         let filtered_segments: Vec<_> = transcript
             .segments
             .iter()
             .filter(|segment| {
-                !self.transcript_review_filter || segment.confidence.is_none_or(|value| value < 0.7)
+                let overlaps_range = self.transcript_range_filter.is_none_or(|(start, end)| {
+                    segment.end_seconds > start && segment.start_seconds < end
+                });
+                overlaps_range
+                    && (!self.transcript_review_filter
+                        || segment.confidence.is_none_or(|value| value < 0.7))
             })
             .collect();
         let segment_start = self.segment_offset.min(filtered_segments.len());
@@ -2614,6 +2626,39 @@ impl Workspace {
                             }),
                     ),
             )
+            .when_some(self.transcript_range_filter, |this, (start, end)| {
+                this.child(
+                    div()
+                        .id("transcript-range-filter")
+                        .px(px(14.))
+                        .py(px(7.))
+                        .flex()
+                        .flex_row()
+                        .justify_between()
+                        .items_center()
+                        .bg(rgb(c.selected))
+                        .child(format!(
+                            "Reviewing audio range {}–{}",
+                            format_timestamp(start),
+                            format_timestamp(end)
+                        ))
+                        .child(
+                            div()
+                                .id("clear-transcript-range-filter")
+                                .px(px(8.))
+                                .py(px(4.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.transcript_range_filter = None;
+                                    this.segment_offset = 0;
+                                    cx.notify();
+                                }))
+                                .child("Clear range filter"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2999,6 +3044,27 @@ impl Workspace {
                                 } else {
                                     "Loop range"
                                 }),
+                        )
+                    })
+                    .when(range_ms.is_some(), |this| {
+                        this.child(
+                            div()
+                                .id("audio-review-range")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(range) = this.selected_range_seconds() {
+                                        this.transcript_range_filter = Some(range);
+                                        this.transcript_review_filter = false;
+                                        this.segment_offset = 0;
+                                        this.page = Page::Transcript;
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Review range"),
                         )
                     })
                     .when(
@@ -4704,6 +4770,7 @@ fn main() {
                         command_palette_index: 0,
                         command_palette_query: String::new(),
                         transcript_review_filter: false,
+                        transcript_range_filter: None,
                         revision_diff: None,
                         review_items: Vec::new(),
                         review_note_input: cx.new(|cx| InputState::new(window, cx)),
