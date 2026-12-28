@@ -45,6 +45,8 @@ enum Page {
     Settings,
 }
 
+const AUDIO_SEGMENT_PAGE_SIZE: usize = 200;
+
 #[derive(Clone, Copy)]
 enum PaletteCommand {
     NewProject,
@@ -1478,19 +1480,24 @@ impl Workspace {
             snapshot
                 .segments
                 .iter()
-                .find(|segment| {
+                .enumerate()
+                .find(|(_, segment)| {
                     segment.start_seconds <= self.playhead_seconds
                         && self.playhead_seconds < segment.end_seconds
                 })
-                .map(|segment| {
+                .map(|(index, segment)| {
                     (
+                        index,
                         segment.id.as_str().to_owned(),
                         segment.text.clone(),
                         snapshot.revision.status == "draft",
                     )
                 })
         });
-        if let Some((segment_id, text, editable)) = selected {
+        if let Some((index, segment_id, text, editable)) = selected {
+            if self.page == Page::Audio {
+                self.segment_offset = segment_page_offset(index, AUDIO_SEGMENT_PAGE_SIZE);
+            }
             self.selected_segment_id = Some(segment_id);
             self.selected_run = None;
             self.edit_buffer =
@@ -3469,6 +3476,11 @@ impl Workspace {
         let duration = waveform.duration_seconds;
         let stride = (waveform.buckets.len().saturating_add(799) / 800).max(1);
         let transcript = self.transcript.as_ref();
+        let segment_total = transcript.map_or(0, |item| item.segments.len());
+        let segment_start = self.segment_offset.min(segment_total);
+        let segment_end = segment_start
+            .saturating_add(AUDIO_SEGMENT_PAGE_SIZE)
+            .min(segment_total);
         let range_ms = self.selected_range_ms();
         let is_playing = self
             .playback
@@ -3863,6 +3875,99 @@ impl Workspace {
             )
             .child(
                 div()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .child(if segment_total == 0 {
+                        "No transcript segments".to_owned()
+                    } else {
+                        format!(
+                            "Transcript segments {}–{} of {}",
+                            segment_start + 1,
+                            segment_end,
+                            segment_total
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .when(segment_start > 0, |this| {
+                                this.child(
+                                    div()
+                                        .id("audio-segments-previous")
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .focus_visible(|style| {
+                                            style.border_2().border_color(rgb(c.blue))
+                                        })
+                                        .aria_label("Show previous transcript segment page")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.segment_offset = this
+                                                .segment_offset
+                                                .saturating_sub(AUDIO_SEGMENT_PAGE_SIZE);
+                                            cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.segment_offset = this
+                                                        .segment_offset
+                                                        .saturating_sub(AUDIO_SEGMENT_PAGE_SIZE);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child("Previous"),
+                                )
+                            })
+                            .when(segment_end < segment_total, |this| {
+                                this.child(
+                                    div()
+                                        .id("audio-segments-next")
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .focus_visible(|style| {
+                                            style.border_2().border_color(rgb(c.blue))
+                                        })
+                                        .aria_label("Show next transcript segment page")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.segment_offset = this
+                                                .segment_offset
+                                                .saturating_add(AUDIO_SEGMENT_PAGE_SIZE);
+                                            cx.notify();
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.segment_offset = this
+                                                        .segment_offset
+                                                        .saturating_add(AUDIO_SEGMENT_PAGE_SIZE);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .child("Next"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
                     .id("audio-segment-list")
                     .flex_1()
                     .min_h_0()
@@ -3870,7 +3975,13 @@ impl Workspace {
                     .children(
                         transcript
                             .into_iter()
-                            .flat_map(|snapshot| snapshot.segments.iter().take(200))
+                            .flat_map(|snapshot| {
+                                snapshot
+                                    .segments
+                                    .iter()
+                                    .skip(segment_start)
+                                    .take(AUDIO_SEGMENT_PAGE_SIZE)
+                            })
                             .map(|segment| {
                                 let selected = self.selected_segment_id.as_deref()
                                     == Some(segment.id.as_str());
@@ -6101,6 +6212,12 @@ fn audio_seek_target(key: &str, playhead_seconds: f64, duration_seconds: f64) ->
     }
 }
 
+fn segment_page_offset(index: usize, page_size: usize) -> usize {
+    index
+        .checked_div(page_size)
+        .map_or(0, |page| page * page_size)
+}
+
 fn format_action(action: lecturetron_ops::WorkspaceNextAction) -> &'static str {
     use lecturetron_ops::WorkspaceNextAction as A;
     match action {
@@ -6379,6 +6496,15 @@ mod tests {
         assert_eq!(audio_seek_target("home", 42.0, 90.0), Some(0.0));
         assert_eq!(audio_seek_target("end", 42.0, 90.0), Some(90.0));
         assert_eq!(audio_seek_target("tab", 42.0, 90.0), None);
+    }
+
+    #[test]
+    fn audio_segment_pages_cover_late_segments_without_unbounded_rows() {
+        assert_eq!(segment_page_offset(0, AUDIO_SEGMENT_PAGE_SIZE), 0);
+        assert_eq!(segment_page_offset(199, AUDIO_SEGMENT_PAGE_SIZE), 0);
+        assert_eq!(segment_page_offset(200, AUDIO_SEGMENT_PAGE_SIZE), 200);
+        assert_eq!(segment_page_offset(401, AUDIO_SEGMENT_PAGE_SIZE), 400);
+        assert_eq!(segment_page_offset(401, 0), 0);
     }
 
     #[test]
