@@ -3,7 +3,7 @@
 +==========================================================================+
 
 Status: implementation evidence, not a backend selection decision.
-Date: 27 December 2026
+Date: 29 December 2026
 
 MACHINE AND TOOLCHAIN
 ====================
@@ -39,6 +39,16 @@ The model loaded on AMD Radeon RX 5700 XT through Vulkan. The adapter
 transcribed one second of generated silence without using a recording. It
 returned the text "you". This demonstrates a working GPU load and inference
 call, and exposes a silence hallucination that later filtering must test.
+
+The Wavo Parakeet v3 Q8_0 model also completed one clean 5.64-second English
+FLEURS-R item on the RX 5700 XT Vulkan adapter in 2,129 ms and returned
+word-level timestamps. The item scored 12.99% CER and 14.29% WER. Its artifact
+SHA-256 is
+5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7. This is a
+single-item multilingual-model smoke check, not a quality, noise, long-form,
+or VRAM-fit qualification. The Wavo adapter now honors each loaded model's
+language-hint capability: Parakeet's automatic language detection does not
+accept a forced language, while Whisper continues to receive configured hints.
 
 The `backend_benchmark` example runs the same local audio file and model
 through explicitly requested CPU and Vulkan devices and emits JSON with load
@@ -84,7 +94,7 @@ JSON result output clean for scripts and future GUI job views.
 OPEN GATES
 ==========
 
-As of 28 December 2026, the shared English FLEURS-R eight-item smoke subset
+As of 29 December 2026, the shared English FLEURS-R eight-item smoke subset
 has been run clean and with synthetic 10 dB additive white noise. Whisper tiny
 Q8_0 through whisper.cpp CPU scored 18.63%/24.86% CER/WER clean and
 30.16%/45.41% on the synthetic variant. Wavo Whisper tiny Q8_0 through the
