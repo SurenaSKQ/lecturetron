@@ -843,12 +843,12 @@ impl Workspace {
                 Ok(snapshot) => {
                     self.transcript = Some(snapshot);
                     self.revision_diff = None;
-                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str()) {
-                        if let Some(buffer) = &self.edit_buffer {
-                            buffer.update(cx, |state, cx| {
-                                state.set_value(step.before.clone(), window, cx)
-                            });
-                        }
+                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str())
+                        && let Some(buffer) = &self.edit_buffer
+                    {
+                        buffer.update(cx, |state, cx| {
+                            state.set_value(step.before.clone(), window, cx)
+                        });
                     }
                     self.redo_stack.push(step);
                     self.error = None;
@@ -884,12 +884,12 @@ impl Workspace {
                 Ok(snapshot) => {
                     self.transcript = Some(snapshot);
                     self.revision_diff = None;
-                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str()) {
-                        if let Some(buffer) = &self.edit_buffer {
-                            buffer.update(cx, |state, cx| {
-                                state.set_value(step.after.clone(), window, cx)
-                            });
-                        }
+                    if self.selected_segment_id.as_deref() == Some(step.segment_id.as_str())
+                        && let Some(buffer) = &self.edit_buffer
+                    {
+                        buffer.update(cx, |state, cx| {
+                            state.set_value(step.after.clone(), window, cx)
+                        });
                     }
                     self.undo_stack.push(step);
                     self.error = None;
@@ -1300,12 +1300,11 @@ impl Workspace {
                     start_seconds,
                     self.playback_speed,
                 ));
-                if self.loop_range_enabled {
-                    if let Some((start, end)) = self.selected_range_seconds() {
-                        if let Some(playback) = &self.playback {
-                            playback.set_loop_range(Some((start, end)));
-                        }
-                    }
+                if self.loop_range_enabled
+                    && let Some((start, end)) = self.selected_range_seconds()
+                    && let Some(playback) = &self.playback
+                {
+                    playback.set_loop_range(Some((start, end)));
                 }
                 self.playhead_seconds = start_seconds;
                 self.error = None;

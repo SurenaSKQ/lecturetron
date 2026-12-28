@@ -105,13 +105,11 @@ impl AudioPlayback {
                     if worker_playing.load(Ordering::Acquire)
                         && let Some((start, end)) = loop_range
                         && current_position >= end
+                        && let Err(error) = player.try_seek(start)
+                        && let Ok(mut shared_error) = worker_error.lock()
                     {
-                        if let Err(error) = player.try_seek(start)
-                            && let Ok(mut shared_error) = worker_error.lock()
-                        {
-                            *shared_error = Some(format!("Could not loop audio range: {error}"));
-                            loop_range = None;
-                        }
+                        *shared_error = Some(format!("Could not loop audio range: {error}"));
+                        loop_range = None;
                     }
                     worker_position
                         .store(player.get_pos().as_secs_f64().to_bits(), Ordering::Release);
