@@ -1,6 +1,7 @@
 //! Typed defaults and named workflow profiles.
 
 use lecturetron_domain::DevicePreference;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -207,7 +208,15 @@ pub struct PostprocessSettings {
     pub collapse_repeats: bool,
     #[serde(default = "default_max_word_repeat")]
     pub max_word_repeat: u32,
+    #[serde(default = "default_drop_music_tags")]
+    pub drop_music_tags: bool,
+    #[serde(default = "default_music_tag_patterns")]
+    pub music_tag_patterns: Vec<String>,
     pub drop_hallucinations: bool,
+    #[serde(default = "default_hallucination_patterns")]
+    pub hallucination_patterns: Vec<String>,
+    #[serde(default = "default_min_segment_chars")]
+    pub min_segment_chars: u32,
     pub sentence_split: bool,
     pub persian_normalize: bool,
     pub persian_digits: bool,
@@ -225,6 +234,32 @@ fn default_filler_words() -> Vec<String> {
 
 fn default_max_word_repeat() -> u32 {
     3
+}
+
+fn default_drop_music_tags() -> bool {
+    true
+}
+
+fn default_music_tag_patterns() -> Vec<String> {
+    [r"^\s*[\(\[]\s*(music|موسیقی|آهنگ|instrumental|applause|تشویق)\s*[\)\]]\s*$"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn default_hallucination_patterns() -> Vec<String> {
+    [
+        r"^\s*[\[\(](?:music|موسیقی|آهنگ|درگوشی|silence|سکوت)[\]\)]\s*$",
+        r"^[\s\.\!\?\,\u060c\u061b\u061f\:\;\-–—…]+$",
+        r"^\s*(?:music|applause|instrumental|background noise)\s*$",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn default_min_segment_chars() -> u32 {
+    1
 }
 
 /// Full effective configuration used by a planned or active run.
@@ -298,7 +333,11 @@ impl Default for EffectiveConfig {
                 filler_words: default_filler_words(),
                 collapse_repeats: true,
                 max_word_repeat: default_max_word_repeat(),
+                drop_music_tags: default_drop_music_tags(),
+                music_tag_patterns: default_music_tag_patterns(),
                 drop_hallucinations: true,
+                hallucination_patterns: default_hallucination_patterns(),
+                min_segment_chars: default_min_segment_chars(),
                 sentence_split: true,
                 persian_normalize: true,
                 persian_digits: true,
@@ -355,7 +394,11 @@ pub struct ProfilePatch {
     pub filler_words: Option<Vec<String>>,
     pub collapse_repeats: Option<bool>,
     pub max_word_repeat: Option<u32>,
+    pub drop_music_tags: Option<bool>,
+    pub music_tag_patterns: Option<Vec<String>>,
     pub drop_hallucinations: Option<bool>,
+    pub hallucination_patterns: Option<Vec<String>>,
+    pub min_segment_chars: Option<u32>,
     pub sentence_split: Option<bool>,
     pub persian_normalize: Option<bool>,
     pub persian_digits: Option<bool>,
@@ -448,10 +491,20 @@ impl ProfilePatch {
         assign!(config.postprocess.filler_words, self.filler_words);
         assign!(config.postprocess.collapse_repeats, self.collapse_repeats);
         assign!(config.postprocess.max_word_repeat, self.max_word_repeat);
+        assign!(config.postprocess.drop_music_tags, self.drop_music_tags);
+        assign!(
+            config.postprocess.music_tag_patterns,
+            self.music_tag_patterns
+        );
         assign!(
             config.postprocess.drop_hallucinations,
             self.drop_hallucinations
         );
+        assign!(
+            config.postprocess.hallucination_patterns,
+            self.hallucination_patterns
+        );
+        assign!(config.postprocess.min_segment_chars, self.min_segment_chars);
         assign!(config.postprocess.sentence_split, self.sentence_split);
         assign!(config.postprocess.persian_normalize, self.persian_normalize);
         assign!(config.postprocess.persian_digits, self.persian_digits);
@@ -707,6 +760,17 @@ pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
         ));
     }
     if config
+        .postprocess
+        .music_tag_patterns
+        .iter()
+        .chain(&config.postprocess.hallucination_patterns)
+        .any(|pattern| Regex::new(pattern).is_err())
+    {
+        return Err(ConfigError::InvalidValue(
+            "post-processing filters must contain valid regular expressions",
+        ));
+    }
+    if config
         .model
         .max_vram_gb
         .is_some_and(|budget| !budget.is_finite() || budget <= 0.0)
@@ -893,6 +957,10 @@ mod tests {
             .expect("postprocess object");
         postprocess.remove("filler_words");
         postprocess.remove("max_word_repeat");
+        postprocess.remove("drop_music_tags");
+        postprocess.remove("music_tag_patterns");
+        postprocess.remove("hallucination_patterns");
+        postprocess.remove("min_segment_chars");
 
         let decoded: EffectiveConfig = serde_json::from_value(value).expect("legacy config loads");
 
@@ -908,6 +976,16 @@ mod tests {
         assert!(decoded.denoise.denoise_only_speech);
         assert_eq!(decoded.postprocess.filler_words, default_filler_words());
         assert_eq!(decoded.postprocess.max_word_repeat, 3);
+        assert!(decoded.postprocess.drop_music_tags);
+        assert_eq!(
+            decoded.postprocess.music_tag_patterns,
+            default_music_tag_patterns()
+        );
+        assert_eq!(
+            decoded.postprocess.hallucination_patterns,
+            default_hallucination_patterns()
+        );
+        assert_eq!(decoded.postprocess.min_segment_chars, 1);
     }
 
     #[test]
@@ -943,6 +1021,19 @@ mod tests {
             validate(&config),
             Err(ConfigError::InvalidValue(
                 "maximum repeated-character count must be at least two"
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_postprocess_filter_patterns() {
+        let mut config = EffectiveConfig::default();
+        config.postprocess.hallucination_patterns = vec!["[".to_owned()];
+
+        assert_eq!(
+            validate(&config),
+            Err(ConfigError::InvalidValue(
+                "post-processing filters must contain valid regular expressions"
             ))
         );
     }

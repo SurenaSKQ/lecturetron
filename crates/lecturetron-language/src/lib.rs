@@ -3,7 +3,7 @@
 //! so combining repairs remain idempotent.
 
 use lecturetron_config::{EffectiveConfig, PostprocessSettings};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
 
@@ -13,19 +13,25 @@ const ZWNJ: char = '\u{200c}';
 #[derive(Clone, Debug)]
 pub struct PersianNormalizer {
     pub settings: PostprocessSettings,
+    music_tag_patterns: Vec<Regex>,
+    hallucination_patterns: Vec<Regex>,
 }
 
 impl Default for PersianNormalizer {
     fn default() -> Self {
-        Self {
-            settings: EffectiveConfig::default().postprocess,
-        }
+        Self::with_settings(EffectiveConfig::default().postprocess)
     }
 }
 
 impl PersianNormalizer {
     pub fn with_settings(settings: PostprocessSettings) -> Self {
-        Self { settings }
+        let music_tag_patterns = compile_patterns(&settings.music_tag_patterns);
+        let hallucination_patterns = compile_patterns(&settings.hallucination_patterns);
+        Self {
+            settings,
+            music_tag_patterns,
+            hallucination_patterns,
+        }
     }
 
     /// Normalize text in the same sequence as the established Python path.
@@ -61,6 +67,44 @@ impl PersianNormalizer {
         }
         collapse_spaces(&out)
     }
+
+    /// Filters empty, non-speech, and configured hallucination segments.
+    pub fn should_drop(&self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return true;
+        }
+        if self.settings.drop_music_tags && matches_any(text, &self.music_tag_patterns) {
+            return true;
+        }
+        if self.settings.drop_hallucinations && matches_any(text, &self.hallucination_patterns) {
+            return true;
+        }
+        if !text
+            .chars()
+            .any(|ch| is_arabic_letter(ch) || ch.is_ascii_alphabetic())
+        {
+            return true;
+        }
+        self.settings.min_segment_chars > 0
+            && text.chars().count() < self.settings.min_segment_chars as usize
+    }
+}
+
+fn compile_patterns(patterns: &[String]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .filter_map(|pattern| {
+            RegexBuilder::new(pattern)
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
+        .collect()
+}
+
+fn matches_any(text: &str, patterns: &[Regex]) -> bool {
+    patterns.iter().any(|pattern| pattern.is_match(text))
 }
 
 pub fn normalize_letters(text: &str) -> String {
@@ -513,5 +557,22 @@ mod tests {
         let mut config = PersianNormalizer::default();
         config.settings.enabled = false;
         assert_eq!(config.normalize("كتاب 2024"), "كتاب 2024");
+    }
+
+    #[test]
+    fn drops_non_speech_tags_punctuation_and_too_short_segments() {
+        let normalizer = PersianNormalizer::default();
+        assert!(normalizer.should_drop(""));
+        assert!(normalizer.should_drop("[silence]"));
+        assert!(normalizer.should_drop("[MUSIC]"));
+        assert!(normalizer.should_drop("!!!"));
+        assert!(normalizer.should_drop("123"));
+        assert!(!normalizer.should_drop("درس"));
+
+        let mut settings = EffectiveConfig::default().postprocess;
+        settings.min_segment_chars = 4;
+        let normalizer = PersianNormalizer::with_settings(settings);
+        assert!(normalizer.should_drop("Hi"));
+        assert!(!normalizer.should_drop("Hello"));
     }
 }

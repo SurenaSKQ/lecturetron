@@ -1302,11 +1302,23 @@ pub fn create_normalized_revision(
     let config = project_effective_config(project.path(), None)?;
     let normalizer = PersianNormalizer::with_settings(config.postprocess);
     let snapshot = project.revision_snapshot(&revision_id)?;
+    let mut delete_segments = Vec::new();
+    let mut text_edits = Vec::new();
     for segment in snapshot.segments {
         let normalized = normalizer.normalize(&segment.text);
-        if normalized != segment.text {
-            project.edit_segment_text(&revision_id, &segment.id, &normalized)?;
+        if normalizer.should_drop(&normalized) {
+            delete_segments.push(segment.id);
+            continue;
         }
+        if normalized != segment.text {
+            text_edits.push((segment.id, normalized));
+        }
+    }
+    for segment_id in delete_segments {
+        project.delete_segment(&revision_id, &segment_id)?;
+    }
+    for (segment_id, text) in text_edits {
+        project.edit_segment_text(&revision_id, &segment_id, &text)?;
     }
     Ok(revision_id)
 }
@@ -2087,6 +2099,16 @@ mod tests {
                 confidence: None,
                 words: Vec::new(),
             },
+            Segment {
+                id: SegmentId::new("engine-segment-4").expect("segment identifier"),
+                start_seconds: 4.1,
+                end_seconds: 4.8,
+                text: "[silence]".to_owned(),
+                language_tag: Some("fa".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
         ];
         store
             .save_chunk(
@@ -2094,7 +2116,7 @@ mod tests {
                 ChunkSave {
                     ordinal: 0,
                     start_seconds: 0.0,
-                    end_seconds: 4.0,
+                    end_seconds: 5.0,
                     segments: &segments,
                     elapsed_ms: 500,
                     error: None,
@@ -2131,6 +2153,7 @@ mod tests {
         assert!(draft.segments[0].words.is_empty());
         assert_eq!(draft.segments[1].text, "درس");
         assert_eq!(draft.segments[2].text, "مووود");
+        assert_eq!(draft.segments.len(), 3);
         let diff = compare_revisions(
             &project.path,
             engine_revision.as_str(),
@@ -2139,7 +2162,7 @@ mod tests {
         .expect("revision comparison succeeds");
         assert_eq!(diff.edited, 2);
         assert_eq!(diff.added, 0);
-        assert_eq!(diff.removed, 0);
+        assert_eq!(diff.removed, 1);
         let first_change = diff
             .changes
             .iter()
