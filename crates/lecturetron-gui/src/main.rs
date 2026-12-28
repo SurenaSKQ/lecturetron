@@ -164,6 +164,24 @@ impl DiagnosticSort {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ProjectSettingAction {
+    PersianNormalization,
+    WordTimestamps,
+    ChunkTarget,
+    Parallelism,
+    Denoise,
+    DenoiseStrength,
+    Loudness,
+    VadBackend,
+    Language,
+    Task,
+    Fillers,
+    Repeats,
+    PersianDigits,
+    HalfSpace,
+}
+
 struct Workspace {
     page: Page,
     projects: Vec<ProjectSummary>,
@@ -837,6 +855,109 @@ impl Workspace {
             Err(error) => self.error = Some(format!("Could not save project setting: {error}")),
         }
         cx.notify();
+    }
+
+    fn activate_project_setting(&mut self, action: ProjectSettingAction, cx: &mut Context<Self>) {
+        self.update_project_config(cx, |config| match action {
+            ProjectSettingAction::PersianNormalization => {
+                config.postprocess.persian_normalize = !config.postprocess.persian_normalize
+            }
+            ProjectSettingAction::WordTimestamps => {
+                config.model.word_timestamps = !config.model.word_timestamps
+            }
+            ProjectSettingAction::ChunkTarget => {
+                let target: f64 = if config.chunking.target_seconds < 45.0 {
+                    60.0
+                } else if config.chunking.target_seconds < 75.0 {
+                    90.0
+                } else {
+                    30.0
+                };
+                config.chunking.target_seconds = target.min(config.chunking.max_seconds);
+            }
+            ProjectSettingAction::Parallelism => {
+                config.chunking.parallel_chunks = match config.chunking.parallel_chunks {
+                    0 | 1 => 2,
+                    2 => 4,
+                    _ => 1,
+                }
+            }
+            ProjectSettingAction::Denoise => {
+                config.denoise.enabled = !config.denoise.enabled;
+                config.denoise.method = if config.denoise.enabled {
+                    DenoiseMethod::SpectralGate
+                } else {
+                    DenoiseMethod::None
+                };
+            }
+            ProjectSettingAction::DenoiseStrength => {
+                let steps = [0.5_f32, 0.65, 0.8, 0.95];
+                let current = steps
+                    .iter()
+                    .position(|step| (config.denoise.noise_reduction_strength - step).abs() < 0.01)
+                    .unwrap_or(2);
+                config.denoise.noise_reduction_strength = steps[(current + 1) % steps.len()];
+            }
+            ProjectSettingAction::Loudness => {
+                config.denoise.loudness = match config.denoise.loudness {
+                    Loudness::None => Loudness::Peak,
+                    Loudness::Peak => Loudness::Rms,
+                    Loudness::Rms => Loudness::Ebu,
+                    Loudness::Ebu => Loudness::None,
+                }
+            }
+            ProjectSettingAction::VadBackend => {
+                config.chunking.vad_backend = match config.chunking.vad_backend {
+                    VadBackend::Energy => VadBackend::None,
+                    VadBackend::None | VadBackend::Silero => VadBackend::Energy,
+                }
+            }
+            ProjectSettingAction::Language => {
+                config.model.language = match config.model.language.as_deref() {
+                    Some("fa") => Some("en".to_owned()),
+                    Some("en") => None,
+                    _ => Some("fa".to_owned()),
+                }
+            }
+            ProjectSettingAction::Task => {
+                config.model.task = match config.model.task {
+                    lecturetron_config::Task::Transcribe => {
+                        lecturetron_config::Task::TranslateToEnglish
+                    }
+                    lecturetron_config::Task::TranslateToEnglish => {
+                        lecturetron_config::Task::Transcribe
+                    }
+                }
+            }
+            ProjectSettingAction::Fillers => {
+                config.postprocess.remove_fillers = !config.postprocess.remove_fillers
+            }
+            ProjectSettingAction::Repeats => {
+                config.postprocess.collapse_repeats = !config.postprocess.collapse_repeats
+            }
+            ProjectSettingAction::PersianDigits => {
+                config.postprocess.persian_digits = !config.postprocess.persian_digits
+            }
+            ProjectSettingAction::HalfSpace => {
+                config.postprocess.fix_half_space = !config.postprocess.fix_half_space
+            }
+        });
+    }
+
+    fn activate_device_setting(
+        &mut self,
+        device_choices: &[DevicePreference],
+        cx: &mut Context<Self>,
+    ) {
+        self.update_project_config(cx, |config| {
+            if !device_choices.is_empty() {
+                let current = device_choices
+                    .iter()
+                    .position(|device| device == &config.model.device)
+                    .unwrap_or(0);
+                config.model.device = device_choices[(current + 1) % device_choices.len()].clone();
+            }
+        });
     }
 
     fn toggle_profile_preview(
@@ -4262,6 +4383,7 @@ impl Workspace {
                         let device_choices = device_choices.clone();
                         this.child(div().mt(px(12.)).font_weight(FontWeight::SEMIBOLD).child("Project overrides · saved immediately"))
                             .when(editing_enabled, |this| {
+                                let key_device_choices = device_choices.clone();
                                 this.child(
                                     div()
                                         .flex()
@@ -4277,12 +4399,15 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.update_project_config(cx, |config| {
-                                                        config.postprocess.persian_normalize = !config.postprocess.persian_normalize;
-                                                    });
-                                                }))
-                                                .child(format!("Persian normalization: {}", if persian { "On" } else { "Off" })),
+                                            .focusable()
+                                            .aria_label("Persian normalization")
+                                                .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::PersianNormalization, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::PersianNormalization, cx);
+                                                }
+                                            }))
+                                            .child(format!("Persian normalization: {}", if persian { "On" } else { "Off" })),
                                         )
                                         .child(
                                             div()
@@ -4292,12 +4417,15 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.update_project_config(cx, |config| {
-                                                        config.model.word_timestamps = !config.model.word_timestamps;
-                                                    });
-                                                }))
-                                                .child(format!("Word timestamps: {}", if word_timestamps { "On" } else { "Off" })),
+                                            .focusable()
+                                            .aria_label("Word timestamps")
+                                                .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::WordTimestamps, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::WordTimestamps, cx);
+                                                }
+                                            }))
+                                            .child(format!("Word timestamps: {}", if word_timestamps { "On" } else { "Off" })),
                                         )
                                         .child(
                                             div()
@@ -4307,20 +4435,15 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.update_project_config(cx, |config| {
-                                                        let target: f64 = if config.chunking.target_seconds < 45.0 {
-                                                            60.0
-                                                        } else if config.chunking.target_seconds < 75.0 {
-                                                            90.0
-                                                        } else {
-                                                            30.0
-                                                        };
-                                                        config.chunking.target_seconds =
-                                                            target.min(config.chunking.max_seconds);
-                                                    });
-                                                }))
-                                                .child(format!("Chunk target: {:.0}s", chunk_target)),
+                                            .focusable()
+                                            .aria_label("Chunk target")
+                                                .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::ChunkTarget, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::ChunkTarget, cx);
+                                                }
+                                            }))
+                                            .child(format!("Chunk target: {:.0}s", chunk_target)),
                                         )
                                         .child(
                                             div()
@@ -4330,12 +4453,15 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.update_project_config(cx, |config| {
-                                                        config.chunking.parallel_chunks = match config.chunking.parallel_chunks { 0 | 1 => 2, 2 => 4, _ => 1 };
-                                                    });
-                                                }))
-                                                .child(format!("Parallel chunks: {parallel}")),
+                                            .focusable()
+                                            .aria_label("Parallel chunks")
+                                                .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Parallelism, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::Parallelism, cx);
+                                                }
+                                            }))
+                                            .child(format!("Parallel chunks: {parallel}")),
                                         )
                                         .child(
                                             div()
@@ -4345,16 +4471,13 @@ impl Workspace {
                                                 .border_1()
                                                 .border_color(rgb(c.line))
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.update_project_config(cx, |config| {
-                                                        let current = device_choices
-                                                            .iter()
-                                                            .position(|device| device == &config.model.device)
-                                                            .unwrap_or(0);
-                                                        config.model.device = device_choices
-                                                            [(current + 1) % device_choices.len()]
-                                                            .clone();
-                                                    });
+                                                .focusable()
+                                                .aria_label("Device preference")
+                                                .on_click(cx.listener(move |this, _, _, cx| this.activate_device_setting(&device_choices, cx)))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.activate_device_setting(&key_device_choices, cx);
+                                                    }
                                                 }))
                                                 .child(format!("Device: {selected_device}")),
                                         ),
@@ -4397,15 +4520,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.denoise.enabled = !config.denoise.enabled;
-                                                    config.denoise.method = if config.denoise.enabled {
-                                                        DenoiseMethod::SpectralGate
-                                                    } else {
-                                                        DenoiseMethod::None
-                                                    };
-                                                });
+                                            .focusable()
+                                            .aria_label("Denoise")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Denoise, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::Denoise, cx);
+                                                }
                                             }))
                                             .child(format!("Denoise: {} · {:?}", if denoise_enabled { "On" } else { "Off" }, denoise_method)),
                                     )
@@ -4417,12 +4538,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    let steps = [0.5_f32, 0.65, 0.8, 0.95];
-                                                    let current = steps.iter().position(|step| (config.denoise.noise_reduction_strength - step).abs() < 0.01).unwrap_or(2);
-                                                    config.denoise.noise_reduction_strength = steps[(current + 1) % steps.len()];
-                                                });
+                                            .focusable()
+                                            .aria_label("Noise reduction")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::DenoiseStrength, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::DenoiseStrength, cx);
+                                                }
                                             }))
                                             .child(format!("Noise reduction: {:.0}%", denoise_strength * 100.)),
                                     )
@@ -4434,15 +4556,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.denoise.loudness = match config.denoise.loudness {
-                                                        Loudness::None => Loudness::Peak,
-                                                        Loudness::Peak => Loudness::Rms,
-                                                        Loudness::Rms => Loudness::Ebu,
-                                                        Loudness::Ebu => Loudness::None,
-                                                    };
-                                                });
+                                            .focusable()
+                                            .aria_label("Loudness")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Loudness, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::Loudness, cx);
+                                                }
                                             }))
                                             .child(format!("Loudness: {loudness:?}")),
                                     )
@@ -4454,13 +4574,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.chunking.vad_backend = match config.chunking.vad_backend {
-                                                        VadBackend::Energy => VadBackend::None,
-                                                        VadBackend::None | VadBackend::Silero => VadBackend::Energy,
-                                                    };
-                                                });
+                                            .focusable()
+                                            .aria_label("Chunk speech detection")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::VadBackend, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::VadBackend, cx);
+                                                }
                                             }))
                                             .child(format!("Chunk speech detection: {vad_backend:?}")),
                                     )
@@ -4494,14 +4614,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.model.language = match config.model.language.as_deref() {
-                                                        Some("fa") => Some("en".to_owned()),
-                                                        Some("en") => None,
-                                                        _ => Some("fa".to_owned()),
-                                                    };
-                                                });
+                                            .focusable()
+                                            .aria_label("Language hint")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Language, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::Language, cx);
+                                                }
                                             }))
                                             .child(format!("Language hint: {}", language.as_deref().unwrap_or("Automatic"))),
                                     )
@@ -4513,13 +4632,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.model.task = match config.model.task {
-                                                        lecturetron_config::Task::Transcribe => lecturetron_config::Task::TranslateToEnglish,
-                                                        lecturetron_config::Task::TranslateToEnglish => lecturetron_config::Task::Transcribe,
-                                                    };
-                                                });
+                                            .focusable()
+                                            .aria_label("Task")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Task, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::Task, cx);
+                                                }
                                             }))
                                             .child(format!("Task: {task:?}")),
                                     )
@@ -4531,10 +4650,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.postprocess.remove_fillers = !config.postprocess.remove_fillers;
-                                                });
+                                            .focusable()
+                                            .aria_label("Remove fillers")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Fillers, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::Fillers, cx);
+                                                }
                                             }))
                                             .child(format!("Remove fillers: {}", if project_config.postprocess.remove_fillers { "On" } else { "Off" })),
                                     )
@@ -4546,10 +4668,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.postprocess.collapse_repeats = !config.postprocess.collapse_repeats;
-                                                });
+                                            .focusable()
+                                            .aria_label("Collapse repeats")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::Repeats, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::Repeats, cx);
+                                                }
                                             }))
                                             .child(format!("Collapse repeats: {}", if project_config.postprocess.collapse_repeats { "On" } else { "Off" })),
                                     )
@@ -4561,10 +4686,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.postprocess.persian_digits = !config.postprocess.persian_digits;
-                                                });
+                                            .focusable()
+                                            .aria_label("Persian digits")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::PersianDigits, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::PersianDigits, cx);
+                                                }
                                             }))
                                             .child(format!("Persian digits: {}", if project_config.postprocess.persian_digits { "On" } else { "Off" })),
                                     )
@@ -4576,10 +4704,13 @@ impl Workspace {
                                             .border_1()
                                             .border_color(rgb(c.line))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_project_config(cx, |config| {
-                                                    config.postprocess.fix_half_space = !config.postprocess.fix_half_space;
-                                                });
+                                            .focusable()
+                                            .aria_label("Persian half-space")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::HalfSpace, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::HalfSpace, cx);
+                                                }
                                             }))
                                             .child(format!("Persian half-space: {}", if project_config.postprocess.fix_half_space { "On" } else { "Off" })),
                                     )
