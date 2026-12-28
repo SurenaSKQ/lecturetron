@@ -9,6 +9,12 @@ license.workspace = true
 name = "lecturetron-gui"
 path = "src/main.rs"
 
+[features]
+default = []
+whisper-cpp = ["lecturetron-ops/whisper-cpp"]
+whisper-cuda = ["lecturetron-ops/whisper-cuda"]
+whisper-vulkan = ["lecturetron-ops/whisper-vulkan"]
+
 [dependencies]
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image"] }
 gpui-base = "=1.1.0"
