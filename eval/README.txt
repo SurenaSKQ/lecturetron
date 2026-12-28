@@ -26,6 +26,9 @@ To score available outputs for every manifest item:
   cargo run -p lecturetron-cli -- eval corpus \
       --manifest eval/manifest.toml --hypothesis-dir out/
 
+To produce raw outputs with a selected Rust adapter, model, and device, use
+`lecturetron eval transcribe`; see docs/evaluation.txt for the full command.
+
 docs/evaluation.txt holds the format, the rules for writing a reference
 and the way to score an engine.
 

@@ -15,7 +15,7 @@ use lecturetron_ops::{
     preview_source_plan, profile_catalog, project_effective_config, publish_revision, reexport,
     resolve_revision_review_item, restore_engine_segment, revision_catalog, revision_review_items,
     revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
-    transcribe_source_with_control, workspace_snapshot,
+    transcribe_source_with_control, validate_model_selection, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -76,6 +76,30 @@ enum EvalCommand {
         hypothesis_dir: std::path::PathBuf,
         #[arg(long)]
         item: Option<String>,
+    },
+    Transcribe {
+        #[arg(long)]
+        manifest: std::path::PathBuf,
+        #[arg(long)]
+        model_id: String,
+        #[arg(long)]
+        model_path: std::path::PathBuf,
+        #[arg(long, value_enum, default_value_t)]
+        backend: BackendArg,
+        #[arg(long, default_value = "eval-out")]
+        output_dir: std::path::PathBuf,
+        #[arg(long, default_value = "eval-runs")]
+        state_dir: std::path::PathBuf,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        cpu: bool,
+        #[arg(long)]
+        cuda_device: Option<u32>,
+        #[arg(long)]
+        vulkan: bool,
+        #[arg(long)]
+        vulkan_adapter: Option<String>,
     },
 }
 
@@ -374,6 +398,41 @@ enum Output {
     EffectiveConfig(EffectiveConfig),
     Evaluation(lecturetron_eval::CerScore),
     EvalCorpus(lecturetron_eval::CorpusScore),
+    EvalRun(EvalRunReport),
+}
+
+#[derive(Serialize)]
+struct EvalRunReport {
+    schema_version: u32,
+    corpus: String,
+    model_id: String,
+    backend: String,
+    profile: Option<String>,
+    project_path: std::path::PathBuf,
+    output_dir: std::path::PathBuf,
+    items: Vec<EvalRunItem>,
+}
+
+#[derive(Serialize)]
+struct EvalRunItem {
+    item: String,
+    run_id: String,
+    revision_id: String,
+    actual_device_json: Option<String>,
+    segment_count: usize,
+    elapsed_ms: Option<i64>,
+    transcript_path: std::path::PathBuf,
+}
+
+struct EvalRunRequest<'a> {
+    manifest_path: &'a std::path::Path,
+    model_id: &'a str,
+    model_path: &'a std::path::Path,
+    backend: AsrBackend,
+    output_dir: &'a std::path::Path,
+    state_dir: &'a std::path::Path,
+    profile: Option<&'a str>,
+    device: DevicePreference,
 }
 
 #[derive(Serialize)]
@@ -400,6 +459,10 @@ enum CliError {
     ModelFetch(#[from] ModelFetchError),
     #[error(transparent)]
     Evaluation(#[from] lecturetron_eval::EvalError),
+    #[error("evaluation output directory already exists: {0}")]
+    OutputDirectoryExists(std::path::PathBuf),
+    #[error("evaluation run failed: {0}")]
+    EvaluationRun(String),
     #[error("could not install Ctrl+C handler: {0}")]
     SignalHandler(#[from] ctrlc::Error),
     #[error("--start-ms and --end-ms must be supplied together")]
@@ -448,6 +511,31 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 item.as_deref(),
             )?)
         }
+        Command::Eval {
+            command:
+                EvalCommand::Transcribe {
+                    manifest,
+                    model_id,
+                    model_path,
+                    backend,
+                    output_dir,
+                    state_dir,
+                    profile,
+                    cpu,
+                    cuda_device,
+                    vulkan,
+                    vulkan_adapter,
+                },
+        } => Output::EvalRun(run_eval_corpus(EvalRunRequest {
+            manifest_path: &manifest,
+            model_id: &model_id,
+            model_path: &model_path,
+            backend: backend.into(),
+            output_dir: &output_dir,
+            state_dir: &state_dir,
+            profile: profile.as_deref(),
+            device: device_preference(cpu, cuda_device, vulkan, vulkan_adapter),
+        })?),
         Command::Models { command: None } => Output::Models(model_catalog()),
         Command::Models {
             command:
@@ -567,6 +655,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 model_id,
                 backend: backend.into(),
                 profile: profile.as_deref(),
+                language_override: None,
                 device,
                 resume_run_id: None,
             })?)
@@ -597,6 +686,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 model_id,
                 backend: backend.into(),
                 profile: profile.as_deref(),
+                language_override: None,
                 device,
                 resume_run_id: Some(&run_id),
             })?)
@@ -835,6 +925,132 @@ fn transcribe_with_interrupt(request: RunRequest<'_>) -> Result<RunExecutionSumm
     ctrlc::set_handler(cancel_handler(control.clone()))?;
     eprintln!("Press Ctrl+C to cancel after the active chunk is saved.");
     Ok(transcribe_source_with_control(request, &control)?)
+}
+
+fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliError> {
+    let EvalRunRequest {
+        manifest_path,
+        model_id,
+        model_path,
+        backend,
+        output_dir,
+        state_dir,
+        profile,
+        device,
+    } = request;
+    let corpus = lecturetron_eval::load_eval_set(manifest_path)?;
+    let _ = effective_config(profile)?;
+    for item in &corpus.items {
+        if !item.audio.is_file() {
+            return Err(CliError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("evaluation audio not found: {}", item.audio.display()),
+            )));
+        }
+        lecturetron_eval::read_reference(&item.reference)?;
+    }
+    if !model_path.is_file() {
+        return Err(CliError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("model artifact not found: {}", model_path.display()),
+        )));
+    }
+    validate_model_selection(model_path, backend, &device, model_id)?;
+    if output_dir.exists() {
+        return Err(CliError::OutputDirectoryExists(output_dir.to_path_buf()));
+    }
+    if let Some(parent) = output_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::create_dir(output_dir)?;
+    let project = create_project(
+        state_dir,
+        &format!("Evaluation {} - {}", corpus.name, model_id),
+    )?;
+    eprintln!("Persisting run history in {}", project.path.display());
+    let control = RunControl::default();
+    ctrlc::set_handler(cancel_handler(control.clone()))?;
+    eprintln!("Press Ctrl+C to stop after the active chunk is saved.");
+    let mut items = Vec::with_capacity(corpus.items.len());
+    for item in &corpus.items {
+        let source = add_audio_source(&project.path, &item.audio, false)?;
+        let summary = transcribe_source_with_control(
+            RunRequest {
+                project_path: &project.path,
+                source_id: Some(source.id.as_str()),
+                model_path,
+                model_id,
+                backend,
+                profile,
+                language_override: Some(&item.language),
+                device: device.clone(),
+                resume_run_id: None,
+            },
+            &control,
+        )?;
+        if summary.run.state != "complete" {
+            return Err(CliError::EvaluationRun(format!(
+                "item {} ended in state {}",
+                item.id, summary.run.state
+            )));
+        }
+        let revision_id = summary.run.output_revision_id.as_ref().ok_or_else(|| {
+            CliError::EvaluationRun("engine revision was not materialized".to_owned())
+        })?;
+        let snapshot = revision_snapshot(&project.path, revision_id.as_str())?;
+        let transcript = snapshot
+            .segments
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let transcript_path = output_dir.join(format!("{}.txt", item.id));
+        write_new_transcript(&transcript_path, transcript.as_bytes())?;
+        items.push(EvalRunItem {
+            item: item.id.clone(),
+            run_id: summary.run.id.as_str().to_owned(),
+            revision_id: revision_id.as_str().to_owned(),
+            actual_device_json: summary.run.actual_device_json,
+            segment_count: summary.segment_count,
+            elapsed_ms: summary.run.elapsed_ms,
+            transcript_path,
+        });
+    }
+    Ok(EvalRunReport {
+        schema_version: 1,
+        corpus: corpus.name,
+        model_id: model_id.to_owned(),
+        backend: match backend {
+            AsrBackend::Wavo => "wavo",
+            AsrBackend::WhisperCpp => "whisper_cpp",
+        }
+        .to_owned(),
+        profile: profile.map(str::to_owned),
+        project_path: project.path,
+        output_dir: output_dir.to_path_buf(),
+        items,
+    })
+}
+
+fn write_new_transcript(path: &std::path::Path, text: &[u8]) -> Result<(), CliError> {
+    let partial = path.with_extension("txt.partial");
+    let result = (|| -> Result<(), std::io::Error> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?;
+        file.write_all(text)?;
+        file.sync_all()?;
+        std::fs::rename(&partial, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(partial);
+    }
+    result.map_err(CliError::Io)
 }
 
 fn cancel_handler(control: RunControl) -> impl Fn() + Send + 'static {
@@ -1189,6 +1405,25 @@ fn print_text(output: Output) {
                 println!("Skipped {item}: no hypothesis file was found.");
             }
         }
+        Output::EvalRun(report) => {
+            println!("Evaluation project: {}", report.project_path.display());
+            println!("Model: {} via {}", report.model_id, report.backend);
+            if let Some(profile) = &report.profile {
+                println!("Profile: {profile}");
+            }
+            println!("Raw hypotheses: {}", report.output_dir.display());
+            for item in report.items {
+                println!(
+                    "{} | run {} | revision {} | {} segments | {} ms | {}",
+                    item.item,
+                    item.run_id,
+                    item.revision_id,
+                    item.segment_count,
+                    item.elapsed_ms.unwrap_or_default(),
+                    item.transcript_path.display(),
+                );
+            }
+        }
     }
 }
 
@@ -1316,6 +1551,45 @@ mod tests {
             } if manifest == std::path::Path::new("eval/manifest.toml")
                 && hypothesis_dir == std::path::Path::new("out")
                 && item == "lecture-01"
+        ));
+    }
+
+    #[test]
+    fn parses_eval_transcribe_model_and_backend_selection() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "eval",
+            "transcribe",
+            "--manifest",
+            "eval/manifest.toml",
+            "--model-id",
+            "whisper-cpp-small-q5_1",
+            "--model-path",
+            "models/small.bin",
+            "--backend",
+            "whisper-cpp",
+            "--vulkan",
+            "--output-dir",
+            "out/whisper-vulkan",
+            "--state-dir",
+            "out/state",
+        ])
+        .expect("evaluation transcription command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Eval {
+                command: EvalCommand::Transcribe {
+                    model_id,
+                    backend: BackendArg::WhisperCpp,
+                    vulkan: true,
+                    output_dir,
+                    state_dir,
+                    ..
+                }
+            } if model_id == "whisper-cpp-small-q5_1"
+                && output_dir == std::path::Path::new("out/whisper-vulkan")
+                && state_dir == std::path::Path::new("out/state")
         ));
     }
 

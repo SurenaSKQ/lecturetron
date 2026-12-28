@@ -133,6 +133,18 @@ pub fn load_eval_set(manifest_path: impl AsRef<Path>) -> Result<EvalSet, EvalErr
                 reason: "has an empty id",
             });
         }
+        if id == "."
+            || id == ".."
+            || id.ends_with('.')
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(EvalError::InvalidItem {
+                index: index + 1,
+                reason: "id must contain only letters, digits, dot, dash, or underscore",
+            });
+        }
         if !ids.insert(id.to_owned()) {
             return Err(EvalError::DuplicateItemId(id.to_owned()));
         }
@@ -501,6 +513,26 @@ reference = "b.txt"
         assert!(matches!(
             load_eval_set(manifest),
             Err(EvalError::DuplicateItemId(id)) if id == "same"
+        ));
+    }
+
+    #[test]
+    fn rejects_item_ids_that_could_escape_the_hypothesis_directory() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let manifest = directory.path().join("manifest.toml");
+        fs::write(
+            &manifest,
+            r#"[[item]]
+id = "../outside"
+audio = "a.wav"
+reference = "a.txt"
+"#,
+        )
+        .expect("write manifest");
+
+        assert!(matches!(
+            load_eval_set(manifest),
+            Err(EvalError::InvalidItem { index: 1, .. })
         ));
     }
 

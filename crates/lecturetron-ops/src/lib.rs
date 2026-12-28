@@ -110,6 +110,8 @@ pub struct RunRequest<'a> {
     pub model_id: &'a str,
     pub backend: AsrBackend,
     pub profile: Option<&'a str>,
+    /// Per-source language hint applied after the selected profile.
+    pub language_override: Option<&'a str>,
     pub device: DevicePreference,
     pub resume_run_id: Option<&'a str>,
 }
@@ -651,6 +653,40 @@ pub fn add_audio_source(
     Ok(project.add_source(audio_path, copy_into_project)?)
 }
 
+/// Checks model format, adapter build, requested device, and any catalog digest
+/// before a workflow creates a run or project-side output.
+pub fn validate_model_selection(
+    model_path: impl AsRef<Path>,
+    backend: AsrBackend,
+    device: &DevicePreference,
+    model_id: &str,
+) -> Result<(), OpsError> {
+    if ModelId::new(model_id).is_none() {
+        return Err(OpsError::Run("model identifier cannot be empty".to_owned()));
+    }
+    let adapter = match backend {
+        AsrBackend::Wavo => ModelAdapter::Wavo,
+        AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
+    };
+    let model_path = model_path.as_ref();
+    validate_selection(
+        model_path,
+        adapter,
+        device,
+        cfg!(feature = "whisper-cpp"),
+        cfg!(feature = "whisper-cuda"),
+        cfg!(feature = "whisper-vulkan"),
+    )?;
+    if let Some(variant) = model_catalog()
+        .variants
+        .into_iter()
+        .find(|variant| variant.adapter == adapter && variant.id == model_id)
+    {
+        verify_variant_artifact(model_path, &variant)?;
+    }
+    Ok(())
+}
+
 /// Transcribes a stored WAV source in bounded blocks and persists each result.
 pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary, OpsError> {
     transcribe_source_with_control(request, &RunControl::default())
@@ -667,8 +703,12 @@ pub fn transcribe_source_with_control(
         ));
     }
     let mut config = project_effective_config(request.project_path, request.profile)?;
-    config.model.model_id = Some(request.model_id.to_owned());
-    config.model.device = request.device.clone();
+    apply_run_overrides(
+        &mut config,
+        request.model_id,
+        &request.device,
+        request.language_override,
+    );
     validate(&config)?;
     validate_vad_backend(&config)?;
     let effective_config_json =
@@ -676,25 +716,12 @@ pub fn transcribe_source_with_control(
 
     let model_id = ModelId::new(request.model_id)
         .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
-    let adapter = match request.backend {
-        AsrBackend::Wavo => ModelAdapter::Wavo,
-        AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
-    };
-    validate_selection(
+    validate_model_selection(
         request.model_path,
-        adapter,
+        request.backend,
         &request.device,
-        cfg!(feature = "whisper-cpp"),
-        cfg!(feature = "whisper-cuda"),
-        cfg!(feature = "whisper-vulkan"),
+        request.model_id,
     )?;
-    if let Some(variant) = model_catalog()
-        .variants
-        .into_iter()
-        .find(|variant| variant.adapter == adapter && variant.id == request.model_id)
-    {
-        verify_variant_artifact(request.model_path, &variant)?;
-    }
     let mut engine = build_engine(request.backend, model_id, request.device);
     engine.load(request.model_path)?;
     let mut project = ProjectStore::open(request.project_path)?;
@@ -823,6 +850,19 @@ fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
         language_hint: config.model.language.clone(),
         translate_to_english: config.model.task == Task::TranslateToEnglish,
         hotwords: config.model.hotwords.clone(),
+    }
+}
+
+fn apply_run_overrides(
+    config: &mut EffectiveConfig,
+    model_id: &str,
+    device: &DevicePreference,
+    language: Option<&str>,
+) {
+    config.model.model_id = Some(model_id.to_owned());
+    config.model.device = device.clone();
+    if let Some(language) = language {
+        config.model.language = Some(language.to_owned());
     }
 }
 
@@ -1407,6 +1447,18 @@ mod tests {
     }
 
     #[test]
+    fn per_source_language_override_takes_precedence_over_profile_language() {
+        let mut config = effective_config(Some("persian")).expect("Persian profile is valid");
+        let device = DevicePreference::Cpu;
+
+        apply_run_overrides(&mut config, "model-1", &device, Some("en"));
+
+        assert_eq!(config.model.language.as_deref(), Some("en"));
+        assert_eq!(config.model.model_id.as_deref(), Some("model-1"));
+        assert_eq!(config.model.device, DevicePreference::Cpu);
+    }
+
+    #[test]
     fn project_config_persists_and_profiles_overlay_project_values() {
         let root = tempfile::tempdir().expect("temporary root");
         let project = create_project(root.path(), "Config overrides").expect("project creation");
@@ -1555,6 +1607,7 @@ mod tests {
             model_id: "whisper-small",
             backend: AsrBackend::WhisperCpp,
             profile: None,
+            language_override: None,
             device: DevicePreference::Cpu,
             resume_run_id: None,
         });
