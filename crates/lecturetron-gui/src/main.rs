@@ -48,14 +48,18 @@ enum PaletteCommand {
     NewProject,
     AddAudio,
     StartRun,
+    PauseRun,
+    CancelRun,
     Page(Page),
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, &'static str); 10] = [
+    const ALL: [(Self, &'static str); 12] = [
         (Self::NewProject, "Create project"),
         (Self::AddAudio, "Add or import audio"),
         (Self::StartRun, "Start transcription run"),
+        (Self::PauseRun, "Pause active run after chunk"),
+        (Self::CancelRun, "Cancel active run after chunk"),
         (Self::Page(Page::Projects), "Go to Projects"),
         (Self::Page(Page::Overview), "Go to Overview"),
         (Self::Page(Page::Transcript), "Go to Transcript"),
@@ -3967,6 +3971,30 @@ impl Workspace {
             PaletteCommand::StartRun => {
                 self.page = Page::Runs;
                 self.pick_model_and_start_run(None, cx);
+            }
+            PaletteCommand::PauseRun => {
+                if let Some(control) = &self.run_control {
+                    control.pause();
+                    self.error = Some(
+                        "Pause requested; it will take effect after the current chunk is saved."
+                            .to_owned(),
+                    );
+                } else {
+                    self.error = Some("There is no active run to pause.".to_owned());
+                }
+                cx.notify();
+            }
+            PaletteCommand::CancelRun => {
+                if let Some(control) = &self.run_control {
+                    control.cancel();
+                    self.error = Some(
+                        "Cancellation requested; it will take effect after the current chunk is saved."
+                            .to_owned(),
+                    );
+                } else {
+                    self.error = Some("There is no active run to cancel.".to_owned());
+                }
+                cx.notify();
             }
             PaletteCommand::Page(page) => {
                 self.page = page;
