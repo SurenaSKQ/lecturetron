@@ -9,7 +9,7 @@ use gpui::{
 use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
-use lecturetron_config::EffectiveConfig;
+use lecturetron_config::{DenoiseMethod, EffectiveConfig, Loudness, VadBackend};
 use lecturetron_domain::DevicePreference;
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
@@ -3899,7 +3899,6 @@ impl Workspace {
                     .child(div().mt(px(3.)).child(format!("Denoise {} · method {:?} · loudness {:?}", config.denoise.enabled, config.denoise.method, config.denoise.loudness)))
                     .child(div().mt(px(3.)).child(format!("Persian normalization {} · digits {} · half-space {} · cache {}", config.postprocess.persian_normalize, config.postprocess.persian_digits, config.postprocess.fix_half_space, config.use_cache)))
                     .when_some(self.project_config.as_ref(), |this, project_config| {
-                        let denoise = project_config.denoise.enabled;
                         let persian = project_config.postprocess.persian_normalize;
                         let word_timestamps = project_config.model.word_timestamps;
                         let chunk_target = project_config.chunking.target_seconds;
@@ -3915,21 +3914,6 @@ impl Workspace {
                                         .flex_wrap()
                                         .gap(px(7.))
                                         .mt(px(7.))
-                                        .child(
-                                            div()
-                                                .id("setting-denoise-toggle")
-                                                .px(px(9.))
-                                                .py(px(6.))
-                                                .border_1()
-                                                .border_color(rgb(c.line))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.update_project_config(cx, |config| {
-                                                        config.denoise.enabled = !config.denoise.enabled;
-                                                    });
-                                                }))
-                                                .child(format!("Denoise: {}", if denoise { "On" } else { "Off" })),
-                                        )
                                         .child(
                                             div()
                                                 .id("setting-persian-normalization-toggle")
@@ -4026,6 +4010,231 @@ impl Workspace {
                             })
                     }),
             )
+            .when_some(self.project_config.as_ref(), |this, project_config| {
+                let denoise_enabled = project_config.denoise.enabled;
+                let denoise_method = project_config.denoise.method;
+                let denoise_strength = project_config.denoise.noise_reduction_strength;
+                let loudness = project_config.denoise.loudness;
+                let vad_backend = project_config.chunking.vad_backend;
+                let language = project_config.model.language.clone();
+                let task = project_config.model.task;
+                this.child(
+                    div()
+                        .p(px(14.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Audio preparation"))
+                        .child(div().mt(px(4.)).text_color(rgb(c.muted)).child("These project overrides apply to the next run. Prepared source audio remains unchanged."))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(7.))
+                                .mt(px(8.))
+                                .when(editing_enabled, |this| {
+                                    this.child(
+                                        div()
+                                            .id("setting-denoise-method")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.denoise.enabled = !config.denoise.enabled;
+                                                    config.denoise.method = if config.denoise.enabled {
+                                                        DenoiseMethod::SpectralGate
+                                                    } else {
+                                                        DenoiseMethod::None
+                                                    };
+                                                });
+                                            }))
+                                            .child(format!("Denoise: {} · {:?}", if denoise_enabled { "On" } else { "Off" }, denoise_method)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-denoise-strength")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    let steps = [0.5_f32, 0.65, 0.8, 0.95];
+                                                    let current = steps.iter().position(|step| (config.denoise.noise_reduction_strength - step).abs() < 0.01).unwrap_or(2);
+                                                    config.denoise.noise_reduction_strength = steps[(current + 1) % steps.len()];
+                                                });
+                                            }))
+                                            .child(format!("Noise reduction: {:.0}%", denoise_strength * 100.)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-loudness")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.denoise.loudness = match config.denoise.loudness {
+                                                        Loudness::None => Loudness::Peak,
+                                                        Loudness::Peak => Loudness::Rms,
+                                                        Loudness::Rms => Loudness::Ebu,
+                                                        Loudness::Ebu => Loudness::None,
+                                                    };
+                                                });
+                                            }))
+                                            .child(format!("Loudness: {loudness:?}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-vad-backend")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.chunking.vad_backend = match config.chunking.vad_backend {
+                                                        VadBackend::Energy => VadBackend::None,
+                                                        VadBackend::None | VadBackend::Silero => VadBackend::Energy,
+                                                    };
+                                                });
+                                            }))
+                                            .child(format!("Chunk speech detection: {vad_backend:?}")),
+                                    )
+                                })
+                                .when(!editing_enabled, |this| {
+                                    this.child(div().text_color(rgb(c.muted)).child("Select Project defaults to edit these values."))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(14.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Language and transcript processing"))
+                        .child(div().mt(px(4.)).text_color(rgb(c.muted)).child("Language hints guide recognition; Persian cleanup stays explicit and reversible."))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(7.))
+                                .mt(px(8.))
+                                .when(editing_enabled, |this| {
+                                    this.child(
+                                        div()
+                                            .id("setting-language-hint")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.model.language = match config.model.language.as_deref() {
+                                                        Some("fa") => Some("en".to_owned()),
+                                                        Some("en") => None,
+                                                        _ => Some("fa".to_owned()),
+                                                    };
+                                                });
+                                            }))
+                                            .child(format!("Language hint: {}", language.as_deref().unwrap_or("Automatic"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-task")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.model.task = match config.model.task {
+                                                        lecturetron_config::Task::Transcribe => lecturetron_config::Task::TranslateToEnglish,
+                                                        lecturetron_config::Task::TranslateToEnglish => lecturetron_config::Task::Transcribe,
+                                                    };
+                                                });
+                                            }))
+                                            .child(format!("Task: {task:?}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-filler-removal")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.postprocess.remove_fillers = !config.postprocess.remove_fillers;
+                                                });
+                                            }))
+                                            .child(format!("Remove fillers: {}", if project_config.postprocess.remove_fillers { "On" } else { "Off" })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-repeat-collapse")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.postprocess.collapse_repeats = !config.postprocess.collapse_repeats;
+                                                });
+                                            }))
+                                            .child(format!("Collapse repeats: {}", if project_config.postprocess.collapse_repeats { "On" } else { "Off" })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-persian-digits")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.postprocess.persian_digits = !config.postprocess.persian_digits;
+                                                });
+                                            }))
+                                            .child(format!("Persian digits: {}", if project_config.postprocess.persian_digits { "On" } else { "Off" })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-half-space")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_project_config(cx, |config| {
+                                                    config.postprocess.fix_half_space = !config.postprocess.fix_half_space;
+                                                });
+                                            }))
+                                            .child(format!("Persian half-space: {}", if project_config.postprocess.fix_half_space { "On" } else { "Off" })),
+                                    )
+                                })
+                                .when(!editing_enabled, |this| {
+                                    this.child(div().text_color(rgb(c.muted)).child("Select Project defaults to edit these values."))
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .p(px(14.))

@@ -1684,6 +1684,11 @@ mod tests {
         config.model.language = Some("en".to_owned());
         config.model.vad_filter = false;
         config.chunking.target_seconds = 24.0;
+        config.chunking.vad_backend = lecturetron_config::VadBackend::None;
+        config.denoise.noise_reduction_strength = 0.65;
+        config.denoise.loudness = lecturetron_config::Loudness::Peak;
+        config.postprocess.persian_digits = true;
+        config.postprocess.remove_fillers = true;
         set_project_config(&project.path, &config).expect("project config saves");
 
         let effective = project_effective_config(&project.path, Some("noisy"))
@@ -1697,6 +1702,17 @@ mod tests {
         assert_eq!(reopened.model.language.as_deref(), Some("en"));
         assert!(!reopened.model.vad_filter);
         assert_eq!(reopened.chunking.target_seconds, 24.0);
+        assert_eq!(
+            reopened.chunking.vad_backend,
+            lecturetron_config::VadBackend::None
+        );
+        assert_eq!(reopened.denoise.noise_reduction_strength, 0.65);
+        assert_eq!(
+            reopened.denoise.loudness,
+            lecturetron_config::Loudness::Peak
+        );
+        assert!(reopened.postprocess.persian_digits);
+        assert!(reopened.postprocess.remove_fillers);
     }
 
     #[test]
