@@ -266,6 +266,8 @@ pub struct WorkspaceActivity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceActivityKind {
+    Source,
+    Revision,
     Run,
     Export,
 }
@@ -567,10 +569,24 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
     let revisions = project.revisions()?;
     let exports = project.exports()?;
     let latest_run = runs.first().cloned();
-    let latest_revision = revisions.into_iter().next();
-    let mut recent_activity = runs
+    let latest_revision = revisions.first().cloned();
+    let mut recent_activity = sources
         .iter()
-        .map(|run| WorkspaceActivity {
+        .map(|source| WorkspaceActivity {
+            id: format!("source:{}", source.id.as_str()),
+            kind: WorkspaceActivityKind::Source,
+            timestamp: source.added_at,
+            state: "ready".to_owned(),
+            summary: format!("Audio source added · {}", source.original_name),
+        })
+        .chain(revisions.iter().map(|revision| WorkspaceActivity {
+            id: format!("revision:{}", revision.id.as_str()),
+            kind: WorkspaceActivityKind::Revision,
+            timestamp: revision.published_at.unwrap_or(revision.created_at),
+            state: revision.status.clone(),
+            summary: format!("Transcript revision · {}", revision.name),
+        }))
+        .chain(runs.iter().map(|run| WorkspaceActivity {
             id: format!("run:{}", run.id.as_str()),
             kind: WorkspaceActivityKind::Run,
             timestamp: run.finished_at.unwrap_or(run.started_at),
@@ -579,7 +595,7 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
                 "Transcription run · {} chunks complete, {} failed",
                 run.chunks_done, run.chunks_failed
             ),
-        })
+        }))
         .chain(exports.iter().map(|export| WorkspaceActivity {
             id: format!("export:{}", export.id.as_str()),
             kind: WorkspaceActivityKind::Export,

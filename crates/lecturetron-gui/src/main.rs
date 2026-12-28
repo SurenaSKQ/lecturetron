@@ -2346,6 +2346,12 @@ impl Workspace {
                                     format!(
                                         "{} · {}",
                                         match item.kind {
+                                            lecturetron_ops::WorkspaceActivityKind::Source => {
+                                                "Source"
+                                            }
+                                            lecturetron_ops::WorkspaceActivityKind::Revision => {
+                                                "Revision"
+                                            }
                                             lecturetron_ops::WorkspaceActivityKind::Run => "Run",
                                             lecturetron_ops::WorkspaceActivityKind::Export =>
                                                 "Export",
