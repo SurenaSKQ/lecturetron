@@ -316,22 +316,29 @@ impl Workspace {
                 .background_spawn(async move {
                     let project = create_project("projects", &project_name)
                         .map_err(|error| error.to_string())?;
+                    let mut source_errors = Vec::new();
                     for path in audio_files {
-                        add_audio_source(&project.path, path, true)
-                            .map_err(|error| error.to_string())?;
+                        if let Err(error) = add_audio_source(&project.path, path.clone(), true) {
+                            source_errors.push(format!("{}: {error}", path.display()));
+                        }
                     }
-                    Ok::<PathBuf, String>(project.path)
+                    Ok::<(PathBuf, Vec<String>), String>((project.path, source_errors))
                 })
                 .await;
             this.update(cx, |workspace, cx| {
                 match result {
-                    Ok(path) => {
+                    Ok((path, source_errors)) => {
                         workspace.selected = Some(path);
                         workspace.page = Page::Overview;
                         workspace.project_creation_open = false;
                         workspace.project_audio_files.clear();
-                        workspace.error = None;
                         workspace.load_projects();
+                        workspace.error = (!source_errors.is_empty()).then(|| {
+                            format!(
+                                "Project created, but some audio files could not be added: {}",
+                                source_errors.join("; ")
+                            )
+                        });
                     }
                     Err(error) => {
                         workspace.error = Some(format!("Could not create project: {error}"));
