@@ -139,6 +139,7 @@ struct Workspace {
     snapshot: Option<WorkspaceSnapshot>,
     runs: Vec<RunSummary>,
     selected_run: Option<RunDetailSnapshot>,
+    run_compare_id: Option<String>,
     run_filter: RunFilter,
     exports: Vec<ExportSummary>,
     export_formats: [bool; 4],
@@ -4042,6 +4043,13 @@ impl Workspace {
                     run.chunks_failed,
                 )
             });
+        let run_comparison = self
+            .run_compare_id
+            .as_ref()
+            .and_then(|id| self.runs.iter().find(|run| run.id.as_str() == id))
+            .zip(self.selected_run.as_ref().map(|detail| &detail.run))
+            .filter(|(baseline, current)| baseline.id != current.id)
+            .map(|(baseline, current)| (baseline.clone(), current.clone()));
         div()
             .id("runs-scroll")
             .size_full()
@@ -4150,6 +4158,47 @@ impl Workspace {
                             .child(format!("Filter: {} · click to change", self.run_filter.label())),
                     ),
             )
+            .when_some(self.selected_run.as_ref(), |this, detail| {
+                let run_id = detail.run.id.as_str().to_owned();
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("set-run-comparison-baseline")
+                                .px(px(9.))
+                                .py(px(6.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.run_compare_id = Some(run_id.clone());
+                                    cx.notify();
+                                }))
+                                .child("Use selected run as comparison baseline"),
+                        )
+                        .when_some(self.run_compare_id.as_ref(), |this, baseline| {
+                            let short_id = &baseline[..8.min(baseline.len())];
+                            this.child(
+                                div()
+                                    .id("clear-run-comparison-baseline")
+                                    .px(px(9.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.run_compare_id = None;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Clear baseline {short_id}")),
+                            )
+                        }),
+                )
+            })
             .when_some(active_run, |this, (state, done, total, failed)| {
                 this.child(
                     div()
@@ -4186,6 +4235,74 @@ impl Workspace {
                                 }))
                                 .child("Resume · choose model"),
                         ),
+                )
+            })
+            .when_some(run_comparison, |this, (baseline, current)| {
+                let device_label = |run: &RunSummary| {
+                    run.actual_device_json
+                        .as_deref()
+                        .unwrap_or("unknown")
+                        .to_owned()
+                };
+                let revision_label = |run: &RunSummary| {
+                    run.output_revision_id
+                        .as_ref()
+                        .map_or_else(|| "none".to_owned(), |id| id.as_str().to_owned())
+                };
+                let fields = [
+                    (
+                        "Model",
+                        baseline.model_id.as_deref().unwrap_or("unknown").to_owned(),
+                        current.model_id.as_deref().unwrap_or("unknown").to_owned(),
+                    ),
+                    (
+                        "Profile",
+                        baseline.profile.as_deref().unwrap_or("custom").to_owned(),
+                        current.profile.as_deref().unwrap_or("custom").to_owned(),
+                    ),
+                    (
+                        "Engine",
+                        baseline.engine_id.as_deref().unwrap_or("unknown").to_owned(),
+                        current.engine_id.as_deref().unwrap_or("unknown").to_owned(),
+                    ),
+                    ("Device", device_label(&baseline), device_label(&current)),
+                    (
+                        "Elapsed",
+                        baseline.elapsed_ms.map_or_else(|| "—".to_owned(), format_millis),
+                        current.elapsed_ms.map_or_else(|| "—".to_owned(), format_millis),
+                    ),
+                    (
+                        "Cache reused",
+                        baseline.cache_reused.to_string(),
+                        current.cache_reused.to_string(),
+                    ),
+                    (
+                        "Failed chunks",
+                        baseline.chunks_failed.to_string(),
+                        current.chunks_failed.to_string(),
+                    ),
+                    ("Output revision", revision_label(&baseline), revision_label(&current)),
+                ];
+                let baseline_short = &baseline.id.as_str()[..8.min(baseline.id.as_str().len())];
+                let current_short = &current.id.as_str()[..8.min(current.id.as_str().len())];
+                this.child(
+                    div()
+                        .id("run-comparison")
+                        .p(px(12.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.blue))
+                        .child(format!("Run comparison · {baseline_short} → {current_short}"))
+                        .children(fields.into_iter().map(|(label, baseline, current)| {
+                            div()
+                                .mt(px(5.))
+                                .flex()
+                                .flex_row()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(label)
+                                .child(format!("{baseline}   →   {current}"))
+                        })),
                 )
             })
             .when(self.runs.is_empty(), |this| {
@@ -4817,6 +4934,7 @@ fn main() {
                         snapshot: None,
                         runs: Vec::new(),
                         selected_run: None,
+                        run_compare_id: None,
                         run_filter: RunFilter::All,
                         exports: Vec::new(),
                         export_formats: [true, true, false, false],
