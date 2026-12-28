@@ -839,6 +839,40 @@ impl Workspace {
         cx.notify();
     }
 
+    fn toggle_profile_preview(
+        &mut self,
+        project_path: &std::path::Path,
+        profile_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let next_profile = if self.selected_profile.as_deref() == Some(profile_name) {
+            None
+        } else {
+            Some(profile_name.to_owned())
+        };
+        match project_effective_config(project_path, next_profile.as_deref()) {
+            Ok(config) => {
+                self.selected_profile = next_profile;
+                self.effective_config = Some(config);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not apply profile preview: {error}")),
+        }
+        cx.notify();
+    }
+
+    fn show_project_defaults(&mut self, project_path: &std::path::Path, cx: &mut Context<Self>) {
+        match project_effective_config(project_path, None) {
+            Ok(config) => {
+                self.selected_profile = None;
+                self.effective_config = Some(config);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("Could not load project defaults: {error}")),
+        }
+        cx.notify();
+    }
+
     fn save_selected_segment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.selected.clone() else {
             return;
@@ -4153,8 +4187,10 @@ impl Workspace {
                             .mt(px(8.))
                             .children(self.profiles.iter().map(|profile| {
                                 let name = profile.name.clone();
+                                let key_name = name.clone();
                                 let active = self.selected_profile.as_deref() == Some(profile.name.as_str());
                                 let project_path = project_path.clone();
+                                let key_project_path = project_path.clone();
                                 div()
                                     .id(format!("settings-profile-{}", profile.name))
                                     .px(px(10.))
@@ -4163,21 +4199,18 @@ impl Workspace {
                                     .border_color(rgb(if active { c.blue } else { c.line }))
                                     .bg(rgb(if active { c.selected } else { c.white }))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next_profile = if this.selected_profile.as_deref() == Some(name.as_str()) { None } else { Some(name.clone()) };
-                                        match project_effective_config(&project_path, next_profile.as_deref()) {
-                                            Ok(config) => {
-                                                this.selected_profile = next_profile;
-                                                this.effective_config = Some(config);
-                                                this.error = None;
-                                            }
-                                            Err(error) => this.error = Some(format!("Could not apply profile preview: {error}")),
+                                    .focusable()
+                                    .aria_label(format!("Preview {} profile", profile.name))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_profile_preview(&project_path, &name, cx)))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.toggle_profile_preview(&key_project_path, &key_name, cx);
                                         }
-                                        cx.notify();
                                     }))
                                     .child(profile.name.clone())
                             }))
-                            .child(
+                            .child({
+                                let key_project_path = project_path.clone();
                                 div()
                                     .id("settings-profile-default")
                                     .px(px(10.))
@@ -4185,19 +4218,16 @@ impl Workspace {
                                     .border_1()
                                     .border_color(rgb(if self.selected_profile.is_none() { c.blue } else { c.line }))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        match project_effective_config(&project_path, None) {
-                                            Ok(config) => {
-                                                this.selected_profile = None;
-                                                this.effective_config = Some(config);
-                                                this.error = None;
-                                            }
-                                            Err(error) => this.error = Some(format!("Could not load project defaults: {error}")),
+                                    .focusable()
+                                    .aria_label("Show project defaults and enable editing")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.show_project_defaults(&project_path, cx)))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.show_project_defaults(&key_project_path, cx);
                                         }
-                                        cx.notify();
                                     }))
-                                    .child("Project defaults"),
-                            ),
+                                    .child("Project defaults")
+                            }),
                     ),
             )
             .child(
