@@ -98,6 +98,32 @@ jobs:
       - name: Lint feature-gated Vulkan adapter
         run: cargo clippy -p lecturetron-cli --features whisper-vulkan -- -D warnings
 
+  whisper-cpp-cuda:
+    name: whisper.cpp CUDA feature build
+    # The NVIDIA devel image is several gigabytes; run this toolchain lane on
+    # demand while keeping the CPU and Vulkan lanes in the regular CI matrix.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            build-essential ca-certificates clang cmake curl git libclang-dev pkg-config
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify CUDA compiler
+        run: nvcc --version
+      - name: Test feature-gated CUDA adapter
+        run: cargo test -p lecturetron-cli --features whisper-cuda
+      - name: Lint feature-gated CUDA adapter
+        run: cargo clippy -p lecturetron-cli --features whisper-cuda -- -D warnings
+
   fast:
     name: lint + fast tests (no weights)
     runs-on: ${{ matrix.os }}
