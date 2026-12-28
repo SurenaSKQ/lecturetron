@@ -26,6 +26,10 @@ struct BenchmarkResult {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // Keep benchmark stdout machine-readable; whisper.cpp's default C callback
+    // prints model and token diagnostics directly to the terminal.
+    whisper_rs::install_logging_hooks();
+
     let mut args = std::env::args_os().skip(1);
     let model_path = args.next().ok_or(
         "usage: cargo run -p lecturetron-infer-whisper --features whisper-cpp --example backend_benchmark -- <model.bin> <audio-file> <cpu|cuda[:index]|vulkan[:adapter-name]>",
