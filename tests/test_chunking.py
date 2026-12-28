@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from lecturetron.audio.plan import ChunkPlanner
@@ -18,6 +21,40 @@ def _vad(regions: list[tuple[float, float]], total: float) -> VADResult:
         backend="test",
         silence_ratio=0.0,
     )
+
+
+def test_shared_python_chunk_plan_goldens_match_python() -> None:
+    fixture_path = Path(__file__).resolve().parents[1] / "testdata" / "chunk-plan-golden-v1.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert fixture["schema_version"] == 1
+
+    for case in fixture["cases"]:
+        values = case["config"]
+        cfg = ChunkingConfig(
+            target_seconds=values["target_seconds"],
+            min_seconds=values["min_seconds"],
+            max_seconds=values["max_seconds"],
+            context_before=values["context_before_seconds"],
+            context_after=values["context_after_seconds"],
+            max_gap_seconds=values["max_gap_seconds"],
+            align_to_silence=values["align_to_silence"],
+            keep_silence_chunks=values["keep_silence_chunks"],
+            vad={"speech_pad_ms": values["vad_speech_pad_ms"]},
+        )
+        duration = case["duration_seconds"]
+        plan = ChunkPlanner(cfg=cfg, window_seconds=case["window_seconds"], single_pass=False).plan(
+            _vad([tuple(region) for region in case["regions"]], duration), duration
+        )
+
+        assert len(plan.chunks) == len(case["expected"]), case["name"]
+        for chunk, expected in zip(plan.chunks, case["expected"], strict=True):
+            actual = [
+                chunk.core.start,
+                chunk.core.end,
+                chunk.audio.start,
+                chunk.audio.end,
+            ]
+            assert actual == pytest.approx(expected, abs=1e-8), case["name"]
 
 
 def test_single_chunk_for_short_audio() -> None:

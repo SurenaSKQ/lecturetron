@@ -44,17 +44,34 @@ pub fn plan_chunks(
     let cores = if usable.is_empty() {
         uniform_cores(total_duration, target)
     } else {
-        build_cores(&usable, total_duration, settings, target, core_limit)
+        build_cores(&usable, settings, target, core_limit)
     };
-    let cores = preserve_large_silence(cores, settings, target, core_limit);
+    let cores = enforce_max_length(cores, core_limit);
+    let cores = pad_cores(
+        cores,
+        total_duration,
+        f64::from(settings.vad_speech_pad_ms) / 1000.0,
+        core_limit,
+    );
     if cores.is_empty() {
         return Err(ChunkPlanError::EmptyPlan);
     }
 
     let mut chunks = Vec::with_capacity(cores.len());
-    for (index, (core_start, core_end)) in cores.into_iter().enumerate() {
-        let mut audio_start = (core_start - settings.context_before_seconds).max(0.0);
-        let mut audio_end = (core_end + settings.context_after_seconds).min(total_duration);
+    for (index, (core_start, core_end)) in cores.iter().copied().enumerate() {
+        let previous_core = index
+            .checked_sub(1)
+            .and_then(|previous| cores.get(previous))
+            .copied();
+        let next_core = cores.get(index + 1).copied();
+        let left_pad = previous_core.map_or(0.0, |(start, end)| {
+            settings.context_before_seconds.min((end - start) / 2.0)
+        });
+        let right_pad = next_core.map_or(0.0, |(start, end)| {
+            settings.context_after_seconds.min((end - start) / 2.0)
+        });
+        let mut audio_start = (core_start - left_pad).max(0.0);
+        let mut audio_end = (core_end + right_pad).min(total_duration);
         if audio_end - audio_start > audio_limit {
             let overflow = audio_end - audio_start - audio_limit;
             let before_room = core_start - audio_start;
@@ -153,7 +170,6 @@ fn uniform_cores(duration: f64, step: f64) -> Vec<(f64, f64)> {
 
 fn build_cores(
     regions: &[SpeechRegion],
-    duration: f64,
     settings: &ChunkingSettings,
     target: f64,
     core_limit: f64,
@@ -161,68 +177,80 @@ fn build_cores(
     let mut cores = Vec::new();
     let mut current: Option<(f64, f64)> = None;
     for region in regions {
-        let mut start = region.start_seconds;
-        while start < region.end_seconds {
-            let end = (start + core_limit).min(region.end_seconds);
-            if let Some((current_start, current_end)) = current {
-                let gap = (start - current_end).max(0.0);
-                let combined_end = end;
-                let joined_span = combined_end - current_start;
-                let can_join = settings.align_to_silence
-                    && gap <= settings.max_gap_seconds
-                    && joined_span <= core_limit;
-                if can_join {
-                    current = Some((current_start, combined_end));
-                } else {
-                    cores.push((current_start, current_end));
-                    current = Some((start, end));
-                }
+        if let Some((current_start, current_end)) = current {
+            let gap = region.start_seconds - current_end;
+            let fits = region.end_seconds - current_start <= core_limit;
+            let close_gap = settings.align_to_silence && gap <= settings.max_gap_seconds;
+            if fits && close_gap {
+                current = Some((current_start, region.end_seconds));
             } else {
-                current = Some((start, end));
-            }
-            if let Some((current_start, current_end)) = current
-                && current_end - current_start >= target
-            {
                 cores.push((current_start, current_end));
-                current = None;
+                if settings.keep_silence_chunks
+                    && gap > settings.max_gap_seconds
+                    && region.start_seconds > current_end
+                {
+                    cores.push((current_end, region.start_seconds));
+                }
+                current = Some((region.start_seconds, region.end_seconds));
             }
-            start = end;
+        } else {
+            current = Some((region.start_seconds, region.end_seconds));
+        }
+        if let Some((current_start, current_end)) = current
+            && current_end - current_start >= target
+        {
+            cores.push((current_start, current_end));
+            current = None;
         }
     }
     if let Some(core) = current {
         cores.push(core);
     }
     merge_short_cores(cores, settings.min_seconds, core_limit)
-        .into_iter()
-        .map(|(start, end)| (start.max(0.0), end.min(duration)))
-        .collect()
 }
 
-fn preserve_large_silence(
-    speech_cores: Vec<(f64, f64)>,
-    settings: &ChunkingSettings,
-    target: f64,
-    limit: f64,
-) -> Vec<(f64, f64)> {
-    if !settings.keep_silence_chunks || speech_cores.len() < 2 {
-        return speech_cores;
-    }
+fn enforce_max_length(cores: Vec<(f64, f64)>, limit: f64) -> Vec<(f64, f64)> {
     let mut output = Vec::new();
-    for (index, core) in speech_cores.iter().copied().enumerate() {
-        if let Some(previous) = index.checked_sub(1).and_then(|i| speech_cores.get(i)) {
-            let gap = core.0 - previous.1;
-            if gap > settings.max_gap_seconds {
-                let mut start = previous.1;
-                while start < core.0 {
-                    let end = (start + target.min(limit)).min(core.0);
-                    output.push((start, end));
-                    start = end;
-                }
-            }
+    for (start, end) in cores {
+        let duration = end - start;
+        if duration <= limit + 1e-6 {
+            output.push((start, end));
+            continue;
         }
-        output.push(core);
+        let pieces = (duration / limit - 1e-9).ceil().max(1.0) as usize;
+        let step = duration / pieces as f64;
+        for index in 0..pieces {
+            let core_start = start + index as f64 * step;
+            let core_end = if index + 1 == pieces {
+                end
+            } else {
+                start + (index + 1) as f64 * step
+            };
+            output.push((core_start, core_end));
+        }
     }
     output
+}
+
+fn pad_cores(
+    cores: Vec<(f64, f64)>,
+    total_duration: f64,
+    pad_seconds: f64,
+    limit: f64,
+) -> Vec<(f64, f64)> {
+    let mut padded: Vec<(f64, f64)> = Vec::with_capacity(cores.len());
+    for (index, (core_start, core_end)) in cores.iter().copied().enumerate() {
+        let mut room = (limit - (core_end - core_start)).max(0.0);
+        let previous_end = padded.last().map_or(0.0, |(_, end)| *end);
+        let start = previous_end.max(core_start - pad_seconds.min(room));
+        room = (room - (core_start - start)).max(0.0);
+        let next_start = cores
+            .get(index + 1)
+            .map_or(total_duration, |(start, _)| *start);
+        let end = next_start.min(core_end + pad_seconds.min(room));
+        padded.push((start, end));
+    }
+    padded
 }
 
 fn merge_short_cores(cores: Vec<(f64, f64)>, minimum: f64, limit: f64) -> Vec<(f64, f64)> {
@@ -319,14 +347,14 @@ mod tests {
                 plan.chunks[0].core_start_seconds,
                 plan.chunks[0].core_end_seconds
             ),
-            (2.0, 12.0)
+            (1.8, 12.2)
         );
         assert_eq!(
             (
                 plan.chunks[1].core_start_seconds,
                 plan.chunks[1].core_end_seconds
             ),
-            (30.0, 34.0)
+            (29.8, 34.2)
         );
     }
 
@@ -347,11 +375,10 @@ mod tests {
                 .iter()
                 .all(|chunk| chunk.audio_end_seconds - chunk.audio_start_seconds <= 12.0)
         );
-        assert!(
-            plan.chunks
-                .iter()
-                .any(|chunk| chunk.core_start_seconds == 5.0 && chunk.core_end_seconds == 13.0)
-        );
+        assert!(plan.chunks.iter().any(|chunk| {
+            (chunk.core_start_seconds - 5.0).abs() < 1e-9
+                && (chunk.core_end_seconds - 12.5).abs() < 1e-9
+        }));
     }
 
     #[test]
@@ -362,10 +389,8 @@ mod tests {
         let plan = plan_chunks(&[region(1.0, 3.0), region(5.0, 7.0)], 10.0, &config, 20.0)
             .expect("plan builds");
         assert_eq!(plan.chunks.len(), 1);
-        assert_eq!(
-            plan.chunks[0].core_end_seconds - plan.chunks[0].core_start_seconds,
-            6.0
-        );
+        assert!((plan.chunks[0].core_start_seconds - 0.8).abs() < 1e-9);
+        assert!((plan.chunks[0].core_end_seconds - 7.2).abs() < 1e-9);
     }
 
     #[test]
@@ -393,11 +418,89 @@ mod tests {
 
         assert_eq!(effective.chunking.target_seconds, 20.0);
         assert_eq!(plan.chunks.len(), 2);
-        assert_eq!(plan.chunks[0].core_end_seconds, 26.0);
+        assert_eq!(plan.chunks[0].core_end_seconds, 22.5);
         assert!(
             plan.chunks
                 .iter()
                 .all(|chunk| { chunk.audio_end_seconds - chunk.audio_start_seconds <= 30.0 })
         );
+    }
+
+    #[test]
+    fn continuous_speech_over_the_window_splits_into_equal_cores() {
+        let plan = plan_chunks(&[region(0.0, 52.0)], 52.0, &settings(), 20.0)
+            .expect("continuous region splits into bounded chunks");
+
+        assert_eq!(plan.chunks.len(), 3);
+        for (chunk, expected_start) in plan.chunks.iter().zip([0.0, 52.0 / 3.0, 104.0 / 3.0]) {
+            assert!((chunk.core_start_seconds - expected_start).abs() < 1e-9);
+            assert!((chunk.core_end_seconds - expected_start - 52.0 / 3.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn shared_python_chunk_plan_goldens_match_rust() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../testdata/chunk-plan-golden-v1.json"))
+                .expect("shared chunk-plan fixture is valid JSON");
+        assert_eq!(fixture["schema_version"].as_u64(), Some(1));
+
+        for case in fixture["cases"].as_array().expect("fixture cases") {
+            let name = case["name"].as_str().expect("case name");
+            let config = &case["config"];
+            let mut settings = lecturetron_config::EffectiveConfig::default().chunking;
+            settings.target_seconds = config["target_seconds"].as_f64().expect("target");
+            settings.min_seconds = config["min_seconds"].as_f64().expect("minimum");
+            settings.max_seconds = config["max_seconds"].as_f64().expect("maximum");
+            settings.context_before_seconds = config["context_before_seconds"]
+                .as_f64()
+                .expect("context before");
+            settings.context_after_seconds = config["context_after_seconds"]
+                .as_f64()
+                .expect("context after");
+            settings.max_gap_seconds = config["max_gap_seconds"].as_f64().expect("max gap");
+            settings.align_to_silence = config["align_to_silence"].as_bool().expect("alignment");
+            settings.keep_silence_chunks = config["keep_silence_chunks"]
+                .as_bool()
+                .expect("silence policy");
+            settings.vad_speech_pad_ms = config["vad_speech_pad_ms"]
+                .as_u64()
+                .expect("speech padding") as u32;
+            let regions: Vec<_> = case["regions"]
+                .as_array()
+                .expect("VAD regions")
+                .iter()
+                .map(|region| {
+                    let values = region.as_array().expect("region pair");
+                    SpeechRegion {
+                        start_seconds: values[0].as_f64().expect("region start"),
+                        end_seconds: values[1].as_f64().expect("region end"),
+                    }
+                })
+                .collect();
+            let duration = case["duration_seconds"].as_f64().expect("duration");
+            let window = case["window_seconds"].as_f64().expect("adapter window");
+            let plan = plan_chunks(&regions, duration, &settings, window)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let expected = case["expected"].as_array().expect("expected chunks");
+
+            assert_eq!(plan.chunks.len(), expected.len(), "{name}");
+            for (index, (chunk, expected)) in plan.chunks.iter().zip(expected).enumerate() {
+                let values = expected.as_array().expect("expected chunk tuple");
+                let actual = [
+                    chunk.core_start_seconds,
+                    chunk.core_end_seconds,
+                    chunk.audio_start_seconds,
+                    chunk.audio_end_seconds,
+                ];
+                for (field, (actual, expected)) in actual.iter().zip(values).enumerate() {
+                    let expected = expected.as_f64().expect("expected time");
+                    assert!(
+                        (actual - expected).abs() <= 1e-8,
+                        "{name} chunk {index}, field {field}: expected {expected}, got {actual}"
+                    );
+                }
+            }
+        }
     }
 }

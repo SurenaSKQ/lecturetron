@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "pack_nearby_speech_and_skip_long_silence",
+      "duration_seconds": 40.0,
+      "window_seconds": 20.0,
+      "regions": [[2.0, 6.0], [8.0, 12.0], [30.0, 34.0]],
+      "config": {
+        "target_seconds": 10.0,
+        "min_seconds": 3.0,
+        "max_seconds": 20.0,
+        "context_before_seconds": 0.0,
+        "context_after_seconds": 0.0,
+        "max_gap_seconds": 4.0,
+        "align_to_silence": true,
+        "keep_silence_chunks": false,
+        "vad_speech_pad_ms": 0
+      },
+      "expected": [[2.0, 12.0, 2.0, 12.0], [30.0, 34.0, 30.0, 34.0]]
+    },
+    {
+      "name": "preserve_and_equally_split_large_silence",
+      "duration_seconds": 95.0,
+      "window_seconds": 20.0,
+      "regions": [[0.0, 10.0], [40.0, 55.0], [80.0, 95.0]],
+      "config": {
+        "target_seconds": 30.0,
+        "min_seconds": 8.0,
+        "max_seconds": 30.0,
+        "context_before_seconds": 0.0,
+        "context_after_seconds": 0.0,
+        "max_gap_seconds": 4.0,
+        "align_to_silence": true,
+        "keep_silence_chunks": true,
+        "vad_speech_pad_ms": 0
+      },
+      "expected": [
+        [0.0, 10.0, 0.0, 10.0],
+        [10.0, 25.0, 10.0, 25.0],
+        [25.0, 40.0, 25.0, 40.0],
+        [40.0, 55.0, 40.0, 55.0],
+        [55.0, 67.5, 55.0, 67.5],
+        [67.5, 80.0, 67.5, 80.0],
+        [80.0, 95.0, 80.0, 95.0]
+      ]
+    },
+    {
+      "name": "empty_vad_uses_target_length_uniform_grid",
+      "duration_seconds": 45.0,
+      "window_seconds": 20.0,
+      "regions": [],
+      "config": {
+        "target_seconds": 15.0,
+        "min_seconds": 8.0,
+        "max_seconds": 20.0,
+        "context_before_seconds": 0.0,
+        "context_after_seconds": 0.0,
+        "max_gap_seconds": 6.0,
+        "align_to_silence": true,
+        "keep_silence_chunks": false,
+        "vad_speech_pad_ms": 0
+      },
+      "expected": [[0.0, 15.0, 0.0, 15.0], [15.0, 30.0, 15.0, 30.0], [30.0, 45.0, 30.0, 45.0]]
+    },
+    {
+      "name": "continuous_speech_uses_equal_window_splits_and_neighbor_context",
+      "duration_seconds": 52.0,
+      "window_seconds": 20.0,
+      "regions": [[0.0, 52.0]],
+      "config": {
+        "target_seconds": 10.0,
+        "min_seconds": 3.0,
+        "max_seconds": 20.0,
+        "context_before_seconds": 1.0,
+        "context_after_seconds": 1.0,
+        "max_gap_seconds": 4.0,
+        "align_to_silence": true,
+        "keep_silence_chunks": false,
+        "vad_speech_pad_ms": 0
+      },
+      "expected": [
+        [0.0, 17.333333333333332, 0.0, 18.333333333333332],
+        [17.333333333333332, 34.666666666666664, 16.333333333333332, 35.666666666666664],
+        [34.666666666666664, 52.0, 33.666666666666664, 52.0]
+      ]
+    }
+  ]
+}

@@ -2247,8 +2247,8 @@ mod tests {
         .expect("speech is transcribed");
 
         assert_eq!(engine.blocks.len(), 1);
-        assert!(engine.blocks[0].start_seconds > 0.6);
-        assert!(engine.blocks[0].duration_seconds() < 1.3);
+        assert!(engine.blocks[0].start_seconds > 0.3);
+        assert!(engine.blocks[0].duration_seconds() < 1.6);
 
         let mut no_vad_config = EffectiveConfig::default();
         no_vad_config.model.vad_filter = false;
