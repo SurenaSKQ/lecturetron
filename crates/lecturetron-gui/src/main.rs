@@ -6515,6 +6515,7 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
+                window.set_window_title("LectureTron");
                 cx.new(|cx| {
                     let project_name_input =
                         cx.new(|cx| InputState::new(window, cx).default_value("New Lecture"));
