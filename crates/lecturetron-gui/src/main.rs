@@ -10,7 +10,7 @@ use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
 use lecturetron_config::{DenoiseMethod, EffectiveConfig, Loudness, VadBackend};
-use lecturetron_domain::DevicePreference;
+use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference};
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ModelFetchProgress,
@@ -138,6 +138,32 @@ impl RunFilter {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum DiagnosticSort {
+    #[default]
+    Name,
+    Api,
+    Memory,
+}
+
+impl DiagnosticSort {
+    fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Api,
+            Self::Api => Self::Memory,
+            Self::Memory => Self::Name,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Api => "Backend",
+            Self::Memory => "VRAM",
+        }
+    }
+}
+
 struct Workspace {
     page: Page,
     projects: Vec<ProjectSummary>,
@@ -147,6 +173,7 @@ struct Workspace {
     selected_run: Option<RunDetailSnapshot>,
     run_compare_id: Option<String>,
     run_filter: RunFilter,
+    diagnostic_sort: DiagnosticSort,
     exports: Vec<ExportSummary>,
     export_formats: [bool; 4],
     selected_export_revision: Option<String>,
@@ -3762,6 +3789,8 @@ impl Workspace {
                 )
                 .into_any_element();
         };
+        let mut devices = diagnostics.devices.clone();
+        sort_diagnostic_devices(&mut devices, self.diagnostic_sort);
         let model_name = config.model.model_id.as_deref().unwrap_or("Automatic");
         let device_name = format!("{:?}", config.model.device);
         let profile_name = self
@@ -4241,7 +4270,36 @@ impl Workspace {
                     .bg(rgb(c.white))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Machine diagnostics"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Machine diagnostics"))
+                            .child(
+                                div()
+                                    .id("diagnostic-sort")
+                                    .px(px(9.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .aria_label(format!("Sort diagnostic devices by {}", self.diagnostic_sort.next().label()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diagnostic_sort = this.diagnostic_sort.next();
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                            this.diagnostic_sort = this.diagnostic_sort.next();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(format!("Sort: {}", self.diagnostic_sort.label())),
+                            ),
+                    )
                     .child(div().mt(px(6.)).child(format!("{} · {} · CPU inference {}", diagnostics.operating_system, diagnostics.architecture, if diagnostics.cpu_available { "available" } else { "unavailable" })))
                     .when_some(diagnostics.device_probe_error.as_ref(), |this, error| {
                         this.child(div().mt(px(4.)).text_color(rgb(c.red)).child(format!("Device probe: {error}")))
@@ -4249,15 +4307,18 @@ impl Workspace {
                     .when(diagnostics.devices.is_empty(), |this| {
                         this.child(div().mt(px(4.)).text_color(rgb(c.muted)).child("No GPU runtime reported a usable device."))
                     })
-                    .children(diagnostics.devices.iter().map(|device| {
+                    .children(devices.iter().map(|device| {
                         let memory = device.total_memory_bytes.map(|bytes| format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "memory unknown".to_owned());
+                        let free_memory = device.free_memory_bytes.map(|bytes| format!("{:.1} GB free", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "free memory unknown".to_owned());
+                        let remediation = device_remediation(device, self.model_catalog.as_ref());
                         div()
                             .mt(px(6.))
                             .px(px(9.))
-                            .py(px(6.))
+                            .py(px(7.))
                             .border_1()
                             .border_color(rgb(c.line))
-                            .child(format!("{} · {:?} · {:?} · {} · {}", device.name, device.kind, device.api, memory, device.driver))
+                            .child(div().child(format!("{} · {:?} · {:?} · {} · {} · {}", device.name, device.kind, device.api, memory, free_memory, device.driver)))
+                            .child(div().mt(px(3.)).text_color(rgb(c.muted)).child(remediation))
                     })),
             )
             .when_some(self.model_catalog.as_ref(), |this, catalog| {
@@ -5294,6 +5355,72 @@ fn format_run_range(range_ms: Option<(i64, i64)>) -> String {
     )
 }
 
+fn sort_diagnostic_devices(devices: &mut [ComputeDevice], sort: DiagnosticSort) {
+    match sort {
+        DiagnosticSort::Name => devices.sort_by_key(|device| device.name.to_lowercase()),
+        DiagnosticSort::Api => devices.sort_by_key(|device| format!("{:?}", device.api)),
+        DiagnosticSort::Memory => {
+            devices.sort_by_key(|device| std::cmp::Reverse(device.total_memory_bytes))
+        }
+    }
+}
+
+fn device_remediation(device: &ComputeDevice, catalog: Option<&ModelCatalogReport>) -> String {
+    if device.kind == lecturetron_domain::DeviceKind::Cpu {
+        return "CPU inference is available as a fallback for every supported model runtime."
+            .to_owned();
+    }
+    if device.kind == lecturetron_domain::DeviceKind::SoftwareGpu {
+        return "This is a software GPU adapter; use CPU or select a hardware GPU for inference."
+            .to_owned();
+    }
+    let api = compute_api_key(&device.api);
+    let Some(runtime) = catalog.and_then(|catalog| {
+        catalog.runtimes.iter().find(|runtime| {
+            runtime
+                .compute_apis
+                .iter()
+                .any(|supported| supported.to_lowercase().contains(api))
+        })
+    }) else {
+        return format!(
+            "No built model adapter reports {}; use CPU or enable a compatible runtime.",
+            api
+        );
+    };
+    if !runtime.build_enabled {
+        return format!(
+            "{} supports this API but is not built; enable its Cargo feature to use this device.",
+            runtime.adapter.as_str()
+        );
+    }
+    if !runtime.hardware_qualified {
+        return format!(
+            "{} is built, but this hardware path still needs a device smoke test; model memory fit is separate.",
+            runtime.adapter.as_str()
+        );
+    }
+    if device.total_memory_bytes.is_none() {
+        return "Runtime is qualified; VRAM is unreported, so model memory fit remains unknown."
+            .to_owned();
+    }
+    "Runtime is qualified; choose a compatible model with a measured fit for this device."
+        .to_owned()
+}
+
+fn compute_api_key(api: &ComputeApi) -> &'static str {
+    match api {
+        ComputeApi::Cpu => "cpu",
+        ComputeApi::Cuda { .. } => "cuda",
+        ComputeApi::Vulkan { .. } => "vulkan",
+        ComputeApi::Dx12 { .. } => "dx12",
+        ComputeApi::DirectMl { .. } => "directml",
+        ComputeApi::Metal { .. } => "metal",
+        ComputeApi::CoreMl => "coreml",
+        ComputeApi::Other { .. } => "other",
+    }
+}
+
 fn format_action(action: lecturetron_ops::WorkspaceNextAction) -> &'static str {
     use lecturetron_ops::WorkspaceNextAction as A;
     match action {
@@ -5423,6 +5550,7 @@ fn main() {
                         selected_run: None,
                         run_compare_id: None,
                         run_filter: RunFilter::All,
+                        diagnostic_sort: DiagnosticSort::Name,
                         exports: Vec::new(),
                         export_formats: [true, true, false, false],
                         selected_export_revision: None,
@@ -5481,4 +5609,58 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lecturetron_domain::DeviceKind;
+
+    fn device(name: &str, api: ComputeApi, kind: DeviceKind, memory: Option<u64>) -> ComputeDevice {
+        ComputeDevice {
+            name: name.to_owned(),
+            api,
+            kind,
+            driver: "test".to_owned(),
+            total_memory_bytes: memory,
+            free_memory_bytes: memory,
+        }
+    }
+
+    #[test]
+    fn diagnostic_devices_sort_by_name_and_reported_memory() {
+        let mut devices = vec![
+            device(
+                "Zeta GPU",
+                ComputeApi::Vulkan { adapter_id: None },
+                DeviceKind::DiscreteGpu,
+                Some(8_000_000_000),
+            ),
+            device(
+                "Alpha GPU",
+                ComputeApi::Cuda { device_index: 0 },
+                DeviceKind::DiscreteGpu,
+                Some(4_000_000_000),
+            ),
+        ];
+
+        sort_diagnostic_devices(&mut devices, DiagnosticSort::Name);
+        assert_eq!(devices[0].name, "Alpha GPU");
+        sort_diagnostic_devices(&mut devices, DiagnosticSort::Memory);
+        assert_eq!(devices[0].name, "Zeta GPU");
+    }
+
+    #[test]
+    fn diagnostics_recommend_cpu_fallback_and_report_missing_gpu_adapter() {
+        let cpu = device("CPU", ComputeApi::Cpu, DeviceKind::Cpu, None);
+        let gpu = device(
+            "Vulkan GPU",
+            ComputeApi::Vulkan { adapter_id: None },
+            DeviceKind::DiscreteGpu,
+            None,
+        );
+
+        assert!(device_remediation(&cpu, None).contains("CPU inference is available"));
+        assert!(device_remediation(&gpu, None).contains("No built model adapter reports vulkan"));
+    }
 }
