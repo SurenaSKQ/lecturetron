@@ -85,6 +85,8 @@ struct Workspace {
     playhead_seconds: f64,
     playback: Option<AudioPlayback>,
     playback_speed: f32,
+    range_start_seconds: Option<f64>,
+    range_end_seconds: Option<f64>,
     error: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
@@ -352,6 +354,8 @@ impl Workspace {
         self.waveform_loading = false;
         self.playhead_seconds = 0.0;
         self.playback = None;
+        self.range_start_seconds = None;
+        self.range_end_seconds = None;
         self.snapshot = self
             .selected
             .as_ref()
@@ -629,6 +633,13 @@ impl Workspace {
         }
     }
 
+    fn selected_range_ms(&self) -> Option<(i64, i64)> {
+        let (start, end) = (self.range_start_seconds?, self.range_end_seconds?);
+        let start_ms = (start.min(end) * 1000.0).round() as i64;
+        let end_ms = (start.max(end) * 1000.0).round() as i64;
+        (end_ms > start_ms).then_some((start_ms, end_ms))
+    }
+
     fn poll_playback(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -697,6 +708,7 @@ struct Palette {
     blue: u32,
     selected: u32,
     teal: u32,
+    violet: u32,
     white: u32,
 }
 
@@ -713,6 +725,7 @@ impl Palette {
             blue: 0x185887,
             selected: 0xdae5ec,
             teal: 0x086861,
+            violet: 0x674b87,
             white: 0xffffff,
         }
     }
@@ -729,6 +742,7 @@ impl Palette {
             blue: 0x83b9df,
             selected: 0x34434b,
             teal: 0x6fc1b6,
+            violet: 0xc7b1e5,
             white: 0x171a18,
         }
     }
@@ -1595,6 +1609,7 @@ impl Workspace {
         let duration = waveform.duration_seconds;
         let stride = (waveform.buckets.len().saturating_add(799) / 800).max(1);
         let transcript = self.transcript.as_ref();
+        let range_ms = self.selected_range_ms();
         let is_playing = self
             .playback
             .as_ref()
@@ -1706,6 +1721,70 @@ impl Workspace {
                                 cx.notify();
                             }))
                             .child(format!("{}×", self.playback_speed)),
+                    )
+                    .child(
+                        div()
+                            .id("audio-range-in")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.range_start_seconds = Some(this.playhead_seconds);
+                                cx.notify();
+                            }))
+                            .child("Mark in"),
+                    )
+                    .child(
+                        div()
+                            .id("audio-range-out")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.range_end_seconds = Some(this.playhead_seconds);
+                                cx.notify();
+                            }))
+                            .child("Mark out"),
+                    )
+                    .when(range_ms.is_some(), |this| {
+                        this.child(
+                            div()
+                                .id("audio-export-range")
+                                .px(px(10.))
+                                .py(px(6.))
+                                .bg(rgb(c.violet))
+                                .text_color(rgb(c.white))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.page = Page::Exports;
+                                    cx.notify();
+                                }))
+                                .child("Export range"),
+                        )
+                    })
+                    .when(
+                        self.range_start_seconds.is_some() || self.range_end_seconds.is_some(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .id("audio-range-clear")
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.range_start_seconds = None;
+                                        this.range_end_seconds = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Clear range"),
+                            )
+                        },
                     ),
             )
             .child(
@@ -1743,11 +1822,26 @@ impl Workspace {
                                             < buckets.last().map_or(0.0, |bucket| {
                                                 bucket.start_seconds + bucket.duration_seconds
                                             });
+                                    let bucket_start =
+                                        buckets.first().map_or(0.0, |bucket| bucket.start_seconds);
+                                    let bucket_end = buckets.last().map_or(0.0, |bucket| {
+                                        bucket.start_seconds + bucket.duration_seconds
+                                    });
+                                    let in_range = range_ms.is_some_and(|(start, end)| {
+                                        start as f64 / 1000.0 < bucket_end
+                                            && end as f64 / 1000.0 > bucket_start
+                                    });
                                     div()
                                         .id(format!("waveform-column-{index}"))
                                         .flex_1()
                                         .h(height)
-                                        .bg(rgb(if active { c.blue } else { c.teal }))
+                                        .bg(rgb(if in_range {
+                                            c.violet
+                                        } else if active {
+                                            c.blue
+                                        } else {
+                                            c.teal
+                                        }))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.select_audio_position(seek_to, window, cx);
@@ -1834,6 +1928,7 @@ impl Workspace {
         });
         let export_directory = project_path.join("exports");
         let export_project_path = project_path.clone();
+        let range_ms = self.selected_range_ms();
         let can_export =
             selected_revision_id.is_some() && self.export_formats.iter().any(|enabled| *enabled);
         div()
@@ -1925,6 +2020,19 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .text_size(px(12.))
+                            .text_color(rgb(c.muted))
+                            .child(range_ms.map_or_else(
+                                || "Range: full transcript".to_owned(),
+                                |(start, end)| format!(
+                                    "Range: {} – {}",
+                                    format_timestamp(start as f64 / 1000.0),
+                                    format_timestamp(end as f64 / 1000.0)
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
                             .id("export-selected-revision")
                             .mt(px(4.))
                             .px(px(12.))
@@ -1953,7 +2061,7 @@ impl Workspace {
                                     revision_id: &revision_id,
                                     output_dir: &export_directory,
                                     formats: &formats,
-                                    range_ms: None,
+                                    range_ms,
                                 };
                                 match export_revision(request) {
                                     Ok(_) => {
@@ -2804,6 +2912,8 @@ fn main() {
                         playhead_seconds: 0.0,
                         playback: None,
                         playback_speed: 1.0,
+                        range_start_seconds: None,
+                        range_end_seconds: None,
                         error: None,
                         explorer_open: true,
                         inspector_open: true,
