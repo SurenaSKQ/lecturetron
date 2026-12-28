@@ -3,8 +3,8 @@ mod audio_playback;
 use audio_playback::AudioPlayback;
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, FontWeight, IntoElement, PathPromptOptions, Render, SharedString,
-    Window, WindowBounds, WindowOptions, div, px, rgb, size,
+    App, Bounds, Context, Entity, FontWeight, IntoElement, KeyDownEvent, PathPromptOptions, Render,
+    SharedString, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 use gpui_base::Input;
 use gpui_base::input::InputState;
@@ -1148,6 +1148,38 @@ impl Render for Workspace {
             .flex_col()
             .bg(rgb(colors.paper))
             .text_color(rgb(colors.ink))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let command =
+                    event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                if !command {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "s" => {
+                        cx.stop_propagation();
+                        this.save_selected_segment(window, cx);
+                        cx.notify();
+                    }
+                    "z" if event.keystroke.modifiers.shift => {
+                        cx.stop_propagation();
+                        this.redo_edit(window, cx);
+                    }
+                    "z" => {
+                        cx.stop_propagation();
+                        this.undo_edit(window, cx);
+                    }
+                    "y" => {
+                        cx.stop_propagation();
+                        this.redo_edit(window, cx);
+                    }
+                    "e" => {
+                        cx.stop_propagation();
+                        this.page = Page::Exports;
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
             .child(self.render_topbar(colors, title, cx))
             .child(div().h(px(1.)).bg(rgb(colors.line)))
             .child(
