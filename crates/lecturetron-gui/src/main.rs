@@ -1,6 +1,8 @@
 mod audio_playback;
+mod design;
 
 use audio_playback::AudioPlayback;
+use design::{Palette, stat_card, status_badge};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Entity, FontWeight, IntoElement, KeyDownEvent, PathPromptOptions, Render,
@@ -1887,27 +1889,6 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Palette {
-    chrome: u32,
-    pane: u32,
-    paper: u32,
-    rail: u32,
-    line: u32,
-    ink: u32,
-    muted: u32,
-    blue: u32,
-    selected: u32,
-    teal: u32,
-    violet: u32,
-    white: u32,
-    red: u32,
-    amber: u32,
-    green: u32,
-    error_bg: u32,
-    on_accent: u32,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WorkspaceLayout {
     compact: bool,
@@ -1925,52 +1906,6 @@ impl WorkspaceLayout {
             overview_columns: if narrow { 2 } else { 5 },
             inspector_width: if narrow { 244.0 } else { 284.0 },
             stack_overview_sections: narrow,
-        }
-    }
-}
-
-impl Palette {
-    fn light() -> Self {
-        Self {
-            chrome: 0xe0e0e0,
-            pane: 0xebebeb,
-            paper: 0xf3f3f0,
-            rail: 0xd9dad8,
-            line: 0xbbbfbb,
-            ink: 0x242925,
-            muted: 0x555d58,
-            blue: 0x185887,
-            selected: 0xdae5ec,
-            teal: 0x086861,
-            violet: 0x674b87,
-            white: 0xffffff,
-            red: 0x992f31,
-            amber: 0x87500c,
-            green: 0x356247,
-            error_bg: 0xf1dede,
-            on_accent: 0xffffff,
-        }
-    }
-
-    fn dark() -> Self {
-        Self {
-            chrome: 0x222729,
-            pane: 0x2a3032,
-            paper: 0x191d1f,
-            rail: 0x1f2426,
-            line: 0x4b5356,
-            ink: 0xe4e8e6,
-            muted: 0xabb5b4,
-            blue: 0x91c9f0,
-            selected: 0x293f50,
-            teal: 0x86cec0,
-            violet: 0xc7b1e5,
-            white: 0x1f2426,
-            red: 0xf5a3a0,
-            amber: 0xe9bc76,
-            green: 0x9bcdad,
-            error_bg: 0x432c2d,
-            on_accent: 0x16212a,
         }
     }
 }
@@ -6312,27 +6247,6 @@ impl Workspace {
     }
 }
 
-fn stat_card(label: &'static str, value: String, c: Palette) -> impl IntoElement {
-    div()
-        .p(px(12.))
-        .border_1()
-        .border_color(rgb(c.line))
-        .bg(rgb(c.white))
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(c.muted))
-                .child(label),
-        )
-        .child(
-            div()
-                .mt(px(6.))
-                .text_size(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(value),
-        )
-}
-
 fn section_card(
     content_title: &'static str,
     content: impl IntoElement,
@@ -6355,24 +6269,6 @@ fn section_card(
                 .child(content_title),
         )
         .child(content)
-}
-
-fn status_badge(state: &str, c: Palette) -> impl IntoElement {
-    let (color, label) = match state {
-        "complete" => (c.green, "Complete".to_owned()),
-        "running" => (c.blue, "Running".to_owned()),
-        "paused" => (c.amber, "Paused".to_owned()),
-        "cancelled" => (c.muted, "Cancelled".to_owned()),
-        "failed" => (c.red, "Failed".to_owned()),
-        _ => (c.muted, state.to_owned()),
-    };
-    div()
-        .px(px(8.))
-        .py(px(3.))
-        .bg(rgb(color))
-        .text_color(rgb(c.on_accent))
-        .text_size(px(11.))
-        .child(label)
 }
 
 fn format_millis(milliseconds: i64) -> String {
