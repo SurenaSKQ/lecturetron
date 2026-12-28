@@ -12,12 +12,12 @@ use lecturetron_ops::{
     create_project, delete_revision_segment, doctor_report, edit_revision_segment,
     effective_config, export_history, export_revision, fetch_model_variant_with_control,
     import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
-    preview_source_plan, profile_catalog, project_effective_config, publish_revision,
-    redo_revision_edit, reexport, resolve_revision_review_item, restore_engine_segment,
-    revision_catalog, revision_edit_history_state, revision_review_items, revision_snapshot,
-    run_detail_snapshot, set_project_config, split_revision_segment, transcribe_range_with_control,
-    transcribe_source_with_control, undo_revision_edit, validate_model_selection,
-    workspace_snapshot,
+    model_id_for_artifact_path, preview_source_plan, profile_catalog, project_effective_config,
+    publish_revision, redo_revision_edit, reexport, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
+    validate_model_selection, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -673,9 +673,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     vulkan_adapter,
                 },
         } => {
-            let model_id = model
-                .file_stem()
-                .and_then(std::ffi::OsStr::to_str)
+            let backend: AsrBackend = backend.into();
+            let catalog_model_id = model_id_for_artifact_path(&model, backend);
+            let model_id = catalog_model_id
+                .as_deref()
+                .or_else(|| model.file_stem().and_then(std::ffi::OsStr::to_str))
                 .ok_or(CliError::ModelIdentifier)?;
             let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
             let range_ms = match (start_ms, end_ms) {
@@ -689,7 +691,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     source_id: source_id.as_deref(),
                     model_path: &model,
                     model_id,
-                    backend: backend.into(),
+                    backend,
                     profile: profile.as_deref(),
                     language_override: None,
                     device,
@@ -712,9 +714,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     vulkan_adapter,
                 },
         } => {
-            let model_id = model
-                .file_stem()
-                .and_then(std::ffi::OsStr::to_str)
+            let backend: AsrBackend = backend.into();
+            let catalog_model_id = model_id_for_artifact_path(&model, backend);
+            let model_id = catalog_model_id
+                .as_deref()
+                .or_else(|| model.file_stem().and_then(std::ffi::OsStr::to_str))
                 .ok_or(CliError::ModelIdentifier)?;
             let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
             Output::Run(transcribe_with_interrupt(
@@ -723,7 +727,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     source_id: None,
                     model_path: &model,
                     model_id,
-                    backend: backend.into(),
+                    backend,
                     profile: profile.as_deref(),
                     language_override: None,
                     device,

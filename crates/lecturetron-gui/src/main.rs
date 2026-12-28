@@ -19,11 +19,11 @@ use lecturetron_ops::{
     compare_revisions, create_draft_revision, create_project, delete_revision_segment,
     doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     fetch_model_variant_with_progress, list_projects, list_runs, merge_revision_segments,
-    model_catalog, model_variants_for_device, profile_catalog, project_effective_config,
-    project_source_path, project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
-    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
-    set_project_config, split_revision_segment, transcribe_range_with_control,
+    model_catalog, model_id_for_artifact_path, model_variants_for_device, profile_catalog,
+    project_effective_config, project_source_path, project_waveform_snapshot, publish_revision,
+    redo_revision_edit, reexport, resolve_revision_review_item, restore_engine_segment,
+    revision_catalog, revision_edit_history_state, revision_review_items, revision_snapshot,
+    run_detail_snapshot, set_project_config, split_revision_segment, transcribe_range_with_control,
     transcribe_source_with_control, undo_revision_edit, workspace_snapshot,
 };
 use lecturetron_project::{
@@ -615,15 +615,6 @@ impl Workspace {
                 .iter()
                 .find(|variant| variant.file_name == file_name)
         });
-        let model_id = catalog_entry
-            .map(|variant| variant.id.clone())
-            .or_else(|| config.model.model_id.clone())
-            .or_else(|| {
-                model_path
-                    .file_stem()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| "local-model".to_owned());
         let backend = match catalog_entry.map(|variant| variant.adapter).or_else(|| {
             model_path
                 .extension()
@@ -636,6 +627,14 @@ impl Workspace {
             Some(ModelAdapter::WhisperCpp) => AsrBackend::WhisperCpp,
             _ => AsrBackend::Wavo,
         };
+        let model_id = model_id_for_artifact_path(&model_path, backend)
+            .or_else(|| config.model.model_id.clone())
+            .or_else(|| {
+                model_path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "local-model".to_owned());
         let device = config.model.device.clone();
         let profile = self.selected_profile.clone();
         let control = RunControl::default();

@@ -428,6 +428,24 @@ pub fn model_catalog() -> ModelCatalogReport {
     }
 }
 
+/// Resolves a known model variant from its artifact filename and selected adapter.
+/// Unknown local artifacts remain available to callers as custom models.
+pub fn model_id_for_artifact_path(
+    model_path: impl AsRef<Path>,
+    backend: AsrBackend,
+) -> Option<String> {
+    let file_name = model_path.as_ref().file_name()?.to_str()?;
+    let adapter = match backend {
+        AsrBackend::Wavo => ModelAdapter::Wavo,
+        AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
+    };
+    model_catalog()
+        .variants
+        .into_iter()
+        .find(|variant| variant.adapter == adapter && variant.file_name == file_name)
+        .map(|variant| variant.id)
+}
+
 /// Returns model variants that the current build can use with a device choice.
 /// Both CLI and GUI model pickers use this query to avoid duplicating runtime rules.
 pub fn model_variants_for_device(device: &DevicePreference) -> Vec<ModelVariant> {
@@ -1825,6 +1843,24 @@ mod tests {
                 .all(|variant| variant.adapter == ModelAdapter::Wavo)
         );
         assert!(model_variants_for_device(&DevicePreference::Cuda { device_index: 0 }).is_empty());
+    }
+
+    #[test]
+    fn resolves_catalog_model_ids_by_artifact_filename_and_adapter() {
+        assert_eq!(
+            model_id_for_artifact_path("models/whisper-tiny-Q8_0.gguf", AsrBackend::Wavo)
+                .as_deref(),
+            Some("whisper-tiny")
+        );
+        assert_eq!(
+            model_id_for_artifact_path("models/ggml-tiny-q8_0.bin", AsrBackend::WhisperCpp)
+                .as_deref(),
+            Some("whisper-cpp-tiny-q8_0")
+        );
+        assert_eq!(
+            model_id_for_artifact_path("models/whisper-tiny-Q8_0.gguf", AsrBackend::WhisperCpp),
+            None
+        );
     }
 
     #[test]
