@@ -27,7 +27,8 @@ use lecturetron_ops::{
     transcribe_source_with_control, undo_revision_edit, workspace_snapshot,
 };
 use lecturetron_project::{
-    ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary, RunSummary,
+    ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary,
+    RunSummary, SourceSummary,
 };
 use std::path::PathBuf;
 use std::process::Command;
@@ -189,6 +190,7 @@ struct Workspace {
     projects: Vec<ProjectSummary>,
     selected: Option<PathBuf>,
     snapshot: Option<WorkspaceSnapshot>,
+    selected_source_id: Option<String>,
     runs: Vec<RunSummary>,
     selected_run: Option<RunDetailSnapshot>,
     run_compare_id: Option<String>,
@@ -243,6 +245,53 @@ struct Workspace {
 }
 
 impl Workspace {
+    fn current_source(&self) -> Option<&SourceSummary> {
+        let snapshot = self.snapshot.as_ref()?;
+        choose_audio_source(snapshot.sources.iter(), self.selected_source_id.as_deref())
+    }
+
+    fn revision_id_for_source(&self, source_id: &str) -> Option<String> {
+        let source = self
+            .snapshot
+            .as_ref()?
+            .sources
+            .iter()
+            .find(|source| source.id.as_str() == source_id)?;
+        self.revisions.iter().find_map(|revision| {
+            let run_id = revision.source_run_id.as_ref()?;
+            self.runs
+                .iter()
+                .any(|run| run.id == *run_id && run.source_digest == source.digest)
+                .then(|| revision.id.as_str().to_owned())
+        })
+    }
+
+    fn sync_transcript_to_audio_source(&mut self, cx: &mut Context<Self>) {
+        let Some(source_id) = self
+            .current_source()
+            .map(|source| source.id.as_str().to_owned())
+        else {
+            return;
+        };
+        let Some(project_path) = self.selected.clone() else {
+            return;
+        };
+        if let Some(revision_id) = self.revision_id_for_source(&source_id) {
+            if self
+                .transcript
+                .as_ref()
+                .is_none_or(|transcript| transcript.revision.id.as_str() != revision_id)
+            {
+                self.select_transcript_revision(&project_path, &revision_id, cx);
+            }
+        } else {
+            self.transcript = None;
+            self.review_items.clear();
+            self.selected_segment_id = None;
+            self.edit_buffer = None;
+        }
+    }
+
     fn refresh_edit_history(&mut self, path: &std::path::Path, revision_id: &str) {
         match revision_edit_history_state(path, revision_id) {
             Ok(history) => self.edit_history = history,
@@ -258,6 +307,7 @@ impl Workspace {
 
     fn select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.selected = Some(path);
+        self.selected_source_id = None;
         self.page = Page::Overview;
         self.error = None;
         self.load_snapshot();
@@ -268,6 +318,7 @@ impl Workspace {
         self.page = page;
         if page == Page::Audio {
             self.edit_buffer = None;
+            self.sync_transcript_to_audio_source(cx);
             self.load_waveform(cx);
         }
         cx.notify();
@@ -360,6 +411,26 @@ impl Workspace {
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
+        cx.notify();
+    }
+
+    fn select_audio_source(&mut self, source_id: &str, cx: &mut Context<Self>) {
+        if self.selected_source_id.as_deref() == Some(source_id) {
+            return;
+        }
+        self.selected_source_id = Some(source_id.to_owned());
+        self.playback = None;
+        self.waveform = None;
+        self.waveform_path = None;
+        self.waveform_loading = false;
+        self.playhead_seconds = 0.0;
+        self.range_start_seconds = None;
+        self.range_end_seconds = None;
+        self.loop_range_enabled = false;
+        self.selected_segment_id = None;
+        self.segment_offset = 0;
+        self.sync_transcript_to_audio_source(cx);
+        self.load_waveform(cx);
         cx.notify();
     }
 
@@ -603,13 +674,22 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let Some(source_id) = self
-            .snapshot
+        let previous_run = resume_run_id
             .as_ref()
-            .and_then(|snapshot| snapshot.sources.first())
-            .map(|source| source.id.as_str().to_owned())
-        else {
-            self.error = Some("Add an audio source before starting a run.".to_owned());
+            .and_then(|run_id| self.runs.iter().find(|run| run.id.as_str() == run_id));
+        let source = if let Some(run) = previous_run {
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| source_for_run(&snapshot.sources, &run.source_digest))
+        } else {
+            self.current_source()
+        };
+        let Some(source_id) = source.map(|source| source.id.as_str().to_owned()) else {
+            self.error = if previous_run.is_some() {
+                Some("The source for this saved run is no longer in the project.".to_owned())
+            } else {
+                Some("Add an audio source before starting a run.".to_owned())
+            };
             cx.notify();
             return;
         };
@@ -619,9 +699,6 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let previous_run = resume_run_id
-            .as_ref()
-            .and_then(|run_id| self.runs.iter().find(|run| run.id.as_str() == run_id));
         let file_name = model_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -792,6 +869,23 @@ impl Workspace {
                     None
                 }
             });
+        self.selected_source_id = self
+            .selected_source_id
+            .as_deref()
+            .and_then(|selected_id| {
+                self.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .sources
+                        .iter()
+                        .find(|source| source.id.as_str() == selected_id)
+                })
+            })
+            .or_else(|| {
+                self.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.sources.first())
+            })
+            .map(|source| source.id.as_str().to_owned());
         if let Some(path) = &self.selected {
             self.diagnostics = Some(doctor_report());
             self.model_catalog = Some(model_catalog());
@@ -1422,11 +1516,7 @@ impl Workspace {
     }
 
     fn load_waveform(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.sources.first())
-        else {
+        let Some(source) = self.current_source() else {
             self.waveform = None;
             self.waveform_path = None;
             self.waveform_loading = false;
@@ -1443,6 +1533,7 @@ impl Workspace {
             return;
         };
         let source_id = source.id.as_str().to_owned();
+        let update_source_id = source_id.clone();
         let source_path = source.path.clone();
         self.waveform = None;
         self.waveform_path = Some(source_path);
@@ -1456,14 +1547,17 @@ impl Workspace {
                 })
                 .await;
             let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
-                workspace.waveform_loading = false;
-                match result {
-                    Ok(waveform) => workspace.waveform = Some(waveform),
-                    Err(error) => {
-                        workspace.error = Some(format!("Could not analyze audio waveform: {error}"))
+                if workspace.selected_source_id.as_deref() == Some(update_source_id.as_str()) {
+                    workspace.waveform_loading = false;
+                    match result {
+                        Ok(waveform) => workspace.waveform = Some(waveform),
+                        Err(error) => {
+                            workspace.error =
+                                Some(format!("Could not analyze audio waveform: {error}"))
+                        }
                     }
+                    cx.notify();
                 }
-                cx.notify();
             });
             update_result?;
             Ok::<(), gpui::private::anyhow::Error>(())
@@ -1531,9 +1625,7 @@ impl Workspace {
             return;
         };
         let Some(source_id) = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.sources.first())
+            .current_source()
             .map(|source| source.id.as_str().to_owned())
         else {
             self.error = Some("Add an audio source before playing audio.".to_owned());
@@ -3422,7 +3514,7 @@ impl Workspace {
                 )
                 .into_any_element();
         };
-        let Some(source) = snapshot.sources.first() else {
+        let Some(source) = self.current_source() else {
             return self
                 .placeholder_page(
                     c,
@@ -3486,6 +3578,7 @@ impl Workspace {
             .playback
             .as_ref()
             .is_some_and(AudioPlayback::is_playing);
+        let selected_source_id = source.id.as_str().to_owned();
         div()
             .id("audio-workspace")
             .size_full()
@@ -3524,6 +3617,53 @@ impl Workspace {
                         format_timestamp(duration)
                     ))),
             )
+            .when(snapshot.sources.len() > 1, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.))
+                        .px(px(16.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(rgb(c.line))
+                        .child(div().text_color(rgb(c.muted)).child("Audio source"))
+                        .children(snapshot.sources.iter().map(|item| {
+                            let source_id = item.id.as_str().to_owned();
+                            let keyboard_source_id = source_id.clone();
+                            let selected = item.id.as_str() == selected_source_id;
+                            div()
+                                .id(format!("select-audio-source-{}", item.id.as_str()))
+                                .px(px(9.))
+                                .py(px(5.))
+                                .border_1()
+                                .border_color(rgb(if selected { c.blue } else { c.line }))
+                                .bg(rgb(if selected { c.selected } else { c.paper }))
+                                .cursor_pointer()
+                                .focusable()
+                                .focus_visible(|style| {
+                                    style.border_2().border_color(rgb(c.blue))
+                                })
+                                .aria_label(format!(
+                                    "Select audio source {}{}",
+                                    item.original_name,
+                                    if selected { ", selected" } else { "" }
+                                ))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_audio_source(&source_id, cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.select_audio_source(&keyboard_source_id, cx);
+                                        }
+                                    },
+                                ))
+                                .child(item.original_name.clone())
+                        })),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -6212,6 +6352,26 @@ fn audio_seek_target(key: &str, playhead_seconds: f64, duration_seconds: f64) ->
     }
 }
 
+fn choose_audio_source<'a>(
+    sources: impl Iterator<Item = &'a SourceSummary> + Clone,
+    selected_id: Option<&str>,
+) -> Option<&'a SourceSummary> {
+    selected_id
+        .and_then(|selected_id| {
+            sources
+                .clone()
+                .find(|source| source.id.as_str() == selected_id)
+        })
+        .or_else(|| sources.into_iter().next())
+}
+
+fn source_for_run<'a>(
+    sources: &'a [SourceSummary],
+    source_digest: &str,
+) -> Option<&'a SourceSummary> {
+    sources.iter().find(|source| source.digest == source_digest)
+}
+
 fn segment_page_offset(index: usize, page_size: usize) -> usize {
     index
         .checked_div(page_size)
@@ -6363,6 +6523,7 @@ fn main() {
                         projects: Vec::new(),
                         selected: None,
                         snapshot: None,
+                        selected_source_id: None,
                         runs: Vec::new(),
                         selected_run: None,
                         run_compare_id: None,
@@ -6505,6 +6666,38 @@ mod tests {
         assert_eq!(segment_page_offset(200, AUDIO_SEGMENT_PAGE_SIZE), 200);
         assert_eq!(segment_page_offset(401, AUDIO_SEGMENT_PAGE_SIZE), 400);
         assert_eq!(segment_page_offset(401, 0), 0);
+    }
+
+    #[test]
+    fn audio_source_selection_uses_the_requested_source_and_falls_back_safely() {
+        let sources = ["first", "second"]
+            .into_iter()
+            .map(|id| SourceSummary {
+                id: lecturetron_domain::SourceId::new(id).expect("non-empty test id"),
+                path: format!("audio/{id}.wav"),
+                original_name: format!("{id}.wav"),
+                digest: format!("digest-{id}"),
+                size_bytes: 10,
+                duration_ms: Some(1000),
+                copied: true,
+                added_at: 0,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            choose_audio_source(sources.iter(), Some("second")).map(|source| source.id.as_str()),
+            Some("second")
+        );
+        assert_eq!(
+            choose_audio_source(sources.iter(), Some("missing")).map(|source| source.id.as_str()),
+            Some("first")
+        );
+        assert_eq!(
+            source_for_run(&sources, "digest-second").map(|source| source.id.as_str()),
+            Some("second")
+        );
+        assert_eq!(source_for_run(&sources, "missing-digest"), None);
+        assert_eq!(choose_audio_source([].iter(), None), None);
     }
 
     #[test]
