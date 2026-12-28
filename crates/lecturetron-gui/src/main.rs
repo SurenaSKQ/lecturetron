@@ -128,6 +128,7 @@ struct Workspace {
     model_fetch_progress: Option<ModelFetchProgress>,
     model_fetch_status: Option<String>,
     model_fetch_active: bool,
+    downloaded_model: Option<(String, PathBuf)>,
 }
 
 #[derive(Clone)]
@@ -150,6 +151,7 @@ impl Workspace {
         self.model_fetch_active = true;
         self.model_fetch_status = Some(format!("Preparing download for {variant_id}…"));
         self.model_fetch_progress = None;
+        self.downloaded_model = None;
         self.error = None;
         let worker_progress = Arc::clone(&progress);
         let worker_result = Arc::clone(&result);
@@ -208,6 +210,7 @@ impl Workspace {
                     Some(Ok(path)) => {
                         workspace.model_fetch_status =
                             Some(format!("Downloaded {} to {}", variant_id, path.display()));
+                        workspace.downloaded_model = Some((variant_id, path));
                         workspace.error = None;
                     }
                     Some(Err(error)) => {
@@ -3152,7 +3155,28 @@ impl Workspace {
                                     .px(px(9.))
                                     .py(px(7.))
                                     .bg(rgb(c.selected))
-                                    .child(status.clone()),
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(status.clone())
+                                    .when_some(self.downloaded_model.as_ref(), |this, (_, path)| {
+                                        let path = path.clone();
+                                        this.child(
+                                            div()
+                                                .id("start-downloaded-model")
+                                                .ml(px(12.))
+                                                .px(px(9.))
+                                                .py(px(5.))
+                                                .bg(rgb(c.blue))
+                                                .text_color(rgb(0xffffff))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_run(path.clone(), None, cx);
+                                                }))
+                                                .child("Start run with this model"),
+                                        )
+                                    }),
                             )
                         })
                         .children(catalog.runtimes.iter().map(|runtime| {
@@ -3985,6 +4009,7 @@ fn main() {
                         model_fetch_progress: None,
                         model_fetch_status: None,
                         model_fetch_active: false,
+                        downloaded_model: None,
                     };
                     workspace.load_projects();
                     workspace
