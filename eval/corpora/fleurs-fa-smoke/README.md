@@ -13,6 +13,20 @@ CC BY 4.0. Attribution: Google FLEURS-R dataset, Persian (`fa_ir`) test split.
 This subset selects eight utterances and preserves their supplied transcript
 references. Source: <https://huggingface.co/datasets/google/fleurs-r>.
 
+The same pinned source can prepare another locale. For example, an English
+slice can be written to an ignored scratch directory with:
+
+```powershell
+python scripts/prepare_fleurs_smoke.py `
+  --locale en_us --language en --output-dir tmp/fleurs-en-smoke
+```
+
+The locale selects the FLEURS-R archive directory; `--language` sets the
+ISO 639-1 language tag consumed by LectureTron's evaluator. Each run writes
+matching clean and deterministic synthetic 10 dB noise manifests. Keep
+separate output directories for each locale so references and audio remain
+paired with their manifests.
+
 These are clean read utterances. This subset helps catch Persian model,
 normalization, and evaluation regressions; it does not represent noisy
 classroom recordings, long-form lectures, or a quality qualification gate.
