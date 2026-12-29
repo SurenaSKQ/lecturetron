@@ -328,6 +328,7 @@ struct Workspace {
     range_end_seconds: Option<f64>,
     loop_range_enabled: bool,
     error: Option<String>,
+    notice: Option<String>,
     explorer_open: bool,
     inspector_open: bool,
     dark: bool,
@@ -431,6 +432,7 @@ impl Workspace {
             range_end_seconds: None,
             loop_range_enabled: false,
             error: None,
+            notice: None,
             explorer_open: true,
             inspector_open: true,
             dark,
@@ -618,14 +620,7 @@ impl Workspace {
             let selected_run_id = self
                 .selected_run
                 .as_ref()
-                .map(|detail| detail.run.id.as_str().to_owned())
-                .or_else(|| {
-                    relevant.iter().rev().find_map(|event| {
-                        (event.kind == WorkspaceEventKind::Run)
-                            .then(|| event.entity_id.clone())
-                            .flatten()
-                    })
-                });
+                .map(|detail| detail.run.id.as_str().to_owned());
             if let Some(run_id) = selected_run_id {
                 match run_detail_snapshot(&project_path, &run_id) {
                     Ok(detail) => self.selected_run = Some(detail),
@@ -890,6 +885,7 @@ impl Workspace {
         self.export_output_dir = None;
         self.page = Page::Overview;
         self.error = None;
+        self.notice = None;
         self.load_snapshot();
         self.analyze_speech_ratio(cx);
         cx.notify();
@@ -1655,6 +1651,7 @@ impl Workspace {
         self.run_control = Some(control.clone());
         self.run_active = true;
         self.error = None;
+        self.notice = None;
         cx.notify();
         let refresh_project_path = project_path.clone();
         self.poll_run_history(project_path.clone(), cx);
@@ -1685,17 +1682,18 @@ impl Workspace {
             let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
                 workspace.run_active = false;
                 workspace.run_control = None;
+                if workspace.selected.as_ref() != Some(&refresh_project_path) {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(run) => {
-                        if let Ok(detail) =
-                            run_detail_snapshot(&refresh_project_path, run.id.as_str())
-                        {
-                            workspace.selected_run = Some(detail);
-                            workspace.page = Page::Runs;
-                        }
+                        workspace.notice =
+                            Some(run_completion_notice(run.id.as_str(), run.state.as_str()));
                         workspace.error = None;
                     }
                     Err(error) => {
+                        workspace.notice = None;
                         workspace.error = Some(format!("Transcription run failed: {error}"));
                     }
                 }
@@ -4267,12 +4265,18 @@ impl Workspace {
             .text_size(px(TYPE_MICRO))
             .child(if let Some(error) = &self.error {
                 div().text_color(rgb(c.red)).child(error.clone())
+            } else if let Some(notice) = &self.notice {
+                div().text_color(rgb(c.green)).child(notice.clone())
             } else {
                 div()
                     .text_color(rgb(c.muted))
                     .child("Ready · local project workspace")
             })
     }
+}
+
+fn run_completion_notice(run_id: &str, state: &str) -> String {
+    format!("Run {run_id} {state}. Press Ctrl/⌘+5 to review.")
 }
 
 fn format_millis(milliseconds: i64) -> String {
@@ -5282,6 +5286,14 @@ mod tests {
         assert_eq!(Page::from_shortcut_key("6"), Some(Page::Exports));
         assert_eq!(Page::from_shortcut_key("7"), Some(Page::Settings));
         assert_eq!(Page::from_shortcut_key("8"), None);
+    }
+
+    #[test]
+    fn run_completion_notice_includes_state_and_history_shortcut() {
+        assert_eq!(
+            run_completion_notice("run-42", "complete"),
+            "Run run-42 complete. Press Ctrl/⌘+5 to review."
+        );
     }
 
     #[test]
