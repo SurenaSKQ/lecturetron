@@ -2967,7 +2967,7 @@ impl Render for Workspace {
                         this.child(self.render_inspector(colors, layout.inspector_width, cx))
                     }),
             )
-            .child(self.render_status(colors))
+            .child(self.render_status(colors, cx))
             .when(self.command_palette_open, |this| {
                 this.child(self.render_command_palette(colors, cx))
             })
@@ -4251,11 +4251,12 @@ impl Workspace {
             .child(detail)
     }
 
-    fn render_status(&self, c: Palette) -> impl IntoElement {
+    fn render_status(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .h(px(FOOTER_HEIGHT))
             .flex()
             .items_center()
+            .justify_between()
             .px(px(10.))
             .bg(rgb(if self.error.is_some() {
                 c.error_bg
@@ -4263,14 +4264,48 @@ impl Workspace {
                 c.chrome
             }))
             .text_size(px(TYPE_MICRO))
-            .child(if let Some(error) = &self.error {
-                div().text_color(rgb(c.red)).child(error.clone())
-            } else if let Some(notice) = &self.notice {
-                div().text_color(rgb(c.green)).child(notice.clone())
-            } else {
+            .child(
                 div()
-                    .text_color(rgb(c.muted))
-                    .child("Ready · local project workspace")
+                    .flex_1()
+                    .min_w_0()
+                    .when_some(self.error.as_ref(), |this, error| {
+                        this.text_color(rgb(c.red)).child(error.clone())
+                    })
+                    .when_some(self.notice.as_ref(), |this, notice| {
+                        if self.error.is_none() {
+                            this.text_color(rgb(c.green)).child(notice.clone())
+                        } else {
+                            this
+                        }
+                    })
+                    .when(self.error.is_none() && self.notice.is_none(), |this| {
+                        this.text_color(rgb(c.muted))
+                            .child("Ready · local project workspace")
+                    }),
+            )
+            .when(self.notice.is_some() && self.error.is_none(), |this| {
+                this.child(
+                    div()
+                        .id("dismiss-run-notice")
+                        .ml(px(8.))
+                        .px(px(6.))
+                        .text_color(rgb(c.green))
+                        .cursor_pointer()
+                        .focusable()
+                        .focus_visible(|style| style.border_1().border_color(rgb(c.blue)))
+                        .aria_label("Dismiss run completion notification")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if is_activation_key(&event.keystroke.key) {
+                                this.notice = None;
+                                cx.notify();
+                            }
+                        }))
+                        .child("Dismiss"),
+                )
             })
     }
 }
