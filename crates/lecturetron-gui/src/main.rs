@@ -16,7 +16,7 @@ use design::{
 };
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
+    App, Bounds, ClipboardItem, Context, Entity, Focusable, FontWeight, IntoElement, KeyDownEvent,
     PathPromptOptions, Render, SharedString, Window, WindowAppearance, WindowBounds, WindowOptions,
     div, px, rgb, size,
 };
@@ -128,6 +128,10 @@ fn next_speaker_filter(current: Option<&str>, speakers: &[String]) -> Option<Str
         .and_then(|current| speakers.iter().position(|speaker| speaker == current))
         .map_or(0, |index| index + 1);
     speakers.get(next_index).cloned()
+}
+
+fn workspace_shortcut_allowed(text_input_focused: bool, command: bool, key: &str) -> bool {
+    !text_input_focused || (command && key == "s")
 }
 
 #[derive(Clone, Copy)]
@@ -2770,6 +2774,42 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
+    fn text_input_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.transcript_search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .review_note_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .project_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .http_base_url_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .http_model_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .http_api_key_env_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .edit_buffer
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
     fn palette(&self) -> Palette {
         if self.dark {
             Palette::dark()
@@ -2872,6 +2912,13 @@ impl Render for Workspace {
                 }
                 let command =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                if !workspace_shortcut_allowed(
+                    this.text_input_has_focus(window, cx),
+                    command,
+                    event.keystroke.key.as_str(),
+                ) {
+                    return;
+                }
                 if !command {
                     if this.page == Page::Audio {
                         let duration = this
@@ -5407,6 +5454,16 @@ mod tests {
         assert_eq!(audio_seek_target("home", 42.0, 90.0), Some(0.0));
         assert_eq!(audio_seek_target("end", 42.0, 90.0), Some(90.0));
         assert_eq!(audio_seek_target("tab", 42.0, 90.0), None);
+    }
+
+    #[test]
+    fn workspace_shortcuts_leave_text_editing_to_the_focused_input() {
+        assert!(!workspace_shortcut_allowed(true, false, "space"));
+        assert!(!workspace_shortcut_allowed(true, false, "arrowleft"));
+        assert!(!workspace_shortcut_allowed(true, true, "z"));
+        assert!(workspace_shortcut_allowed(true, true, "s"));
+        assert!(workspace_shortcut_allowed(false, false, "space"));
+        assert!(workspace_shortcut_allowed(false, true, "z"));
     }
 
     #[test]
