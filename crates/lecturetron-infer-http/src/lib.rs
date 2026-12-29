@@ -5,7 +5,7 @@ use std::path::Path;
 
 use lecturetron_domain::{
     ComputeApi, EngineCapabilities, EngineDescriptor, EngineId, LanguageSupport, ModelId, Segment,
-    SegmentId, TimingSupport,
+    SegmentId, TimingSupport, Word,
 };
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
 use serde_json::Value;
@@ -231,12 +231,37 @@ fn parse_response(
     options: &DecodeOptions,
 ) -> Result<Vec<Segment>, InferenceError> {
     let duration = audio.duration_seconds();
+    if let Some(error) = payload.get("error") {
+        let detail = error
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| error.as_str())
+            .unwrap_or("server returned an error");
+        let has_text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty());
+        let has_segments = ["segments", "chunks", "results"].iter().any(|key| {
+            payload
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|rows| !rows.is_empty())
+        });
+        if !has_text && !has_segments {
+            return Err(InferenceError::Adapter(format!(
+                "ASR server error: {}",
+                detail.chars().take(300).collect::<String>()
+            )));
+        }
+    }
     let language = payload
         .get("language")
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| options.language_hint.clone());
-    let segments = payload.get("segments").and_then(Value::as_array);
+    let segments = ["segments", "chunks", "results"]
+        .iter()
+        .find_map(|key| payload.get(key).and_then(Value::as_array));
     let Some(segments) = segments.filter(|segments| !segments.is_empty()) else {
         let text = payload
             .get("text")
@@ -249,6 +274,8 @@ fn parse_response(
         return Ok(vec![Segment {
             id: segment_id(&audio.block_id, 0)?,
             start_seconds: audio.start_seconds,
+            // Keep untimed text visible in the timeline using only the request
+            // block envelope; no word timings are fabricated.
             end_seconds: audio.start_seconds + duration,
             text: text.to_owned(),
             language_tag: language,
@@ -261,17 +288,32 @@ fn parse_response(
         .iter()
         .enumerate()
         .filter_map(|(index, value)| {
-            let text = value.get("text")?.as_str()?.trim();
+            let text = value
+                .get("text")
+                .or_else(|| value.get("Content"))?
+                .as_str()?
+                .trim();
             if text.is_empty() {
                 return None;
             }
-            let start = value.get("start")?.as_f64()?;
-            let end = value.get("end")?.as_f64()?;
-            Some((index, text, start, end))
+            let words = parse_words(value.get("words"), audio, duration);
+            let word_start = words.iter().map(|word| word.start_seconds).reduce(f64::min);
+            let word_end = words.iter().map(|word| word.end_seconds).reduce(f64::max);
+            let start = value
+                .get("start")
+                .and_then(Value::as_f64)
+                .map(|time| audio.start_seconds + time.clamp(0.0, duration))
+                .or(word_start)
+                .unwrap_or(audio.start_seconds);
+            let end = value
+                .get("end")
+                .and_then(Value::as_f64)
+                .map(|time| audio.start_seconds + time.clamp(0.0, duration))
+                .or(word_end)
+                .unwrap_or(audio.start_seconds + duration);
+            Some((index, text, start, end, words))
         })
-        .map(|(index, text, start, end)| {
-            let start = audio.start_seconds + start.clamp(0.0, duration);
-            let end = audio.start_seconds + end.clamp(0.0, duration);
+        .map(|(index, text, start, end, words)| {
             if end < start {
                 return Err(InferenceError::Adapter(
                     "ASR server returned an invalid segment interval".to_owned(),
@@ -285,7 +327,49 @@ fn parse_response(
                 language_tag: language.clone(),
                 speaker: None,
                 confidence: None,
-                words: Vec::new(),
+                words: words
+                    .into_iter()
+                    .filter(|word| word.start_seconds >= start && word.end_seconds <= end)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+fn parse_words(raw_words: Option<&Value>, audio: &AudioBlock, duration: f64) -> Vec<Word> {
+    raw_words
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|value| {
+            let text = value
+                .get("word")
+                .or_else(|| value.get("text"))?
+                .as_str()?
+                .trim();
+            let start = value.get("start")?.as_f64()?;
+            let end = value.get("end")?.as_f64()?;
+            if text.is_empty() || end < start {
+                return None;
+            }
+            let start_seconds = audio.start_seconds + start.clamp(0.0, duration);
+            let end_seconds = audio.start_seconds + end.clamp(0.0, duration);
+            if end_seconds < start_seconds {
+                return None;
+            }
+            Some(Word {
+                text: text.to_owned(),
+                start_seconds,
+                end_seconds,
+                confidence: value
+                    .get("probability")
+                    .or_else(|| value.get("confidence"))
+                    .and_then(Value::as_f64)
+                    .and_then(|confidence| {
+                        (0.0..=1.0)
+                            .contains(&confidence)
+                            .then_some(confidence as f32)
+                    }),
             })
         })
         .collect()
@@ -310,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn text_only_response_gets_one_untimed_whole_block_segment() {
+    fn text_only_response_uses_the_block_envelope_without_word_timing() {
         let segments = parse_response(
             &serde_json::json!({"text": "متن lecture", "language": "fa"}),
             &audio(),
@@ -322,6 +406,7 @@ mod tests {
         assert_eq!(segments[0].text, "متن lecture");
         assert_eq!(segments[0].start_seconds, 12.0);
         assert_eq!(segments[0].end_seconds, 13.0);
+        assert!(segments[0].words.is_empty());
         assert_eq!(segments[0].language_tag.as_deref(), Some("fa"));
     }
 
@@ -344,6 +429,29 @@ mod tests {
     }
 
     #[test]
+    fn parses_server_word_timing_with_absolute_offsets_and_confidence() {
+        let segments = parse_response(
+            &serde_json::json!({"segments": [{
+                "start": 0.1,
+                "end": 0.7,
+                "text": "hello world",
+                "words": [
+                    {"word": "hello", "start": 0.1, "end": 0.3, "probability": 0.9},
+                    {"word": "world", "start": 0.4, "end": 0.7, "probability": 0.8}
+                ]
+            }]}),
+            &audio(),
+            &DecodeOptions::default(),
+        )
+        .expect("response parses");
+
+        assert_eq!(segments[0].words.len(), 2);
+        assert_eq!(segments[0].words[0].start_seconds, 12.1);
+        assert_eq!(segments[0].words[1].text, "world");
+        assert_eq!(segments[0].words[1].confidence, Some(0.8));
+    }
+
+    #[test]
     fn empty_server_response_returns_no_segments() {
         assert!(
             parse_response(
@@ -354,6 +462,18 @@ mod tests {
             .expect("response parses")
             .is_empty()
         );
+    }
+
+    #[test]
+    fn server_error_object_without_transcript_is_an_adapter_error() {
+        let error = parse_response(
+            &serde_json::json!({"error": {"message": "model is still loading"}, "segments": []}),
+            &audio(),
+            &DecodeOptions::default(),
+        )
+        .expect_err("server error must not look like an empty transcript");
+
+        assert!(error.to_string().contains("model is still loading"));
     }
 
     #[test]
