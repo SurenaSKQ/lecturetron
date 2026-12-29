@@ -221,6 +221,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("export-selected-revision")
+                            .debug_selector(|| "export-selected-revision".to_owned())
                             .mt(px(4.))
                             .px(px(12.))
                             .py(px(8.))

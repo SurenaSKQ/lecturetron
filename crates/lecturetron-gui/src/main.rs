@@ -5481,7 +5481,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn transcript_editor_saves_undoes_redoes_and_publishes_a_draft(cx: &mut TestAppContext) {
+    async fn workspace_review_edit_undo_redo_publish_and_export_workflow(cx: &mut TestAppContext) {
         let temporary_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
         let root = tempfile::tempdir_in(temporary_root).expect("temporary project root");
         let project = create_project(root.path(), "Transcript editor smoke")
@@ -5627,6 +5627,50 @@ mod tests {
                 .revision
                 .status,
             "published"
+        );
+
+        let revisions = revision_catalog(&project.path).expect("published revisions load");
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.page = Page::Exports;
+            workspace.revisions = revisions;
+            workspace.selected_export_revision = Some(draft_id.as_str().to_owned());
+            cx.notify();
+        });
+        visual.run_until_parked();
+        let export_button = visual
+            .debug_bounds("export-selected-revision")
+            .expect("revision-aware export action is visible");
+        visual.simulate_click(
+            point(
+                export_button.origin.x + export_button.size.width / 2.0,
+                export_button.origin.y + export_button.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+
+        let (status, exports) = workspace.read_with(visual, |workspace, _cx| {
+            (workspace.export_status.clone(), workspace.exports.clone())
+        });
+        assert!(
+            status
+                .as_deref()
+                .is_some_and(|status| status.contains("Export complete")),
+            "export completes through the GPUI action"
+        );
+        let export = exports
+            .first()
+            .expect("completed export appears in history");
+        assert_eq!(export.revision_id.as_str(), draft_id.as_str());
+        let text_file = export
+            .files
+            .iter()
+            .find(|path| path.ends_with(".txt"))
+            .expect("text export is recorded");
+        assert!(
+            std::fs::read_to_string(text_file)
+                .expect("generated text export reads")
+                .contains("reviewed correction")
         );
     }
 
