@@ -4825,7 +4825,17 @@ fn model_memory_status(
     devices: &[ComputeDevice],
     budget_gb: Option<f32>,
 ) -> String {
-    let Some(measurement) = variant.memory_measurements.first() else {
+    let measurement = variant
+        .memory_measurements
+        .iter()
+        .find(|measurement| {
+            devices.iter().any(|device| {
+                device.name.eq_ignore_ascii_case(&measurement.device_name)
+                    && compute_api_key(&device.api).eq_ignore_ascii_case(&measurement.compute_api)
+            })
+        })
+        .or_else(|| variant.memory_measurements.first());
+    let Some(measurement) = measurement else {
         return budget_gb.map_or_else(
             || "VRAM fit unmeasured".to_owned(),
             |budget| format!("VRAM fit unmeasured · {:.1} GB budget", budget),
@@ -5776,6 +5786,40 @@ mod tests {
             model_memory_status(&variant, &[], Some(3.0))
                 .contains("over 3.0 GB budget incl. 1.0 GB reserve")
         );
+    }
+
+    #[test]
+    fn model_memory_status_prefers_measurement_for_the_current_device() {
+        let mut variant = model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "qwen3-asr-1.7b")
+            .expect("measured Qwen variant");
+        variant
+            .memory_measurements
+            .push(lecturetron_models::ModelMemoryMeasurement {
+                adapter: variant.adapter,
+                device_name: "Other Vulkan GPU".to_owned(),
+                compute_api: "vulkan".to_owned(),
+                baseline_vram_bytes: Some(500_000_000),
+                measured_peak_vram_bytes: 2_000_000_000,
+                fixture_id: "other-device-smoke".to_owned(),
+            });
+        let other_device = device(
+            "Other Vulkan GPU",
+            ComputeApi::Vulkan {
+                adapter_id: Some("Other Vulkan GPU".to_owned()),
+            },
+            DeviceKind::DiscreteGpu,
+            Some(4_000_000_000),
+        );
+
+        let status = model_memory_status(&variant, &[other_device], Some(4.0));
+        assert!(status.contains("0.50 GB baseline"));
+        assert!(status.contains("2.00 GB sampled adapter peak"));
+        assert!(status.contains("1.50 GB increase"));
+        assert!(status.contains("Other Vulkan GPU vulkan"));
+        assert!(status.contains("fits current free memory with 1.0 GB reserve"));
     }
 
     #[test]
