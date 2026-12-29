@@ -1,9 +1,12 @@
 //! Shared workflow operations used by all LectureTron surfaces.
 
+mod events;
 mod exports;
 mod legacy_import;
 mod merge;
 mod model_fetch;
+pub(crate) use events::publish_workspace_event;
+pub use events::{WorkspaceEvent, WorkspaceEventKind, subscribe_workspace_events};
 pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
     export_revision, reexport,
@@ -431,10 +434,12 @@ pub fn set_project_config(
     project_path: impl AsRef<Path>,
     config: &EffectiveConfig,
 ) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
     validate(config)?;
     let serialized = serde_json::to_string(config)
         .map_err(|error| OpsError::Run(format!("could not serialize project config: {error}")))?;
     ProjectStore::open(project_path)?.set_project_config_json(&serialized)?;
+    publish_workspace_event(project_path, WorkspaceEventKind::Project, None);
     Ok(())
 }
 
@@ -893,7 +898,14 @@ pub fn create_project(
     projects_dir: impl AsRef<Path>,
     name: &str,
 ) -> Result<ProjectSummary, OpsError> {
-    Ok(ProjectStore::create(projects_dir, name)?)
+    let projects_dir = projects_dir.as_ref();
+    let project = ProjectStore::create(projects_dir, name)?;
+    publish_workspace_event(
+        projects_dir.join(format!("project-{}", project.id.as_str())),
+        WorkspaceEventKind::Project,
+        Some(project.id.as_str().to_owned()),
+    );
+    Ok(project)
 }
 
 /// Lists local Rust projects through the versioned project store.
@@ -907,8 +919,15 @@ pub fn add_audio_source(
     audio_path: impl AsRef<Path>,
     copy_into_project: bool,
 ) -> Result<SourceSummary, OpsError> {
+    let project_path = project_path.as_ref();
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.add_source(audio_path, copy_into_project)?)
+    let source = project.add_source(audio_path, copy_into_project)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Source,
+        Some(source.id.as_str().to_owned()),
+    );
+    Ok(source)
 }
 
 /// Checks model format, adapter build, requested device, and any catalog digest
@@ -1192,6 +1211,11 @@ fn transcribe_source_in_range_with_control(
         error.as_deref(),
         merged_segments.as_deref(),
     )?;
+    publish_workspace_event(
+        request.project_path,
+        WorkspaceEventKind::Run,
+        Some(run_id.as_str().to_owned()),
+    );
     engine.unload()?;
     if let Some(error) = error {
         return Err(OpsError::Run(error));
@@ -1459,10 +1483,17 @@ pub fn create_draft_revision(
     name: &str,
     author_label: &str,
 ) -> Result<RevisionId, OpsError> {
+    let project_path = project_path.as_ref();
     let source_revision_id =
         RevisionId::new(source_revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.create_draft_revision(&source_revision_id, name, author_label)?)
+    let revision_id = project.create_draft_revision(&source_revision_id, name, author_label)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Revision,
+        Some(revision_id.as_str().to_owned()),
+    );
+    Ok(revision_id)
 }
 
 /// Creates a draft with default Persian cleanup applied while retaining the
@@ -1473,6 +1504,7 @@ pub fn create_normalized_revision(
     name: &str,
     author_label: &str,
 ) -> Result<RevisionId, OpsError> {
+    let project_path = project_path.as_ref();
     let source_revision_id =
         RevisionId::new(source_revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
@@ -1528,6 +1560,11 @@ pub fn create_normalized_revision(
     for (segment_id, text) in text_edits {
         project.edit_segment_text(&revision_id, &segment_id, &text)?;
     }
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Revision,
+        Some(revision_id.as_str().to_owned()),
+    );
     Ok(revision_id)
 }
 
@@ -1538,10 +1575,17 @@ pub fn edit_revision_segment(
     segment_id: &str,
     text: &str,
 ) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.edit_segment_text(&revision_id, &segment_id, text)?)
+    project.edit_segment_text(&revision_id, &segment_id, text)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Transcript,
+        Some(segment_id.as_str().to_owned()),
+    );
+    Ok(())
 }
 
 /// Reports the durable text-edit undo/redo state for one draft revision.
@@ -1559,9 +1603,18 @@ pub fn undo_revision_edit(
     project_path: impl AsRef<Path>,
     revision_id: &str,
 ) -> Result<Option<SegmentId>, OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.undo_segment_text_edit(&revision_id)?)
+    let segment_id = project.undo_segment_text_edit(&revision_id)?;
+    if let Some(segment_id) = &segment_id {
+        publish_workspace_event(
+            project_path,
+            WorkspaceEventKind::Transcript,
+            Some(segment_id.as_str().to_owned()),
+        );
+    }
+    Ok(segment_id)
 }
 
 /// Redoes the next persisted text edit and returns the affected segment ID.
@@ -1569,9 +1622,18 @@ pub fn redo_revision_edit(
     project_path: impl AsRef<Path>,
     revision_id: &str,
 ) -> Result<Option<SegmentId>, OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.redo_segment_text_edit(&revision_id)?)
+    let segment_id = project.redo_segment_text_edit(&revision_id)?;
+    if let Some(segment_id) = &segment_id {
+        publish_workspace_event(
+            project_path,
+            WorkspaceEventKind::Transcript,
+            Some(segment_id.as_str().to_owned()),
+        );
+    }
+    Ok(segment_id)
 }
 
 /// Deletes one segment from a draft revision.
@@ -1580,10 +1642,17 @@ pub fn delete_revision_segment(
     revision_id: &str,
     segment_id: &str,
 ) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.delete_segment(&revision_id, &segment_id)?)
+    project.delete_segment(&revision_id, &segment_id)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Transcript,
+        Some(segment_id.as_str().to_owned()),
+    );
+    Ok(())
 }
 
 /// Restores a draft segment from its immutable engine revision.
@@ -1592,10 +1661,17 @@ pub fn restore_engine_segment(
     revision_id: &str,
     segment_id: &str,
 ) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.restore_engine_segment(&revision_id, &segment_id)?)
+    project.restore_engine_segment(&revision_id, &segment_id)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Transcript,
+        Some(segment_id.as_str().to_owned()),
+    );
+    Ok(())
 }
 
 /// Splits one draft segment and returns the stable ID assigned to its right side.
@@ -1607,16 +1683,23 @@ pub fn split_revision_segment(
     left_text: &str,
     right_text: &str,
 ) -> Result<SegmentId, OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.split_segment(
+    let right_segment_id = project.split_segment(
         &revision_id,
         &segment_id,
         split_seconds,
         left_text,
         right_text,
-    )?)
+    )?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Transcript,
+        Some(revision_id.as_str().to_owned()),
+    );
+    Ok(right_segment_id)
 }
 
 /// Merges two adjacent draft segments while retaining the left segment ID.
@@ -1626,11 +1709,18 @@ pub fn merge_revision_segments(
     left_segment_id: &str,
     right_segment_id: &str,
 ) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let left_segment_id = SegmentId::new(left_segment_id).ok_or(OpsError::EmptyIdentifier)?;
     let right_segment_id = SegmentId::new(right_segment_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.merge_segments(&revision_id, &left_segment_id, &right_segment_id)?)
+    project.merge_segments(&revision_id, &left_segment_id, &right_segment_id)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Transcript,
+        Some(revision_id.as_str().to_owned()),
+    );
+    Ok(())
 }
 
 /// Adds a flag or note to a draft segment and returns its review item ID.
@@ -1641,10 +1731,17 @@ pub fn add_revision_review_item(
     kind: &str,
     body: &str,
 ) -> Result<String, OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let segment_id = SegmentId::new(segment_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.add_review_item(&revision_id, &segment_id, kind, body)?)
+    let item_id = project.add_review_item(&revision_id, &segment_id, kind, body)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Transcript,
+        Some(item_id.clone()),
+    );
+    Ok(item_id)
 }
 
 /// Marks one persisted review note or flag resolved or unresolved.
@@ -1653,8 +1750,15 @@ pub fn resolve_revision_review_item(
     item_id: &str,
     resolved: bool,
 ) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.resolve_review_item(item_id, resolved)?)
+    project.resolve_review_item(item_id, resolved)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Transcript,
+        Some(item_id.to_owned()),
+    );
+    Ok(())
 }
 
 /// Lists notes and flags attached to one revision.
@@ -1668,9 +1772,16 @@ pub fn revision_review_items(
 
 /// Publishes one finished transcript draft.
 pub fn publish_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
     let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    Ok(project.publish_revision(&revision_id)?)
+    project.publish_revision(&revision_id)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Revision,
+        Some(revision_id.as_str().to_owned()),
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2031,6 +2142,24 @@ mod tests {
         assert_eq!(catalog.len(), 12);
         assert!(catalog.iter().any(|profile| profile.name == "tiny-vram"));
         assert!(catalog.iter().any(|profile| profile.name == "vram-8gb"));
+    }
+
+    #[test]
+    fn project_creation_publishes_a_typed_workspace_event() {
+        let events = subscribe_workspace_events();
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = create_project(root.path(), "Event stream").expect("project creation");
+
+        let event = loop {
+            let event = events
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("project event arrives");
+            if event.project_path == project.path {
+                break event;
+            }
+        };
+        assert_eq!(event.kind, WorkspaceEventKind::Project);
+        assert_eq!(event.entity_id.as_deref(), Some(project.id.as_str()));
     }
 
     #[test]

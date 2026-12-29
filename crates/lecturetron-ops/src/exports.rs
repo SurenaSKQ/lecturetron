@@ -10,6 +10,8 @@ use lecturetron_project::{ExportSummary, ProjectError, ProjectStore, RevisionSna
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::{WorkspaceEventKind, publish_workspace_event};
+
 /// Transcript formats supported by the local export service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -149,6 +151,11 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect();
             project.finish_export(&export_id, &stored_files, None)?;
+            publish_workspace_event(
+                request.project_path,
+                WorkspaceEventKind::Export,
+                Some(export_id.as_str().to_owned()),
+            );
             let export = project
                 .exports()?
                 .into_iter()
@@ -163,7 +170,16 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
             })
         }
         Err(error) => {
-            let _ = project.finish_export(&export_id, &[], Some(&error.to_string()));
+            if project
+                .finish_export(&export_id, &[], Some(&error.to_string()))
+                .is_ok()
+            {
+                publish_workspace_event(
+                    request.project_path,
+                    WorkspaceEventKind::Export,
+                    Some(export_id.as_str().to_owned()),
+                );
+            }
             Err(error)
         }
     }

@@ -1,0 +1,97 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, OnceLock};
+
+use serde::Serialize;
+
+/// The kind of durable project data that changed in a workflow operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceEventKind {
+    Project,
+    Source,
+    Run,
+    Transcript,
+    Revision,
+    Export,
+}
+
+/// Immutable notification emitted after a project workflow mutation succeeds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WorkspaceEvent {
+    pub schema_version: u32,
+    pub sequence: u64,
+    pub project_path: PathBuf,
+    pub kind: WorkspaceEventKind,
+    pub entity_id: Option<String>,
+}
+
+static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static SUBSCRIBERS: OnceLock<Mutex<Vec<Sender<WorkspaceEvent>>>> = OnceLock::new();
+
+/// Subscribes to immutable notifications for successful workflow mutations in this process.
+///
+/// The receiver is independent of project storage and can be polled from a GUI task. Events are
+/// hints to refresh the named read model; persisted project records remain authoritative.
+pub fn subscribe_workspace_events() -> Receiver<WorkspaceEvent> {
+    let (sender, receiver) = mpsc::channel();
+    let subscribers = SUBSCRIBERS.get_or_init(|| Mutex::new(Vec::new()));
+    match subscribers.lock() {
+        Ok(mut subscribers) => subscribers.push(sender),
+        Err(poisoned) => poisoned.into_inner().push(sender),
+    }
+    receiver
+}
+
+pub(super) fn publish_workspace_event(
+    project_path: impl Into<PathBuf>,
+    kind: WorkspaceEventKind,
+    entity_id: Option<String>,
+) {
+    let event = WorkspaceEvent {
+        schema_version: 1,
+        sequence: NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        project_path: project_path.into(),
+        kind,
+        entity_id,
+    };
+    let subscribers = SUBSCRIBERS.get_or_init(|| Mutex::new(Vec::new()));
+    match subscribers.lock() {
+        Ok(mut subscribers) => {
+            subscribers.retain(|sender| sender.send(event.clone()).is_ok());
+        }
+        Err(poisoned) => {
+            poisoned
+                .into_inner()
+                .retain(|sender| sender.send(event.clone()).is_ok());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{WorkspaceEventKind, publish_workspace_event, subscribe_workspace_events};
+
+    #[test]
+    fn subscribers_receive_ordered_immutable_project_changes() {
+        let events = subscribe_workspace_events();
+        let path = PathBuf::from("project-test");
+        publish_workspace_event(
+            &path,
+            WorkspaceEventKind::Revision,
+            Some("revision-1".into()),
+        );
+        publish_workspace_event(&path, WorkspaceEventKind::Export, Some("export-1".into()));
+
+        let first = events.recv().expect("revision event");
+        let second = events.recv().expect("export event");
+        assert_eq!(first.kind, WorkspaceEventKind::Revision);
+        assert_eq!(first.entity_id.as_deref(), Some("revision-1"));
+        assert_eq!(second.kind, WorkspaceEventKind::Export);
+        assert!(second.sequence > first.sequence);
+        assert_eq!(first.project_path, path);
+    }
+}
