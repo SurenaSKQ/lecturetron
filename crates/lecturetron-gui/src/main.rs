@@ -67,6 +67,7 @@ struct TranscriptFilter<'a> {
     low_confidence: bool,
     flagged: bool,
     unresolved: bool,
+    speaker: Option<&'a str>,
     flagged_segment_ids: &'a HashSet<String>,
     unresolved_segment_ids: &'a HashSet<String>,
 }
@@ -77,6 +78,7 @@ impl<'a> TranscriptFilter<'a> {
         low_confidence: bool,
         flagged: bool,
         unresolved: bool,
+        speaker: Option<&'a str>,
         flagged_segment_ids: &'a HashSet<String>,
         unresolved_segment_ids: &'a HashSet<String>,
     ) -> Self {
@@ -85,17 +87,34 @@ impl<'a> TranscriptFilter<'a> {
             low_confidence,
             flagged,
             unresolved,
+            speaker,
             flagged_segment_ids,
             unresolved_segment_ids,
         }
     }
 
-    fn matches(&self, segment_id: &str, text: &str, confidence: Option<f32>) -> bool {
+    fn matches(
+        &self,
+        segment_id: &str,
+        text: &str,
+        confidence: Option<f32>,
+        segment_speaker: Option<&str>,
+    ) -> bool {
         (self.search_query.is_empty() || text.to_lowercase().contains(self.search_query.as_str()))
             && (!self.low_confidence || confidence.is_none_or(|value| value < 0.7))
             && (!self.flagged || self.flagged_segment_ids.contains(segment_id))
             && (!self.unresolved || self.unresolved_segment_ids.contains(segment_id))
+            && self
+                .speaker
+                .is_none_or(|speaker| segment_speaker == Some(speaker))
     }
+}
+
+fn next_speaker_filter(current: Option<&str>, speakers: &[String]) -> Option<String> {
+    let next_index = current
+        .and_then(|current| speakers.iter().position(|speaker| speaker == current))
+        .map_or(0, |index| index + 1);
+    speakers.get(next_index).cloned()
 }
 
 #[derive(Clone, Copy)]
@@ -291,6 +310,7 @@ struct Workspace {
     transcript_review_filter: bool,
     transcript_flagged_filter: bool,
     transcript_unresolved_filter: bool,
+    transcript_speaker_filter: Option<String>,
     transcript_range_filter: Option<(f64, f64)>,
     revision_diff: Option<RevisionDiff>,
     review_items: Vec<ReviewItemSummary>,
@@ -390,6 +410,7 @@ impl Workspace {
             transcript_review_filter: false,
             transcript_flagged_filter: false,
             transcript_unresolved_filter: false,
+            transcript_speaker_filter: None,
             transcript_range_filter: None,
             revision_diff: None,
             review_items: Vec::new(),
@@ -1326,6 +1347,7 @@ impl Workspace {
         self.transcript_review_filter = false;
         self.transcript_flagged_filter = false;
         self.transcript_unresolved_filter = false;
+        self.transcript_speaker_filter = None;
         self.review_items.clear();
         self.transcript = None;
         self.selected_segment_id = None;
@@ -3454,11 +3476,27 @@ impl Workspace {
             .filter(|item| !item.resolved)
             .map(|item| item.segment_id.as_str().to_owned())
             .collect();
+        let mut speakers: Vec<String> = transcript
+            .segments
+            .iter()
+            .filter_map(|segment| segment.speaker.clone())
+            .collect();
+        speakers.sort_unstable();
+        speakers.dedup();
+        let speaker_filter = self
+            .transcript_speaker_filter
+            .as_deref()
+            .filter(|speaker| speakers.iter().any(|candidate| candidate == speaker));
+        let speaker_filter_active = speaker_filter.is_some();
+        let speaker_filter_label = speaker_filter.unwrap_or("All").to_owned();
+        let has_speakers = !speakers.is_empty();
+        let keyboard_speakers = speakers.clone();
         let transcript_filter = TranscriptFilter::new(
             &self.transcript_search_query,
             self.transcript_review_filter,
             self.transcript_flagged_filter,
             self.transcript_unresolved_filter,
+            speaker_filter,
             &flagged_segment_ids,
             &unresolved_segment_ids,
         );
@@ -3474,6 +3512,7 @@ impl Workspace {
                         segment.id.as_str(),
                         &segment.text,
                         segment.confidence,
+                        segment.speaker.as_deref(),
                     )
             })
             .collect();
@@ -3857,6 +3896,44 @@ impl Workspace {
                                         }
                                     }))
                                     .child("Unresolved"),
+                            )
+                            .child(
+                                div()
+                                    .id("transcript-filter-speaker")
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(if speaker_filter_active { c.blue } else { c.line }))
+                                    .bg(rgb(if speaker_filter_active { c.selected } else { c.paper }))
+                                    .aria_label(if !has_speakers {
+                                        "Speaker filter unavailable; transcript has no speaker labels"
+                                    } else {
+                                        "Cycle transcript speaker filter"
+                                    })
+                                    .when(has_speakers, |this| {
+                                        this.cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.transcript_speaker_filter = next_speaker_filter(
+                                                    this.transcript_speaker_filter.as_deref(),
+                                                    &speakers,
+                                                );
+                                                this.segment_offset = 0;
+                                                cx.notify();
+                                            }))
+                                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.transcript_speaker_filter = next_speaker_filter(
+                                                        this.transcript_speaker_filter.as_deref(),
+                                                        &keyboard_speakers,
+                                                    );
+                                                    this.segment_offset = 0;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })
+                                    .child(format!("Speaker: {speaker_filter_label}")),
                             ),
                     ),
             )
@@ -8058,18 +8135,49 @@ mod tests {
     fn transcript_review_filters_compose_without_matching_other_segments() {
         let flagged = HashSet::from(["flagged".to_owned(), "both".to_owned()]);
         let unresolved = HashSet::from(["unresolved".to_owned(), "both".to_owned()]);
-        let filters = TranscriptFilter::new("FAIR", true, true, true, &flagged, &unresolved);
+        let filters = TranscriptFilter::new(
+            "FAIR",
+            true,
+            true,
+            true,
+            Some("Professor"),
+            &flagged,
+            &unresolved,
+        );
 
-        assert!(filters.matches("both", "The fair quality should be kept", Some(0.3)));
-        assert!(!filters.matches("flagged", "unrelated words", Some(0.3)));
-        assert!(!filters.matches("both", "fair but too certain", Some(0.95)));
+        assert!(filters.matches(
+            "both",
+            "The fair quality should be kept",
+            Some(0.3),
+            Some("Professor")
+        ));
+        assert!(!filters.matches("flagged", "unrelated words", Some(0.3), Some("Professor")));
+        assert!(!filters.matches(
+            "both",
+            "fair but too certain",
+            Some(0.95),
+            Some("Professor")
+        ));
+        assert!(!filters.matches("both", "fair quality", Some(0.3), Some("Student")));
 
         let persian_search =
-            TranscriptFilter::new("سلام", false, false, false, &flagged, &unresolved);
-        assert!(persian_search.matches("ordinary", "سلام lecture", Some(0.95)));
+            TranscriptFilter::new("سلام", false, false, false, None, &flagged, &unresolved);
+        assert!(persian_search.matches("ordinary", "سلام lecture", Some(0.95), None));
         let missing_persian_search =
-            TranscriptFilter::new("وداع", false, false, false, &flagged, &unresolved);
-        assert!(!missing_persian_search.matches("ordinary", "سلام lecture", Some(0.95)));
+            TranscriptFilter::new("وداع", false, false, false, None, &flagged, &unresolved);
+        assert!(!missing_persian_search.matches("ordinary", "سلام lecture", Some(0.95), None));
+
+        let speakers = vec!["Professor".to_owned(), "Student".to_owned()];
+        assert_eq!(
+            next_speaker_filter(None, &speakers).as_deref(),
+            Some("Professor")
+        );
+        assert_eq!(
+            next_speaker_filter(Some("Professor"), &speakers).as_deref(),
+            Some("Student")
+        );
+        assert_eq!(next_speaker_filter(Some("Student"), &speakers), None);
+        assert_eq!(next_speaker_filter(None, &[]), None);
     }
 
     #[test]
