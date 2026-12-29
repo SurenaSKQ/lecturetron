@@ -70,6 +70,15 @@ pub struct ModelSettings {
     pub model_id: Option<String>,
     pub quantization: Option<String>,
     pub runtime: Runtime,
+    /// OpenAI-compatible ASR base URL used when runtime is HTTP.
+    #[serde(default = "default_asr_base_url")]
+    pub base_url: String,
+    /// Environment variable that may contain a remote ASR bearer token.
+    #[serde(default = "default_asr_api_key_env")]
+    pub api_key_env: String,
+    /// Maximum wait for a single remote transcription request.
+    #[serde(default = "default_asr_timeout_seconds")]
+    pub request_timeout_seconds: u64,
     pub device: DevicePreference,
     pub dtype: Dtype,
     pub max_vram_gb: Option<f32>,
@@ -83,6 +92,18 @@ pub struct ModelSettings {
     pub language: Option<String>,
     pub task: Task,
     pub hotwords: Vec<String>,
+}
+
+fn default_asr_base_url() -> String {
+    "http://127.0.0.1:8080/v1".to_owned()
+}
+
+fn default_asr_api_key_env() -> String {
+    "LECTURETRON_ASR_API_KEY".to_owned()
+}
+
+fn default_asr_timeout_seconds() -> u64 {
+    600
 }
 
 /// Chunk size and speech-boundary behavior.
@@ -285,6 +306,9 @@ impl Default for EffectiveConfig {
                 model_id: None,
                 quantization: Some("auto".to_owned()),
                 runtime: Runtime::Auto,
+                base_url: default_asr_base_url(),
+                api_key_env: default_asr_api_key_env(),
+                request_timeout_seconds: default_asr_timeout_seconds(),
                 device: DevicePreference::Auto,
                 dtype: Dtype::Auto,
                 max_vram_gb: None,
@@ -716,6 +740,19 @@ pub fn apply_profile(config: &mut EffectiveConfig, name: &str) -> Result<(), Con
 
 /// Checks values shared by planning and inference before a run starts.
 pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
+    if config.model.runtime == Runtime::Http {
+        let endpoint = config.model.base_url.trim();
+        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+            return Err(ConfigError::InvalidValue(
+                "HTTP ASR base URL must use http:// or https://",
+            ));
+        }
+        if config.model.request_timeout_seconds == 0 {
+            return Err(ConfigError::InvalidValue(
+                "HTTP ASR request timeout must be positive",
+            ));
+        }
+    }
     let chunk = &config.chunking;
     if !chunk.target_seconds.is_finite() || chunk.target_seconds <= 1.0 {
         return Err(ConfigError::InvalidValue(
@@ -952,6 +989,13 @@ mod tests {
         ] {
             chunking.remove(field);
         }
+        let model = value
+            .get_mut("model")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("model object");
+        model.remove("base_url");
+        model.remove("api_key_env");
+        model.remove("request_timeout_seconds");
         let denoise = value
             .get_mut("denoise")
             .and_then(serde_json::Value::as_object_mut)
@@ -1005,6 +1049,32 @@ mod tests {
         );
         assert_eq!(decoded.postprocess.min_segment_chars, 1);
         assert_eq!(decoded.postprocess.sentence_max_chars, 180);
+        assert_eq!(decoded.model.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(decoded.model.api_key_env, "LECTURETRON_ASR_API_KEY");
+        assert_eq!(decoded.model.request_timeout_seconds, 600);
+    }
+
+    #[test]
+    fn validates_http_runtime_endpoint_and_timeout() {
+        let mut config = EffectiveConfig::default();
+        config.model.runtime = Runtime::Http;
+        config.model.base_url = "not-a-url".to_owned();
+
+        assert!(matches!(
+            validate(&config),
+            Err(ConfigError::InvalidValue(
+                "HTTP ASR base URL must use http:// or https://"
+            ))
+        ));
+
+        config.model.base_url = "http://localhost:8080/v1".to_owned();
+        config.model.request_timeout_seconds = 0;
+        assert!(matches!(
+            validate(&config),
+            Err(ConfigError::InvalidValue(
+                "HTTP ASR request timeout must be positive"
+            ))
+        ));
     }
 
     #[test]

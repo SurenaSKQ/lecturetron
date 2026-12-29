@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use lecturetron_config::EffectiveConfig;
+use lecturetron_config::{EffectiveConfig, Runtime};
 use lecturetron_domain::{ComputeApi, DevicePreference};
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
@@ -160,7 +160,7 @@ enum ProjectCommand {
     },
     Transcribe {
         project: std::path::PathBuf,
-        model: std::path::PathBuf,
+        model: Option<std::path::PathBuf>,
         #[arg(long, value_enum, default_value_t = BackendArg::Wavo)]
         backend: BackendArg,
         #[arg(
@@ -347,6 +347,7 @@ enum BackendArg {
     Wavo,
     WhisperCpp,
     TranscribeCpp,
+    Http,
 }
 
 impl From<BackendArg> for AsrBackend {
@@ -355,6 +356,7 @@ impl From<BackendArg> for AsrBackend {
             BackendArg::Wavo => Self::Wavo,
             BackendArg::WhisperCpp => Self::WhisperCpp,
             BackendArg::TranscribeCpp => Self::TranscribeCpp,
+            BackendArg::Http => Self::Http,
         }
     }
 }
@@ -393,6 +395,7 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<BackendArg> {
         Some("whisper.cpp") => Some(BackendArg::WhisperCpp),
         Some("wavo") => Some(BackendArg::Wavo),
         Some("transcribe.cpp") => Some(BackendArg::TranscribeCpp),
+        Some("http-asr") => Some(BackendArg::Http),
         _ => None,
     }
 }
@@ -700,12 +703,34 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     vulkan_adapter,
                 },
         } => {
-            let backend: AsrBackend = backend.into();
-            let catalog_model_id = model_id_for_artifact_path(&model, backend);
-            let model_id = catalog_model_id
-                .as_deref()
-                .or_else(|| model.file_stem().and_then(std::ffi::OsStr::to_str))
-                .ok_or(CliError::ModelIdentifier)?;
+            let config = project_effective_config(&project, profile.as_deref())?;
+            let remote_runtime =
+                config.model.runtime == Runtime::Http || matches!(backend, BackendArg::Http);
+            let backend: AsrBackend = if remote_runtime {
+                AsrBackend::Http
+            } else {
+                backend.into()
+            };
+            let model_id = if remote_runtime {
+                config.model.model_id.clone().or_else(|| {
+                    model
+                        .as_ref()
+                        .and_then(|path| path.file_stem().and_then(std::ffi::OsStr::to_str))
+                        .map(str::to_owned)
+                })
+            } else {
+                model
+                    .as_ref()
+                    .and_then(|path| model_id_for_artifact_path(path, backend))
+                    .or_else(|| {
+                        model
+                            .as_ref()
+                            .and_then(|path| path.file_stem().and_then(std::ffi::OsStr::to_str))
+                            .map(str::to_owned)
+                    })
+            }
+            .ok_or(CliError::ModelIdentifier)?;
+            let model = model.unwrap_or_else(|| std::path::PathBuf::from(&model_id));
             let device = device_preference(cpu, cuda_device, vulkan, vulkan_adapter);
             let range_ms = match (start_ms, end_ms) {
                 (None, None) => None,
@@ -717,7 +742,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     project_path: &project,
                     source_id: source_id.as_deref(),
                     model_path: &model,
-                    model_id,
+                    model_id: &model_id,
                     backend,
                     profile: profile.as_deref(),
                     language_override: None,
@@ -1162,6 +1187,7 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
             AsrBackend::Wavo => "wavo",
             AsrBackend::WhisperCpp => "whisper_cpp",
             AsrBackend::TranscribeCpp => "transcribe_cpp",
+            AsrBackend::Http => "http",
         }
         .to_owned(),
         profile: profile.map(str::to_owned),
@@ -2131,6 +2157,30 @@ mod tests {
                     ..
                 }
             } if source == "source-1" && profile == "lecture" && start_ms == 12_500 && end_ms == 42_000
+        ));
+    }
+
+    #[test]
+    fn parses_http_transcription_without_a_local_artifact() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "transcribe",
+            "projects/project-1",
+            "--backend",
+            "http",
+        ])
+        .expect("HTTP transcription does not require a local model file");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::Transcribe {
+                    model: None,
+                    backend: BackendArg::Http,
+                    ..
+                }
+            }
         ));
     }
 

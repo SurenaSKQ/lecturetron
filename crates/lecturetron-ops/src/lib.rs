@@ -20,13 +20,14 @@ use lecturetron_audio::{
     WaveformBucket, plan_chunks, stream_audio, stream_waveform,
 };
 use lecturetron_config::{
-    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Task, VadBackend,
+    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Runtime, Task, VadBackend,
     apply_profile, profiles, validate,
 };
 use lecturetron_domain::RunId;
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, Segment, SegmentId,
 };
+use lecturetron_infer_http::{HttpAsrConfig, HttpAsrEngine};
 use lecturetron_infer_transcribe::TranscribeCppEngine;
 #[cfg(feature = "transcribe-cpp")]
 use lecturetron_infer_transcribe::available_devices as transcribe_available_devices;
@@ -129,6 +130,7 @@ pub enum AsrBackend {
     Wavo,
     WhisperCpp,
     TranscribeCpp,
+    Http,
 }
 
 /// Result of one persisted transcription run.
@@ -488,6 +490,7 @@ pub fn model_id_for_artifact_path(
         AsrBackend::Wavo => ModelAdapter::Wavo,
         AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
         AsrBackend::TranscribeCpp => ModelAdapter::TranscribeCpp,
+        AsrBackend::Http => return None,
     };
     model_catalog()
         .variants
@@ -833,10 +836,17 @@ pub fn validate_model_selection(
     if ModelId::new(model_id).is_none() {
         return Err(OpsError::Run("model identifier cannot be empty".to_owned()));
     }
+    if backend == AsrBackend::Http {
+        return Ok(());
+    }
     let adapter = match backend {
-        AsrBackend::Wavo => ModelAdapter::Wavo,
-        AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
-        AsrBackend::TranscribeCpp => ModelAdapter::TranscribeCpp,
+        AsrBackend::Wavo => Some(ModelAdapter::Wavo),
+        AsrBackend::WhisperCpp => Some(ModelAdapter::WhisperCpp),
+        AsrBackend::TranscribeCpp => Some(ModelAdapter::TranscribeCpp),
+        AsrBackend::Http => None,
+    };
+    let Some(adapter) = adapter else {
+        return Ok(());
     };
     let model_path = model_path.as_ref();
     validate_selection_with_transcribe(
@@ -929,22 +939,54 @@ fn transcribe_source_in_range_with_control(
         .as_ref()
         .and_then(|run| run.model_id.as_deref())
         .unwrap_or(request.model_id);
+    let configured_backend = if config.model.runtime == Runtime::Http {
+        AsrBackend::Http
+    } else {
+        request.backend
+    };
     let backend = resume_run
         .as_ref()
         .and_then(|run| saved_run_backend(run.engine_id.as_deref()))
-        .unwrap_or(request.backend);
+        .unwrap_or(configured_backend);
     let device = resume_run
         .as_ref()
         .and_then(|run| saved_run_device_preference(run.actual_device_json.as_deref()))
         .unwrap_or_else(|| request.device.clone());
     let model_id = ModelId::new(model_id_text)
         .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
-    validate_model_selection(request.model_path, backend, &device, model_id_text)?;
-    let model_artifact_path = request.model_path.canonicalize().map_err(|error| {
-        OpsError::Run(format!("could not resolve model artifact path: {error}"))
-    })?;
-    let model_artifact_path_text = model_artifact_path.to_string_lossy().into_owned();
-    let mut engine = build_engine(backend, model_id, device);
+    if backend != AsrBackend::Http {
+        validate_model_selection(request.model_path, backend, &device, model_id_text)?;
+    }
+    let (model_artifact_path, model_artifact_path_text, model_artifact_digest) =
+        if backend == AsrBackend::Http {
+            let endpoint = config.model.base_url.trim_end_matches('/');
+            if !(endpoint.starts_with("http://") || endpoint.starts_with("https://")) {
+                return Err(OpsError::Run(
+                    "HTTP ASR base_url must use http:// or https://".to_owned(),
+                ));
+            }
+            let identity = format!("http-asr\n{endpoint}\n{model_id_text}");
+            let digest = format!("{:x}", Sha256::digest(identity.as_bytes()));
+            (PathBuf::from(endpoint), endpoint.to_owned(), digest)
+        } else {
+            let path = request.model_path.canonicalize().map_err(|error| {
+                OpsError::Run(format!("could not resolve model artifact path: {error}"))
+            })?;
+            let digest = digest_file(&path)?;
+            let text = path.to_string_lossy().into_owned();
+            (path, text, digest)
+        };
+    let mut engine = if backend == AsrBackend::Http {
+        Box::new(HttpAsrEngine::new(HttpAsrConfig {
+            base_url: config.model.base_url.clone(),
+            model: model_id_text.to_owned(),
+            api_key_env: (!config.model.api_key_env.trim().is_empty())
+                .then(|| config.model.api_key_env.clone()),
+            timeout_seconds: config.model.request_timeout_seconds,
+        })) as Box<dyn AsrEngine>
+    } else {
+        build_engine(backend, model_id, device)?
+    };
     engine.load(&model_artifact_path)?;
     let sources = project.sources()?;
     let range_ms = range_ms.or_else(|| resume_run.as_ref().and_then(|run| run.range_ms));
@@ -983,7 +1025,6 @@ fn transcribe_source_in_range_with_control(
     let engine_version = descriptor.engine_version.clone();
     let actual_device_json = serde_json::to_string(&descriptor.actual_compute_api)
         .map_err(|error| OpsError::Run(error.to_string()))?;
-    let model_artifact_digest = digest_file(&model_artifact_path)?;
     let range_fingerprint = range_ms.map_or_else(
         || "full-source".to_owned(),
         |(start, end)| format!("range-{start}-{end}"),
@@ -1147,12 +1188,18 @@ fn build_engine(
     backend: AsrBackend,
     model_id: ModelId,
     device: DevicePreference,
-) -> Box<dyn AsrEngine> {
-    match backend {
+) -> Result<Box<dyn AsrEngine>, OpsError> {
+    let engine: Box<dyn AsrEngine> = match backend {
         AsrBackend::Wavo => Box::new(WavoEngine::new(model_id, device)),
         AsrBackend::WhisperCpp => Box::new(WhisperCppEngine::new(model_id, device)),
         AsrBackend::TranscribeCpp => Box::new(TranscribeCppEngine::new(model_id, device)),
-    }
+        AsrBackend::Http => {
+            return Err(OpsError::Run(
+                "HTTP engines require endpoint configuration".to_owned(),
+            ));
+        }
+    };
+    Ok(engine)
 }
 
 fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
@@ -1160,6 +1207,7 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
         Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
         Some("wavo") => Some(AsrBackend::Wavo),
         Some("transcribe.cpp") => Some(AsrBackend::TranscribeCpp),
+        Some("http-asr") => Some(AsrBackend::Http),
         _ => None,
     }
 }
@@ -1821,6 +1869,8 @@ mod tests {
     use super::*;
     use lecturetron_domain::{Segment, SegmentId, Word};
     use lecturetron_inference::{EngineHealth, InferenceError};
+    use std::io::Write;
+    use std::net::TcpListener;
 
     #[derive(Default)]
     struct RecordingEngine {
@@ -2031,7 +2081,8 @@ mod tests {
             AsrBackend::WhisperCpp,
             ModelId::new("whisper-small").expect("model ID"),
             DevicePreference::Cpu,
-        );
+        )
+        .expect("local Whisper backend can be constructed");
 
         assert!(matches!(
             engine.load(Path::new("models/whisper-small.bin")),
@@ -2164,6 +2215,138 @@ mod tests {
             saved_run_backend(Some("transcribe.cpp")),
             Some(AsrBackend::TranscribeCpp)
         );
+        assert_eq!(saved_run_backend(Some("http-asr")), Some(AsrBackend::Http));
+        assert_eq!(
+            model_id_for_artifact_path("server-model", AsrBackend::Http),
+            None
+        );
+        assert!(
+            validate_model_selection(
+                "no-local-artifact",
+                AsrBackend::Http,
+                &DevicePreference::Auto,
+                "server-model"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn http_runtime_transcribes_without_a_local_model_and_persists_remote_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("local ASR server binds");
+        let endpoint = format!(
+            "http://{}/v1",
+            listener.local_addr().expect("server address")
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("ASR request arrives");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("read timeout applies");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            let expected_len = loop {
+                let count =
+                    std::io::Read::read(&mut stream, &mut buffer).expect("request body reads");
+                assert_ne!(count, 0, "request ends before headers complete");
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(header_end) =
+                    request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("multipart request has a content length");
+                    let total = header_end + 4 + content_len;
+                    while request.len() < total {
+                        let count = std::io::Read::read(&mut stream, &mut buffer)
+                            .expect("multipart body reads");
+                        assert_ne!(count, 0, "request ends before multipart body");
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    break total;
+                }
+            };
+            assert!(
+                String::from_utf8_lossy(&request[..expected_len]).contains("audio/transcriptions")
+            );
+            let payload = br#"{"text":"remote lecture","language":"en"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .expect("response headers write");
+            stream.write_all(payload).expect("response body writes");
+        });
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = root.path().join("source.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 16_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&audio_path, spec).expect("WAV writer");
+        for index in 0..16_000 {
+            let angle = std::f32::consts::TAU * 220.0 * index as f32 / 16_000.0;
+            writer
+                .write_sample(0.4 * angle.sin())
+                .expect("audio sample writes");
+        }
+        writer.finalize().expect("WAV finalizes");
+        let project =
+            create_project(root.path().join("projects"), "Remote run").expect("project creation");
+        add_audio_source(&project.path, &audio_path, true).expect("audio source imports");
+        let mut config = EffectiveConfig::default();
+        config.model.runtime = Runtime::Http;
+        config.model.model_id = Some("remote-whisper".to_owned());
+        config.model.base_url = endpoint.clone();
+        config.model.vad_filter = false;
+        config.denoise.enabled = false;
+        config.chunking.target_seconds = 10.0;
+        config.chunking.min_seconds = 1.0;
+        config.chunking.max_seconds = 12.0;
+        config.chunking.context_before_seconds = 0.0;
+        config.chunking.context_after_seconds = 0.0;
+        set_project_config(&project.path, &config).expect("remote config persists");
+
+        let result = transcribe_source(RunRequest {
+            project_path: Path::new(&project.path),
+            source_id: None,
+            model_path: Path::new("missing-local-model"),
+            model_id: "remote-whisper",
+            backend: AsrBackend::Wavo,
+            profile: None,
+            language_override: None,
+            device: DevicePreference::Cpu,
+            resume_run_id: None,
+        })
+        .expect("remote transcription completes");
+        server.join().expect("mock ASR server completes");
+
+        assert_eq!(result.run.state, "complete");
+        assert_eq!(result.run.engine_id.as_deref(), Some("http-asr"));
+        assert_eq!(
+            result.run.model_artifact_path.as_deref(),
+            Some(endpoint.as_str())
+        );
+        assert!(result.run.model_artifact_digest.is_some());
+        let revision_id = result
+            .run
+            .output_revision_id
+            .as_ref()
+            .expect("remote transcript revision persists");
+        let revision = revision_snapshot(&project.path, revision_id.as_str())
+            .expect("remote transcript loads");
+        assert_eq!(revision.segments[0].text, "remote lecture");
     }
 
     #[test]
