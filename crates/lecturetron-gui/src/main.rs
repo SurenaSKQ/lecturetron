@@ -6041,11 +6041,19 @@ impl Workspace {
                             let runtime_apis = runtime
                                 .map(|runtime| runtime.compute_apis.join("/") )
                                 .unwrap_or_else(|| "no APIs".to_owned());
-                            let fit_state = if variant.memory_measurements.is_empty() {
-                                "VRAM fit unmeasured"
-                            } else {
-                                "VRAM measurements available"
-                            };
+                            let fit_state = variant
+                                .memory_measurements
+                                .first()
+                                .map(|measurement| {
+                                    format!(
+                                        "measured peak {:.2} GB · {} {}",
+                                        measurement.measured_peak_vram_bytes as f64
+                                            / 1_000_000_000.0,
+                                        measurement.device_name,
+                                        measurement.compute_api
+                                    )
+                                })
+                                .unwrap_or_else(|| "VRAM fit unmeasured".to_owned());
                             div()
                                 .flex()
                                 .flex_row()

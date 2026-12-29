@@ -41,9 +41,9 @@ use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_language::{PersianNormalizer, split_sentences};
 use lecturetron_models::{
-    ModelAdapter, ModelError, ModelQualification, ModelVariant, RuntimeCapability,
-    compatible_variants, runtime_capabilities_with_transcribe, validate_selection_with_transcribe,
-    verify_variant_artifact, whisper_cpp_variants,
+    ModelAdapter, ModelError, ModelMemoryMeasurement, ModelQualification, ModelVariant,
+    RuntimeCapability, compatible_variants, runtime_capabilities_with_transcribe,
+    validate_selection_with_transcribe, verify_variant_artifact, whisper_cpp_variants,
 };
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
@@ -519,7 +519,17 @@ pub fn model_catalog() -> ModelCatalogReport {
                 word_timing: model.word_timing,
                 hotwords: model.hotwords,
                 qualification: ModelQualification::Candidate,
-                memory_measurements: Vec::new(),
+                memory_measurements: if model.id == "qwen3-asr-1.7b" {
+                    vec![ModelMemoryMeasurement {
+                        adapter: ModelAdapter::Wavo,
+                        device_name: "AMD Radeon RX 5700 XT".to_owned(),
+                        compute_api: "vulkan".to_owned(),
+                        measured_peak_vram_bytes: 2_621_243_392,
+                        fixture_id: "fleurs-fa-smoke-8-clip-q8_0-20ms-sampled".to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect();
@@ -2234,6 +2244,13 @@ mod tests {
                     == Some("0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f")
                 && variant.source_sha256.as_deref()
                     == Some("9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7")
+                && variant.memory_measurements.iter().any(|measurement| {
+                    measurement.adapter == ModelAdapter::Wavo
+                        && measurement.device_name == "AMD Radeon RX 5700 XT"
+                        && measurement.compute_api == "vulkan"
+                        && measurement.measured_peak_vram_bytes == 2_621_243_392
+                        && measurement.fixture_id == "fleurs-fa-smoke-8-clip-q8_0-20ms-sampled"
+                })
         }));
         assert!(report.variants.iter().any(|variant| {
             variant.id == "transcribe-qwen3-asr-0.6b-q8_0"
