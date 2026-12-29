@@ -27,7 +27,7 @@ use lecturetron_config::{
     DenoiseMethod, EffectiveConfig, ExportSettings, Loudness, ResponseFormat, Runtime, VadBackend,
 };
 use lecturetron_domain::{
-    ComputeApi, ComputeDevice, DevicePreference, EngineCapabilities, EngineSetting,
+    ComputeApi, ComputeDevice, DevicePreference, EngineCapabilities, EngineSetting, TimingSupport,
 };
 use lecturetron_models::{
     MemoryFit, ModelAdapter, ModelVariant, supports_language, supports_requested_task,
@@ -4567,6 +4567,81 @@ fn engine_settings_summary(capabilities_json: Option<&str>) -> String {
     )
 }
 
+fn ignored_run_settings(
+    capabilities_json: Option<&str>,
+    effective_config_json: &str,
+) -> Option<String> {
+    let capabilities = serde_json::from_str::<EngineCapabilities>(capabilities_json?).ok()?;
+    let config = serde_json::from_str::<serde_json::Value>(effective_config_json).ok()?;
+    let model = config.get("model")?;
+    let mut ignored = Vec::new();
+    let unsupported = |setting| !capabilities.settings.contains(&setting);
+
+    if unsupported(EngineSetting::Temperature)
+        && model
+            .get("temperature")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|value| value != 0.0)
+    {
+        ignored.push(format!("temperature {}", model["temperature"]));
+    }
+    if unsupported(EngineSetting::FallbackTemperatures)
+        && model
+            .get("fallback_temperatures")
+            .is_some_and(|value| value != &serde_json::json!([0.0, 0.2, 0.4, 0.6, 0.8, 1.0]))
+    {
+        ignored.push("fallback temperatures".to_owned());
+    }
+    for (setting, key, label, default) in [
+        (EngineSetting::BatchSize, "batch_size", "batch size", 1),
+        (EngineSetting::BeamSize, "beam_size", "beam size", 5),
+        (EngineSetting::BestOf, "best_of", "best-of", 5),
+    ] {
+        if unsupported(setting)
+            && model
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|value| value != default)
+        {
+            ignored.push(format!("{label} {}", model[key]));
+        }
+    }
+    if unsupported(EngineSetting::Dtype)
+        && model
+            .get("dtype")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| value != "auto")
+    {
+        let precision = model["dtype"].as_str().unwrap_or("unknown");
+        ignored.push(format!("precision {precision}"));
+    }
+    if unsupported(EngineSetting::VramLimit)
+        && model
+            .get("max_vram_gb")
+            .is_some_and(|value| !value.is_null())
+    {
+        ignored.push(format!("VRAM limit {} GB", model["max_vram_gb"]));
+    }
+    if !capabilities.hotwords
+        && model
+            .get("hotwords")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|words| !words.is_empty())
+    {
+        ignored.push("configured hotwords".to_owned());
+    }
+    if capabilities.timing != TimingSupport::Word
+        && model
+            .get("word_timestamps")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    {
+        ignored.push("word timestamps".to_owned());
+    }
+
+    (!ignored.is_empty()).then(|| format!("Configured but ignored: {}", ignored.join(", ")))
+}
+
 fn settings_support_preview(
     runtime: Runtime,
     adapter: Option<ModelAdapter>,
@@ -5698,6 +5773,23 @@ mod tests {
         assert!(
             engine_settings_summary(Some(legacy)).contains("English translation: not reported")
         );
+    }
+
+    #[test]
+    fn run_detail_reports_saved_values_ignored_by_the_loaded_model() {
+        let capabilities = r#"{"compute_apis":[],"language":{"multilingual":true,"detection":true,"language_tags":[]},"supports_translation":true,"timing":"word","max_window_seconds":null,"hotwords":false,"streaming":false,"settings":["temperature"]}"#;
+        let effective_config = r#"{"model":{"temperature":0.0,"fallback_temperatures":[0.0,0.3],"batch_size":4,"beam_size":2,"best_of":5,"dtype":"float16","max_vram_gb":4.0,"hotwords":["LectureTron"],"word_timestamps":true}}"#;
+
+        let warning = ignored_run_settings(Some(capabilities), effective_config)
+            .expect("configured unsupported values are explained");
+        assert!(warning.contains("fallback temperatures"));
+        assert!(warning.contains("batch size 4"));
+        assert!(warning.contains("beam size 2"));
+        assert!(warning.contains("precision float16"));
+        assert!(warning.contains("VRAM limit 4.0 GB"));
+        assert!(warning.contains("configured hotwords"));
+        assert!(!warning.contains("word timestamps"));
+        assert!(ignored_run_settings(None, effective_config).is_none());
     }
 
     #[test]

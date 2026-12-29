@@ -525,6 +525,15 @@ impl Workspace {
                     .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(
                         engine_settings_summary(run.engine_capabilities_json.as_deref()),
                     ))
+                    .when_some(
+                        ignored_run_settings(
+                            run.engine_capabilities_json.as_deref(),
+                            &run.effective_config_json,
+                        ),
+                        |this, warning| {
+                            this.child(div().mt(px(4.)).text_color(rgb(c.amber)).child(warning))
+                        },
+                    )
             }))
             .into_any_element()
     }
