@@ -3620,6 +3620,33 @@ impl Workspace {
         } else {
             "Unavailable with the current VAD settings.".to_owned()
         };
+        let unavailable_sources = snapshot.unavailable_source_ids.len();
+        let ready_sources = snapshot.sources.len().saturating_sub(unavailable_sources);
+        let source_health = if snapshot.sources.is_empty() {
+            "No audio sources".to_owned()
+        } else if unavailable_sources == 0 {
+            format!("{} ready", snapshot.sources.len())
+        } else {
+            format!("{ready_sources} ready · {unavailable_sources} missing")
+        };
+        let preparation_health = self.effective_config.as_ref().map_or_else(
+            || "Configuration unavailable".to_owned(),
+            |config| {
+                if config.denoise.enabled {
+                    "Prepared during each run".to_owned()
+                } else {
+                    "No denoise configured".to_owned()
+                }
+            },
+        );
+        let transcript_health = snapshot.latest_revision.as_ref().map_or_else(
+            || "No transcript revision".to_owned(),
+            |revision| format!("{} · {}", revision.name, revision.status),
+        );
+        let run_health = snapshot.latest_run.as_ref().map_or_else(
+            || "No transcription run".to_owned(),
+            |run| run.state.clone(),
+        );
         let action = format!("Next: {}", format_action(snapshot.next_action));
         let latest_run = if let Some(run) = &snapshot.latest_run {
             let model = run.model_id.as_deref().unwrap_or("model not recorded");
@@ -3781,6 +3808,16 @@ impl Workspace {
                             .child(action),
                     ),
             )
+            .child(section_card(
+                "PROJECT HEALTH",
+                div().grid().grid_cols(2).gap(px(8.)).children([
+                    stat_card("Sources", source_health, c),
+                    stat_card("Audio preparation", preparation_health, c),
+                    stat_card("Transcript", transcript_health, c),
+                    stat_card("Latest run", run_health, c),
+                ]),
+                c,
+            ))
             .child(
                 div()
                     .grid()

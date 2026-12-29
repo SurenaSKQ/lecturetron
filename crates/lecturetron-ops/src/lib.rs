@@ -294,6 +294,7 @@ pub struct WorkspaceSnapshot {
     pub schema_version: u32,
     pub project: ProjectSummary,
     pub sources: Vec<SourceSummary>,
+    pub unavailable_source_ids: Vec<String>,
     pub latest_run: Option<RunSummary>,
     pub latest_revision: Option<RevisionSummary>,
     pub recent_exports: Vec<lecturetron_project::ExportSummary>,
@@ -727,6 +728,18 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
     let project = ProjectStore::open(project_path)?;
     let summary = project.summary()?;
     let sources = project.sources()?;
+    let unavailable_source_ids = sources
+        .iter()
+        .filter_map(|source| {
+            let path = PathBuf::from(&source.path);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                project.path().join(path)
+            };
+            (!path.is_file()).then(|| source.id.as_str().to_owned())
+        })
+        .collect::<Vec<_>>();
     let runs = project.runs()?;
     let revisions = project.revisions()?;
     let exports = project.exports()?;
@@ -801,22 +814,26 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
     } else {
         (0, 0)
     };
-    let next_action = if sources.is_empty() && latest_revision.is_none() {
-        WorkspaceNextAction::ImportAudio
-    } else if let Some(run) = &latest_run {
-        match run.state.as_str() {
-            "running" => WorkspaceNextAction::MonitorRun,
-            "paused" | "cancelled" | "failed" => WorkspaceNextAction::ResumeRun,
-            _ if latest_revision.is_none() => WorkspaceNextAction::ConfigureRun,
-            _ => workspace_revision_action(latest_revision.as_ref()),
-        }
-    } else {
-        workspace_revision_action(latest_revision.as_ref())
-    };
+    let all_sources_unavailable =
+        !sources.is_empty() && unavailable_source_ids.len() == sources.len();
+    let next_action =
+        if (sources.is_empty() || all_sources_unavailable) && latest_revision.is_none() {
+            WorkspaceNextAction::ImportAudio
+        } else if let Some(run) = &latest_run {
+            match run.state.as_str() {
+                "running" => WorkspaceNextAction::MonitorRun,
+                "paused" | "cancelled" | "failed" => WorkspaceNextAction::ResumeRun,
+                _ if latest_revision.is_none() => WorkspaceNextAction::ConfigureRun,
+                _ => workspace_revision_action(latest_revision.as_ref()),
+            }
+        } else {
+            workspace_revision_action(latest_revision.as_ref())
+        };
     Ok(WorkspaceSnapshot {
-        schema_version: 2,
+        schema_version: 3,
         project: summary,
         sources,
+        unavailable_source_ids,
         latest_run,
         latest_revision,
         recent_exports: exports.into_iter().take(5).collect(),
@@ -3219,6 +3236,26 @@ mod tests {
                 .expect("read run history")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn workspace_snapshot_reports_missing_source_files_without_losing_project_data() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = root.path().join("lecture.wav");
+        std::fs::write(&audio_path, b"source bytes").expect("source file");
+        let project = create_project(root.path().join("projects"), "Missing source")
+            .expect("project creation");
+        let source = add_audio_source(&project.path, &audio_path, false).expect("source reference");
+        std::fs::remove_file(&audio_path).expect("remove original source");
+
+        let workspace = workspace_snapshot(&project.path).expect("workspace remains readable");
+
+        assert_eq!(workspace.sources.len(), 1);
+        assert_eq!(
+            workspace.unavailable_source_ids,
+            vec![source.id.as_str().to_owned()]
+        );
+        assert_eq!(workspace.schema_version, 3);
     }
 
     #[test]
