@@ -6,6 +6,7 @@ members = [
     "crates/lecturetron-infer-wavo",
     "crates/lecturetron-infer-transcribe",
     "crates/lecturetron-infer-whisper",
+    "crates/lecturetron-infer-http",
     "crates/lecturetron-config",
     "crates/lecturetron-ops",
     "crates/lecturetron-cli",

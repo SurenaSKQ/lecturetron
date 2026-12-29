@@ -3395,6 +3395,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lecturetron-infer-http"
+version = "0.1.0"
+dependencies = [
+ "lecturetron-domain",
+ "lecturetron-inference",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "lecturetron-infer-transcribe"
 version = "0.1.0"
 dependencies = [

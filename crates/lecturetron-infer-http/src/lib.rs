@@ -1,0 +1,388 @@
+//! OpenAI-compatible remote audio transcription adapter.
+
+use std::io::Read;
+use std::path::Path;
+
+use lecturetron_domain::{
+    ComputeApi, EngineCapabilities, EngineDescriptor, EngineId, LanguageSupport, ModelId, Segment,
+    SegmentId, TimingSupport,
+};
+use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
+use serde_json::Value;
+
+/// Remote OpenAI-compatible ASR endpoint configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpAsrConfig {
+    /// Endpoint root, usually `http://127.0.0.1:8080/v1`.
+    pub base_url: String,
+    /// Model name sent in the multipart request.
+    pub model: String,
+    /// Environment variable containing an optional bearer token.
+    pub api_key_env: Option<String>,
+    /// Request timeout in seconds. Transcription requests should allow minutes.
+    pub timeout_seconds: u64,
+}
+
+/// Adapter for servers implementing `POST /audio/transcriptions`.
+pub struct HttpAsrEngine {
+    config: HttpAsrConfig,
+    descriptor: Option<EngineDescriptor>,
+}
+
+impl HttpAsrEngine {
+    /// Creates a remote adapter. No network call occurs until transcription.
+    pub fn new(config: HttpAsrConfig) -> Self {
+        Self {
+            config,
+            descriptor: None,
+        }
+    }
+
+    fn transcribe_request(
+        &self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+    ) -> Result<Vec<Segment>, InferenceError> {
+        audio.validate()?;
+        let boundary = format!("lecturetron-{}", audio.block_id.replace('-', ""));
+        let wav = encode_wav_pcm16(&audio.samples, audio.sample_rate_hz)?;
+        let body = multipart_body(&boundary, &self.config.model, &wav, options);
+        let url = format!(
+            "{}/audio/transcriptions",
+            self.config.base_url.trim_end_matches('/')
+        );
+        let mut request = ureq::post(&url)
+            .header(
+                "Content-Type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .config()
+            .timeout_global(Some(std::time::Duration::from_secs(
+                self.config.timeout_seconds.max(1),
+            )))
+            .build();
+        if let Some(env_name) = self.config.api_key_env.as_deref()
+            && let Ok(key) = std::env::var(env_name)
+            && !key.is_empty()
+        {
+            request = request.header("Authorization", &format!("Bearer {key}"));
+        }
+        let response = request.send(&body).map_err(|error| {
+            InferenceError::Adapter(format!("HTTP transcription failed: {error}"))
+        })?;
+        let mut response_text = String::new();
+        response
+            .into_body()
+            .into_reader()
+            .read_to_string(&mut response_text)
+            .map_err(|error| {
+                InferenceError::Adapter(format!("could not read ASR response: {error}"))
+            })?;
+        let payload: Value = serde_json::from_str(&response_text).map_err(|error| {
+            InferenceError::Adapter(format!("invalid ASR JSON response: {error}"))
+        })?;
+        parse_response(&payload, audio, options)
+    }
+}
+
+impl AsrEngine for HttpAsrEngine {
+    fn descriptor(&self) -> Option<&EngineDescriptor> {
+        self.descriptor.as_ref()
+    }
+
+    fn load(&mut self, _model_path: &Path) -> Result<(), InferenceError> {
+        if !self.config.base_url.starts_with("http://")
+            && !self.config.base_url.starts_with("https://")
+        {
+            return Err(InferenceError::Adapter(
+                "ASR endpoint must use http:// or https://".to_owned(),
+            ));
+        }
+        if self.config.model.trim().is_empty() {
+            return Err(InferenceError::Adapter(
+                "ASR server model name cannot be empty".to_owned(),
+            ));
+        }
+        let model_id = ModelId::new(self.config.model.clone())
+            .ok_or_else(|| InferenceError::Adapter("model identifier is empty".to_owned()))?;
+        self.descriptor = Some(EngineDescriptor {
+            engine_id: EngineId::new("http-asr")
+                .ok_or_else(|| InferenceError::Adapter("engine identifier is empty".to_owned()))?,
+            engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+            model_id,
+            model_revision: None,
+            artifact_digest: None,
+            quantization: None,
+            actual_compute_api: ComputeApi::Other {
+                name: "remote HTTP endpoint".to_owned(),
+            },
+            capabilities: EngineCapabilities {
+                compute_apis: vec![ComputeApi::Other {
+                    name: "remote HTTP endpoint".to_owned(),
+                }],
+                language: LanguageSupport {
+                    multilingual: true,
+                    detection: true,
+                    language_tags: Vec::new(),
+                },
+                timing: TimingSupport::Segment,
+                max_window_seconds: None,
+                hotwords: true,
+                streaming: false,
+            },
+        });
+        Ok(())
+    }
+
+    fn transcribe(
+        &mut self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+    ) -> Result<Vec<Segment>, InferenceError> {
+        if self.descriptor.is_none() {
+            return Err(InferenceError::NotLoaded);
+        }
+        self.transcribe_request(audio, options)
+    }
+
+    fn unload(&mut self) -> Result<(), InferenceError> {
+        self.descriptor = None;
+        Ok(())
+    }
+
+    fn health(&self) -> EngineHealth {
+        EngineHealth {
+            ready: self.descriptor.is_some(),
+            detail: self
+                .descriptor
+                .is_none()
+                .then(|| "remote adapter is not configured".to_owned()),
+        }
+    }
+}
+
+fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, InferenceError> {
+    let data_size = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|size| u32::try_from(size).ok())
+        .ok_or_else(|| InferenceError::InvalidAudioBlock("audio block is too large".to_owned()))?;
+    let riff_size = data_size.checked_add(36).ok_or_else(|| {
+        InferenceError::InvalidAudioBlock("audio block is too large for a WAV container".to_owned())
+    })?;
+    let mut wav = Vec::with_capacity(44 + data_size as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_size.to_le_bytes());
+    for sample in samples {
+        let sample = sample.clamp(-1.0, 1.0);
+        let scale = if sample < 0.0 {
+            f32::from(i16::MIN).abs()
+        } else {
+            f32::from(i16::MAX)
+        };
+        let pcm = (sample * scale).round() as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    Ok(wav)
+}
+
+fn multipart_body(boundary: &str, model: &str, wav: &[u8], options: &DecodeOptions) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut field = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    field("model", model);
+    field("response_format", "verbose_json");
+    field("token_timestamps", "true");
+    if let Some(language) = options.language_hint.as_deref() {
+        field("language", language);
+    }
+    if options.translate_to_english {
+        field("task", "translate");
+    }
+    if !options.hotwords.is_empty() {
+        field("hotwords", &options.hotwords.join(", "));
+    }
+    drop(field);
+    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+fn parse_response(
+    payload: &Value,
+    audio: &AudioBlock,
+    options: &DecodeOptions,
+) -> Result<Vec<Segment>, InferenceError> {
+    let duration = audio.duration_seconds();
+    let language = payload
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| options.language_hint.clone());
+    let segments = payload.get("segments").and_then(Value::as_array);
+    let Some(segments) = segments.filter(|segments| !segments.is_empty()) else {
+        let text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![Segment {
+            id: segment_id(&audio.block_id, 0)?,
+            start_seconds: audio.start_seconds,
+            end_seconds: audio.start_seconds + duration,
+            text: text.to_owned(),
+            language_tag: language,
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }]);
+    };
+    segments
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let text = value.get("text")?.as_str()?.trim();
+            if text.is_empty() {
+                return None;
+            }
+            let start = value.get("start")?.as_f64()?;
+            let end = value.get("end")?.as_f64()?;
+            Some((index, text, start, end))
+        })
+        .map(|(index, text, start, end)| {
+            let start = audio.start_seconds + start.clamp(0.0, duration);
+            let end = audio.start_seconds + end.clamp(0.0, duration);
+            if end < start {
+                return Err(InferenceError::Adapter(
+                    "ASR server returned an invalid segment interval".to_owned(),
+                ));
+            }
+            Ok(Segment {
+                id: segment_id(&audio.block_id, index)?,
+                start_seconds: start,
+                end_seconds: end,
+                text: text.to_owned(),
+                language_tag: language.clone(),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+fn segment_id(block_id: &str, index: usize) -> Result<SegmentId, InferenceError> {
+    SegmentId::new(format!("{block_id}-http-{index:04}"))
+        .ok_or_else(|| InferenceError::Adapter("could not create segment identifier".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn audio() -> AudioBlock {
+        AudioBlock {
+            block_id: "chunk-0003".to_owned(),
+            start_seconds: 12.0,
+            sample_rate_hz: 16_000,
+            samples: vec![0.0; 16_000],
+        }
+    }
+
+    #[test]
+    fn text_only_response_gets_one_untimed_whole_block_segment() {
+        let segments = parse_response(
+            &serde_json::json!({"text": "متن lecture", "language": "fa"}),
+            &audio(),
+            &DecodeOptions::default(),
+        )
+        .expect("response parses");
+
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "متن lecture");
+        assert_eq!(segments[0].start_seconds, 12.0);
+        assert_eq!(segments[0].end_seconds, 13.0);
+        assert_eq!(segments[0].language_tag.as_deref(), Some("fa"));
+    }
+
+    #[test]
+    fn verbose_segments_are_offset_and_clamped_to_the_block() {
+        let segments = parse_response(
+            &serde_json::json!({"segments": [
+                {"start": -1.0, "end": 0.4, "text": "سلام"},
+                {"start": 0.6, "end": 8.0, "text": "world"}
+            ]}),
+            &audio(),
+            &DecodeOptions::default(),
+        )
+        .expect("response parses");
+
+        assert_eq!(segments[0].start_seconds, 12.0);
+        assert_eq!(segments[0].end_seconds, 12.4);
+        assert_eq!(segments[1].start_seconds, 12.6);
+        assert_eq!(segments[1].end_seconds, 13.0);
+    }
+
+    #[test]
+    fn empty_server_response_returns_no_segments() {
+        assert!(
+            parse_response(
+                &serde_json::json!({"text": "  "}),
+                &audio(),
+                &DecodeOptions::default()
+            )
+            .expect("response parses")
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn wav_encoder_writes_mono_pcm16_header() {
+        let bytes = encode_wav_pcm16(&[-1.0, 1.0], 16_000).expect("wav encodes");
+
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u16::from_le_bytes([bytes[22], bytes[23]]), 1);
+        assert_eq!(
+            u32::from_le_bytes(bytes[24..28].try_into().expect("sample-rate bytes")),
+            16_000
+        );
+        assert_eq!(
+            &bytes[44..],
+            &[i16::MIN.to_le_bytes(), i16::MAX.to_le_bytes()].concat()
+        );
+    }
+
+    #[test]
+    fn loading_rejects_non_http_endpoints() {
+        let config = HttpAsrConfig {
+            base_url: "localhost:8080/v1".to_owned(),
+            model: "whisper".to_owned(),
+            api_key_env: None,
+            timeout_seconds: 600,
+        };
+        let mut engine = HttpAsrEngine::new(config);
+
+        assert!(engine.load(Path::new("remote-model")).is_err());
+        assert!(!engine.health().ready);
+    }
+}
