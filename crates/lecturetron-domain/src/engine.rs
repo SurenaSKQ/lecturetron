@@ -130,6 +130,9 @@ pub enum EngineSetting {
 pub struct EngineCapabilities {
     pub compute_apis: Vec<ComputeApi>,
     pub language: LanguageSupport,
+    /// Whether the loaded model can translate recognized speech to English.
+    #[serde(default)]
+    pub supports_translation: bool,
     pub timing: TimingSupport,
     pub max_window_seconds: Option<u32>,
     pub hotwords: bool,

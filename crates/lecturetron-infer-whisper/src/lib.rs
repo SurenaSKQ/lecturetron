@@ -304,6 +304,7 @@ impl AsrEngine for WhisperCppEngine {
                         detection: is_multilingual,
                         language_tags,
                     },
+                    supports_translation: is_multilingual,
                     timing: TimingSupport::Segment,
                     max_window_seconds: Some(30),
                     hotwords: true,

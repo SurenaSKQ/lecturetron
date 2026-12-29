@@ -222,6 +222,7 @@ impl AsrEngine for TranscribeCppEngine {
                         detection: model_capabilities.supports_language_detect,
                         language_tags: model_capabilities.languages,
                     },
+                    supports_translation: model_capabilities.supports_translate,
                     timing,
                     max_window_seconds: (model_capabilities.max_audio_ms > 0).then(|| {
                         u32::try_from(model_capabilities.max_audio_ms.saturating_add(999) / 1000)

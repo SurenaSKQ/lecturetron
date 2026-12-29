@@ -1,4 +1,18 @@
 use super::*;
+use lecturetron_domain::EngineCapabilities;
+
+fn ensure_requested_task_supported(
+    capabilities: &EngineCapabilities,
+    model_id: &str,
+    task: Task,
+) -> Result<(), OpsError> {
+    if task == Task::TranslateToEnglish && !capabilities.supports_translation {
+        return Err(OpsError::Model(ModelError::UnsupportedTask {
+            model: model_id.to_owned(),
+        }));
+    }
+    Ok(())
+}
 
 /// Transcribes a stored WAV source in bounded blocks and persists each result.
 pub fn transcribe_source(request: RunRequest<'_>) -> Result<RunExecutionSummary, OpsError> {
@@ -126,6 +140,16 @@ fn transcribe_source_in_range_with_control(
         build_engine(backend, model_id, device)?
     };
     engine.load(&model_artifact_path)?;
+    if config.model.task == Task::TranslateToEnglish {
+        let descriptor = engine
+            .descriptor()
+            .ok_or_else(|| OpsError::Run("engine loaded without a descriptor".to_owned()))?;
+        ensure_requested_task_supported(
+            &descriptor.capabilities,
+            model_id_text,
+            config.model.task,
+        )?;
+    }
     let sources = project.sources()?;
     let range_ms = range_ms.or_else(|| resume_run.as_ref().and_then(|run| run.range_ms));
     let resume_source_digest = resume_run.as_ref().map(|run| run.source_digest.as_str());
@@ -356,8 +380,54 @@ pub fn list_runs(project_path: impl AsRef<Path>) -> Result<Vec<RunSummary>, OpsE
 mod tests {
     use super::*;
     use crate::create_project;
-    use lecturetron_domain::{Segment, SegmentId, Word};
+    use lecturetron_domain::{EngineCapabilities, LanguageSupport, Segment, SegmentId, Word};
     use lecturetron_project::{ChunkSave, RunStart};
+
+    fn capabilities(supports_translation: bool) -> EngineCapabilities {
+        EngineCapabilities {
+            compute_apis: vec![ComputeApi::Cpu],
+            language: LanguageSupport {
+                multilingual: true,
+                detection: true,
+                language_tags: vec!["fa".to_owned(), "en".to_owned()],
+            },
+            supports_translation,
+            timing: lecturetron_domain::TimingSupport::Word,
+            max_window_seconds: Some(30),
+            hotwords: false,
+            streaming: false,
+            settings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn requested_translation_is_checked_against_loaded_engine_capabilities() {
+        assert!(
+            ensure_requested_task_supported(
+                &capabilities(true),
+                "translation-model",
+                Task::TranslateToEnglish,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            ensure_requested_task_supported(
+                &capabilities(false),
+                "transcription-only-model",
+                Task::TranslateToEnglish,
+            ),
+            Err(OpsError::Model(ModelError::UnsupportedTask { model }))
+                if model == "transcription-only-model"
+        ));
+        assert!(
+            ensure_requested_task_supported(
+                &capabilities(false),
+                "transcription-only-model",
+                Task::Transcribe,
+            )
+            .is_ok()
+        );
+    }
 
     #[test]
     fn run_detail_snapshot_reports_chunk_metrics_and_retry_count() {

@@ -198,6 +198,7 @@ impl AsrEngine for HttpAsrEngine {
                     detection: true,
                     language_tags: Vec::new(),
                 },
+                supports_translation: true,
                 timing: match self.config.response_format {
                     ResponseFormat::Json => TimingSupport::None,
                     ResponseFormat::VerboseJson => TimingSupport::Segment,
