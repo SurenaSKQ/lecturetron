@@ -814,26 +814,14 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
     } else {
         (0, 0)
     };
-    let all_sources_unavailable =
-        !sources.is_empty() && unavailable_source_ids.len() == sources.len();
-    let next_action = if all_sources_unavailable {
+    let next_action = workspace_next_action(
+        sources.len(),
+        unavailable_source_ids.len(),
+        latest_run.as_ref().map(|run| run.state.as_str()),
         latest_revision
             .as_ref()
-            .map_or(WorkspaceNextAction::ImportAudio, |revision| {
-                workspace_revision_action(Some(revision))
-            })
-    } else if sources.is_empty() && latest_revision.is_none() {
-        WorkspaceNextAction::ImportAudio
-    } else if let Some(run) = &latest_run {
-        match run.state.as_str() {
-            "running" => WorkspaceNextAction::MonitorRun,
-            "paused" | "cancelled" | "failed" => WorkspaceNextAction::ResumeRun,
-            _ if latest_revision.is_none() => WorkspaceNextAction::ConfigureRun,
-            _ => workspace_revision_action(latest_revision.as_ref()),
-        }
-    } else {
-        workspace_revision_action(latest_revision.as_ref())
-    };
+            .map(|revision| revision.status.as_str()),
+    );
     Ok(WorkspaceSnapshot {
         schema_version: 3,
         project: summary,
@@ -907,11 +895,34 @@ pub fn run_detail_snapshot(
     })
 }
 
-fn workspace_revision_action(revision: Option<&RevisionSummary>) -> WorkspaceNextAction {
-    match revision.map(|revision| revision.status.as_str()) {
+fn workspace_revision_action_for_status(status: Option<&str>) -> WorkspaceNextAction {
+    match status {
         Some("engine" | "draft") => WorkspaceNextAction::ReviewTranscript,
         Some("published") => WorkspaceNextAction::ExportTranscript,
         _ => WorkspaceNextAction::ConfigureRun,
+    }
+}
+
+fn workspace_next_action(
+    source_count: usize,
+    unavailable_source_count: usize,
+    latest_run_state: Option<&str>,
+    latest_revision_status: Option<&str>,
+) -> WorkspaceNextAction {
+    let no_available_sources = source_count == 0 || unavailable_source_count >= source_count;
+    if no_available_sources {
+        return latest_revision_status.map_or(WorkspaceNextAction::ImportAudio, |status| {
+            workspace_revision_action_for_status(Some(status))
+        });
+    }
+    if source_count == 0 && latest_revision_status.is_none() {
+        return WorkspaceNextAction::ImportAudio;
+    }
+    match latest_run_state {
+        Some("running") => WorkspaceNextAction::MonitorRun,
+        Some("paused" | "cancelled" | "failed") => WorkspaceNextAction::ResumeRun,
+        Some(_) if latest_revision_status.is_none() => WorkspaceNextAction::ConfigureRun,
+        _ => workspace_revision_action_for_status(latest_revision_status),
     }
 }
 
@@ -3261,6 +3272,30 @@ mod tests {
             vec![source.id.as_str().to_owned()]
         );
         assert_eq!(workspace.schema_version, 3);
+    }
+
+    #[test]
+    fn workspace_next_action_uses_only_actions_supported_by_available_sources() {
+        assert_eq!(
+            workspace_next_action(2, 2, Some("paused"), None),
+            WorkspaceNextAction::ImportAudio
+        );
+        assert_eq!(
+            workspace_next_action(2, 2, Some("paused"), Some("draft")),
+            WorkspaceNextAction::ReviewTranscript
+        );
+        assert_eq!(
+            workspace_next_action(2, 2, Some("paused"), Some("published")),
+            WorkspaceNextAction::ExportTranscript
+        );
+        assert_eq!(
+            workspace_next_action(0, 0, Some("paused"), Some("published")),
+            WorkspaceNextAction::ExportTranscript
+        );
+        assert_eq!(
+            workspace_next_action(2, 0, Some("paused"), None),
+            WorkspaceNextAction::ResumeRun
+        );
     }
 
     #[test]
