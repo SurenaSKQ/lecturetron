@@ -49,6 +49,10 @@ pub(super) fn publish_workspace_event(
     kind: WorkspaceEventKind,
     entity_id: Option<String>,
 ) {
+    let subscribers = SUBSCRIBERS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut subscribers = subscribers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let event = WorkspaceEvent {
         schema_version: 1,
         sequence: NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed),
@@ -56,21 +60,14 @@ pub(super) fn publish_workspace_event(
         kind,
         entity_id,
     };
-    let subscribers = SUBSCRIBERS.get_or_init(|| Mutex::new(Vec::new()));
-    match subscribers.lock() {
-        Ok(mut subscribers) => {
-            subscribers.retain(|sender| sender.send(event.clone()).is_ok());
-        }
-        Err(poisoned) => {
-            poisoned
-                .into_inner()
-                .retain(|sender| sender.send(event.clone()).is_ok());
-        }
-    }
+    subscribers.retain(|sender| sender.send(event.clone()).is_ok());
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
     use std::path::PathBuf;
 
     use super::{WorkspaceEventKind, publish_workspace_event, subscribe_workspace_events};
@@ -93,5 +90,38 @@ mod tests {
         assert_eq!(second.kind, WorkspaceEventKind::Export);
         assert!(second.sequence > first.sequence);
         assert_eq!(first.project_path, path);
+    }
+
+    #[test]
+    fn concurrent_publishers_preserve_sequence_order_for_each_subscriber() {
+        const PUBLISHERS: usize = 8;
+        const EVENTS_PER_PUBLISHER: usize = 64;
+
+        let events = subscribe_workspace_events();
+        let barrier = Arc::new(Barrier::new(PUBLISHERS));
+        thread::scope(|scope| {
+            for publisher in 0..PUBLISHERS {
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for index in 0..EVENTS_PER_PUBLISHER {
+                        publish_workspace_event(
+                            format!("project-{publisher}"),
+                            WorkspaceEventKind::Run,
+                            Some(format!("run-{index}")),
+                        );
+                    }
+                });
+            }
+        });
+
+        let published = (0..PUBLISHERS * EVENTS_PER_PUBLISHER)
+            .map(|_| events.recv().expect("published event"))
+            .collect::<Vec<_>>();
+        assert!(
+            published
+                .windows(2)
+                .all(|pair| pair[0].sequence < pair[1].sequence)
+        );
     }
 }
