@@ -43,9 +43,17 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
-  whisper-cpp-cpu:
-    name: whisper.cpp CPU adapter
+  cpp-cpu:
+    name: ${{ matrix.adapter }} CPU adapter
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - adapter: whisper.cpp
+            feature: whisper-cpp
+          - adapter: transcribe.cpp
+            feature: transcribe-cpp
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -55,7 +63,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake clang libclang-dev
       - name: Test feature-gated CPU adapter
-        run: cargo test -p lecturetron-cli --features whisper-cpp
+        run: cargo test -p lecturetron-cli --features ${{ matrix.feature }}
+      - name: Lint feature-gated CPU adapter
+        run: cargo clippy -p lecturetron-cli --features ${{ matrix.feature }} -- -D warnings
 
   cpp-vulkan:
     name: ${{ matrix.adapter }} Vulkan feature build
