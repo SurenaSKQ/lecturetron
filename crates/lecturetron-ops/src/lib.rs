@@ -27,7 +27,9 @@ use lecturetron_domain::RunId;
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, Segment, SegmentId,
 };
-use lecturetron_infer_http::{HttpAsrConfig, HttpAsrEngine};
+use lecturetron_infer_http::{
+    HttpAsrConfig, HttpAsrEngine, discover_models as discover_http_models,
+};
 use lecturetron_infer_transcribe::TranscribeCppEngine;
 #[cfg(feature = "transcribe-cpp")]
 use lecturetron_infer_transcribe::available_devices as transcribe_available_devices;
@@ -442,6 +444,23 @@ pub fn configure_http_asr(
     config.model.request_timeout_seconds = request_timeout_seconds;
     set_project_config(&project_path, &config)?;
     Ok(config)
+}
+
+/// Lists models exposed by an OpenAI-compatible ASR endpoint.
+///
+/// This is a read-only setup operation and does not change project settings.
+pub fn discover_http_asr_models(
+    base_url: &str,
+    api_key_env: &str,
+    request_timeout_seconds: u64,
+) -> Result<Vec<String>, OpsError> {
+    discover_http_models(&HttpAsrConfig {
+        base_url: base_url.trim_end_matches('/').to_owned(),
+        model: String::new(),
+        api_key_env: (!api_key_env.trim().is_empty()).then(|| api_key_env.trim().to_owned()),
+        timeout_seconds: request_timeout_seconds,
+    })
+    .map_err(|error| OpsError::Run(error.to_string()))
 }
 
 /// Returns model metadata without downloading any model files.

@@ -25,15 +25,16 @@ use lecturetron_ops::{
     ModelFetchProgress, ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl,
     RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot, add_audio_source,
     add_revision_review_item, compare_revisions, configure_http_asr, create_draft_revision,
-    create_project, delete_revision_segment, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, fetch_model_variant_with_progress,
-    import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
-    model_id_for_artifact_path, model_variants_for_device, profile_catalog,
-    project_effective_config, project_source_path, project_waveform_snapshot, publish_revision,
-    redo_revision_edit, reexport, resolve_revision_review_item, restore_engine_segment,
-    revision_catalog, revision_edit_history_state, revision_review_items, revision_snapshot,
-    run_detail_snapshot, set_project_config, split_revision_segment, transcribe_range_with_control,
-    transcribe_source_with_control, undo_revision_edit, workspace_snapshot,
+    create_project, delete_revision_segment, discover_http_asr_models, doctor_report,
+    edit_revision_segment, effective_config, export_history, export_revision,
+    fetch_model_variant_with_progress, import_python_project, list_projects, list_runs,
+    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_device,
+    profile_catalog, project_effective_config, project_source_path, project_waveform_snapshot,
+    publish_revision, redo_revision_edit, reexport, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
+    workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary,
@@ -259,6 +260,9 @@ struct Workspace {
     http_base_url_input: Entity<InputState>,
     http_model_input: Entity<InputState>,
     http_api_key_env_input: Entity<InputState>,
+    remote_model_discovery_active: bool,
+    remote_model_discovery_status: Option<String>,
+    remote_models: Vec<String>,
     remote_settings_project: Option<PathBuf>,
     project_audio_files: Vec<PathBuf>,
     project_import_active: bool,
@@ -336,6 +340,9 @@ impl Workspace {
             http_model_input: cx.new(|cx| InputState::new(window, cx)),
             http_api_key_env_input: cx
                 .new(|cx| InputState::new(window, cx).default_value("LECTURETRON_ASR_API_KEY")),
+            remote_model_discovery_active: false,
+            remote_model_discovery_status: None,
+            remote_models: Vec::new(),
             remote_settings_project: None,
             project_audio_files: Vec::new(),
             project_import_active: false,
@@ -405,6 +412,8 @@ impl Workspace {
     fn select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.selected = Some(path);
         self.selected_source_id = None;
+        self.remote_model_discovery_status = None;
+        self.remote_models.clear();
         self.export_status = None;
         self.export_output_dir = None;
         self.page = Page::Overview;
@@ -590,6 +599,67 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    fn discover_remote_asr_models(&mut self, cx: &mut Context<Self>) {
+        if self.remote_model_discovery_active {
+            return;
+        }
+        let base_url = self.http_base_url_input.read(cx).value().trim().to_owned();
+        let api_key_env = self
+            .http_api_key_env_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let timeout_seconds = self
+            .project_config
+            .as_ref()
+            .map_or(600, |config| config.model.request_timeout_seconds);
+        let expected_project = self.selected.clone();
+        self.remote_model_discovery_active = true;
+        self.remote_model_discovery_status = Some("Checking the server model list…".to_owned());
+        self.remote_models.clear();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let models = cx
+                .background_spawn(async move {
+                    discover_http_asr_models(&base_url, &api_key_env, timeout_seconds)
+                })
+                .await;
+            this.update(cx, |workspace, cx| {
+                workspace.remote_model_discovery_active = false;
+                if workspace.selected != expected_project {
+                    return;
+                }
+                match models {
+                    Ok(models) if models.is_empty() => {
+                        workspace.remote_models.clear();
+                        workspace.remote_model_discovery_status = Some(
+                            "The server returned no model IDs. You can enter its model name manually."
+                                .to_owned(),
+                        );
+                    }
+                    Ok(models) => {
+                        workspace.remote_model_discovery_status = Some(format!(
+                            "Found {} model(s). Select one to fill the model field.",
+                            models.len()
+                        ));
+                        workspace.remote_models = models;
+                    }
+                    Err(error) => {
+                        workspace.remote_models.clear();
+                        workspace.remote_model_discovery_status = Some(format!(
+                            "Could not list models; manual entry is still available. {error}"
+                        ));
+                    }
+                }
+                cx.notify();
+            })?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn use_local_asr_runtime(&mut self, cx: &mut Context<Self>) {
@@ -5113,6 +5183,8 @@ impl Workspace {
         if self.remote_settings_project.as_ref() != Some(&project_path)
             && let Some(saved) = self.project_config.as_ref()
         {
+            self.remote_model_discovery_status = None;
+            self.remote_models.clear();
             let base_url = saved.model.base_url.clone();
             let model_id = saved.model.model_id.clone().unwrap_or_default();
             let api_key_env = saved.model.api_key_env.clone();
@@ -5629,6 +5701,78 @@ impl Workspace {
                             .child(Input::new(&self.http_model_input))
                             .child(div().mt(px(8.)).mb(px(4.)).child("API key environment variable (optional)"))
                             .child(Input::new(&self.http_api_key_env_input))
+                            .child(
+                                div()
+                                    .id("discover-remote-asr-models")
+                                    .mt(px(9.))
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label("Check the remote ASR server and discover model names")
+                                    .on_click(cx.listener(|this, _, _, cx| this.discover_remote_asr_models(cx)))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.discover_remote_asr_models(cx);
+                                        }
+                                    }))
+                                    .child(if self.remote_model_discovery_active {
+                                        "Checking server…"
+                                    } else {
+                                        "Check server and discover models"
+                                    }),
+                            )
+                            .when(self.remote_model_discovery_status.is_some(), |this| {
+                                this.child(
+                                    div()
+                                        .mt(px(6.))
+                                        .text_color(rgb(c.muted))
+                                        .child(self.remote_model_discovery_status.clone().unwrap_or_default()),
+                                )
+                            })
+                            .when(!self.remote_models.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.))
+                                        .mt(px(6.))
+                                        .children(self.remote_models.iter().map(|model| {
+                                            let click_model_id = model.clone();
+                                            let key_model_id = model.clone();
+                                            let button_id = format!("remote-asr-model-{model}");
+                                            div()
+                                                .id(SharedString::from(button_id))
+                                                .px(px(8.))
+                                                .py(px(5.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                                .aria_label(format!("Use remote model {model}"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.http_model_input.update(cx, |state, cx| {
+                                                        state.set_value(click_model_id.clone(), window, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.http_model_input.update(cx, |state, cx| {
+                                                            state.set_value(key_model_id.clone(), window, cx)
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(model.clone())
+                                        })),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()

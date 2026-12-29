@@ -85,6 +85,68 @@ impl HttpAsrEngine {
     }
 }
 
+/// Queries an OpenAI-compatible API root for the models it exposes.
+///
+/// Model listing is optional in the API ecosystem, so callers should keep
+/// manual model entry available when this request fails or returns no IDs.
+pub fn discover_models(config: &HttpAsrConfig) -> Result<Vec<String>, InferenceError> {
+    validate_api_root(&config.base_url)?;
+    let url = format!("{}/models", config.base_url.trim_end_matches('/'));
+    let mut request = ureq::get(&url)
+        .config()
+        .timeout_global(Some(std::time::Duration::from_secs(
+            config.timeout_seconds.max(1),
+        )))
+        .build();
+    if let Some(env_name) = config.api_key_env.as_deref()
+        && let Ok(key) = std::env::var(env_name)
+        && !key.is_empty()
+    {
+        request = request.header("Authorization", &format!("Bearer {key}"));
+    }
+    let response = request.call().map_err(|error| {
+        InferenceError::Adapter(format!("could not query ASR server models: {error}"))
+    })?;
+    let mut response_text = String::new();
+    response
+        .into_body()
+        .into_reader()
+        .read_to_string(&mut response_text)
+        .map_err(|error| {
+            InferenceError::Adapter(format!("could not read ASR model response: {error}"))
+        })?;
+    let payload: Value = serde_json::from_str(&response_text).map_err(|error| {
+        InferenceError::Adapter(format!("invalid ASR model-list JSON response: {error}"))
+    })?;
+    let models = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            InferenceError::Adapter(
+                "ASR server model-list response must contain a data array".to_owned(),
+            )
+        })?;
+    let mut ids = models
+        .iter()
+        .filter_map(|model| model.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn validate_api_root(base_url: &str) -> Result<(), InferenceError> {
+    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        return Err(InferenceError::Adapter(
+            "ASR endpoint must use http:// or https://".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl AsrEngine for HttpAsrEngine {
     fn descriptor(&self) -> Option<&EngineDescriptor> {
         self.descriptor.as_ref()
@@ -504,5 +566,37 @@ mod tests {
 
         assert!(engine.load(Path::new("remote-model")).is_err());
         assert!(!engine.health().ready);
+    }
+
+    #[test]
+    fn model_discovery_sorts_and_deduplicates_openai_model_ids() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("test server binds");
+        let address = listener.local_addr().expect("test server address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("request accepted");
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).expect("request read");
+            let body = r#"{"data":[{"id":"z-model"},{"id":"a-model"},{"id":"z-model"},{"name":"missing-id"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("response written");
+        });
+        let models = discover_models(&HttpAsrConfig {
+            base_url: format!("http://{address}/v1"),
+            model: String::new(),
+            api_key_env: None,
+            timeout_seconds: 3,
+        })
+        .expect("model response parses");
+        server.join().expect("server completes");
+
+        assert_eq!(models, ["a-model", "z-model"]);
     }
 }

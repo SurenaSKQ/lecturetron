@@ -39,8 +39,10 @@ Then import audio and run:
   cargo run -p lecturetron-cli -- project transcribe projects/my-lecture --backend http
 
 The GUI has the same fields and actions under Settings and diagnostics >
-Remote ASR endpoint. “Save and run” saves the project settings before starting
-the run.
+Remote ASR endpoint. “Check server and discover models” queries the optional
+OpenAI-compatible `GET /models` endpoint and lets you select a returned model
+ID. Servers that do not implement model listing remain usable through manual
+model entry. “Save and run” saves the project settings before starting the run.
 
 Run history and resume
 ----------------------
