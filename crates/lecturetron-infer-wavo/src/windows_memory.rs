@@ -8,9 +8,16 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+#[derive(Clone, Copy)]
+pub(super) struct MemorySnapshot {
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub used_bytes: Option<u64>,
+}
+
 /// Returns memory readings only for uniquely named DXGI adapters. Wgpu exposes
 /// the device name but not its DXGI LUID here, so duplicate names are ambiguous.
-pub(super) fn snapshot() -> HashMap<String, (Option<u64>, Option<u64>)> {
+pub(super) fn snapshot() -> HashMap<String, MemorySnapshot> {
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return HashMap::new();
     };
@@ -32,28 +39,42 @@ pub(super) fn snapshot() -> HashMap<String, (Option<u64>, Option<u64>)> {
         let total = u64::try_from(description.DedicatedVideoMemory)
             .ok()
             .filter(|bytes| *bytes > 0);
-        let free = total.and_then(|_| {
-            adapter.cast::<IDXGIAdapter3>().ok().and_then(|adapter| {
-                let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                unsafe {
-                    adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
-                }
+        let (free, used) = total.map_or((None, None), |_| {
+            adapter
+                .cast::<IDXGIAdapter3>()
                 .ok()
-                .map(|()| info.Budget.saturating_sub(info.CurrentUsage))
-                .filter(|bytes| *bytes > 0)
-            })
+                .and_then(|adapter| {
+                    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    unsafe {
+                        adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                    }
+                    .ok()
+                    .map(|()| {
+                        (
+                            Some(info.Budget.saturating_sub(info.CurrentUsage)),
+                            Some(info.CurrentUsage),
+                        )
+                    })
+                })
+                .unwrap_or((None, None))
         });
-        adapters.push((normalize_name(&name), total, free));
+        adapters.push((
+            normalize_name(&name),
+            MemorySnapshot {
+                total_bytes: total,
+                free_bytes: free,
+                used_bytes: used,
+            },
+        ));
     }
 
     let mut counts = HashMap::<String, usize>::new();
-    for (name, _, _) in &adapters {
+    for (name, _) in &adapters {
         *counts.entry(name.clone()).or_default() += 1;
     }
     adapters
         .into_iter()
-        .filter(|(name, _, _)| !name.is_empty() && counts.get(name) == Some(&1))
-        .map(|(name, total, free)| (name, (total, free)))
+        .filter(|(name, _)| !name.is_empty() && counts.get(name) == Some(&1))
         .collect()
 }
 

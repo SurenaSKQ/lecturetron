@@ -516,6 +516,7 @@ fn compute_device(device: &Device) -> ComputeDevice {
         driver: device.kind.clone(),
         total_memory_bytes: (device.memory_total > 0).then_some(device.memory_total),
         free_memory_bytes: (device.memory_free > 0).then_some(device.memory_free),
+        used_memory_bytes: device.memory_total.checked_sub(device.memory_free),
     }
 }
 

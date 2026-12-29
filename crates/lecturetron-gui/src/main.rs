@@ -5951,6 +5951,7 @@ impl Workspace {
                     .children(devices.iter().map(|device| {
                         let memory = device.total_memory_bytes.map(|bytes| format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "memory unknown".to_owned());
                         let free_memory = device.free_memory_bytes.map(|bytes| format!("{:.1} GB free", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "free memory unknown".to_owned());
+                        let used_memory = device.used_memory_bytes.map(|bytes| format!("{:.1} GB used", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "usage unknown".to_owned());
                         let remediation = device_remediation(device, self.model_catalog.as_ref());
                         div()
                             .mt(px(6.))
@@ -5958,7 +5959,7 @@ impl Workspace {
                             .py(px(7.))
                             .border_1()
                             .border_color(rgb(c.line))
-                            .child(div().child(format!("{} · {:?} · {:?} · {} · {} · {}", device.name, device.kind, device.api, memory, free_memory, device.driver)))
+                            .child(div().child(format!("{} · {:?} · {:?} · {} · {} · {} · {}", device.name, device.kind, device.api, memory, free_memory, used_memory, device.driver)))
                             .child(div().mt(px(3.)).text_color(rgb(c.muted)).child(remediation))
                     })),
             )
@@ -7773,6 +7774,7 @@ mod tests {
             driver: "test".to_owned(),
             total_memory_bytes: memory,
             free_memory_bytes: memory,
+            used_memory_bytes: None,
         }
     }
 

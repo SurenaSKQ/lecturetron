@@ -348,21 +348,37 @@ pub fn doctor_report() -> DoctorReport {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DeviceMemorySnapshot {
+    total_bytes: Option<u64>,
+    free_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+}
+
 fn merge_device_memory_snapshots(devices: &mut [ComputeDevice]) {
-    let memory_by_name: BTreeMap<String, (Option<u64>, Option<u64>)> = devices
+    let memory_by_name: BTreeMap<String, DeviceMemorySnapshot> = devices
         .iter()
-        .filter(|device| device.total_memory_bytes.is_some() || device.free_memory_bytes.is_some())
+        .filter(|device| {
+            device.total_memory_bytes.is_some()
+                || device.free_memory_bytes.is_some()
+                || device.used_memory_bytes.is_some()
+        })
         .map(|device| {
             (
                 device.name.trim().to_lowercase(),
-                (device.total_memory_bytes, device.free_memory_bytes),
+                DeviceMemorySnapshot {
+                    total_bytes: device.total_memory_bytes,
+                    free_bytes: device.free_memory_bytes,
+                    used_bytes: device.used_memory_bytes,
+                },
             )
         })
         .collect();
     for device in devices {
-        if let Some((total, free)) = memory_by_name.get(&device.name.trim().to_lowercase()) {
-            device.total_memory_bytes = device.total_memory_bytes.or(*total);
-            device.free_memory_bytes = device.free_memory_bytes.or(*free);
+        if let Some(snapshot) = memory_by_name.get(&device.name.trim().to_lowercase()) {
+            device.total_memory_bytes = device.total_memory_bytes.or(snapshot.total_bytes);
+            device.free_memory_bytes = device.free_memory_bytes.or(snapshot.free_bytes);
+            device.used_memory_bytes = device.used_memory_bytes.or(snapshot.used_bytes);
         }
     }
 }
@@ -2170,6 +2186,7 @@ mod tests {
                 driver: "wavo".to_owned(),
                 total_memory_bytes: Some(8_000_000_000),
                 free_memory_bytes: Some(7_000_000_000),
+                used_memory_bytes: Some(1_000_000_000),
             },
             ComputeDevice {
                 name: "amd radeon rx 5700 xt".to_owned(),
@@ -2178,12 +2195,14 @@ mod tests {
                 driver: "whisper.cpp".to_owned(),
                 total_memory_bytes: None,
                 free_memory_bytes: None,
+                used_memory_bytes: None,
             },
         ];
 
         merge_device_memory_snapshots(&mut devices);
 
         assert_eq!(devices[1].total_memory_bytes, Some(8_000_000_000));
+        assert_eq!(devices[1].used_memory_bytes, Some(1_000_000_000));
         assert_eq!(devices[1].free_memory_bytes, Some(7_000_000_000));
     }
 

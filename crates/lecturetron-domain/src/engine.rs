@@ -74,6 +74,9 @@ pub struct ComputeDevice {
     /// Free memory reported by the runtime, when available.
     #[serde(default)]
     pub free_memory_bytes: Option<u64>,
+    /// Current memory usage reported by the runtime, when available.
+    #[serde(default)]
+    pub used_memory_bytes: Option<u64>,
 }
 
 /// A user's requested device. The resolved device is reported separately.

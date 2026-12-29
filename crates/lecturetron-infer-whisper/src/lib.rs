@@ -125,6 +125,10 @@ pub fn available_devices() -> Vec<ComputeDevice> {
                 driver: String::new(),
                 total_memory_bytes: u64::try_from(device.total_vram).ok().filter(|v| *v > 0),
                 free_memory_bytes: u64::try_from(device.free_vram).ok().filter(|v| *v > 0),
+                used_memory_bytes: device
+                    .total_vram
+                    .checked_sub(device.free_vram)
+                    .and_then(|bytes| u64::try_from(bytes).ok()),
             }
         })
         .collect()

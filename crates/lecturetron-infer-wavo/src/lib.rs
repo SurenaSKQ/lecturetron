@@ -48,12 +48,19 @@ pub fn available_devices() -> Result<Vec<ComputeDevice>, InferenceError> {
                 .into_iter()
                 .map(|device| {
                     #[cfg(windows)]
-                    let (total_memory_bytes, free_memory_bytes) = memory_by_name
+                    let (total_memory_bytes, free_memory_bytes, used_memory_bytes) = memory_by_name
                         .get(&windows_memory::normalize_name(&device.name))
-                        .copied()
-                        .unwrap_or((None, None));
+                        .map(|snapshot| {
+                            (
+                                snapshot.total_bytes,
+                                snapshot.free_bytes,
+                                snapshot.used_bytes,
+                            )
+                        })
+                        .unwrap_or((None, None, None));
                     #[cfg(not(windows))]
-                    let (total_memory_bytes, free_memory_bytes) = (None, None);
+                    let (total_memory_bytes, free_memory_bytes, used_memory_bytes) =
+                        (None, None, None);
                     ComputeDevice {
                         name: device.name,
                         api: match device.api {
@@ -78,6 +85,7 @@ pub fn available_devices() -> Result<Vec<ComputeDevice>, InferenceError> {
                         driver: device.driver,
                         total_memory_bytes,
                         free_memory_bytes,
+                        used_memory_bytes,
                     }
                 })
                 .collect()
