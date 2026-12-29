@@ -9,8 +9,8 @@ use lecturetron_ops::{
     ProfileSummary, ReviewItemSummary, RevisionDiff, RunControl, RunDetailSnapshot,
     RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot, add_audio_source,
     add_revision_review_item, compare_revisions, configure_http_asr, create_draft_revision,
-    create_normalized_revision, create_project, delete_revision_segment, doctor_report,
-    edit_revision_segment, effective_config, export_history, export_revision,
+    create_normalized_revision, create_project, delete_revision_segment, discover_http_asr_models,
+    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     fetch_model_variant_with_control, import_python_project, list_projects, list_runs,
     merge_revision_segments, model_catalog, model_id_for_artifact_path, preview_source_plan,
     profile_catalog, project_effective_config, publish_revision, redo_revision_edit, reexport,
@@ -147,6 +147,14 @@ enum ProjectCommand {
         #[arg(long, default_value = "LECTURETRON_ASR_API_KEY")]
         api_key_env: String,
         #[arg(long, default_value_t = 600)]
+        timeout_seconds: u64,
+    },
+    HttpModels {
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        #[arg(long, default_value = "LECTURETRON_ASR_API_KEY")]
+        api_key_env: String,
+        #[arg(long, default_value_t = 20)]
         timeout_seconds: u64,
     },
     ImportPython {
@@ -461,6 +469,7 @@ enum Output {
     Export(ExportExecutionSummary),
     Exports(Vec<ExportSummary>),
     EffectiveConfig(EffectiveConfig),
+    RemoteModels(Vec<String>),
     Evaluation {
         character: lecturetron_eval::CerScore,
         word: lecturetron_eval::WordErrorScore,
@@ -685,6 +694,18 @@ fn run(cli: Cli) -> Result<(), CliError> {
             &project,
             &base_url,
             &model_id,
+            &api_key_env,
+            timeout_seconds,
+        )?),
+        Command::Project {
+            command:
+                ProjectCommand::HttpModels {
+                    base_url,
+                    api_key_env,
+                    timeout_seconds,
+                },
+        } => Output::RemoteModels(discover_http_asr_models(
+            &base_url,
             &api_key_env,
             timeout_seconds,
         )?),
@@ -1588,6 +1609,16 @@ fn print_text(output: Output) {
             println!("Chunk target: {} seconds", config.chunking.target_seconds);
             println!("Maximum chunk: {} seconds", config.chunking.max_seconds);
         }
+        Output::RemoteModels(models) => {
+            if models.is_empty() {
+                println!("The server returned no model IDs.");
+            } else {
+                println!("Remote ASR models:");
+                for model in models {
+                    println!("  {model}");
+                }
+            }
+        }
         Output::Evaluation { character, word } => println!(
             "CER {:.2}% (S {} D {} I {}; ref {} chars, hyp {}) | WER {:.2}% (S {} D {} I {}; ref {} words, hyp {})",
             character.cer * 100.0,
@@ -2013,6 +2044,29 @@ mod tests {
                     ..
                 }
             } if base_url == "http://127.0.0.1:9000/v1" && model_id == "whisper-large-v3"
+        ));
+
+        let remote_models = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "http-models",
+            "--base-url",
+            "http://127.0.0.1:9000/v1",
+            "--api-key-env",
+            "LOCAL_ASR_TOKEN",
+            "--timeout-seconds",
+            "9",
+        ])
+        .expect("remote model discovery command is valid");
+        assert!(matches!(
+            remote_models.command,
+            Command::Project {
+                command: ProjectCommand::HttpModels {
+                    base_url,
+                    api_key_env,
+                    timeout_seconds: 9,
+                }
+            } if base_url == "http://127.0.0.1:9000/v1" && api_key_env == "LOCAL_ASR_TOKEN"
         ));
     }
 
