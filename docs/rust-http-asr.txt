@@ -1,0 +1,58 @@
+RUST HTTP ASR
+============
+
+The Rust CLI and GPUI workspace can use an OpenAI-compatible audio
+transcription server. The server owns model loading and compute-device
+selection; LectureTron still handles project audio, chunking, checkpoints,
+transcript materialization, revisions, and exports.
+
+Supported endpoint
+------------------
+
+Configure the server's API root, usually ending in `/v1`. It must accept
+`POST /audio/transcriptions` with a multipart WAV file and a `model` field.
+LectureTron requests `verbose_json` and token timestamps. Timings and
+confidence are kept when the server returns them. Text-only responses remain
+available in the transcript with the request block as their coarse timeline
+envelope and no word-level timing.
+
+Set up a project from the CLI
+-----------------------------
+
+  cargo run -p lecturetron-cli -- project http-asr projects/my-lecture \
+    --base-url http://127.0.0.1:8080/v1 \
+    --model-id my-server-model \
+    --api-key-env LECTURETRON_ASR_API_KEY \
+    --timeout-seconds 600
+
+Set the optional token in the shell before launching LectureTron. PowerShell:
+
+  $env:LECTURETRON_ASR_API_KEY = "your-token"
+
+The environment variable name is saved in project settings; the token value
+is not. Leave the name empty in the GUI when the server requires no token.
+Avoid placing credentials in the endpoint URL.
+
+Then import audio and run:
+
+  cargo run -p lecturetron-cli -- project add-audio projects/my-lecture lecture.wav
+  cargo run -p lecturetron-cli -- project transcribe projects/my-lecture --backend http
+
+The GUI has the same fields and actions under Settings and diagnostics >
+Remote ASR endpoint. “Save and run” saves the project settings before starting
+the run.
+
+Run history and resume
+----------------------
+
+HTTP jobs use the same durable run and chunk store as local adapters. The run
+records the endpoint and server model identity, plus a digest of that identity
+and the effective project settings. Resume restores the run's saved backend
+configuration and rejects changed inputs through the normal fingerprint check.
+The server's own CPU, Vulkan, CUDA, or other device configuration is external
+to LectureTron; a local `--cpu`, `--vulkan`, or `--cuda-device` flag does not
+control it.
+
+Network failures are reported as run errors, and failed chunks remain visible
+in run history. The current adapter does not probe or start the server for you.
+

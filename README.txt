@@ -167,7 +167,10 @@ provides the Vulkan path; the optional whisper.cpp adapter accepts GGML files
 and provides CPU or CUDA execution. Persian cleanup is available as an explicit
 revision command: it applies the text-level letter, digit, punctuation,
 half-space, filler and repetition rules into a new draft while preserving the
-raw engine revision. Segment and word timing reflow is not ported yet.
+raw engine revision. Segment and word timing reflow preserves total duration,
+and transcript edits remain separate from raw engine output. The optional HTTP
+adapter supports OpenAI-compatible ASR servers through the same project run,
+checkpoint and revision store. See docs/rust-http-asr.txt for setup.
 Interrupted runs resume only when the source,
 model artifact, profile settings, and resolved device still match; completed
 chunks reuse their saved output. The run path uses energy VAD and a
@@ -187,6 +190,7 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project new "CS101 week 3"
   cargo run -p lecturetron-cli -- project list
   cargo run -p lecturetron-cli -- project import-python path/to/python-project --projects-dir projects
+  cargo run -p lecturetron-cli -- project http-asr projects/project-id --base-url http://127.0.0.1:8080/v1 --model-id served-model
   cargo run -p lecturetron-cli -- project add-audio projects/project-id lecture.wav
   cargo run -p lecturetron-cli -- project runs projects/project-id
   cargo run -p lecturetron-cli -- project normalize-revision projects/project-id engine-revision-id "Persian cleanup"
@@ -208,6 +212,8 @@ behavior, or VRAM fit.
 The whisper-cpp feature compiles the CPU adapter. The whisper-cuda feature also
 requires the CUDA toolkit and CUDA_PATH to be set while building. A CUDA build
 does not change the wavo Vulkan route; use --backend wavo for Vulkan inference.
+For HTTP ASR, GPU and model settings belong to the server process; local device
+flags do not choose the server's compute backend.
 
 Python projects can be copied into a new Rust project with `project
 import-python`. Audio sources are copied, and the original manifest, transcript
