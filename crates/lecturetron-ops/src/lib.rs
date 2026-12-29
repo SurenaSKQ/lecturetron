@@ -420,6 +420,30 @@ pub fn set_project_config(
     Ok(())
 }
 
+/// Configures an OpenAI-compatible ASR endpoint for a project and returns the
+/// validated effective settings that the next run will use.
+pub fn configure_http_asr(
+    project_path: impl AsRef<Path>,
+    base_url: &str,
+    model_id: &str,
+    api_key_env: &str,
+    request_timeout_seconds: u64,
+) -> Result<EffectiveConfig, OpsError> {
+    if model_id.trim().is_empty() {
+        return Err(OpsError::Run(
+            "remote ASR model name cannot be empty".to_owned(),
+        ));
+    }
+    let mut config = project_effective_config(&project_path, None)?;
+    config.model.runtime = Runtime::Http;
+    config.model.base_url = base_url.trim_end_matches('/').to_owned();
+    config.model.model_id = Some(model_id.to_owned());
+    config.model.api_key_env = api_key_env.to_owned();
+    config.model.request_timeout_seconds = request_timeout_seconds;
+    set_project_config(&project_path, &config)?;
+    Ok(config)
+}
+
 /// Returns model metadata without downloading any model files.
 pub fn model_catalog() -> ModelCatalogReport {
     let models = available_models();
@@ -2228,6 +2252,38 @@ mod tests {
                 "server-model"
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn configures_http_asr_through_the_project_workflow_service() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = create_project(root.path(), "Configure HTTP ASR").expect("project created");
+        let mut project_config = EffectiveConfig::default();
+        project_config.chunking.target_seconds = 37.0;
+        set_project_config(&project.path, &project_config).expect("initial settings save");
+
+        let configured = configure_http_asr(
+            &project.path,
+            "http://127.0.0.1:8080/v1/",
+            "lecture-model",
+            "LECTURETRON_TEST_ASR_KEY",
+            720,
+        )
+        .expect("remote settings save");
+
+        assert_eq!(configured.model.runtime, Runtime::Http);
+        assert_eq!(configured.model.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(configured.model.model_id.as_deref(), Some("lecture-model"));
+        assert_eq!(configured.model.api_key_env, "LECTURETRON_TEST_ASR_KEY");
+        assert_eq!(configured.model.request_timeout_seconds, 720);
+        assert_eq!(configured.chunking.target_seconds, 37.0);
+        assert_eq!(
+            project_effective_config(&project.path, None)
+                .expect("configured project reloads")
+                .model
+                .runtime,
+            Runtime::Http
         );
     }
 

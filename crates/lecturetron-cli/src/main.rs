@@ -8,16 +8,17 @@ use lecturetron_ops::{
     LegacyImportSummary, ModelCatalogReport, ModelFetchError, ModelFetchSummary, OpsError,
     ProfileSummary, ReviewItemSummary, RevisionDiff, RunControl, RunDetailSnapshot,
     RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot, add_audio_source,
-    add_revision_review_item, compare_revisions, create_draft_revision, create_normalized_revision,
-    create_project, delete_revision_segment, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revision, fetch_model_variant_with_control,
-    import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
-    model_id_for_artifact_path, preview_source_plan, profile_catalog, project_effective_config,
-    publish_revision, redo_revision_edit, reexport, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
-    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
-    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
-    validate_model_selection, workspace_snapshot,
+    add_revision_review_item, compare_revisions, configure_http_asr, create_draft_revision,
+    create_normalized_revision, create_project, delete_revision_segment, doctor_report,
+    edit_revision_segment, effective_config, export_history, export_revision,
+    fetch_model_variant_with_control, import_python_project, list_projects, list_runs,
+    merge_revision_segments, model_catalog, model_id_for_artifact_path, preview_source_plan,
+    profile_catalog, project_effective_config, publish_revision, redo_revision_edit, reexport,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
+    set_project_config, split_revision_segment, transcribe_range_with_control,
+    transcribe_source_with_control, undo_revision_edit, validate_model_selection,
+    workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -136,6 +137,17 @@ enum ProjectCommand {
     SetConfig {
         project: std::path::PathBuf,
         config_file: std::path::PathBuf,
+    },
+    HttpAsr {
+        project: std::path::PathBuf,
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        base_url: String,
+        #[arg(long)]
+        model_id: String,
+        #[arg(long, default_value = "LECTURETRON_ASR_API_KEY")]
+        api_key_env: String,
+        #[arg(long, default_value_t = 600)]
+        timeout_seconds: u64,
     },
     ImportPython {
         source: std::path::PathBuf,
@@ -660,6 +672,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             set_project_config(&project, &config)?;
             Output::EffectiveConfig(project_effective_config(&project, None)?)
         }
+        Command::Project {
+            command:
+                ProjectCommand::HttpAsr {
+                    project,
+                    base_url,
+                    model_id,
+                    api_key_env,
+                    timeout_seconds,
+                },
+        } => Output::EffectiveConfig(configure_http_asr(
+            &project,
+            &base_url,
+            &model_id,
+            &api_key_env,
+            timeout_seconds,
+        )?),
         Command::Project {
             command:
                 ProjectCommand::ImportPython {
@@ -1539,10 +1567,19 @@ fn print_text(output: Output) {
         }
         Output::EffectiveConfig(config) => {
             println!("Configuration is valid.");
+            println!("Runtime: {:?}", config.model.runtime);
             println!(
                 "Model: {}",
                 config.model.model_id.as_deref().unwrap_or("automatic")
             );
+            if config.model.runtime == Runtime::Http {
+                println!("ASR endpoint: {}", config.model.base_url);
+                println!("API key environment variable: {}", config.model.api_key_env);
+                println!(
+                    "Request timeout: {} seconds",
+                    config.model.request_timeout_seconds
+                );
+            }
             println!("Device: {:?}", config.model.device);
             match config.model.max_vram_gb {
                 Some(budget) => println!("VRAM budget: {budget:.1} GB"),
@@ -1951,6 +1988,31 @@ mod tests {
                 }
             } if project == std::path::Path::new("projects/project-1")
                 && config_file == std::path::Path::new("settings.json")
+        ));
+
+        let remote = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "http-asr",
+            "projects/project-1",
+            "--base-url",
+            "http://127.0.0.1:9000/v1",
+            "--model-id",
+            "whisper-large-v3",
+            "--timeout-seconds",
+            "900",
+        ])
+        .expect("HTTP ASR setup command is valid");
+        assert!(matches!(
+            remote.command,
+            Command::Project {
+                command: ProjectCommand::HttpAsr {
+                    base_url,
+                    model_id,
+                    timeout_seconds: 900,
+                    ..
+                }
+            } if base_url == "http://127.0.0.1:9000/v1" && model_id == "whisper-large-v3"
         ));
     }
 

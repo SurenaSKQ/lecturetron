@@ -24,15 +24,15 @@ use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
     ModelFetchProgress, ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl,
     RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot, add_audio_source,
-    add_revision_review_item, compare_revisions, create_draft_revision, create_project,
-    delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revision, fetch_model_variant_with_progress, import_python_project,
-    list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
-    model_variants_for_device, profile_catalog, project_effective_config, project_source_path,
-    project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
-    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
-    set_project_config, split_revision_segment, transcribe_range_with_control,
+    add_revision_review_item, compare_revisions, configure_http_asr, create_draft_revision,
+    create_project, delete_revision_segment, doctor_report, edit_revision_segment,
+    effective_config, export_history, export_revision, fetch_model_variant_with_progress,
+    import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
+    model_id_for_artifact_path, model_variants_for_device, profile_catalog,
+    project_effective_config, project_source_path, project_waveform_snapshot, publish_revision,
+    redo_revision_edit, reexport, resolve_revision_review_item, restore_engine_segment,
+    revision_catalog, revision_edit_history_state, revision_review_items, revision_snapshot,
+    run_detail_snapshot, set_project_config, split_revision_segment, transcribe_range_with_control,
     transcribe_source_with_control, undo_revision_edit, workspace_snapshot,
 };
 use lecturetron_project::{
@@ -546,7 +546,7 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let Some(mut config) = self.project_config.clone() else {
+        let Some(config) = self.project_config.as_ref() else {
             self.error = Some("Project settings are not available.".to_owned());
             cx.notify();
             return;
@@ -569,12 +569,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        config.model.runtime = Runtime::Http;
-        config.model.base_url = base_url;
-        config.model.model_id = Some(model_id.clone());
-        config.model.api_key_env = api_key_env;
-        match set_project_config(&project_path, &config) {
-            Ok(()) => {
+        match configure_http_asr(
+            &project_path,
+            &base_url,
+            &model_id,
+            &api_key_env,
+            config.model.request_timeout_seconds,
+        ) {
+            Ok(config) => {
                 self.project_config = Some(config.clone());
                 self.effective_config = Some(config);
                 self.error = None;
