@@ -1227,6 +1227,7 @@ fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
         hotwords: config.model.hotwords.clone(),
         word_timestamps: config.model.word_timestamps,
         temperature: Some(config.model.temperature),
+        fallback_temperatures: config.model.fallback_temperatures.clone(),
     }
 }
 
@@ -2147,6 +2148,10 @@ mod tests {
         assert_eq!(options.hotwords, ["lecturetron"]);
         assert!(options.word_timestamps);
         assert_eq!(options.temperature, Some(config.model.temperature));
+        assert_eq!(
+            options.fallback_temperatures,
+            config.model.fallback_temperatures
+        );
         config.model.word_timestamps = false;
         assert!(!decode_options(&config).word_timestamps);
     }

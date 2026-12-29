@@ -66,6 +66,8 @@ pub struct DecodeOptions {
     pub word_timestamps: bool,
     /// Sampling temperature for adapters whose API exposes this control.
     pub temperature: Option<f32>,
+    /// Ordered retry temperatures where an adapter supports fallback decoding.
+    pub fallback_temperatures: Vec<f32>,
 }
 
 /// Health information from an adapter after loading.

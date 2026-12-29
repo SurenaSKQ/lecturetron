@@ -18,7 +18,8 @@ use lecturetron_domain::{
 };
 #[cfg(feature = "native")]
 use transcribe_cpp::{
-    Backend, Device, DeviceType, Model, ModelOptions, RunOptions, Session, Task, TimestampKind,
+    Backend, Device, DeviceType, ExtSlot, Model, ModelOptions, RunExtension, RunOptions, Session,
+    Task, TimestampKind, WhisperRunOptions,
 };
 
 #[cfg(all(feature = "cuda", not(feature = "native")))]
@@ -88,6 +89,7 @@ impl TranscribeCppEngine {
             ),
             language: options.language_hint.clone(),
             target_language: options.translate_to_english.then(|| "en".to_owned()),
+            family: whisper_run_extension(model, options),
             vocabulary: options.hotwords.clone(),
             ..RunOptions::default()
         };
@@ -112,6 +114,60 @@ impl TranscribeCppEngine {
         };
         transcript_segments(audio, transcript, options.language_hint.as_deref())
     }
+}
+
+#[cfg(feature = "native")]
+fn whisper_run_extension(model: &Model, options: &DecodeOptions) -> Option<RunExtension> {
+    let supported = model.accepts_ext(
+        ExtSlot::Run,
+        transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_WHISPER_RUN,
+    );
+    whisper_run_extension_if_supported(options, supported)
+}
+
+#[cfg(feature = "native")]
+fn whisper_run_extension_if_supported(
+    options: &DecodeOptions,
+    supported: bool,
+) -> Option<RunExtension> {
+    if !supported {
+        return None;
+    }
+    Some(RunExtension::Whisper(WhisperRunOptions {
+        temperature: options.temperature,
+        temperature_inc: fallback_temperature_increment(
+            options.temperature,
+            &options.fallback_temperatures,
+        ),
+        ..WhisperRunOptions::default()
+    }))
+}
+
+#[cfg(feature = "native")]
+fn fallback_temperature_increment(base: Option<f32>, values: &[f32]) -> Option<f32> {
+    let base = base?;
+    let [first, second, rest @ ..] = values else {
+        return None;
+    };
+    if !base.is_finite() || !first.is_finite() || !second.is_finite() {
+        return None;
+    }
+    let tolerance = 0.0001_f32;
+    if (base - first).abs() > tolerance {
+        return None;
+    }
+    let increment = second - first;
+    if increment <= 0.0 {
+        return None;
+    }
+    let mut previous = *second;
+    for value in rest {
+        if !value.is_finite() || ((*value - previous) - increment).abs() > tolerance {
+            return None;
+        }
+        previous = *value;
+    }
+    Some(increment)
 }
 
 impl AsrEngine for TranscribeCppEngine {
@@ -648,6 +704,46 @@ fn token_confidence(tokens: &[transcribe_cpp::Token], first_token: i32, count: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn fallback_temperature_schedule_maps_only_regular_ascending_steps() {
+        assert_eq!(
+            fallback_temperature_increment(Some(0.0), &[0.0, 0.2, 0.4, 0.6, 0.8, 1.0]),
+            Some(0.2)
+        );
+        assert_eq!(fallback_temperature_increment(Some(0.0), &[0.0]), None);
+        assert_eq!(
+            fallback_temperature_increment(Some(0.1), &[0.0, 0.2, 0.4]),
+            None
+        );
+        assert_eq!(
+            fallback_temperature_increment(Some(0.0), &[0.0, 0.2, 0.5]),
+            None
+        );
+        assert_eq!(
+            fallback_temperature_increment(Some(f32::NAN), &[0.0, 0.2]),
+            None
+        );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn whisper_temperature_extension_is_only_attached_when_model_accepts_it() {
+        let options = DecodeOptions {
+            temperature: Some(0.0),
+            fallback_temperatures: vec![0.0, 0.2, 0.4],
+            ..DecodeOptions::default()
+        };
+        assert!(whisper_run_extension_if_supported(&options, false).is_none());
+        let Some(RunExtension::Whisper(whisper)) =
+            whisper_run_extension_if_supported(&options, true)
+        else {
+            panic!("supported model receives Whisper run options");
+        };
+        assert_eq!(whisper.temperature, Some(0.0));
+        assert_eq!(whisper.temperature_inc, Some(0.2));
+    }
 
     #[cfg(feature = "native")]
     fn audio_block(block_id: &str) -> AudioBlock {
