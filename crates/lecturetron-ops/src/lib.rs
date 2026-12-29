@@ -424,6 +424,24 @@ pub fn set_project_config(
 
 /// Configures an OpenAI-compatible ASR endpoint for a project and returns the
 /// validated effective settings that the next run will use.
+pub fn validate_http_asr_settings(
+    base_url: &str,
+    model_id: &str,
+    request_timeout_seconds: u64,
+) -> Result<(), OpsError> {
+    if model_id.trim().is_empty() {
+        return Err(OpsError::Run(
+            "remote ASR model name cannot be empty".to_owned(),
+        ));
+    }
+    let mut config = EffectiveConfig::default();
+    config.model.runtime = Runtime::Http;
+    config.model.base_url = base_url.trim_end_matches('/').to_owned();
+    config.model.request_timeout_seconds = request_timeout_seconds;
+    validate(&config)?;
+    Ok(())
+}
+
 pub fn configure_http_asr(
     project_path: impl AsRef<Path>,
     base_url: &str,
@@ -432,11 +450,7 @@ pub fn configure_http_asr(
     request_timeout_seconds: u64,
     response_format: ResponseFormat,
 ) -> Result<EffectiveConfig, OpsError> {
-    if model_id.trim().is_empty() {
-        return Err(OpsError::Run(
-            "remote ASR model name cannot be empty".to_owned(),
-        ));
-    }
+    validate_http_asr_settings(base_url, model_id, request_timeout_seconds)?;
     let mut config = project_effective_config(&project_path, None)?;
     config.model.runtime = Runtime::Http;
     config.model.base_url = base_url.trim_end_matches('/').to_owned();

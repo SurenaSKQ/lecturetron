@@ -17,8 +17,8 @@ use lecturetron_ops::{
     resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
     set_project_config, split_revision_segment, transcribe_range_with_control,
-    transcribe_source_with_control, undo_revision_edit, validate_model_selection,
-    workspace_snapshot,
+    transcribe_source_with_control, undo_revision_edit, validate_http_asr_settings,
+    validate_model_selection, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -86,9 +86,17 @@ enum EvalCommand {
         #[arg(long)]
         model_id: String,
         #[arg(long)]
-        model_path: std::path::PathBuf,
+        model_path: Option<std::path::PathBuf>,
         #[arg(long, value_enum, default_value_t)]
         backend: BackendArg,
+        #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
+        http_base_url: String,
+        #[arg(long, default_value = "LECTURETRON_ASR_API_KEY")]
+        http_api_key_env: String,
+        #[arg(long, default_value_t = 600)]
+        http_timeout_seconds: u64,
+        #[arg(long, value_enum, default_value_t)]
+        http_response_format: ResponseFormatArg,
         #[arg(long, default_value = "eval-out")]
         output_dir: std::path::PathBuf,
         #[arg(long, default_value = "eval-runs")]
@@ -522,8 +530,12 @@ struct EvalRunItem {
 struct EvalRunRequest<'a> {
     manifest_path: &'a std::path::Path,
     model_id: &'a str,
-    model_path: &'a std::path::Path,
+    model_path: Option<&'a std::path::Path>,
     backend: AsrBackend,
+    http_base_url: &'a str,
+    http_api_key_env: &'a str,
+    http_timeout_seconds: u64,
+    http_response_format: ResponseFormat,
     output_dir: &'a std::path::Path,
     state_dir: &'a std::path::Path,
     profile: Option<&'a str>,
@@ -546,6 +558,8 @@ enum CliError {
     Io(#[from] std::io::Error),
     #[error("model path must have a UTF-8 file name")]
     ModelIdentifier,
+    #[error("--model-path is required unless --backend http is selected")]
+    EvaluationModelPathRequired,
     #[error("run {0} has no saved model artifact path; pass the model path explicitly")]
     RunModelPathMissing(String),
     #[error("revision identifier cannot be empty")]
@@ -615,6 +629,10 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     model_id,
                     model_path,
                     backend,
+                    http_base_url,
+                    http_api_key_env,
+                    http_timeout_seconds,
+                    http_response_format,
                     output_dir,
                     state_dir,
                     profile,
@@ -626,8 +644,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
         } => Output::EvalRun(run_eval_corpus(EvalRunRequest {
             manifest_path: &manifest,
             model_id: &model_id,
-            model_path: &model_path,
+            model_path: model_path.as_deref(),
             backend: backend.into(),
+            http_base_url: &http_base_url,
+            http_api_key_env: &http_api_key_env,
+            http_timeout_seconds,
+            http_response_format: http_response_format.into(),
             output_dir: &output_dir,
             state_dir: &state_dir,
             profile: profile.as_deref(),
@@ -1162,6 +1184,10 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
         model_id,
         model_path,
         backend,
+        http_base_url,
+        http_api_key_env,
+        http_timeout_seconds,
+        http_response_format,
         output_dir,
         state_dir,
         profile,
@@ -1178,8 +1204,12 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
         }
         lecturetron_eval::read_reference(&item.reference)?;
     }
-    validate_eval_model_path(model_path, backend)?;
-    validate_model_selection(model_path, backend, &device, model_id)?;
+    let model_path = resolve_eval_model_path(model_path, backend, model_id)?;
+    validate_eval_model_path(&model_path, backend)?;
+    validate_model_selection(&model_path, backend, &device, model_id)?;
+    if backend == AsrBackend::Http {
+        validate_http_asr_settings(http_base_url, model_id, http_timeout_seconds)?;
+    }
     if output_dir.exists() {
         return Err(CliError::OutputDirectoryExists(output_dir.to_path_buf()));
     }
@@ -1194,6 +1224,16 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
         state_dir,
         &format!("Evaluation {} - {}", corpus.name, model_id),
     )?;
+    if backend == AsrBackend::Http {
+        configure_http_asr(
+            &project.path,
+            http_base_url,
+            model_id,
+            http_api_key_env,
+            http_timeout_seconds,
+            http_response_format,
+        )?;
+    }
     eprintln!("Persisting run history in {}", project.path.display());
     let control = RunControl::default();
     ctrlc::set_handler(cancel_handler(control.clone()))?;
@@ -1205,7 +1245,7 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
             RunRequest {
                 project_path: &project.path,
                 source_id: Some(source.id.as_str()),
-                model_path,
+                model_path: &model_path,
                 model_id,
                 backend,
                 profile,
@@ -1272,6 +1312,18 @@ fn validate_eval_model_path(
         std::io::ErrorKind::NotFound,
         format!("model artifact not found: {}", model_path.display()),
     )))
+}
+
+fn resolve_eval_model_path(
+    model_path: Option<&std::path::Path>,
+    backend: AsrBackend,
+    model_id: &str,
+) -> Result<std::path::PathBuf, CliError> {
+    match model_path {
+        Some(path) => Ok(path.to_path_buf()),
+        None if backend == AsrBackend::Http => Ok(std::path::PathBuf::from(model_id)),
+        None => Err(CliError::EvaluationModelPathRequired),
+    }
 }
 
 fn write_new_transcript(path: &std::path::Path, text: &[u8]) -> Result<(), CliError> {
@@ -1804,6 +1856,15 @@ mod tests {
 
         assert!(validate_eval_model_path(missing, AsrBackend::Http).is_ok());
         assert!(validate_eval_model_path(missing, AsrBackend::Wavo).is_err());
+        assert_eq!(
+            resolve_eval_model_path(None, AsrBackend::Http, "served-whisper")
+                .expect("HTTP evaluation uses a synthetic non-file path"),
+            std::path::PathBuf::from("served-whisper")
+        );
+        assert!(matches!(
+            resolve_eval_model_path(None, AsrBackend::Wavo, "local-whisper"),
+            Err(CliError::EvaluationModelPathRequired)
+        ));
     }
 
     #[test]
@@ -1893,6 +1954,46 @@ mod tests {
             } if model_id == "whisper-cpp-small-q5_1"
                 && output_dir == std::path::Path::new("out/whisper-vulkan")
                 && state_dir == std::path::Path::new("out/state")
+        ));
+    }
+
+    #[test]
+    fn parses_http_eval_without_local_weights_and_with_server_settings() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "eval",
+            "transcribe",
+            "--manifest",
+            "eval/manifest.toml",
+            "--model-id",
+            "gpt-transcribe",
+            "--backend",
+            "http",
+            "--http-base-url",
+            "http://127.0.0.1:9000/v1",
+            "--http-api-key-env",
+            "MY_ASR_TOKEN",
+            "--http-timeout-seconds",
+            "120",
+            "--http-response-format",
+            "json",
+        ])
+        .expect("HTTP evaluation does not need local weights");
+
+        assert!(matches!(
+            cli.command,
+            Command::Eval {
+                command: EvalCommand::Transcribe {
+                    model_path: None,
+                    backend: BackendArg::Http,
+                    http_base_url,
+                    http_api_key_env,
+                    http_timeout_seconds: 120,
+                    http_response_format: ResponseFormatArg::Json,
+                    ..
+                }
+            } if http_base_url == "http://127.0.0.1:9000/v1"
+                && http_api_key_env == "MY_ASR_TOKEN"
         ));
     }
 

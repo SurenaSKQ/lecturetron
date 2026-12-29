@@ -51,6 +51,17 @@ To list model IDs before configuring the project, run:
     --base-url http://127.0.0.1:8080/v1 \
     --api-key-env LECTURETRON_ASR_API_KEY
 
+Corpus evaluation uses the same remote settings and does not need a local
+artifact path:
+
+  cargo run -p lecturetron-cli -- eval transcribe \
+    --manifest eval/corpora/fleurs-fa-smoke/manifest.toml \
+    --model-id my-server-model --backend http \
+    --http-base-url http://127.0.0.1:8080/v1 \
+    --http-api-key-env LECTURETRON_ASR_API_KEY \
+    --http-response-format json \
+    --output-dir tmp/fleurs-http --state-dir tmp/fleurs-http-runs
+
 The GUI has the same fields and actions under Settings and diagnostics >
 Remote ASR endpoint. “Check server and discover models” queries the optional
 OpenAI-compatible `GET /models` endpoint and lets you select a returned model

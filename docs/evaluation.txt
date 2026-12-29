@@ -170,6 +170,16 @@ output directory for each model/backend comparison:
   cargo run -p lecturetron-cli -- eval corpus \
       --manifest eval/manifest.toml --hypothesis-dir out/whisper-vulkan/
 
+For an OpenAI-compatible server, `eval transcribe --backend http` does not
+need `--model-path`; provide the endpoint and format explicitly:
+
+  cargo run -p lecturetron-cli -- eval transcribe \
+      --manifest eval/manifest.toml --model-id served-model --backend http \
+      --http-base-url http://127.0.0.1:8080/v1 \
+      --http-api-key-env LECTURETRON_ASR_API_KEY \
+      --http-response-format json \
+      --output-dir out/http --state-dir eval-runs/http
+
 One reference against one transcript:
 
   python scripts/eval_cer.py --reference ref.txt --hypothesis hyp.txt
