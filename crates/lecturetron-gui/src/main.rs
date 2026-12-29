@@ -134,6 +134,10 @@ fn workspace_shortcut_allowed(text_input_focused: bool, command: bool, key: &str
     !text_input_focused || (command && key == "s")
 }
 
+fn failed_chunk_range(state: &str, start_ms: i64, end_ms: i64) -> Option<(i64, i64)> {
+    (state == "failed" && start_ms >= 0 && end_ms > start_ms).then_some((start_ms, end_ms))
+}
+
 #[derive(Clone, Copy)]
 enum PaletteCommand {
     NewProject,
@@ -1567,6 +1571,50 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    fn rerun_chunk_range(
+        &mut self,
+        source_digest: &str,
+        start_ms: i64,
+        end_ms: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.run_active {
+            self.error = Some("Wait for the active run before starting another range.".to_owned());
+            cx.notify();
+            return;
+        }
+        if start_ms < 0 || end_ms <= start_ms {
+            self.error = Some("The saved chunk has an invalid time range.".to_owned());
+            cx.notify();
+            return;
+        }
+        let source = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| source_for_run(&snapshot.sources, source_digest));
+        let Some(source_id) = source.map(|source| source.id.as_str().to_owned()) else {
+            self.error = Some("The source for this chunk is no longer in the project.".to_owned());
+            cx.notify();
+            return;
+        };
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.unavailable_source_ids.contains(&source_id))
+        {
+            self.error =
+                Some("Relink the missing audio source before re-running this range.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.selected_source_id = Some(source_id);
+        self.range_start_seconds = Some(start_ms as f64 / 1000.0);
+        self.range_end_seconds = Some(end_ms as f64 / 1000.0);
+        self.loop_range_enabled = false;
+        self.page = Page::Audio;
+        self.pick_model_and_start_run(None, Some((start_ms, end_ms)), cx);
     }
 
     fn start_run(
@@ -4258,43 +4306,92 @@ impl Workspace {
                 )
                 .into_any_element()
         } else if let Some(detail) = &self.selected_run {
-            let chunks =
-                detail.chunks.iter().take(60).map(|chunk| {
-                    div()
-                        .py(px(5.))
-                        .border_b_1()
-                        .border_color(rgb(c.line))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .justify_between()
-                                .child(format!("Chunk {} · {}", chunk.ordinal + 1, chunk.state))
-                                .child(chunk.realtime_factor.map_or_else(
+            let source_digest = detail.run.source_digest.clone();
+            let chunks = detail.chunks.iter().take(60).map(|chunk| {
+                let chunk_range = failed_chunk_range(&chunk.state, chunk.start_ms, chunk.end_ms);
+                let chunk_source_digest = source_digest.clone();
+                let keyboard_source_digest = chunk_source_digest.clone();
+                div()
+                    .py(px(5.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .child(format!("Chunk {} · {}", chunk.ordinal + 1, chunk.state))
+                            .child(
+                                chunk.realtime_factor.map_or_else(
                                     || "—".to_owned(),
                                     |factor| format!("{factor:.2}×"),
-                                )),
-                        )
-                        .child(
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "{} segments · {} words · {} retries",
+                                chunk.segment_count.unwrap_or(0),
+                                chunk.word_count.unwrap_or(0),
+                                chunk.retry_count
+                            )),
+                    )
+                    .when_some(chunk.error.as_ref(), |this, error| {
+                        this.child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(c.muted))
-                                .child(format!(
-                                    "{} segments · {} words · {} retries",
-                                    chunk.segment_count.unwrap_or(0),
-                                    chunk.word_count.unwrap_or(0),
-                                    chunk.retry_count
-                                )),
+                                .text_color(rgb(c.red))
+                                .child(error.clone()),
                         )
-                        .when_some(chunk.error.as_ref(), |this, error| {
+                    })
+                    .when_some(
+                        chunk_range.filter(|_| !self.run_active),
+                        |this, chunk_range| {
                             this.child(
                                 div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(c.red))
-                                    .child(error.clone()),
+                                    .id(format!("rerun-chunk-range-{}", chunk.ordinal))
+                                    .mt(px(6.))
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label(format!(
+                                        "Re-run failed chunk {} as a new range job",
+                                        chunk.ordinal + 1
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rerun_chunk_range(
+                                            &chunk_source_digest,
+                                            chunk_range.0,
+                                            chunk_range.1,
+                                            cx,
+                                        );
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.rerun_chunk_range(
+                                                    &keyboard_source_digest,
+                                                    chunk_range.0,
+                                                    chunk_range.1,
+                                                    cx,
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .child("Re-run this range"),
                             )
-                        })
-                });
+                        },
+                    )
+            });
             div()
                 .flex()
                 .flex_col()
@@ -5522,6 +5619,14 @@ mod tests {
         assert!(workspace_shortcut_allowed(true, true, "s"));
         assert!(workspace_shortcut_allowed(false, false, "space"));
         assert!(workspace_shortcut_allowed(false, true, "z"));
+    }
+
+    #[test]
+    fn only_valid_failed_chunks_can_be_re_run_as_ranges() {
+        assert_eq!(failed_chunk_range("failed", 1200, 3400), Some((1200, 3400)));
+        assert_eq!(failed_chunk_range("complete", 1200, 3400), None);
+        assert_eq!(failed_chunk_range("failed", -1, 3400), None);
+        assert_eq!(failed_chunk_range("failed", 3400, 3400), None);
     }
 
     #[test]
