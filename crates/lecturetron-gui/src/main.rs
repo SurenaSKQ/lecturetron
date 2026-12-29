@@ -957,6 +957,20 @@ impl Workspace {
             self.start_run(model_path, resume_run_id, range_ms, cx);
             return;
         }
+        let saved_engine_id = resume_run_id.as_deref().and_then(|run_id| {
+            self.runs
+                .iter()
+                .find(|run| run.id.as_str() == run_id)
+                .and_then(|run| run.engine_id.as_deref())
+        });
+        let runtime = self
+            .effective_config
+            .as_ref()
+            .map_or(Runtime::Auto, |config| config.model.runtime);
+        if run_uses_http_asr(runtime, saved_engine_id) {
+            self.start_run(PathBuf::new(), resume_run_id, range_ms, cx);
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -6247,6 +6261,7 @@ impl Workspace {
                     run.id.as_str().to_owned(),
                     run.state.clone(),
                     run.chunks_failed,
+                    run.engine_id.clone(),
                 )
             });
         let active_run = self
@@ -6302,6 +6317,12 @@ impl Workspace {
                             .text_color(rgb(c.on_accent))
                             .aria_label(if self.run_active {
                                 "A transcription run is already active"
+                            } else if self
+                                .effective_config
+                                .as_ref()
+                                .is_some_and(|config| config.model.runtime == Runtime::Http)
+                            {
+                                "Start a remote transcription run with the configured server model"
                             } else {
                                 "Start a transcription run and choose a model"
                             })
@@ -6324,6 +6345,12 @@ impl Workspace {
                             })
                             .child(if self.run_active {
                                 "Run active"
+                            } else if self
+                                .effective_config
+                                .as_ref()
+                                .is_some_and(|config| config.model.runtime == Runtime::Http)
+                            {
+                                "Start remote run"
                             } else {
                                 "Start run · choose model"
                             }),
@@ -6504,10 +6531,15 @@ impl Workspace {
                         .child(format!("{done} / {total} chunks · {failed} failed")),
                 )
             })
-            .when_some(resumable_run, |this, (run_id, state, failed)| {
+            .when_some(resumable_run, |this, (run_id, state, failed, engine_id)| {
                 let click_run_id = run_id.clone();
                 let keyboard_run_id = run_id.clone();
-                let action_label = if failed > 0 {
+                let remote = run_uses_http_asr(Runtime::Auto, engine_id.as_deref());
+                let action_label = if remote && failed > 0 {
+                    "Retry failed chunks · remote"
+                } else if remote {
+                    "Resume remote run"
+                } else if failed > 0 {
                     "Retry failed chunks · choose model"
                 } else {
                     "Resume · choose model"
@@ -7543,6 +7575,12 @@ fn backend_for_runtime(runtime: Runtime, local_backend: AsrBackend) -> AsrBacken
     }
 }
 
+fn run_uses_http_asr(runtime: Runtime, saved_engine_id: Option<&str>) -> bool {
+    saved_run_backend(saved_engine_id).map_or(runtime == Runtime::Http, |backend| {
+        backend == AsrBackend::Http
+    })
+}
+
 fn saved_run_device_preference(actual_device_json: Option<&str>) -> Option<DevicePreference> {
     let api: ComputeApi = serde_json::from_str(actual_device_json?).ok()?;
     Some(match api {
@@ -7910,6 +7948,15 @@ mod tests {
             AsrBackend::TranscribeCpp
         );
         assert_eq!(saved_run_backend(Some("http-asr")), Some(AsrBackend::Http));
+    }
+
+    #[test]
+    fn only_http_runs_skip_the_local_model_picker() {
+        assert!(run_uses_http_asr(Runtime::Http, None));
+        assert!(run_uses_http_asr(Runtime::Auto, Some("http-asr")));
+        assert!(!run_uses_http_asr(Runtime::Auto, Some("wavo")));
+        assert!(!run_uses_http_asr(Runtime::Http, Some("wavo")));
+        assert!(!run_uses_http_asr(Runtime::Auto, None));
     }
 
     #[test]
