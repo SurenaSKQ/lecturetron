@@ -611,9 +611,26 @@ mod tests {
 
     #[test]
     fn rejects_vulkan_instead_of_substituting_another_backend() {
+        #[cfg(feature = "whisper-cpp")]
+        let engine =
+            WhisperCppEngine::new(model_id(), DevicePreference::Vulkan { adapter_id: None });
+        #[cfg(not(feature = "whisper-cpp"))]
         let mut engine =
             WhisperCppEngine::new(model_id(), DevicePreference::Vulkan { adapter_id: None });
 
+        #[cfg(feature = "whisper-cpp")]
+        {
+            // A GPU-enabled build may run on hardware with a Vulkan adapter.
+            // Resolve the requested backend directly so the test never loads a
+            // model or assumes the machine has no GPU.
+            assert!(matches!(
+                engine.resolve_device(),
+                Ok((true, _, ComputeApi::Vulkan { .. }))
+                    | Err(InferenceError::UnsupportedDevice(_))
+            ));
+        }
+
+        #[cfg(not(feature = "whisper-cpp"))]
         assert!(matches!(
             engine.load(Path::new("missing-model.bin")),
             Err(InferenceError::UnsupportedDevice(_))

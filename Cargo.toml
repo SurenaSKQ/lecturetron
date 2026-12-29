@@ -57,3 +57,4 @@ docx-rs = { version = "=0.4.22", default-features = false }
 
 [patch.crates-io]
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }
