@@ -1275,7 +1275,9 @@ fn transcribe_with_interrupt(
 ) -> Result<RunExecutionSummary, CliError> {
     let control = RunControl::default();
     ctrlc::set_handler(cancel_handler(control.clone()))?;
-    eprintln!("Press Ctrl+C to cancel after the active chunk is saved.");
+    eprintln!(
+        "Press Ctrl+C to request cancellation. Active inference may stop early; interrupted chunks can be retried."
+    );
     match range_ms {
         Some(range_ms) => Ok(transcribe_range_with_control(request, range_ms, &control)?),
         None => Ok(transcribe_source_with_control(request, &control)?),
@@ -1359,7 +1361,9 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
     eprintln!("Persisting run history in {}", project.path.display());
     let control = RunControl::default();
     ctrlc::set_handler(cancel_handler(control.clone()))?;
-    eprintln!("Press Ctrl+C to stop after the active chunk is saved.");
+    eprintln!(
+        "Press Ctrl+C to request cancellation. Active inference may stop early; interrupted chunks can be retried."
+    );
     let mut items = Vec::with_capacity(corpus.items.len());
     for item in &corpus.items {
         let source = add_audio_source(&project.path, &item.audio, false)?;
