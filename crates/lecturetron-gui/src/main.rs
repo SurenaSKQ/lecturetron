@@ -10,8 +10,9 @@ use design::{
 };
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Entity, FontWeight, IntoElement, KeyDownEvent, PathPromptOptions, Render,
-    SharedString, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+    App, Bounds, ClipboardItem, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
+    PathPromptOptions, Render, SharedString, Window, WindowBounds, WindowOptions, div, px, rgb,
+    size,
 };
 use gpui_base::Input;
 use gpui_base::input::InputState;
@@ -4758,11 +4759,9 @@ impl Workspace {
             .children(self.exports.iter().map(|export| {
                 let project_path = project_path.clone();
                 let export_id = export.id.as_str().to_owned();
-                let reveal_target = export
-                    .files
-                    .first()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&export.output_dir));
+                let reveal_target = export_action_path(&export.files, &export.output_dir);
+                let copy_path = reveal_target.display().to_string();
+                let keyboard_copy_path = copy_path.clone();
                 let key_reveal_target = reveal_target.clone();
                 let reexport_project_path = project_path.clone();
                 let reexport_id = export_id.clone();
@@ -4793,6 +4792,34 @@ impl Workspace {
                             .when_some(export.error.as_ref(), |this, error| {
                                 this.child(div().text_color(rgb(c.teal)).child(error.clone()))
                             }),
+                    )
+                    .child(
+                        div()
+                            .id(format!("copy-export-path-{}", export.id.as_str()))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label(format!("Copy export path for job {}", export.id.as_str()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                                this.export_status = Some("Export path copied to clipboard.".to_owned());
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        keyboard_copy_path.clone(),
+                                    ));
+                                    this.export_status =
+                                        Some("Export path copied to clipboard.".to_owned());
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Copy path"),
                     )
                     .child(
                         div()
@@ -6947,6 +6974,13 @@ fn can_start_export(is_active: bool, has_revision: bool, has_formats: bool) -> b
     !is_active && has_revision && has_formats
 }
 
+fn export_action_path(files: &[String], output_dir: &str) -> PathBuf {
+    files
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(output_dir))
+}
+
 fn audio_seek_target(key: &str, playhead_seconds: f64, duration_seconds: f64) -> Option<f64> {
     match key {
         "arrowleft" => Some((playhead_seconds - 5.0).max(0.0)),
@@ -7357,6 +7391,15 @@ mod tests {
         assert!(!can_start_export(true, true, true));
         assert!(!can_start_export(false, false, true));
         assert!(!can_start_export(false, true, false));
+    }
+
+    #[test]
+    fn export_path_copy_targets_the_first_file_and_falls_back_to_folder() {
+        assert_eq!(
+            export_action_path(&["exports/lecture.srt".to_owned()], "exports"),
+            PathBuf::from("exports/lecture.srt")
+        );
+        assert_eq!(export_action_path(&[], "exports"), PathBuf::from("exports"));
     }
 
     #[test]
