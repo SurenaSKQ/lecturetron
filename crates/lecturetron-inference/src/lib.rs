@@ -138,6 +138,10 @@ pub enum InferenceError {
     NotLoaded,
     #[error("inference was cancelled")]
     Cancelled,
+    #[error(
+        "inference ran out of memory: {0}. Reduce chunk size or other supported memory settings, select a smaller model, or retry on CPU"
+    )]
+    OutOfMemory(String),
     #[error("inference adapter failed: {0}")]
     Adapter(String),
 }

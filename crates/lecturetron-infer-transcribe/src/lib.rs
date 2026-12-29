@@ -361,8 +361,11 @@ fn initialize_backends() -> Result<(), InferenceError> {
 }
 
 #[cfg(feature = "native")]
-fn adapter_error(error: impl std::fmt::Display) -> InferenceError {
-    InferenceError::Adapter(error.to_string())
+fn adapter_error(error: transcribe_cpp::Error) -> InferenceError {
+    match error {
+        transcribe_cpp::Error::OutOfMemory(message) => InferenceError::OutOfMemory(message),
+        other => InferenceError::Adapter(other.to_string()),
+    }
 }
 
 #[cfg(feature = "native")]
@@ -716,6 +719,17 @@ fn token_confidence(tokens: &[transcribe_cpp::Token], first_token: i32, count: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_out_of_memory_errors_keep_their_recovery_category() {
+        let error = adapter_error(transcribe_cpp::Error::OutOfMemory(
+            "Vulkan allocation failed".to_owned(),
+        ));
+
+        assert!(matches!(&error, InferenceError::OutOfMemory(_)));
+        assert!(error.to_string().contains("Reduce chunk size"));
+    }
 
     #[cfg(feature = "native")]
     #[test]

@@ -396,8 +396,27 @@ fn applicable_language_hint(language_hint: Option<&str>, takes_language: bool) -
     }
 }
 
-fn adapter_error(error: impl std::fmt::Display) -> InferenceError {
-    InferenceError::Adapter(error.to_string())
+fn adapter_error(error: wavo::Error) -> InferenceError {
+    let message = error.to_string();
+    let is_gpu_allocation_failure = matches!(error, wavo::Error::Gpu(_) | wavo::Error::Device(_))
+        && is_out_of_memory_message(&message);
+    if is_gpu_allocation_failure {
+        InferenceError::OutOfMemory(message)
+    } else {
+        InferenceError::Adapter(message)
+    }
+}
+
+fn is_out_of_memory_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "out of memory",
+        "out-of-memory",
+        "out of device memory",
+        "allocation failed",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker))
 }
 
 fn model_timing_support(model_id: &str) -> TimingSupport {
@@ -435,6 +454,18 @@ fn timed_words(transcript: &wavo::Transcript, audio: &AudioBlock) -> Vec<Word> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_allocation_failures_are_classified_without_relabeling_other_gpu_errors() {
+        assert!(matches!(
+            adapter_error(wavo::Error::Gpu("out of memory".to_owned())),
+            InferenceError::OutOfMemory(_)
+        ));
+        assert!(matches!(
+            adapter_error(wavo::Error::Gpu("device lost".to_owned())),
+            InferenceError::Adapter(_)
+        ));
+    }
 
     fn model_id() -> ModelId {
         ModelId::new("whisper-multilingual-test").expect("test model ID is non-empty")
