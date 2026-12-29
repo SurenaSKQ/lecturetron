@@ -42,6 +42,7 @@ use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary,
     RunSummary, SourceSummary,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -249,6 +250,8 @@ struct Workspace {
     command_palette_index: usize,
     command_palette_query: String,
     transcript_review_filter: bool,
+    transcript_flagged_filter: bool,
+    transcript_unresolved_filter: bool,
     transcript_range_filter: Option<(f64, f64)>,
     revision_diff: Option<RevisionDiff>,
     review_items: Vec<ReviewItemSummary>,
@@ -328,6 +331,8 @@ impl Workspace {
             command_palette_index: 0,
             command_palette_query: String::new(),
             transcript_review_filter: false,
+            transcript_flagged_filter: false,
+            transcript_unresolved_filter: false,
             transcript_range_filter: None,
             revision_diff: None,
             review_items: Vec::new(),
@@ -1261,6 +1266,9 @@ impl Workspace {
         self.revisions.clear();
         self.revision_diff = None;
         self.transcript_range_filter = None;
+        self.transcript_review_filter = false;
+        self.transcript_flagged_filter = false;
+        self.transcript_unresolved_filter = false;
         self.review_items.clear();
         self.transcript = None;
         self.selected_segment_id = None;
@@ -3377,6 +3385,18 @@ impl Workspace {
                 overlaps_range && segment.confidence.is_none_or(|value| value < 0.7)
             })
             .count();
+        let flagged_segment_ids: HashSet<String> = self
+            .review_items
+            .iter()
+            .filter(|item| item.kind == "flag")
+            .map(|item| item.segment_id.as_str().to_owned())
+            .collect();
+        let unresolved_segment_ids: HashSet<String> = self
+            .review_items
+            .iter()
+            .filter(|item| !item.resolved)
+            .map(|item| item.segment_id.as_str().to_owned())
+            .collect();
         let filtered_segments: Vec<_> = transcript
             .segments
             .iter()
@@ -3385,8 +3405,15 @@ impl Workspace {
                     segment.end_seconds > start && segment.start_seconds < end
                 });
                 overlaps_range
-                    && (!self.transcript_review_filter
-                        || segment.confidence.is_none_or(|value| value < 0.7))
+                    && transcript_segment_matches_filters(
+                        segment.id.as_str(),
+                        segment.confidence,
+                        self.transcript_review_filter,
+                        self.transcript_flagged_filter,
+                        self.transcript_unresolved_filter,
+                        &flagged_segment_ids,
+                        &unresolved_segment_ids,
+                    )
             })
             .collect();
         let segment_start = self.segment_offset.min(filtered_segments.len());
@@ -3650,50 +3677,92 @@ impl Workspace {
                             .text_size(px(TYPE_MICRO))
                             .text_color(rgb(c.muted))
                             .child(format!(
-                                "{} review candidates · confidence below 70% or unavailable",
-                                review_candidate_count
+                                "{} low-confidence candidates · {} flagged · {} unresolved",
+                                review_candidate_count,
+                                flagged_segment_ids.len(),
+                                unresolved_segment_ids.len()
                             )),
                     )
                     .child(
                         div()
-                            .id("transcript-filter-low-confidence")
-                            .px(px(9.))
-                            .py(px(5.))
-                            .border_1()
-                            .border_color(rgb(if self.transcript_review_filter {
-                                c.blue
-                            } else {
-                                c.line
-                            }))
-                            .bg(rgb(if self.transcript_review_filter {
-                                c.selected
-                            } else {
-                                c.paper
-                            }))
-                            .cursor_pointer()
-                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                            .aria_label(if self.transcript_review_filter {
-                                "Show all transcript segments"
-                            } else {
-                                "Filter transcript to review candidates"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.transcript_review_filter = !this.transcript_review_filter;
-                                this.segment_offset = 0;
-                                cx.notify();
-                            }))
-                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                if is_activation_key(&event.keystroke.key) {
-                                    this.transcript_review_filter = !this.transcript_review_filter;
-                                    this.segment_offset = 0;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(if self.transcript_review_filter {
-                                "Show all segments"
-                            } else {
-                                "Show review candidates"
-                            }),
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("transcript-filter-low-confidence")
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(if self.transcript_review_filter { c.blue } else { c.line }))
+                                    .bg(rgb(if self.transcript_review_filter { c.selected } else { c.paper }))
+                                    .cursor_pointer()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label(if self.transcript_review_filter { "Disable low-confidence filter" } else { "Filter to low-confidence segments" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transcript_review_filter = !this.transcript_review_filter;
+                                        this.segment_offset = 0;
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.transcript_review_filter = !this.transcript_review_filter;
+                                            this.segment_offset = 0;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Low confidence"),
+                            )
+                            .child(
+                                div()
+                                    .id("transcript-filter-flagged")
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(if self.transcript_flagged_filter { c.blue } else { c.line }))
+                                    .bg(rgb(if self.transcript_flagged_filter { c.selected } else { c.paper }))
+                                    .cursor_pointer()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label(if self.transcript_flagged_filter { "Disable flagged-segment filter" } else { "Filter to flagged segments" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transcript_flagged_filter = !this.transcript_flagged_filter;
+                                        this.segment_offset = 0;
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.transcript_flagged_filter = !this.transcript_flagged_filter;
+                                            this.segment_offset = 0;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Flagged"),
+                            )
+                            .child(
+                                div()
+                                    .id("transcript-filter-unresolved")
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(if self.transcript_unresolved_filter { c.blue } else { c.line }))
+                                    .bg(rgb(if self.transcript_unresolved_filter { c.selected } else { c.paper }))
+                                    .cursor_pointer()
+                                    .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label(if self.transcript_unresolved_filter { "Disable unresolved-review filter" } else { "Filter to segments with unresolved review items" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transcript_unresolved_filter = !this.transcript_unresolved_filter;
+                                        this.segment_offset = 0;
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.transcript_unresolved_filter = !this.transcript_unresolved_filter;
+                                            this.segment_offset = 0;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Unresolved"),
+                            ),
                     ),
             )
             .when_some(self.transcript_range_filter, |this, (start, end)| {
@@ -7383,6 +7452,20 @@ fn compute_api_key(api: &ComputeApi) -> &'static str {
 
 const MODEL_MEMORY_RESERVE_BYTES: u64 = 1_000_000_000;
 
+fn transcript_segment_matches_filters(
+    segment_id: &str,
+    confidence: Option<f32>,
+    low_confidence: bool,
+    flagged: bool,
+    unresolved: bool,
+    flagged_segment_ids: &HashSet<String>,
+    unresolved_segment_ids: &HashSet<String>,
+) -> bool {
+    (!low_confidence || confidence.is_none_or(|value| value < 0.7))
+        && (!flagged || flagged_segment_ids.contains(segment_id))
+        && (!unresolved || unresolved_segment_ids.contains(segment_id))
+}
+
 fn model_memory_status(
     variant: &ModelVariant,
     devices: &[ComputeDevice],
@@ -7888,6 +7971,49 @@ mod tests {
             model_memory_status(&variant, &[], Some(3.0))
                 .contains("over 3.0 GB budget incl. 1.0 GB reserve")
         );
+    }
+
+    #[test]
+    fn transcript_review_filters_compose_without_matching_other_segments() {
+        let flagged = HashSet::from(["flagged".to_owned(), "both".to_owned()]);
+        let unresolved = HashSet::from(["unresolved".to_owned(), "both".to_owned()]);
+
+        assert!(transcript_segment_matches_filters(
+            "both",
+            Some(0.3),
+            true,
+            true,
+            true,
+            &flagged,
+            &unresolved,
+        ));
+        assert!(!transcript_segment_matches_filters(
+            "flagged",
+            Some(0.3),
+            true,
+            true,
+            true,
+            &flagged,
+            &unresolved,
+        ));
+        assert!(!transcript_segment_matches_filters(
+            "both",
+            Some(0.95),
+            true,
+            true,
+            true,
+            &flagged,
+            &unresolved,
+        ));
+        assert!(transcript_segment_matches_filters(
+            "ordinary",
+            Some(0.95),
+            false,
+            false,
+            false,
+            &flagged,
+            &unresolved,
+        ));
     }
 
     #[test]
