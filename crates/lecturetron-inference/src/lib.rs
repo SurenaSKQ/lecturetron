@@ -1,6 +1,8 @@
 //! Stable inference boundary for local and remote ASR adapters.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lecturetron_domain::{EngineDescriptor, Segment};
 use serde::{Deserialize, Serialize};
@@ -79,6 +81,23 @@ pub struct EngineHealth {
     pub detail: Option<String>,
 }
 
+/// Cloneable cancellation signal that adapters can safely observe from native
+/// inference callbacks and worker threads.
+#[derive(Clone, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    /// Requests cancellation for all clones of this token.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Reports whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
 /// Adapter interface used by workflow orchestration.
 pub trait AsrEngine: Send {
     /// Returns the resolved engine and model identity.
@@ -104,9 +123,9 @@ pub trait AsrEngine: Send {
         &mut self,
         audio: &AudioBlock,
         options: &DecodeOptions,
-        is_cancelled: &(dyn Fn() -> bool + Sync),
+        cancellation: &CancellationToken,
     ) -> Result<Vec<Segment>, InferenceError> {
-        if is_cancelled() {
+        if cancellation.is_cancelled() {
             return Err(InferenceError::Cancelled);
         }
         self.transcribe(audio, options)
@@ -165,6 +184,16 @@ mod tests {
 
         assert!(value.validate().is_ok());
         assert_eq!(value.duration_seconds(), 2.0);
+    }
+
+    #[test]
+    fn cancellation_token_clones_share_the_cancellation_state() {
+        let token = CancellationToken::default();
+        let observer = token.clone();
+
+        assert!(!observer.is_cancelled());
+        token.cancel();
+        assert!(observer.is_cancelled());
     }
 
     #[test]

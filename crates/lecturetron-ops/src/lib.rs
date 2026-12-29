@@ -59,7 +59,9 @@ use lecturetron_infer_wavo::{
     WavoModelSummary, available_devices as wavo_available_devices, available_models,
 };
 use lecturetron_infer_whisper::WhisperCppEngine;
-use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
+use lecturetron_inference::{
+    AsrEngine, AudioBlock, CancellationToken, DecodeOptions, InferenceError,
+};
 use lecturetron_models::{
     ModelAdapter, ModelError, ModelMemoryMeasurement, ModelQualification, RuntimeCapability,
     compatible_variants, compatible_variants_for_language, compatible_variants_for_request,
@@ -171,6 +173,7 @@ pub struct RunExecutionSummary {
 #[derive(Clone, Default)]
 pub struct RunControl {
     directive: Arc<AtomicU8>,
+    cancellation: CancellationToken,
 }
 
 impl RunControl {
@@ -184,6 +187,7 @@ impl RunControl {
     /// Requests cancellation of a running job.
     pub fn cancel(&self) {
         self.directive.store(2, Ordering::Release);
+        self.cancellation.cancel();
     }
 
     /// Reports whether cancellation has been requested.
@@ -194,6 +198,10 @@ impl RunControl {
     /// Reports whether either pause or cancellation has been requested.
     pub fn is_stopped(&self) -> bool {
         self.directive.load(Ordering::Acquire) != 0
+    }
+
+    fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.clone()
     }
 
     fn stop_marker(&self) -> Option<&'static str> {
@@ -1282,7 +1290,8 @@ fn transcribe_with_oom_recovery(
     control: &RunControl,
     depth: u8,
 ) -> Result<(Vec<Segment>, u32), (InferenceError, u32)> {
-    match engine.transcribe_with_cancellation(audio, options, &|| control.is_cancelled()) {
+    let cancellation = control.cancellation_token();
+    match engine.transcribe_with_cancellation(audio, options, &cancellation) {
         Ok(segments) => Ok((segments, 0)),
         Err(InferenceError::OutOfMemory(_))
             if depth < OOM_RETRY_MAX_DEPTH && audio.samples.len() >= OOM_RETRY_MIN_SAMPLES =>
@@ -1398,14 +1407,14 @@ mod tests {
             &mut self,
             audio: &AudioBlock,
             options: &DecodeOptions,
-            is_cancelled: &(dyn Fn() -> bool + Sync),
+            cancellation: &CancellationToken,
         ) -> Result<Vec<Segment>, InferenceError> {
             if self.cancel_during_inference {
                 self.blocks.push(audio.clone());
                 if let Some(control) = self.cancel_after_transcribe.take() {
                     control.cancel();
                 }
-                if is_cancelled() {
+                if cancellation.is_cancelled() {
                     return Err(InferenceError::Cancelled);
                 }
             }
@@ -1838,6 +1847,8 @@ mod tests {
         assert!(vulkan_variants.iter().all(|variant| {
             variant.adapter == ModelAdapter::Wavo
                 || (cfg!(feature = "whisper-vulkan") && variant.adapter == ModelAdapter::WhisperCpp)
+                || (cfg!(feature = "transcribe-vulkan")
+                    && variant.adapter == ModelAdapter::TranscribeCpp)
         }));
         assert!(model_variants_for_device(&DevicePreference::Cuda { device_index: 0 }).is_empty());
         let persian_vulkan = model_variants_for_device_and_language(

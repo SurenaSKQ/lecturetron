@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lecturetron_domain::{DevicePreference, EngineDescriptor, ModelId, Segment};
-use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
+use lecturetron_inference::{
+    AsrEngine, AudioBlock, CancellationToken, DecodeOptions, EngineHealth, InferenceError,
+};
 
 #[cfg(feature = "native")]
 use lecturetron_domain::{
@@ -279,15 +281,16 @@ impl AsrEngine for TranscribeCppEngine {
         &mut self,
         audio: &AudioBlock,
         options: &DecodeOptions,
-        is_cancelled: &(dyn Fn() -> bool + Sync),
+        cancellation: &CancellationToken,
     ) -> Result<Vec<Segment>, InferenceError> {
         #[cfg(feature = "native")]
         {
-            self.transcribe_native(audio, options, Some(is_cancelled))
+            let is_cancelled = || cancellation.is_cancelled();
+            self.transcribe_native(audio, options, Some(&is_cancelled))
         }
         #[cfg(not(feature = "native"))]
         {
-            if is_cancelled() {
+            if cancellation.is_cancelled() {
                 Err(InferenceError::Cancelled)
             } else {
                 self.transcribe(audio, options)

@@ -10,7 +10,9 @@ use lecturetron_domain::{
     LanguageSupport, TimingSupport,
 };
 use lecturetron_domain::{DevicePreference, EngineDescriptor, ModelId, Segment};
-use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
+use lecturetron_inference::{
+    AsrEngine, AudioBlock, CancellationToken, DecodeOptions, EngineHealth, InferenceError,
+};
 #[cfg(feature = "whisper-cpp")]
 use std::ffi::CStr;
 #[cfg(feature = "whisper-cpp")]
@@ -45,6 +47,18 @@ impl WhisperCppEngine {
             #[cfg(feature = "whisper-cpp")]
             model: None,
         }
+    }
+
+    #[cfg(not(feature = "whisper-cpp"))]
+    fn transcribe_inner(
+        &mut self,
+        _audio: &AudioBlock,
+        _options: &DecodeOptions,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<Segment>, InferenceError> {
+        Err(InferenceError::UnsupportedDevice(
+            "whisper.cpp support was not compiled into this build".to_owned(),
+        ))
     }
 
     #[cfg(feature = "whisper-cpp")]
@@ -102,6 +116,74 @@ impl WhisperCppEngine {
                 device_selection(device, "Vulkan")
             }
         }
+    }
+
+    #[cfg(feature = "whisper-cpp")]
+    fn transcribe_inner(
+        &mut self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Vec<Segment>, InferenceError> {
+        let model = self.model.as_mut().ok_or(InferenceError::NotLoaded)?;
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(InferenceError::Cancelled);
+        }
+        let mut params = FullParams::new(decode_sampling_strategy(options));
+        params.set_language(options.language_hint.as_deref());
+        params.set_translate(options.translate_to_english);
+        params.set_print_special(false);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        params.set_suppress_blank(true);
+        params.set_suppress_nst(true);
+        params.set_no_speech_thold(0.2);
+        params.set_no_context(true);
+        params.set_temperature(options.temperature.unwrap_or(0.0));
+        if let Some(increment) =
+            fallback_temperature_increment(options.temperature, &options.fallback_temperatures)
+        {
+            params.set_temperature_inc(increment);
+        }
+        if !options.hotwords.is_empty() {
+            params.set_initial_prompt(&options.hotwords.join(", "));
+        }
+        if let Some(cancellation) = cancellation {
+            params.set_abort_callback_safe(whisper_abort_callback(cancellation.clone()));
+        }
+        if let Err(error) = model.state.full(params, &audio.samples) {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(InferenceError::Cancelled);
+            }
+            return Err(adapter_error(error));
+        }
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(InferenceError::Cancelled);
+        }
+        let detected_language =
+            whisper_rs::get_lang_str(model.state.full_lang_id_from_state()).map(str::to_owned);
+        let language_tag = result_language_tag(
+            options.language_hint.as_deref(),
+            options.translate_to_english,
+            detected_language.as_deref(),
+        );
+        model
+            .state
+            .as_iter()
+            .enumerate()
+            .map(|(index, segment)| {
+                let text = segment.to_str().map_err(adapter_error)?.to_owned();
+                materialize_whisper_segment(
+                    audio,
+                    index,
+                    segment.start_timestamp(),
+                    segment.end_timestamp(),
+                    text,
+                    language_tag.clone(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -347,63 +429,37 @@ impl AsrEngine for WhisperCppEngine {
                 "translation requires a multilingual Whisper model".to_owned(),
             ));
         }
+        self.transcribe_inner(audio, options, None)
+    }
+
+    fn transcribe_with_cancellation(
+        &mut self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<Segment>, InferenceError> {
+        audio.validate()?;
+        if options.translate_to_english
+            && self
+                .descriptor
+                .as_ref()
+                .is_some_and(|descriptor| !descriptor.capabilities.language.multilingual)
+        {
+            return Err(InferenceError::UnsupportedTask(
+                "translation requires a multilingual Whisper model".to_owned(),
+            ));
+        }
         #[cfg(feature = "whisper-cpp")]
         {
-            let model = self.model.as_mut().ok_or(InferenceError::NotLoaded)?;
-            let mut params = FullParams::new(decode_sampling_strategy(options));
-            params.set_language(options.language_hint.as_deref());
-            params.set_translate(options.translate_to_english);
-            params.set_print_special(false);
-            params.set_print_progress(false);
-            params.set_print_realtime(false);
-            params.set_print_timestamps(false);
-            params.set_suppress_blank(true);
-            params.set_suppress_nst(true);
-            params.set_no_speech_thold(0.2);
-            params.set_no_context(true);
-            params.set_temperature(options.temperature.unwrap_or(0.0));
-            if let Some(increment) =
-                fallback_temperature_increment(options.temperature, &options.fallback_temperatures)
-            {
-                params.set_temperature_inc(increment);
-            }
-            if !options.hotwords.is_empty() {
-                params.set_initial_prompt(&options.hotwords.join(", "));
-            }
-            model
-                .state
-                .full(params, &audio.samples)
-                .map_err(adapter_error)?;
-            let detected_language =
-                whisper_rs::get_lang_str(model.state.full_lang_id_from_state()).map(str::to_owned);
-            let language_tag = result_language_tag(
-                options.language_hint.as_deref(),
-                options.translate_to_english,
-                detected_language.as_deref(),
-            );
-            model
-                .state
-                .as_iter()
-                .enumerate()
-                .map(|(index, segment)| {
-                    let text = segment.to_str().map_err(adapter_error)?.to_owned();
-                    materialize_whisper_segment(
-                        audio,
-                        index,
-                        segment.start_timestamp(),
-                        segment.end_timestamp(),
-                        text,
-                        language_tag.clone(),
-                    )
-                })
-                .collect()
+            self.transcribe_inner(audio, options, Some(cancellation))
         }
         #[cfg(not(feature = "whisper-cpp"))]
         {
-            let _ = options;
-            Err(InferenceError::UnsupportedDevice(
-                "whisper.cpp support was not compiled into this build".to_owned(),
-            ))
+            if cancellation.is_cancelled() {
+                Err(InferenceError::Cancelled)
+            } else {
+                self.transcribe_inner(audio, options, None)
+            }
         }
     }
 
@@ -425,6 +481,11 @@ impl AsrEngine for WhisperCppEngine {
                 .map(|descriptor| format!("loaded on {:?}", descriptor.actual_compute_api)),
         }
     }
+}
+
+#[cfg(feature = "whisper-cpp")]
+fn whisper_abort_callback(cancellation: CancellationToken) -> Box<dyn FnMut() -> bool> {
+    Box::new(move || cancellation.is_cancelled())
 }
 
 #[cfg(feature = "whisper-cpp")]
@@ -652,6 +713,17 @@ mod tests {
             result_language_tag(None, false, Some("fa")).as_deref(),
             Some("fa")
         );
+    }
+
+    #[cfg(feature = "whisper-cpp")]
+    #[test]
+    fn native_abort_callback_observes_external_run_cancellation() {
+        let cancellation = CancellationToken::default();
+        let mut abort = whisper_abort_callback(cancellation.clone());
+
+        assert!(!abort());
+        cancellation.cancel();
+        assert!(abort());
     }
 
     #[cfg(feature = "whisper-cpp")]
