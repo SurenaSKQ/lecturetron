@@ -70,8 +70,15 @@ The synthetic-noise aggregate is nearly unchanged from clean audio, but
 individual utterances vary substantially; this does not establish noise
 robustness. These results are diagnostic smoke evidence, not representative
 quality measurements, model rankings, or 4 GB/8 GB VRAM qualification. The
-GPU memory observation available for this machine was system-wide and cannot
-be attributed precisely to this model.
+earlier doctor memory reading was adapter-wide and cannot be attributed
+precisely to a model.
+
+The Wavo backend benchmark sampled DXGI local-memory usage every 20 ms from
+before model load through one 12.6-second clean clip on the RX 5700 XT. The
+sampled adapter-usage peaks were 1,312,751,616 bytes with Qwen3-ASR 0.6B Q8_0
+and 2,540,027,904 bytes with Qwen3-ASR 1.7B Q8_0. DXGI reports adapter-wide
+usage, and interval sampling can miss brief peaks; these readings do not
+isolate LectureTron's allocation or establish a 4 GB fit.
 
 The Whisper rows used the same pinned GGML file on CPU and Vulkan, SHA-256
 `c2085835d3f50733e2ff6e4b41ae8a2b8d8110461e18821b09a15c40c42d1cca`. All 32
