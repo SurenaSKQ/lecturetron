@@ -24,7 +24,7 @@ use gpui_base::Input;
 use gpui_base::input::{InputAccessibility, InputState};
 use gpui_platform::application;
 use lecturetron_config::{
-    DenoiseMethod, EffectiveConfig, Loudness, ResponseFormat, Runtime, VadBackend,
+    DenoiseMethod, EffectiveConfig, ExportSettings, Loudness, ResponseFormat, Runtime, VadBackend,
 };
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DevicePreference, EngineCapabilities, EngineSetting,
@@ -284,6 +284,11 @@ enum ProjectSettingAction {
     Repeats,
     PersianDigits,
     HalfSpace,
+    CaptionWidth,
+    CaptionLines,
+    CaptionDuration,
+    CaptionGap,
+    CaptionBothEnds,
 }
 
 struct Workspace {
@@ -2027,6 +2032,38 @@ impl Workspace {
             }
             ProjectSettingAction::HalfSpace => {
                 config.postprocess.fix_half_space = !config.postprocess.fix_half_space
+            }
+            ProjectSettingAction::CaptionWidth => {
+                config.export.max_chars_per_line = match config.export.max_chars_per_line {
+                    32 => 42,
+                    42 => 60,
+                    _ => 32,
+                }
+            }
+            ProjectSettingAction::CaptionLines => {
+                config.export.max_lines_per_caption = match config.export.max_lines_per_caption {
+                    1 => 2,
+                    2 => 3,
+                    _ => 1,
+                }
+            }
+            ProjectSettingAction::CaptionDuration => {
+                config.export.min_caption_duration_seconds =
+                    match config.export.min_caption_duration_seconds {
+                        value if value < 1.0 => 1.2,
+                        value if value < 1.4 => 1.5,
+                        _ => 0.8,
+                    }
+            }
+            ProjectSettingAction::CaptionGap => {
+                config.export.gap_seconds = match config.export.gap_seconds {
+                    value if value < 0.05 => 0.1,
+                    value if value < 0.2 => 0.25,
+                    _ => 0.0,
+                }
+            }
+            ProjectSettingAction::CaptionBothEnds => {
+                config.export.write_both_ends = !config.export.write_both_ends
             }
         });
     }

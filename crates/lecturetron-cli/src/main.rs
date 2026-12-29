@@ -1165,12 +1165,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 _ => return Err(CliError::RangePair),
             };
             let formats: Vec<ExportFormat> = formats.into_iter().map(Into::into).collect();
+            let captions = project_effective_config(&project, None)?.export;
             Output::Export(export_revision(ExportRequest {
                 project_path: &project,
                 revision_id: &revision_id,
                 output_dir: &output_dir,
                 formats: &formats,
                 range_ms,
+                captions,
             })?)
         }
         Command::Project {

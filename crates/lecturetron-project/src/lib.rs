@@ -279,6 +279,7 @@ pub struct ExportSummary {
     pub end_ms: Option<i64>,
     pub formats: Vec<String>,
     pub output_dir: String,
+    pub settings_json: String,
     pub files: Vec<String>,
     pub state: String,
     pub error: Option<String>,
@@ -2067,7 +2068,7 @@ impl ProjectStore {
     /// Lists completed, pending, and failed exports with newest first.
     pub fn exports(&self) -> Result<Vec<ExportSummary>, ProjectError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, revision_id, start_ms, end_ms, formats_json, output_dir, files_json, \
+            "SELECT id, revision_id, start_ms, end_ms, formats_json, output_dir, settings_json, files_json, \
              state, error, created_at, finished_at FROM exports \
              WHERE project_id=(SELECT id FROM projects LIMIT 1) ORDER BY created_at DESC, id DESC",
         )?;
@@ -2081,9 +2082,10 @@ impl ProjectStore {
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, i64>(9)?,
-                row.get::<_, Option<i64>>(10)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, i64>(10)?,
+                row.get::<_, Option<i64>>(11)?,
             ))
         })?;
         rows.map(|row| {
@@ -2094,6 +2096,7 @@ impl ProjectStore {
                 end_ms,
                 formats_json,
                 output_dir,
+                settings_json,
                 files_json,
                 state,
                 error,
@@ -2111,6 +2114,7 @@ impl ProjectStore {
                 end_ms,
                 formats,
                 output_dir,
+                settings_json,
                 files,
                 state,
                 error,

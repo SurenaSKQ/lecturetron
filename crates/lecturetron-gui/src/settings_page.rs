@@ -555,6 +555,126 @@ impl Workspace {
                         ),
                 )
             })
+            .when_some(self.project_config.as_ref(), |this, project_config| {
+                let export = project_config.export.clone();
+                this.child(
+                    div()
+                        .p(px(14.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Export defaults"))
+                        .child(div().mt(px(4.)).text_color(rgb(c.muted)).child("Caption layout is saved with project overrides and recorded on each export."))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(7.))
+                                .mt(px(8.))
+                                .when(editing_enabled, |this| {
+                                    this.child(
+                                        div()
+                                            .id("setting-caption-width")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Maximum caption characters per line")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::CaptionWidth, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::CaptionWidth, cx);
+                                                }
+                                            }))
+                                            .child(format!("Caption width: {} characters", export.max_chars_per_line)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-caption-lines")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Maximum caption lines")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::CaptionLines, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::CaptionLines, cx);
+                                                }
+                                            }))
+                                            .child(format!("Caption lines: {}", export.max_lines_per_caption)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-caption-duration")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Minimum caption duration")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::CaptionDuration, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::CaptionDuration, cx);
+                                                }
+                                            }))
+                                            .child(format!("Minimum duration: {:.1}s", export.min_caption_duration_seconds)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-caption-gap")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Gap between captions")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::CaptionGap, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::CaptionGap, cx);
+                                                }
+                                            }))
+                                            .child(format!("Caption gap: {:.2}s", export.gap_seconds)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setting-caption-both-ends")
+                                            .px(px(9.))
+                                            .py(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Caption overflow elision")
+                                            .on_click(cx.listener(|this, _, _, cx| this.activate_project_setting(ProjectSettingAction::CaptionBothEnds, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.activate_project_setting(ProjectSettingAction::CaptionBothEnds, cx);
+                                                }
+                                            }))
+                                            .child(if export.write_both_ends { "Overflow: preserve both ends" } else { "Overflow: keep full text" }),
+                                    )
+                                })
+                                .when(!editing_enabled, |this| {
+                                    this.child(div().text_color(rgb(c.muted)).child("Select Project defaults to change export settings."))
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .p(px(14.))

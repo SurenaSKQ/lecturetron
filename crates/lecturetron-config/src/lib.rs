@@ -300,7 +300,48 @@ pub struct EffectiveConfig {
     pub chunking: ChunkingSettings,
     pub denoise: DenoiseSettings,
     pub postprocess: PostprocessSettings,
+    #[serde(default)]
+    pub export: ExportSettings,
     pub use_cache: bool,
+}
+
+/// Caption layout applied to SRT and WebVTT export files.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportSettings {
+    #[serde(default = "default_max_chars_per_line")]
+    pub max_chars_per_line: u32,
+    #[serde(default = "default_max_lines_per_caption")]
+    pub max_lines_per_caption: u32,
+    #[serde(default = "default_min_caption_duration_seconds")]
+    pub min_caption_duration_seconds: f64,
+    #[serde(default)]
+    pub gap_seconds: f64,
+    #[serde(default)]
+    pub write_both_ends: bool,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            max_chars_per_line: default_max_chars_per_line(),
+            max_lines_per_caption: default_max_lines_per_caption(),
+            min_caption_duration_seconds: default_min_caption_duration_seconds(),
+            gap_seconds: 0.0,
+            write_both_ends: false,
+        }
+    }
+}
+
+fn default_max_chars_per_line() -> u32 {
+    42
+}
+
+fn default_max_lines_per_caption() -> u32 {
+    2
+}
+
+fn default_min_caption_duration_seconds() -> f64 {
+    0.8
 }
 
 impl Default for EffectiveConfig {
@@ -381,6 +422,7 @@ impl Default for EffectiveConfig {
                 strip_tatweel: true,
                 normalize_arabic_letters: true,
             },
+            export: ExportSettings::default(),
             use_cache: true,
         }
     }
@@ -834,6 +876,17 @@ pub fn validate(config: &EffectiveConfig) -> Result<(), ConfigError> {
             "sentence maximum length must be at least twenty characters",
         ));
     }
+    if !(10..=200).contains(&config.export.max_chars_per_line)
+        || !(1..=8).contains(&config.export.max_lines_per_caption)
+        || !config.export.min_caption_duration_seconds.is_finite()
+        || config.export.min_caption_duration_seconds <= 0.0
+        || !config.export.gap_seconds.is_finite()
+        || config.export.gap_seconds < 0.0
+    {
+        return Err(ConfigError::InvalidValue(
+            "caption layout settings are outside their supported range",
+        ));
+    }
     if config
         .postprocess
         .music_tag_patterns
@@ -1078,6 +1131,10 @@ mod tests {
         postprocess.remove("hallucination_patterns");
         postprocess.remove("min_segment_chars");
         postprocess.remove("sentence_max_chars");
+        value
+            .as_object_mut()
+            .expect("effective config object")
+            .remove("export");
 
         let decoded: EffectiveConfig = serde_json::from_value(value).expect("legacy config loads");
 
@@ -1108,6 +1165,18 @@ mod tests {
         assert_eq!(decoded.model.api_key_env, "LECTURETRON_ASR_API_KEY");
         assert_eq!(decoded.model.request_timeout_seconds, 600);
         assert_eq!(decoded.model.response_format, ResponseFormat::VerboseJson);
+        assert_eq!(decoded.export, ExportSettings::default());
+    }
+
+    #[test]
+    fn rejects_invalid_caption_layout_settings() {
+        let mut config = EffectiveConfig::default();
+        config.export.max_chars_per_line = 9;
+        assert!(validate(&config).is_err());
+
+        config.export = ExportSettings::default();
+        config.export.min_caption_duration_seconds = f64::NAN;
+        assert!(validate(&config).is_err());
     }
 
     #[test]

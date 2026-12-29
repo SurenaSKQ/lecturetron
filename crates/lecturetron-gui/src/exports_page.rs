@@ -44,6 +44,12 @@ impl Workspace {
         let key_project_path = export_project_path.clone();
         let click_output_dir = export_directory.clone();
         let key_output_dir = export_directory.clone();
+        let click_captions = self
+            .project_config
+            .as_ref()
+            .map(|config| config.export.clone())
+            .unwrap_or_default();
+        let key_captions = click_captions.clone();
         div()
             .id("exports-workspace")
             .size_full()
@@ -229,6 +235,7 @@ impl Workspace {
                                     &click_output_dir,
                                     click_revision_id.as_deref(),
                                     range_ms,
+                                    click_captions.clone(),
                                     cx,
                                 );
                             }))
@@ -239,6 +246,7 @@ impl Workspace {
                                         &key_output_dir,
                                         key_revision_id.as_deref(),
                                         range_ms,
+                                        key_captions.clone(),
                                         cx,
                                     );
                                 }
@@ -376,6 +384,7 @@ impl Workspace {
         output_dir: &std::path::Path,
         revision_id: Option<&str>,
         range_ms: Option<(i64, i64)>,
+        captions: ExportSettings,
         cx: &mut Context<Self>,
     ) {
         let Some(revision_id) = revision_id else {
@@ -421,6 +430,7 @@ impl Workspace {
                         output_dir: &output_dir,
                         formats: &formats,
                         range_ms,
+                        captions,
                     })
                     .map_err(|error| format!("Export failed: {error}"))?;
                     let exports = export_history(&project_path).map_err(|error| {

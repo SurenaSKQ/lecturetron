@@ -5,7 +5,8 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
 use docx_rs::{Docx, Paragraph, ParagraphProperty, Run};
-use lecturetron_domain::{ExportId, RevisionId};
+use lecturetron_config::ExportSettings;
+use lecturetron_domain::{ExportId, RevisionId, Segment};
 use lecturetron_project::{ExportSummary, ProjectError, ProjectStore, RevisionSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -55,6 +56,7 @@ pub struct ExportRequest<'a> {
     pub output_dir: &'a Path,
     pub formats: &'a [ExportFormat],
     pub range_ms: Option<(i64, i64)>,
+    pub captions: ExportSettings,
 }
 
 /// Result of writing and recording an export job.
@@ -74,6 +76,8 @@ pub enum ExportError {
     DuplicateFormats,
     #[error("export range is invalid")]
     InvalidRange,
+    #[error("caption layout settings are outside their supported range")]
+    InvalidCaptionSettings,
     #[error("revision identifier cannot be empty")]
     EmptyRevisionId,
     #[error("export identifier cannot be empty")]
@@ -106,6 +110,15 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
     {
         return Err(ExportError::InvalidRange);
     }
+    if !(10..=200).contains(&request.captions.max_chars_per_line)
+        || !(1..=8).contains(&request.captions.max_lines_per_caption)
+        || !request.captions.min_caption_duration_seconds.is_finite()
+        || request.captions.min_caption_duration_seconds <= 0.0
+        || !request.captions.gap_seconds.is_finite()
+        || request.captions.gap_seconds < 0.0
+    {
+        return Err(ExportError::InvalidCaptionSettings);
+    }
     let revision_id = RevisionId::new(request.revision_id).ok_or(ExportError::EmptyRevisionId)?;
     let mut project = ProjectStore::open(request.project_path)?;
     let snapshot = project.revision_snapshot(&revision_id)?;
@@ -128,6 +141,7 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
     let settings_json = serde_json::json!({
         "timebase": "absolute",
         "range_ms": request.range_ms,
+        "captions": &request.captions,
     })
     .to_string();
     let export_id = project.start_export(
@@ -143,6 +157,7 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
         request.formats,
         request.output_dir,
         export_id.as_str(),
+        &request.captions,
     );
     match write_result {
         Ok(files) => {
@@ -191,6 +206,7 @@ fn write_formats(
     formats: &[ExportFormat],
     output_dir: &Path,
     export_id: &str,
+    captions: &ExportSettings,
 ) -> Result<Vec<PathBuf>, ExportError> {
     fs::create_dir_all(output_dir)?;
     let mut files = Vec::with_capacity(formats.len());
@@ -209,7 +225,7 @@ fn write_formats(
             match format {
                 ExportFormat::Docx => write_docx(&mut file, snapshot, segments)?,
                 _ => {
-                    let content = render(*format, snapshot, segments)?;
+                    let content = render(*format, snapshot, segments, captions)?;
                     file.write_all(content.as_bytes())?;
                 }
             }
@@ -263,6 +279,9 @@ pub fn reexport(
         (Some(start), Some(end)) => Some((start, end)),
         _ => return Err(ExportError::InvalidRange),
     };
+    let captions = serde_json::from_str::<StoredExportSettings>(&previous.settings_json)
+        .map_err(|failure| ExportError::Serialization(failure.to_string()))?
+        .captions;
     let project_path = project.path().to_path_buf();
     let output_dir = PathBuf::from(previous.output_dir);
     export_revision(ExportRequest {
@@ -271,6 +290,7 @@ pub fn reexport(
         output_dir: &output_dir,
         formats: &formats,
         range_ms,
+        captions,
     })
 }
 
@@ -278,6 +298,7 @@ fn render(
     format: ExportFormat,
     snapshot: &RevisionSnapshot,
     segments: &[lecturetron_domain::Segment],
+    captions: &ExportSettings,
 ) -> Result<String, ExportError> {
     match format {
         ExportFormat::Text => Ok(segments
@@ -285,28 +306,15 @@ fn render(
             .map(|segment| segment.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")),
-        ExportFormat::Srt => Ok(segments
-            .iter()
-            .enumerate()
-            .map(|(index, segment)| {
-                format!(
-                    "{}\n{} --> {}\n{}\n",
-                    index + 1,
-                    timestamp(segment.start_seconds, ','),
-                    timestamp(segment.end_seconds, ','),
-                    segment.text
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")),
+        ExportFormat::Srt => Ok(render_captions(segments, captions, ',')),
         ExportFormat::Vtt => {
             let mut output = String::from("WEBVTT\n\n");
-            for segment in segments {
+            for cue in build_captions(segments, captions) {
                 output.push_str(&format!(
                     "{} --> {}\n{}\n\n",
-                    timestamp(segment.start_seconds, '.'),
-                    timestamp(segment.end_seconds, '.'),
-                    segment.text
+                    timestamp(cue.start_seconds, '.'),
+                    timestamp(cue.end_seconds, '.'),
+                    cue.text
                 ));
             }
             Ok(output)
@@ -339,6 +347,229 @@ fn render(
             "DOCX output must use the binary document writer".to_owned(),
         )),
     }
+}
+
+#[derive(serde::Deserialize)]
+struct StoredExportSettings {
+    #[serde(default)]
+    captions: ExportSettings,
+}
+
+struct CaptionCue {
+    start_seconds: f64,
+    end_seconds: f64,
+    text: String,
+}
+
+struct CaptionWord {
+    text: String,
+    start_seconds: f64,
+    end_seconds: f64,
+}
+
+fn render_captions(segments: &[Segment], settings: &ExportSettings, separator: char) -> String {
+    build_captions(segments, settings)
+        .into_iter()
+        .enumerate()
+        .map(|(index, cue)| {
+            format!(
+                "{}\n{} --> {}\n{}\n",
+                index + 1,
+                timestamp(cue.start_seconds, separator),
+                timestamp(cue.end_seconds, separator),
+                cue.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn build_captions(segments: &[Segment], settings: &ExportSettings) -> Vec<CaptionCue> {
+    let max_chars = settings.max_chars_per_line as usize;
+    let max_lines = settings.max_lines_per_caption as usize;
+    let max_cue_chars = max_chars.saturating_mul(max_lines);
+    let mut cues = Vec::new();
+    let mut pending = Vec::<CaptionWord>::new();
+    let mut pending_end = 0.0_f64;
+
+    for segment in segments {
+        for word in caption_words(segment) {
+            let gap = pending
+                .last()
+                .map_or(0.9, |last| (word.start_seconds - last.end_seconds).max(0.0));
+            if !pending.is_empty() && gap > 1.5 {
+                flush_caption(&mut pending, &mut pending_end, &mut cues, settings);
+            }
+            pending_end = pending_end.max(word.end_seconds);
+            pending.push(word);
+            let length = pending
+                .iter()
+                .map(|item| item.text.chars().count())
+                .sum::<usize>()
+                + pending.len().saturating_sub(1);
+            if length > max_cue_chars {
+                let last = pending.pop();
+                pending_end = pending.last().map_or(0.0, |item| item.end_seconds);
+                flush_caption(&mut pending, &mut pending_end, &mut cues, settings);
+                if let Some(last) = last {
+                    pending_end = last.end_seconds;
+                    pending.push(last);
+                }
+            }
+        }
+    }
+    flush_caption(&mut pending, &mut pending_end, &mut cues, settings);
+
+    let mut previous_end: Option<f64> = None;
+    for cue in &mut cues {
+        if let Some(end) = previous_end {
+            cue.start_seconds = cue.start_seconds.max(end + settings.gap_seconds);
+            cue.end_seconds = cue
+                .end_seconds
+                .max(cue.start_seconds + settings.min_caption_duration_seconds);
+        }
+        previous_end = Some(cue.end_seconds);
+    }
+    cues
+}
+
+fn flush_caption(
+    pending: &mut Vec<CaptionWord>,
+    pending_end: &mut f64,
+    cues: &mut Vec<CaptionCue>,
+    settings: &ExportSettings,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let start_seconds = pending[0].start_seconds;
+    let end_seconds = (*pending_end)
+        .max(
+            pending
+                .last()
+                .map_or(start_seconds, |word| word.end_seconds),
+        )
+        .max(start_seconds + settings.min_caption_duration_seconds);
+    let words: Vec<_> = pending.iter().map(|word| word.text.as_str()).collect();
+    let lines = wrap_caption_words(
+        &words,
+        settings.max_chars_per_line as usize,
+        settings.max_lines_per_caption as usize,
+        settings.write_both_ends,
+    );
+    cues.push(CaptionCue {
+        start_seconds,
+        end_seconds,
+        text: lines.join("\n"),
+    });
+    pending.clear();
+    *pending_end = 0.0;
+}
+
+fn caption_words(segment: &Segment) -> Vec<CaptionWord> {
+    if !segment.words.is_empty() {
+        return segment
+            .words
+            .iter()
+            .filter_map(|word| {
+                let text = word.text.trim();
+                (!text.is_empty()).then(|| CaptionWord {
+                    text: text.to_owned(),
+                    start_seconds: word.start_seconds,
+                    end_seconds: word.end_seconds,
+                })
+            })
+            .collect();
+    }
+
+    let tokens: Vec<_> = segment.text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let total_chars = tokens
+        .iter()
+        .map(|token| token.chars().count())
+        .sum::<usize>()
+        .max(1);
+    let duration = (segment.end_seconds - segment.start_seconds).max(0.0);
+    let mut cursor = segment.start_seconds;
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let end = if index + 1 == tokens.len() {
+                segment.end_seconds
+            } else {
+                cursor + duration * token.chars().count() as f64 / total_chars as f64
+            };
+            let word = CaptionWord {
+                text: (*token).to_owned(),
+                start_seconds: cursor,
+                end_seconds: end,
+            };
+            cursor = end;
+            word
+        })
+        .collect()
+}
+
+fn wrap_caption_words(
+    words: &[&str],
+    max_chars: usize,
+    max_lines: usize,
+    both_ends: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut length = 0;
+    for word in words {
+        let addition = word.chars().count() + usize::from(!current.is_empty());
+        if !current.is_empty() && length + addition > max_chars && lines.len() + 1 < max_lines {
+            lines.push(current.join(" "));
+            current.clear();
+            length = 0;
+        }
+        current.push(*word);
+        length += addition;
+    }
+    if !current.is_empty() {
+        let line = current.join(" ");
+        lines.push(if both_ends && line.chars().count() > max_chars {
+            elide_caption_line(&current, max_chars).unwrap_or(line)
+        } else {
+            line
+        });
+    }
+    lines
+}
+
+fn elide_caption_line(words: &[&str], max_chars: usize) -> Option<String> {
+    let budget = max_chars.saturating_sub(3) / 2;
+    if budget < 2 || words.len() < 3 {
+        return None;
+    }
+    let mut head = Vec::new();
+    let mut used = 0;
+    for word in words {
+        let addition = word.chars().count() + usize::from(!head.is_empty());
+        if used + addition > budget {
+            break;
+        }
+        head.push(*word);
+        used += addition;
+    }
+    let mut tail = Vec::new();
+    used = 0;
+    for word in words.iter().rev() {
+        let addition = word.chars().count() + usize::from(!tail.is_empty());
+        if used + addition > budget {
+            break;
+        }
+        tail.insert(0, *word);
+        used += addition;
+    }
+    (!head.is_empty() && !tail.is_empty())
+        .then(|| format!("{} … {}", head.join(" "), tail.join(" ")))
 }
 
 fn write_docx<W: Write + Seek>(
@@ -432,8 +663,11 @@ mod tests {
     fn renders_persian_srt_and_webvtt_timestamps() {
         let snapshot = snapshot();
 
-        let srt = render(ExportFormat::Srt, &snapshot, &snapshot.segments).expect("SRT renders");
-        let vtt = render(ExportFormat::Vtt, &snapshot, &snapshot.segments).expect("VTT renders");
+        let captions = ExportSettings::default();
+        let srt = render(ExportFormat::Srt, &snapshot, &snapshot.segments, &captions)
+            .expect("SRT renders");
+        let vtt = render(ExportFormat::Vtt, &snapshot, &snapshot.segments, &captions)
+            .expect("VTT renders");
 
         assert!(srt.contains("00:00:03,125 --> 00:00:04,500"));
         assert!(vtt.starts_with("WEBVTT\n\n00:00:03.125 --> 00:00:04.500"));
@@ -441,9 +675,35 @@ mod tests {
     }
 
     #[test]
+    fn caption_settings_wrap_words_and_enforce_minimum_duration() {
+        let snapshot = snapshot();
+        let settings = ExportSettings {
+            max_chars_per_line: 10,
+            max_lines_per_caption: 1,
+            min_caption_duration_seconds: 1.0,
+            gap_seconds: 0.1,
+            write_both_ends: false,
+        };
+
+        let cues = build_captions(&snapshot.segments, &settings);
+
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "سلام");
+        assert_eq!(cues[1].text, "lecture");
+        assert!(cues[0].end_seconds - cues[0].start_seconds >= 1.0);
+        assert!(cues[1].start_seconds >= cues[0].end_seconds + 0.1);
+    }
+
+    #[test]
     fn json_export_keeps_revision_and_segment_ids() {
         let snapshot = snapshot();
-        let json = render(ExportFormat::Json, &snapshot, &snapshot.segments).expect("JSON renders");
+        let json = render(
+            ExportFormat::Json,
+            &snapshot,
+            &snapshot.segments,
+            &ExportSettings::default(),
+        )
+        .expect("JSON renders");
         let decoded: RevisionSnapshot = serde_json::from_str(&json).expect("JSON parses");
 
         assert_eq!(decoded.revision.id, snapshot.revision.id);
@@ -454,8 +714,13 @@ mod tests {
     fn markdown_export_keeps_persian_text_and_escapes_table_pipes() {
         let mut snapshot = snapshot();
         snapshot.segments[0].text = "سلام | lecture\ncontinued".to_owned();
-        let markdown = render(ExportFormat::Markdown, &snapshot, &snapshot.segments)
-            .expect("Markdown renders");
+        let markdown = render(
+            ExportFormat::Markdown,
+            &snapshot,
+            &snapshot.segments,
+            &ExportSettings::default(),
+        )
+        .expect("Markdown renders");
 
         assert!(markdown.starts_with("# Reviewed\n\n_Revision: published · test_"));
         assert!(markdown.contains("| 00:00:03.125–00:00:04.500 | سلام \\| lecture<br>continued |"));
@@ -514,6 +779,13 @@ mod tests {
             ExportFormat::Markdown,
             ExportFormat::Docx,
         ];
+        let captions = ExportSettings {
+            max_chars_per_line: 10,
+            max_lines_per_caption: 1,
+            min_caption_duration_seconds: 1.0,
+            gap_seconds: 0.1,
+            write_both_ends: true,
+        };
 
         let result = export_revision(ExportRequest {
             project_path: &project_summary.path,
@@ -521,6 +793,7 @@ mod tests {
             output_dir: &output_dir,
             formats: &formats,
             range_ms: Some((4000, 7000)),
+            captions: captions.clone(),
         })
         .expect("export succeeds");
 
@@ -566,6 +839,12 @@ mod tests {
             .json();
         assert!(docx_json.contains("سلام lecture"));
         assert_eq!(result.export.state, "complete");
+        assert!(
+            result
+                .export
+                .settings_json
+                .contains("\"max_chars_per_line\":10")
+        );
         assert_eq!(
             export_history(&project_summary.path)
                 .expect("export history")
@@ -575,6 +854,7 @@ mod tests {
 
         let repeated = reexport(&project_summary.path, result.export.id.as_str())
             .expect("saved export can be repeated");
+        assert_eq!(repeated.export.settings_json, result.export.settings_json);
         assert_eq!(repeated.segment_count, 1);
         assert_eq!(repeated.export.revision_id, result.export.revision_id);
         assert_eq!(repeated.export.start_ms, Some(4000));
