@@ -85,13 +85,19 @@ same-bytes backend comparison.
 | Runtime and device | Clean CER / WER | Synthetic 10 dB CER / WER |
 | --- | ---: | ---: |
 | whisper.cpp, CPU | 18.63% / 24.86% | 30.16% / 45.41% |
+| whisper.cpp, AMD Radeon RX 5700 XT Vulkan | 18.25% / 24.32% | 23.45% / 34.05% |
 | Wavo, AMD Radeon RX 5700 XT Vulkan | 19.90% / 25.95% | 24.59% / 36.22% |
 
 Wavo's eight-item recorded run times summed to 13,241 ms clean and 14,628 ms
 with synthetic noise. Both runs reported the RX 5700 XT Vulkan adapter for all
-items. These results are useful smoke evidence for the runtime matrix; eight
-short read utterances cannot qualify general model quality, long-form behavior,
-or 4 GB/8 GB hardware fit. Per-item outputs and journals remain under ignored
+items. The whisper.cpp Vulkan run times summed to 17,346 ms clean and 16,536 ms
+with synthetic noise; all 16 persisted run records identify Vulkan on the AMD
+Radeon RX 5700 XT. It used the same pinned GGML artifact as the CPU row, with
+SHA-256 `c2085835d3f50733e2ff6e4b41ae8a2b8d8110461e18821b09a15c40c42d1cca`.
+These results are smoke evidence for the runtime matrix; eight short English
+read utterances and synthetic white noise cannot qualify general model quality,
+Persian quality, classroom noise, long-form behavior, or measured 4 GB/8 GB
+hardware fit. Per-item outputs and journals remain under ignored
 `tmp/fleurs-en-smoke/`.
 
 To score a fresh run, use `lecturetron eval transcribe` with the
