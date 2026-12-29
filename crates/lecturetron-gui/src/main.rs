@@ -4831,9 +4831,15 @@ fn model_memory_status(
             |budget| format!("VRAM fit unmeasured · {:.1} GB budget", budget),
         );
     };
+    let incremental_bytes = measurement.measured_incremental_vram_bytes();
     let peak_gb = measurement.measured_peak_vram_bytes as f64 / 1_000_000_000.0;
+    let incremental_gb = incremental_bytes as f64 / 1_000_000_000.0;
+    let baseline_status = measurement.baseline_vram_bytes.map_or_else(
+        || "baseline unknown".to_owned(),
+        |baseline| format!("{:.2} GB baseline", baseline as f64 / 1_000_000_000.0),
+    );
     let budget_status = budget_gb.map(|budget| {
-        let required_gb = peak_gb + MODEL_MEMORY_RESERVE_BYTES as f64 / 1_000_000_000.0;
+        let required_gb = incremental_gb + MODEL_MEMORY_RESERVE_BYTES as f64 / 1_000_000_000.0;
         if required_gb <= f64::from(budget) {
             format!("within {:.1} GB budget incl. 1.0 GB reserve", budget)
         } else {
@@ -4865,7 +4871,7 @@ fn model_memory_status(
         .map(|status| format!(" · {status}"))
         .unwrap_or_default();
     format!(
-        "{peak_gb:.2} GB sampled peak · {} {} · {fit_status}{budget_status}",
+        "{peak_gb:.2} GB sampled adapter peak · {baseline_status} · {incremental_gb:.2} GB increase · {} {} · {fit_status}{budget_status}",
         measurement.device_name, measurement.compute_api
     )
 }
@@ -4907,7 +4913,7 @@ fn measured_model_budget_recommendation(
                         })
                         .filter(|device| {
                             let required = measurement
-                                .measured_peak_vram_bytes
+                                .measured_incremental_vram_bytes()
                                 .saturating_add(MODEL_MEMORY_RESERVE_BYTES);
                             f64::from(budget_gb) * 1_000_000_000.0 >= required as f64
                                 && device
@@ -4917,7 +4923,7 @@ fn measured_model_budget_recommendation(
                         .map(|device| (variant, measurement, device))
                 })
         })
-        .min_by_key(|(_, measurement, _)| measurement.measured_peak_vram_bytes);
+        .min_by_key(|(_, measurement, _)| measurement.measured_incremental_vram_bytes());
 
     let Some((variant, measurement, _device)) = candidate else {
         return format!(
@@ -4925,9 +4931,9 @@ fn measured_model_budget_recommendation(
             budget_gb
         );
     };
-    let peak_gb = measurement.measured_peak_vram_bytes as f64 / 1_000_000_000.0;
+    let peak_gb = measurement.measured_incremental_vram_bytes() as f64 / 1_000_000_000.0;
     format!(
-        "Measured fit candidate: {} · {} {} · {:.2} GB sampled peak plus 1.0 GB reserve fits the {:.1} GB target. This model/backend pair is not quality-qualified.",
+        "Measured fit candidate: {} · {} {} · {:.2} GB sampled increase plus 1.0 GB reserve fits the {:.1} GB target. This model/backend pair is not quality-qualified.",
         variant.id, measurement.device_name, measurement.compute_api, peak_gb, budget_gb
     )
 }
@@ -5750,7 +5756,9 @@ mod tests {
         );
 
         let status = model_memory_status(&variant, &[exact_device], Some(8.0));
-        assert!(status.contains("2.62 GB sampled peak"));
+        assert!(status.contains("2.62 GB sampled adapter peak"));
+        assert!(status.contains("0.00 GB baseline"));
+        assert!(status.contains("2.62 GB increase"));
         assert!(status.contains("fits current free memory with 1.0 GB reserve"));
         assert!(status.contains("within 8.0 GB budget incl. 1.0 GB reserve"));
 

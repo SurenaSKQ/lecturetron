@@ -81,8 +81,21 @@ pub struct ModelMemoryMeasurement {
     pub adapter: ModelAdapter,
     pub device_name: String,
     pub compute_api: String,
+    /// Adapter-wide usage before loading the model, when the sampler reported it.
+    pub baseline_vram_bytes: Option<u64>,
     pub measured_peak_vram_bytes: u64,
     pub fixture_id: String,
+}
+
+impl ModelMemoryMeasurement {
+    /// Returns sampled growth above baseline, or the sampled peak when no
+    /// baseline was recorded. Adapter-wide samples can include other processes.
+    pub fn measured_incremental_vram_bytes(&self) -> u64 {
+        self.baseline_vram_bytes
+            .map_or(self.measured_peak_vram_bytes, |baseline| {
+                self.measured_peak_vram_bytes.saturating_sub(baseline)
+            })
+    }
 }
 
 /// Adapter-specific artifact for one model variant in the shared catalog.
@@ -232,7 +245,14 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
             hotwords: false,
             supports_translation: None,
             qualification: ModelQualification::Candidate,
-            memory_measurements: Vec::new(),
+            memory_measurements: vec![ModelMemoryMeasurement {
+                adapter: ModelAdapter::TranscribeCpp,
+                device_name: "AMD Radeon RX 5700 XT".to_owned(),
+                compute_api: "vulkan".to_owned(),
+                baseline_vram_bytes: Some(831_586_432),
+                measured_peak_vram_bytes: 2_164_068_480,
+                fixture_id: "fleurs-fa-smoke-1-clip-q8_0-20ms-dxgi-adapter-usage".to_owned(),
+            }],
         },
         ModelVariant {
             id: "transcribe-parakeet-tdt-0.6b-v3-q8_0".to_owned(),
@@ -303,7 +323,7 @@ pub fn variant_memory_fit(
             && measurement.compute_api.eq_ignore_ascii_case(compute_api)
     });
     assess_memory_fit(
-        measurement.map(|measurement| measurement.measured_peak_vram_bytes),
+        measurement.map(ModelMemoryMeasurement::measured_incremental_vram_bytes),
         current_free_vram_bytes,
         reserve_bytes,
     )
@@ -1052,6 +1072,11 @@ mod tests {
         assert!(qwen.language_tags.iter().any(|language| language == "fa"));
         assert!(!qwen.word_timing);
         assert_eq!(qwen.supports_translation, None);
+        assert_eq!(qwen.memory_measurements.len(), 1);
+        assert_eq!(
+            qwen.memory_measurements[0].measured_incremental_vram_bytes(),
+            1_332_482_048
+        );
         assert!(parakeet.word_timing);
         assert_eq!(parakeet.supports_translation, None);
         assert!(
@@ -1127,11 +1152,22 @@ mod tests {
             adapter: ModelAdapter::Wavo,
             device_name: "AMD Radeon".to_owned(),
             compute_api: "Vulkan".to_owned(),
+            baseline_vram_bytes: Some(1_000_000_000),
             measured_peak_vram_bytes: 2_500_000_000,
             fixture_id: "fa-noisy-lecture-v1".to_owned(),
         });
         assert_eq!(
             variant_memory_fit(&model, "AMD Radeon", "vulkan", Some(4_000_000_000), reserve),
+            MemoryFit::Fits
+        );
+        assert_eq!(
+            variant_memory_fit(
+                &model,
+                "AMD Radeon",
+                "vulkan",
+                Some(2_000_000_000),
+                500_000_000
+            ),
             MemoryFit::Fits
         );
         assert_eq!(

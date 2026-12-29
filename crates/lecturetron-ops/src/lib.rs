@@ -443,6 +443,7 @@ pub fn model_catalog() -> ModelCatalogReport {
                         adapter: ModelAdapter::Wavo,
                         device_name: "AMD Radeon RX 5700 XT".to_owned(),
                         compute_api: "vulkan".to_owned(),
+                        baseline_vram_bytes: Some(0),
                         measured_peak_vram_bytes: 1_312_751_616,
                         fixture_id: "fleurs-fa-smoke-1-clip-q8_0-20ms-dxgi-adapter-usage"
                             .to_owned(),
@@ -451,6 +452,7 @@ pub fn model_catalog() -> ModelCatalogReport {
                         adapter: ModelAdapter::Wavo,
                         device_name: "AMD Radeon RX 5700 XT".to_owned(),
                         compute_api: "vulkan".to_owned(),
+                        baseline_vram_bytes: Some(0),
                         measured_peak_vram_bytes: 2_621_243_392,
                         fixture_id: "fleurs-fa-smoke-8-clip-q8_0-20ms-dxgi-adapter-usage"
                             .to_owned(),
@@ -463,7 +465,7 @@ pub fn model_catalog() -> ModelCatalogReport {
     variants.extend(whisper_cpp_variants());
     variants.extend(lecturetron_models::transcribe_cpp_variants());
     ModelCatalogReport {
-        schema_version: 4,
+        schema_version: 5,
         engine: "shared".to_owned(),
         models,
         runtimes: runtime_capabilities_with_transcribe(
@@ -1705,7 +1707,7 @@ mod tests {
     fn model_catalog_includes_whisper_tiny_without_network_access() {
         let report = model_catalog();
 
-        assert_eq!(report.schema_version, 4);
+        assert_eq!(report.schema_version, 5);
         assert_eq!(report.engine, "shared");
         assert!(report.variants.iter().any(|model| {
             model.id == "whisper-tiny"
@@ -1758,6 +1760,14 @@ mod tests {
                     .language_tags
                     .iter()
                     .any(|language| language == "fa")
+                && variant.memory_measurements.iter().any(|measurement| {
+                    measurement.adapter == ModelAdapter::TranscribeCpp
+                        && measurement.device_name == "AMD Radeon RX 5700 XT"
+                        && measurement.compute_api == "vulkan"
+                        && measurement.baseline_vram_bytes == Some(831_586_432)
+                        && measurement.measured_peak_vram_bytes == 2_164_068_480
+                        && measurement.measured_incremental_vram_bytes() == 1_332_482_048
+                })
         }));
         let transcribe_runtime = report
             .runtimes
