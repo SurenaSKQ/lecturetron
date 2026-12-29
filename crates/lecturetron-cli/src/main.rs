@@ -14,7 +14,7 @@ use lecturetron_ops::{
     fetch_model_variant_with_control, import_python_project, list_projects, list_runs,
     merge_revision_segments, model_catalog, model_id_for_artifact_path, preview_source_plan,
     profile_catalog, project_effective_config, publish_revision, redo_revision_edit, reexport,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    relink_audio_source, resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
     set_project_config, split_revision_segment, transcribe_range_with_control,
     transcribe_source_with_control, undo_revision_edit, validate_http_asr_settings,
@@ -177,6 +177,11 @@ enum ProjectCommand {
         audio: std::path::PathBuf,
         #[arg(long, help = "Reference the source file without copying it")]
         reference: bool,
+    },
+    RelinkSource {
+        project: std::path::PathBuf,
+        source_id: String,
+        audio: std::path::PathBuf,
     },
     Plan {
         project: std::path::PathBuf,
@@ -499,6 +504,7 @@ enum Output {
     Workspace(Box<WorkspaceSnapshot>),
     LegacyImport(LegacyImportSummary),
     Source(SourceSummary),
+    RelinkedSource(SourceSummary),
     Plan(SourcePlanSummary),
     Run(RunExecutionSummary),
     Runs(Vec<lecturetron_project::RunSummary>),
@@ -786,6 +792,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     reference,
                 },
         } => Output::Source(add_audio_source(project, audio, !reference)?),
+        Command::Project {
+            command:
+                ProjectCommand::RelinkSource {
+                    project,
+                    source_id,
+                    audio,
+                },
+        } => Output::RelinkedSource(relink_audio_source(project, &source_id, audio)?),
         Command::Project {
             command:
                 ProjectCommand::Plan {
@@ -1476,6 +1490,12 @@ fn print_text(output: Output) {
             println!("Stored path: {}", source.path);
             println!("SHA-256: {}", source.digest);
             println!("Size: {} bytes", source.size_bytes);
+            println!("Copied into project: {}", source.copied);
+        }
+        Output::RelinkedSource(source) => {
+            println!("Relinked source: {}", source.original_name);
+            println!("Stored path: {}", source.path);
+            println!("SHA-256: {}", source.digest);
             println!("Copied into project: {}", source.copied);
         }
         Output::Plan(plan) => {
@@ -2367,6 +2387,32 @@ mod tests {
                     ..
                 }
             }
+        ));
+    }
+
+    #[test]
+    fn parses_source_relink_as_a_project_command() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "project",
+            "relink-source",
+            "projects/project-1",
+            "source-1",
+            "restored.wav",
+        ])
+        .expect("source relink command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Project {
+                command: ProjectCommand::RelinkSource {
+                    project,
+                    source_id,
+                    audio,
+                }
+            } if project == std::path::Path::new("projects/project-1")
+                && source_id == "source-1"
+                && audio == std::path::Path::new("restored.wav")
         ));
     }
 

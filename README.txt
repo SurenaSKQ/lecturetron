@@ -161,7 +161,11 @@ workspace. The GPUI app includes project creation and Python-project import,
 overview, transcript revisions, audio review, run history, exports, settings,
 machine diagnostics, and a command palette. Both surfaces call the same ops
 services. Workspace events refresh affected project data after workflow
-changes; persisted project records remain authoritative.
+changes; persisted project records remain authoritative. Missing audio sources
+can be relinked from the Overview or with
+`lecturetron project relink-source <project> <source-id> <audio>`; the selected
+audio must match the saved SHA-256 so existing run and transcript links remain
+valid.
 
 The audio path streams WAV, FLAC, MP3, AAC/M4A, Ogg/Vorbis, AIFF, and CAF into
 bounded mono 16 kHz blocks, and it exposes streamed min/max/RMS waveform
