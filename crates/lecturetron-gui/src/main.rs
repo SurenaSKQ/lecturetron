@@ -833,6 +833,7 @@ impl Workspace {
                 catalog_entry.map(|variant| match variant.adapter {
                     ModelAdapter::WhisperCpp => AsrBackend::WhisperCpp,
                     ModelAdapter::Wavo => AsrBackend::Wavo,
+                    ModelAdapter::TranscribeCpp => AsrBackend::TranscribeCpp,
                 })
             })
             .or_else(|| {
@@ -6933,6 +6934,7 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
     match engine_id {
         Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
         Some("wavo") => Some(AsrBackend::Wavo),
+        Some("transcribe.cpp") => Some(AsrBackend::TranscribeCpp),
         _ => None,
     }
 }

@@ -27,6 +27,9 @@ use lecturetron_domain::RunId;
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, Segment, SegmentId,
 };
+use lecturetron_infer_transcribe::TranscribeCppEngine;
+#[cfg(feature = "transcribe-cpp")]
+use lecturetron_infer_transcribe::available_devices as transcribe_available_devices;
 use lecturetron_infer_wavo::WavoEngine;
 use lecturetron_infer_wavo::{
     WavoModelSummary, available_devices as wavo_available_devices, available_models,
@@ -36,8 +39,8 @@ use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError
 use lecturetron_language::{PersianNormalizer, split_sentences};
 use lecturetron_models::{
     ModelAdapter, ModelError, ModelQualification, ModelVariant, RuntimeCapability,
-    compatible_variants, runtime_capabilities, validate_selection, verify_variant_artifact,
-    whisper_cpp_variants,
+    compatible_variants, runtime_capabilities_with_transcribe, validate_selection_with_transcribe,
+    verify_variant_artifact, whisper_cpp_variants,
 };
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RevisionSnapshot, RevisionSummary,
@@ -125,6 +128,7 @@ pub enum AsrBackend {
     #[default]
     Wavo,
     WhisperCpp,
+    TranscribeCpp,
 }
 
 /// Result of one persisted transcription run.
@@ -321,13 +325,12 @@ pub fn doctor_report() -> DoctorReport {
         Ok(devices) => (devices, None),
         Err(error) => (Vec::new(), Some(error.to_string())),
     };
+    #[allow(unused_mut)]
+    let mut devices = wavo_devices;
+    #[cfg(feature = "transcribe-cpp")]
+    devices.extend(transcribe_available_devices().unwrap_or_default());
     #[cfg(feature = "whisper-cpp")]
-    let devices = wavo_devices
-        .into_iter()
-        .chain(lecturetron_infer_whisper::available_devices())
-        .collect();
-    #[cfg(not(feature = "whisper-cpp"))]
-    let devices = wavo_devices;
+    devices.extend(lecturetron_infer_whisper::available_devices());
     DoctorReport {
         schema_version: 2,
         operating_system: std::env::consts::OS.to_owned(),
@@ -421,14 +424,18 @@ pub fn model_catalog() -> ModelCatalogReport {
         })
         .collect();
     variants.extend(whisper_cpp_variants());
+    variants.extend(lecturetron_models::transcribe_cpp_variants());
     ModelCatalogReport {
         schema_version: 4,
         engine: "shared".to_owned(),
         models,
-        runtimes: runtime_capabilities(
+        runtimes: runtime_capabilities_with_transcribe(
             cfg!(feature = "whisper-cpp"),
             cfg!(feature = "whisper-cuda"),
             cfg!(feature = "whisper-vulkan"),
+            cfg!(feature = "transcribe-cpp"),
+            cfg!(feature = "transcribe-cuda"),
+            cfg!(feature = "transcribe-vulkan"),
         ),
         variants,
     }
@@ -458,6 +465,7 @@ pub fn model_id_for_artifact_path(
     let adapter = match backend {
         AsrBackend::Wavo => ModelAdapter::Wavo,
         AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
+        AsrBackend::TranscribeCpp => ModelAdapter::TranscribeCpp,
     };
     model_catalog()
         .variants
@@ -806,15 +814,19 @@ pub fn validate_model_selection(
     let adapter = match backend {
         AsrBackend::Wavo => ModelAdapter::Wavo,
         AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
+        AsrBackend::TranscribeCpp => ModelAdapter::TranscribeCpp,
     };
     let model_path = model_path.as_ref();
-    validate_selection(
+    validate_selection_with_transcribe(
         model_path,
         adapter,
         device,
         cfg!(feature = "whisper-cpp"),
         cfg!(feature = "whisper-cuda"),
         cfg!(feature = "whisper-vulkan"),
+        cfg!(feature = "transcribe-cpp"),
+        cfg!(feature = "transcribe-cuda"),
+        cfg!(feature = "transcribe-vulkan"),
     )?;
     if let Some(variant) = model_catalog()
         .variants
@@ -1117,6 +1129,7 @@ fn build_engine(
     match backend {
         AsrBackend::Wavo => Box::new(WavoEngine::new(model_id, device)),
         AsrBackend::WhisperCpp => Box::new(WhisperCppEngine::new(model_id, device)),
+        AsrBackend::TranscribeCpp => Box::new(TranscribeCppEngine::new(model_id, device)),
     }
 }
 
@@ -1124,6 +1137,7 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
     match engine_id {
         Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
         Some("wavo") => Some(AsrBackend::Wavo),
+        Some("transcribe.cpp") => Some(AsrBackend::TranscribeCpp),
         _ => None,
     }
 }
@@ -2013,6 +2027,29 @@ mod tests {
                 && variant.source_sha256.as_deref()
                     == Some("9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7")
         }));
+        assert!(report.variants.iter().any(|variant| {
+            variant.id == "transcribe-qwen3-asr-0.6b-q8_0"
+                && variant.adapter == ModelAdapter::TranscribeCpp
+                && variant
+                    .language_tags
+                    .iter()
+                    .any(|language| language == "fa")
+        }));
+        let transcribe_runtime = report
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.adapter == ModelAdapter::TranscribeCpp)
+            .expect("transcribe.cpp runtime row");
+        assert_eq!(
+            transcribe_runtime.build_enabled,
+            cfg!(feature = "transcribe-cpp")
+        );
+        assert_eq!(
+            transcribe_runtime
+                .compute_apis
+                .contains(&"vulkan".to_owned()),
+            cfg!(feature = "transcribe-vulkan")
+        );
         let vulkan_variants =
             model_variants_for_device(&DevicePreference::Vulkan { adapter_id: None });
         assert!(
@@ -2038,6 +2075,18 @@ mod tests {
         assert_eq!(
             model_id_for_artifact_path("models/whisper-tiny-Q8_0.gguf", AsrBackend::WhisperCpp),
             None
+        );
+        assert_eq!(
+            model_id_for_artifact_path(
+                "models/Qwen3-ASR-0.6B-Q8_0.gguf",
+                AsrBackend::TranscribeCpp
+            )
+            .as_deref(),
+            Some("transcribe-qwen3-asr-0.6b-q8_0")
+        );
+        assert_eq!(
+            saved_run_backend(Some("transcribe.cpp")),
+            Some(AsrBackend::TranscribeCpp)
         );
     }
 

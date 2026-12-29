@@ -346,6 +346,7 @@ enum BackendArg {
     #[default]
     Wavo,
     WhisperCpp,
+    TranscribeCpp,
 }
 
 impl From<BackendArg> for AsrBackend {
@@ -353,6 +354,7 @@ impl From<BackendArg> for AsrBackend {
         match value {
             BackendArg::Wavo => Self::Wavo,
             BackendArg::WhisperCpp => Self::WhisperCpp,
+            BackendArg::TranscribeCpp => Self::TranscribeCpp,
         }
     }
 }
@@ -1154,6 +1156,7 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
         backend: match backend {
             AsrBackend::Wavo => "wavo",
             AsrBackend::WhisperCpp => "whisper_cpp",
+            AsrBackend::TranscribeCpp => "transcribe_cpp",
         }
         .to_owned(),
         profile: profile.map(str::to_owned),
@@ -1754,6 +1757,39 @@ mod tests {
             } if model_id == "whisper-cpp-small-q5_1"
                 && output_dir == std::path::Path::new("out/whisper-vulkan")
                 && state_dir == std::path::Path::new("out/state")
+        ));
+    }
+
+    #[test]
+    fn parses_transcribe_cpp_backend_selection() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "eval",
+            "transcribe",
+            "--manifest",
+            "eval/manifest.toml",
+            "--model-id",
+            "transcribe-qwen3-asr-0.6b-q8_0",
+            "--model-path",
+            "models/qwen.gguf",
+            "--backend",
+            "transcribe-cpp",
+            "--output-dir",
+            "out/transcribe-cpp",
+            "--state-dir",
+            "out/state",
+        ])
+        .expect("transcribe.cpp evaluation command is valid");
+
+        assert!(matches!(
+            cli.command,
+            Command::Eval {
+                command: EvalCommand::Transcribe {
+                    model_id,
+                    backend: BackendArg::TranscribeCpp,
+                    ..
+                }
+            } if model_id == "transcribe-qwen3-asr-0.6b-q8_0"
         ));
     }
 

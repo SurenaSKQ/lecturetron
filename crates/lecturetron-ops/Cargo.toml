@@ -10,6 +10,9 @@ default = []
 whisper-cpp = ["lecturetron-infer-whisper/whisper-cpp"]
 whisper-cuda = ["lecturetron-infer-whisper/whisper-cuda"]
 whisper-vulkan = ["lecturetron-infer-whisper/whisper-vulkan"]
+transcribe-cpp = ["lecturetron-infer-transcribe/native"]
+transcribe-cuda = ["transcribe-cpp", "lecturetron-infer-transcribe/cuda"]
+transcribe-vulkan = ["transcribe-cpp", "lecturetron-infer-transcribe/vulkan"]
 
 [dependencies]
 docx-rs.workspace = true
@@ -18,6 +21,7 @@ lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 lecturetron-infer-wavo = { path = "../lecturetron-infer-wavo", features = ["hub"] }
+lecturetron-infer-transcribe = { path = "../lecturetron-infer-transcribe" }
 lecturetron-infer-whisper = { path = "../lecturetron-infer-whisper" }
 lecturetron-language = { path = "../lecturetron-language" }
 lecturetron-models = { path = "../lecturetron-models" }

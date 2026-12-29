@@ -4,6 +4,7 @@ members = [
     "crates/lecturetron-domain",
     "crates/lecturetron-inference",
     "crates/lecturetron-infer-wavo",
+    "crates/lecturetron-infer-transcribe",
     "crates/lecturetron-infer-whisper",
     "crates/lecturetron-config",
     "crates/lecturetron-ops",
@@ -22,6 +23,7 @@ license = "MIT"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
+transcribe-cpp = { version = "=0.6.0", default-features = false }
 sha2 = "0.10"
 hound = "3.5"
 thiserror = "2.0"

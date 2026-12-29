@@ -98,7 +98,9 @@ pub fn fetch_model_variant_with_control(
         return Err(ModelFetchError::Cancelled);
     }
     let artifact = match variant.adapter {
-        ModelAdapter::WhisperCpp => fetch_variant(&variant, models_dir.as_ref(), &mut progress)?,
+        ModelAdapter::WhisperCpp | ModelAdapter::TranscribeCpp => {
+            fetch_variant(&variant, models_dir.as_ref(), &mut progress)?
+        }
         ModelAdapter::Wavo => {
             let cache_dir = models_dir.as_ref().join("wavo-hub");
             let mut cancelled = false;

@@ -5,15 +5,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-[[bin]]
-name = "lecturetron-gui"
-path = "src/main.rs"
-
 [features]
 default = []
 whisper-cpp = ["lecturetron-ops/whisper-cpp"]
 whisper-cuda = ["lecturetron-ops/whisper-cuda"]
 whisper-vulkan = ["lecturetron-ops/whisper-vulkan"]
+transcribe-cpp = ["lecturetron-ops/transcribe-cpp"]
+transcribe-cuda = ["lecturetron-ops/transcribe-cuda"]
+transcribe-vulkan = ["lecturetron-ops/transcribe-vulkan"]
+
+[[bin]]
+name = "lecturetron-gui"
+path = "src/main.rs"
 
 [dependencies]
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image"] }

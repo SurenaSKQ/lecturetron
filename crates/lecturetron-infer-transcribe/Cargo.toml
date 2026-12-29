@@ -1,0 +1,17 @@
+[package]
+name = "lecturetron-infer-transcribe"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+native = ["dep:transcribe-cpp"]
+cuda = ["native", "transcribe-cpp/cuda"]
+vulkan = ["native", "transcribe-cpp/vulkan"]
+
+[dependencies]
+lecturetron-domain = { path = "../lecturetron-domain" }
+lecturetron-inference = { path = "../lecturetron-inference" }
+transcribe-cpp = { workspace = true, optional = true }

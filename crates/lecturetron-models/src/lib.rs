@@ -15,6 +15,7 @@ use thiserror::Error;
 pub enum ModelAdapter {
     Wavo,
     WhisperCpp,
+    TranscribeCpp,
 }
 
 impl ModelAdapter {
@@ -23,6 +24,7 @@ impl ModelAdapter {
         match self {
             Self::Wavo => "wavo",
             Self::WhisperCpp => "whisper_cpp",
+            Self::TranscribeCpp => "transcribe_cpp",
         }
     }
 }
@@ -195,6 +197,68 @@ pub fn whisper_cpp_variants() -> Vec<ModelVariant> {
         .collect()
 }
 
+/// Pinned transcribe.cpp GGUF candidates used to exercise multilingual and
+/// token-timing model families through the shared adapter contract.
+pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
+    const QWEN_REVISION: &str = "7e7c69a577fa2725dfedbe34b5e999336e30a19b";
+    const PARAKEET_REVISION: &str = "d8d8c32cb2017c57e5307767343e97870f8a7f53";
+    vec![
+        ModelVariant {
+            id: "transcribe-qwen3-asr-0.6b-q8_0".to_owned(),
+            family: "qwen3-asr".to_owned(),
+            maker: "Qwen / handy-computer".to_owned(),
+            adapter: ModelAdapter::TranscribeCpp,
+            artifact_format: ModelArtifactFormat::Gguf,
+            file_name: "Qwen3-ASR-0.6B-Q8_0.gguf".to_owned(),
+            repository: "handy-computer/Qwen3-ASR-0.6B-gguf".to_owned(),
+            quantization: Some("q8_0".to_owned()),
+            source_revision: Some(QWEN_REVISION.to_owned()),
+            source_sha256: Some(
+                "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8".to_owned(),
+            ),
+            language_tags: [
+                "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th",
+                "vi", "ja", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa",
+                "el", "ro", "hu", "mk",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            artifact_bytes: 850_423_456,
+            word_timing: false,
+            hotwords: false,
+            qualification: ModelQualification::Candidate,
+            memory_measurements: Vec::new(),
+        },
+        ModelVariant {
+            id: "transcribe-parakeet-tdt-0.6b-v3-q8_0".to_owned(),
+            family: "parakeet-tdt".to_owned(),
+            maker: "NVIDIA / handy-computer".to_owned(),
+            adapter: ModelAdapter::TranscribeCpp,
+            artifact_format: ModelArtifactFormat::Gguf,
+            file_name: "parakeet-tdt-0.6b-v3-Q8_0.gguf".to_owned(),
+            repository: "handy-computer/parakeet-tdt-0.6b-v3-gguf".to_owned(),
+            quantization: Some("q8_0".to_owned()),
+            source_revision: Some(PARAKEET_REVISION.to_owned()),
+            source_sha256: Some(
+                "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7".to_owned(),
+            ),
+            language_tags: [
+                "bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv",
+                "lt", "mt", "pl", "pt", "ro", "ru", "sk", "sl", "es", "sv", "uk",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            artifact_bytes: 739_508_576,
+            word_timing: true,
+            hotwords: false,
+            qualification: ModelQualification::Candidate,
+            memory_measurements: Vec::new(),
+        },
+    ]
+}
+
 /// Compares measured model peak and current free VRAM without inferring usage
 /// from model file size. Callers choose a reserve that accounts for the display
 /// driver, context, and other processes.
@@ -303,12 +367,41 @@ pub fn runtime_capabilities(
     whisper_cuda_enabled: bool,
     whisper_vulkan_enabled: bool,
 ) -> Vec<RuntimeCapability> {
+    runtime_capabilities_with_transcribe(
+        whisper_cpp_enabled,
+        whisper_cuda_enabled,
+        whisper_vulkan_enabled,
+        false,
+        false,
+        false,
+    )
+}
+
+/// Includes transcribe.cpp's independent native and compute-backend build flags.
+pub fn runtime_capabilities_with_transcribe(
+    whisper_cpp_enabled: bool,
+    whisper_cuda_enabled: bool,
+    whisper_vulkan_enabled: bool,
+    transcribe_cpp_enabled: bool,
+    transcribe_cuda_enabled: bool,
+    transcribe_vulkan_enabled: bool,
+) -> Vec<RuntimeCapability> {
     let mut whisper_compute = vec!["cpu".to_owned()];
     if whisper_cuda_enabled {
         whisper_compute.push("cuda".to_owned());
     }
     if whisper_vulkan_enabled {
         whisper_compute.push("vulkan".to_owned());
+    }
+    let mut transcribe_compute = Vec::new();
+    if transcribe_cpp_enabled {
+        transcribe_compute.push("cpu".to_owned());
+        if transcribe_cuda_enabled {
+            transcribe_compute.push("cuda".to_owned());
+        }
+        if transcribe_vulkan_enabled {
+            transcribe_compute.push("vulkan".to_owned());
+        }
     }
     vec![
         RuntimeCapability {
@@ -323,6 +416,13 @@ pub fn runtime_capabilities(
             accepted_formats: vec![ModelArtifactFormat::Ggml],
             compute_apis: whisper_compute,
             build_enabled: whisper_cpp_enabled,
+            hardware_qualified: false,
+        },
+        RuntimeCapability {
+            adapter: ModelAdapter::TranscribeCpp,
+            accepted_formats: vec![ModelArtifactFormat::Gguf, ModelArtifactFormat::Ggml],
+            compute_apis: transcribe_compute,
+            build_enabled: transcribe_cpp_enabled,
             hardware_qualified: false,
         },
     ]
@@ -394,18 +494,55 @@ pub fn validate_selection(
     whisper_cuda_enabled: bool,
     whisper_vulkan_enabled: bool,
 ) -> Result<ModelArtifactInfo, ModelError> {
+    validate_selection_with_transcribe(
+        path,
+        adapter,
+        device,
+        whisper_cpp_enabled,
+        whisper_cuda_enabled,
+        whisper_vulkan_enabled,
+        false,
+        false,
+        false,
+    )
+}
+
+/// Checks model compatibility across whisper.cpp and transcribe.cpp build features.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_selection_with_transcribe(
+    path: impl AsRef<Path>,
+    adapter: ModelAdapter,
+    device: &DevicePreference,
+    whisper_cpp_enabled: bool,
+    whisper_cuda_enabled: bool,
+    whisper_vulkan_enabled: bool,
+    transcribe_cpp_enabled: bool,
+    transcribe_cuda_enabled: bool,
+    transcribe_vulkan_enabled: bool,
+) -> Result<ModelArtifactInfo, ModelError> {
     let artifact = inspect_artifact(path)?;
-    let expected = match adapter {
-        ModelAdapter::Wavo => ModelArtifactFormat::Gguf,
-        ModelAdapter::WhisperCpp => ModelArtifactFormat::Ggml,
+    let format_supported = match adapter {
+        ModelAdapter::Wavo => artifact.format == ModelArtifactFormat::Gguf,
+        ModelAdapter::WhisperCpp => artifact.format == ModelArtifactFormat::Ggml,
+        ModelAdapter::TranscribeCpp => {
+            matches!(
+                artifact.format,
+                ModelArtifactFormat::Gguf | ModelArtifactFormat::Ggml
+            )
+        }
     };
-    if artifact.format != expected {
+    if !format_supported {
         return Err(ModelError::UnsupportedFormat {
             adapter: adapter.as_str(),
             format: artifact.format,
         });
     }
     if adapter == ModelAdapter::WhisperCpp && !whisper_cpp_enabled {
+        return Err(ModelError::RuntimeDisabled {
+            adapter: adapter.as_str(),
+        });
+    }
+    if adapter == ModelAdapter::TranscribeCpp && !transcribe_cpp_enabled {
         return Err(ModelError::RuntimeDisabled {
             adapter: adapter.as_str(),
         });
@@ -426,6 +563,22 @@ pub fn validate_selection(
         (ModelAdapter::WhisperCpp, DevicePreference::Cuda { .. }) if !whisper_cuda_enabled => {
             return Err(ModelError::UnsupportedDevice {
                 adapter: "whisper.cpp",
+                device: "CUDA (not enabled in this build)",
+            });
+        }
+        (ModelAdapter::TranscribeCpp, DevicePreference::Vulkan { .. })
+            if !transcribe_vulkan_enabled =>
+        {
+            return Err(ModelError::UnsupportedDevice {
+                adapter: "transcribe.cpp",
+                device: "Vulkan (not enabled in this build)",
+            });
+        }
+        (ModelAdapter::TranscribeCpp, DevicePreference::Cuda { .. })
+            if !transcribe_cuda_enabled =>
+        {
+            return Err(ModelError::UnsupportedDevice {
+                adapter: "transcribe.cpp",
                 device: "CUDA (not enabled in this build)",
             });
         }
@@ -579,6 +732,56 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_selection_accepts_gguf_and_requires_its_own_backend_flags() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let gguf = directory.path().join("qwen.gguf");
+        fs::write(&gguf, b"GGUF").expect("write fixture");
+
+        assert!(
+            validate_selection_with_transcribe(
+                &gguf,
+                ModelAdapter::TranscribeCpp,
+                &DevicePreference::Cpu,
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_selection_with_transcribe(
+                &gguf,
+                ModelAdapter::TranscribeCpp,
+                &DevicePreference::Vulkan { adapter_id: None },
+                false,
+                false,
+                false,
+                true,
+                false,
+                false,
+            ),
+            Err(ModelError::UnsupportedDevice { .. })
+        ));
+        assert!(
+            validate_selection_with_transcribe(
+                &gguf,
+                ModelAdapter::TranscribeCpp,
+                &DevicePreference::Vulkan { adapter_id: None },
+                false,
+                false,
+                false,
+                true,
+                false,
+                true,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn capability_matrix_keeps_qualification_distinct_from_build_availability() {
         let capabilities = runtime_capabilities(false, false, true);
         assert!(capabilities[0].build_enabled);
@@ -591,6 +794,19 @@ mod tests {
         assert!(gpu_build[1].build_enabled);
         assert_eq!(gpu_build[1].compute_apis, ["cpu", "cuda", "vulkan"]);
         assert!(!gpu_build[1].hardware_qualified);
+    }
+
+    #[test]
+    fn transcribe_cpp_has_an_independent_build_and_device_capability_row() {
+        let runtimes = runtime_capabilities_with_transcribe(false, false, false, true, true, true);
+        let transcribe = runtimes
+            .iter()
+            .find(|runtime| runtime.adapter == ModelAdapter::TranscribeCpp)
+            .expect("transcribe.cpp capability row");
+
+        assert!(transcribe.build_enabled);
+        assert_eq!(transcribe.compute_apis, ["cpu", "cuda", "vulkan"]);
+        assert!(!transcribe.hardware_qualified);
     }
 
     #[test]
@@ -658,6 +874,40 @@ mod tests {
         assert!(variants.iter().any(|variant| {
             variant.id == "whisper-cpp-large-v3-turbo-q5_0"
                 && variant.file_name == "ggml-large-v3-turbo-q5_0.bin"
+        }));
+    }
+
+    #[test]
+    fn transcribe_catalog_pins_multilingual_and_word_timing_candidates() {
+        let variants = transcribe_cpp_variants();
+        let qwen = variants
+            .iter()
+            .find(|variant| variant.family == "qwen3-asr")
+            .expect("Qwen candidate");
+        let parakeet = variants
+            .iter()
+            .find(|variant| variant.family == "parakeet-tdt")
+            .expect("Parakeet candidate");
+
+        assert!(qwen.language_tags.iter().any(|language| language == "fa"));
+        assert!(!qwen.word_timing);
+        assert!(parakeet.word_timing);
+        assert!(
+            !parakeet
+                .language_tags
+                .iter()
+                .any(|language| language == "fa")
+        );
+        assert!(variants.iter().all(|variant| {
+            variant.adapter == ModelAdapter::TranscribeCpp
+                && variant
+                    .source_sha256
+                    .as_ref()
+                    .is_some_and(|digest| digest.len() == 64)
+                && variant
+                    .source_revision
+                    .as_ref()
+                    .is_some_and(|revision| revision.len() == 40)
         }));
     }
 

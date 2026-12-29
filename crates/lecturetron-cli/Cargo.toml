@@ -14,6 +14,9 @@ default = []
 whisper-cpp = ["lecturetron-ops/whisper-cpp"]
 whisper-cuda = ["lecturetron-ops/whisper-cuda"]
 whisper-vulkan = ["lecturetron-ops/whisper-vulkan"]
+transcribe-cpp = ["lecturetron-ops/transcribe-cpp"]
+transcribe-cuda = ["lecturetron-ops/transcribe-cuda"]
+transcribe-vulkan = ["lecturetron-ops/transcribe-vulkan"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
