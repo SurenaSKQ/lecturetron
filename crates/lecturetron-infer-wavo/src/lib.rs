@@ -298,7 +298,7 @@ impl AsrEngine for WavoEngine {
                 detection: model.languages().len() > 1 && !model.takes_language(),
                 language_tags: model.languages().to_vec(),
             },
-            supports_translation: false,
+            supports_translation: Some(false),
             timing: model_timing_support(self.model_id.as_str()),
             max_window_seconds: model
                 .max_audio_ms()

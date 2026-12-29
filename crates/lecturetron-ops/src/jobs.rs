@@ -6,7 +6,7 @@ fn ensure_requested_task_supported(
     model_id: &str,
     task: Task,
 ) -> Result<(), OpsError> {
-    if task == Task::TranslateToEnglish && !capabilities.supports_translation {
+    if task == Task::TranslateToEnglish && capabilities.supports_translation == Some(false) {
         return Err(OpsError::Model(ModelError::UnsupportedTask {
             model: model_id.to_owned(),
         }));
@@ -391,7 +391,7 @@ mod tests {
                 detection: true,
                 language_tags: vec!["fa".to_owned(), "en".to_owned()],
             },
-            supports_translation,
+            supports_translation: Some(supports_translation),
             timing: lecturetron_domain::TimingSupport::Word,
             max_window_seconds: Some(30),
             hotwords: false,
@@ -424,6 +424,17 @@ mod tests {
                 &capabilities(false),
                 "transcription-only-model",
                 Task::Transcribe,
+            )
+            .is_ok()
+        );
+        assert!(
+            ensure_requested_task_supported(
+                &EngineCapabilities {
+                    supports_translation: None,
+                    ..capabilities(false)
+                },
+                "legacy-model",
+                Task::TranslateToEnglish,
             )
             .is_ok()
         );

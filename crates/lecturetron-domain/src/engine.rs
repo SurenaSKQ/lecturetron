@@ -132,7 +132,7 @@ pub struct EngineCapabilities {
     pub language: LanguageSupport,
     /// Whether the loaded model can translate recognized speech to English.
     #[serde(default)]
-    pub supports_translation: bool,
+    pub supports_translation: Option<bool>,
     pub timing: TimingSupport,
     pub max_window_seconds: Option<u32>,
     pub hotwords: bool,

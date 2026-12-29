@@ -4550,8 +4550,13 @@ fn engine_settings_summary(capabilities_json: Option<&str>) -> String {
         .iter()
         .filter_map(|(setting, label)| (!capabilities.settings.contains(setting)).then_some(*label))
         .collect::<Vec<_>>();
+    let translation = match capabilities.supports_translation {
+        Some(true) => "supported",
+        Some(false) => "not supported",
+        None => "not reported",
+    };
     format!(
-        "Runtime controls: {} · Not exposed: {}",
+        "English translation: {translation} · Runtime controls: {} · Not exposed: {}",
         if supported.is_empty() {
             "none".to_owned()
         } else {
@@ -5575,15 +5580,20 @@ mod tests {
 
     #[test]
     fn run_settings_summary_separates_supported_and_unexposed_controls() {
-        let capabilities = r#"{"compute_apis":[],"language":{"multilingual":true,"detection":true,"language_tags":[]},"timing":"word","max_window_seconds":null,"hotwords":true,"streaming":false,"settings":["temperature"]}"#;
+        let capabilities = r#"{"compute_apis":[],"language":{"multilingual":true,"detection":true,"language_tags":[]},"supports_translation":true,"timing":"word","max_window_seconds":null,"hotwords":true,"streaming":false,"settings":["temperature"]}"#;
         let summary = engine_settings_summary(Some(capabilities));
 
+        assert!(summary.contains("English translation: supported"));
         assert!(summary.contains("Runtime controls: temperature"));
         assert!(summary.contains("Not exposed: fallback temperatures"));
         assert!(summary.contains("batch size"));
         assert_eq!(
             engine_settings_summary(None),
             "Runtime setting support was not recorded for this run."
+        );
+        let legacy = r#"{"compute_apis":[],"language":{"multilingual":true,"detection":true,"language_tags":[]},"timing":"word","max_window_seconds":null,"hotwords":true,"streaming":false,"settings":[]}"#;
+        assert!(
+            engine_settings_summary(Some(legacy)).contains("English translation: not reported")
         );
     }
 
