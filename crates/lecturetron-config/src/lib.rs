@@ -717,13 +717,12 @@ pub fn profiles() -> Vec<Profile> {
         },
         Profile {
             name: "long-form",
-            description: "Large windows for a model that supports long recordings.",
+            description: "Bounded sequential chunks with context and cache for long recordings.",
             patch: ProfilePatch {
-                model_id: Some("vibevoice-asr".to_owned()),
-                quantization: Some("nf4".to_owned()),
-                device: Some(DevicePreference::Cpu),
-                target_seconds: Some(1800.0),
-                max_seconds: Some(3600.0),
+                target_seconds: Some(45.0),
+                max_seconds: Some(60.0),
+                context_before_seconds: Some(3.0),
+                context_after_seconds: Some(3.0),
                 parallel_chunks: Some(1),
                 use_cache: Some(true),
                 ..ProfilePatch::default()
@@ -939,6 +938,23 @@ mod tests {
         assert_eq!(config.model.max_vram_gb, Some(4.0));
         assert_eq!(config.model.batch_size, 1);
         assert_eq!(config.chunking.parallel_chunks, 1);
+    }
+
+    #[test]
+    fn long_form_keeps_model_and_backend_selection_open_with_bounded_chunks() {
+        let mut config = EffectiveConfig::default();
+
+        apply_profile(&mut config, "long-form").expect("profile is valid");
+
+        assert_eq!(config.model.model_id, None);
+        assert_eq!(config.model.runtime, Runtime::Auto);
+        assert_eq!(config.model.device, DevicePreference::Auto);
+        assert_eq!(config.chunking.target_seconds, 45.0);
+        assert_eq!(config.chunking.max_seconds, 60.0);
+        assert_eq!(config.chunking.context_before_seconds, 3.0);
+        assert_eq!(config.chunking.context_after_seconds, 3.0);
+        assert_eq!(config.chunking.parallel_chunks, 1);
+        assert!(config.use_cache);
     }
 
     #[test]
