@@ -36,14 +36,23 @@ controlled synthetic stress test, not a classroom-noise recording.
 
 ## Local smoke results
 
-The following runs used Qwen3-ASR Q8_0 through Wavo on a Windows AMD Radeon
+The first two rows used Qwen3-ASR Q8_0 through Wavo on a Windows AMD Radeon
 RX 5700 XT with the Vulkan adapter selected explicitly. Scores are
 reference-weighted over these eight utterances only.
 
-| Model | Clean CER | Clean WER | Synthetic 10 dB CER | Synthetic 10 dB WER |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen3-ASR 0.6B Q8_0 | 34.04% | 63.13% | 38.42% | 66.67% |
-| Qwen3-ASR 1.7B Q8_0 | 30.04% | 54.55% | 29.79% | 54.55% |
+| Model | Runtime/device | Clean CER | Clean WER | Synthetic 10 dB CER | Synthetic 10 dB WER |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3-ASR 0.6B Q8_0 | Wavo / RX 5700 XT Vulkan | 34.04% | 63.13% | 38.42% | 66.67% |
+| Qwen3-ASR 1.7B Q8_0 | Wavo / RX 5700 XT Vulkan | 30.04% | 54.55% | 29.79% | 54.55% |
+| Qwen3-ASR 0.6B Q8_0 | transcribe.cpp / CPU | 43.93% | 71.72% | not run | not run |
+
+The transcribe.cpp CPU row uses the same eight clean clips and the pinned
+Q8_0 artifact at revision `7e7c69a577fa2725dfedbe34b5e999336e30a19b`
+(SHA-256 `f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`).
+All eight runs reported CPU and returned one segment; combined recorded runtime
+was 47,334 ms for 129.92 seconds of audio (0.364 RTF). This is a local CPU
+adapter smoke comparison, not a quality qualification or a 4 GB/8 GB memory
+measurement.
 
 The 1.7B artifact was 2,185,030,624 bytes with SHA-256
 `9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7`.
