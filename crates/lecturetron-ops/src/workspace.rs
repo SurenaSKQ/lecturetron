@@ -78,12 +78,21 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
     let latest_revision = revisions.first().cloned();
     let mut recent_activity = sources
         .iter()
-        .map(|source| WorkspaceActivity {
-            id: format!("source:{}", source.id.as_str()),
-            kind: WorkspaceActivityKind::Source,
-            timestamp: source.added_at,
-            state: "ready".to_owned(),
-            summary: format!("Audio source added · {}", source.original_name),
+        .map(|source| {
+            let available = !unavailable_source_ids
+                .iter()
+                .any(|id| id == source.id.as_str());
+            WorkspaceActivity {
+                id: format!("source:{}", source.id.as_str()),
+                kind: WorkspaceActivityKind::Source,
+                timestamp: source.added_at,
+                state: if available { "ready" } else { "missing" }.to_owned(),
+                summary: format!(
+                    "Audio source {} · {}",
+                    if available { "ready" } else { "missing" },
+                    source.original_name
+                ),
+            }
         })
         .chain(revisions.iter().map(|revision| WorkspaceActivity {
             id: format!("revision:{}", revision.id.as_str()),
@@ -222,6 +231,8 @@ mod tests {
             workspace.unavailable_source_ids,
             vec![source.id.as_str().to_owned()]
         );
+        assert_eq!(workspace.recent_activity[0].state, "missing");
+        assert!(workspace.recent_activity[0].summary.contains("missing"));
         assert_eq!(workspace.schema_version, 3);
     }
 
