@@ -32,16 +32,17 @@ use lecturetron_models::{MemoryFit, ModelAdapter, ModelVariant, variant_memory_f
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
     ModelFetchProgress, ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl,
-    RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot, add_audio_source,
-    add_revision_review_item, compare_revisions, configure_http_asr, create_draft_revision,
-    create_project, delete_revision_segment, discover_http_asr_models, doctor_report,
-    edit_revision_segment, effective_config, export_history, export_revision,
-    fetch_model_variant_with_progress, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_device,
-    profile_catalog, project_effective_config, project_source_path, project_waveform_snapshot,
-    publish_revision, redo_revision_edit, reexport, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
-    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceEvent, WorkspaceEventKind,
+    WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
+    configure_http_asr, create_draft_revision, create_project, delete_revision_segment,
+    discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
+    export_history, export_revision, fetch_model_variant_with_progress, import_python_project,
+    list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
+    model_variants_for_device, profile_catalog, project_effective_config, project_source_path,
+    project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
+    set_project_config, split_revision_segment, subscribe_workspace_events,
     transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
     workspace_snapshot,
 };
@@ -52,6 +53,7 @@ use lecturetron_project::{
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -267,6 +269,7 @@ enum ProjectSettingAction {
 }
 
 struct Workspace {
+    workspace_events: Receiver<WorkspaceEvent>,
     page: Page,
     projects: Vec<ProjectSummary>,
     selected: Option<PathBuf>,
@@ -364,7 +367,8 @@ impl Workspace {
             cx.notify();
         });
         let dark = is_dark_appearance(cx.window_appearance());
-        Self {
+        let workspace = Self {
+            workspace_events: subscribe_workspace_events(),
             page: Page::Projects,
             projects: Vec::new(),
             selected: None,
@@ -445,7 +449,263 @@ impl Workspace {
             remote_settings_project: None,
             project_audio_files: Vec::new(),
             project_import_active: false,
+        };
+        workspace.poll_workspace_events(cx);
+        workspace
+    }
+
+    fn poll_workspace_events(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(350))
+                    .await;
+                let keep_polling =
+                    this.update(cx, |workspace, cx| workspace.consume_workspace_events(cx))?;
+                if !keep_polling {
+                    break;
+                }
+            }
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn consume_workspace_events(&mut self, cx: &mut Context<Self>) -> bool {
+        let events: Vec<_> = self.workspace_events.try_iter().collect();
+        if events.is_empty() {
+            return true;
         }
+
+        if let Some(project_event) = events
+            .iter()
+            .find(|event| event.kind == WorkspaceEventKind::Project)
+            && let Some(projects_root) = project_event.project_path.parent()
+        {
+            match list_projects(projects_root) {
+                Ok(projects) => self.projects = projects,
+                Err(error) => {
+                    self.error = Some(format!(
+                        "Could not refresh projects after a change: {error}"
+                    ));
+                }
+            }
+        }
+
+        let Some(project_path) = self.selected.clone() else {
+            if events
+                .iter()
+                .any(|event| event.kind == WorkspaceEventKind::Project)
+            {
+                cx.notify();
+            }
+            return true;
+        };
+        let relevant: Vec<_> = events
+            .into_iter()
+            .filter(|event| event.project_path == project_path)
+            .collect();
+        if relevant.is_empty() {
+            cx.notify();
+            return true;
+        }
+
+        let project_changed = relevant
+            .iter()
+            .any(|event| event.kind == WorkspaceEventKind::Project);
+        let source_changed = relevant
+            .iter()
+            .any(|event| event.kind == WorkspaceEventKind::Source);
+        let run_changed = relevant
+            .iter()
+            .any(|event| event.kind == WorkspaceEventKind::Run);
+        let transcript_changed = relevant.iter().any(|event| {
+            matches!(
+                event.kind,
+                WorkspaceEventKind::Transcript | WorkspaceEventKind::Revision
+            )
+        });
+        let export_changed = relevant
+            .iter()
+            .any(|event| event.kind == WorkspaceEventKind::Export);
+
+        match workspace_snapshot(&project_path) {
+            Ok(snapshot) => self.snapshot = Some(snapshot),
+            Err(error) => {
+                self.error = Some(format!("Could not refresh project overview: {error}"));
+            }
+        }
+
+        if project_changed {
+            match project_effective_config(&project_path, self.selected_profile.as_deref()) {
+                Ok(config) => self.effective_config = Some(config),
+                Err(error) => {
+                    self.error = Some(format!(
+                        "Could not refresh effective configuration: {error}"
+                    ));
+                }
+            }
+            match project_effective_config(&project_path, None) {
+                Ok(config) => self.project_config = Some(config),
+                Err(error) => {
+                    self.error = Some(format!("Could not refresh project overrides: {error}"));
+                }
+            }
+        }
+        if source_changed {
+            let selected_source_exists = self.snapshot.as_ref().is_some_and(|snapshot| {
+                self.selected_source_id.as_ref().is_some_and(|selected_id| {
+                    snapshot
+                        .sources
+                        .iter()
+                        .any(|source| source.id.as_str() == selected_id)
+                })
+            });
+            if !selected_source_exists {
+                let added_source = relevant.iter().rev().find_map(|event| {
+                    (event.kind == WorkspaceEventKind::Source)
+                        .then(|| event.entity_id.clone())
+                        .flatten()
+                });
+                self.selected_source_id = added_source.or_else(|| {
+                    self.snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.sources.first())
+                        .map(|source| source.id.as_str().to_owned())
+                });
+            }
+            if self.page == Page::Audio {
+                self.load_waveform(cx);
+            }
+        }
+        if run_changed {
+            match list_runs(&project_path) {
+                Ok(runs) => self.runs = runs,
+                Err(error) => self.error = Some(format!("Could not refresh run history: {error}")),
+            }
+            let selected_run_id = self
+                .selected_run
+                .as_ref()
+                .map(|detail| detail.run.id.as_str().to_owned())
+                .or_else(|| {
+                    relevant.iter().rev().find_map(|event| {
+                        (event.kind == WorkspaceEventKind::Run)
+                            .then(|| event.entity_id.clone())
+                            .flatten()
+                    })
+                });
+            if let Some(run_id) = selected_run_id {
+                match run_detail_snapshot(&project_path, &run_id) {
+                    Ok(detail) => self.selected_run = Some(detail),
+                    Err(error) => {
+                        self.error = Some(format!("Could not refresh run details: {error}"));
+                    }
+                }
+            }
+        }
+        if transcript_changed {
+            match revision_catalog(&project_path) {
+                Ok(revisions) => {
+                    let old_revision_id = self
+                        .transcript
+                        .as_ref()
+                        .map(|transcript| transcript.revision.id.as_str().to_owned());
+                    let changed_revision_id = relevant.iter().rev().find_map(|event| {
+                        (event.kind == WorkspaceEventKind::Revision)
+                            .then(|| event.entity_id.clone())
+                            .flatten()
+                    });
+                    let revision_was_changed = changed_revision_id.is_some();
+                    let selected_revision = changed_revision_id
+                        .filter(|changed_id| {
+                            revisions
+                                .iter()
+                                .any(|revision| revision.id.as_str() == changed_id)
+                        })
+                        .or_else(|| {
+                            old_revision_id.filter(|old_id| {
+                                revisions
+                                    .iter()
+                                    .any(|revision| revision.id.as_str() == old_id)
+                            })
+                        })
+                        .or_else(|| {
+                            revisions
+                                .iter()
+                                .find(|revision| revision.status == "published")
+                                .or_else(|| revisions.first())
+                                .map(|revision| revision.id.as_str().to_owned())
+                        });
+                    self.revisions = revisions;
+                    if let Some(revision_id) = selected_revision {
+                        if revision_was_changed {
+                            self.selected_export_revision = Some(revision_id.clone());
+                        }
+                        match revision_snapshot(&project_path, &revision_id) {
+                            Ok(snapshot) => {
+                                if self.selected_segment_id.as_ref().is_some_and(|segment_id| {
+                                    !snapshot
+                                        .segments
+                                        .iter()
+                                        .any(|segment| segment.id.as_str() == segment_id)
+                                }) {
+                                    self.selected_segment_id = None;
+                                    self.edit_buffer = None;
+                                }
+                                self.transcript = Some(snapshot);
+                                match revision_review_items(&project_path, &revision_id) {
+                                    Ok(items) => self.review_items = items,
+                                    Err(error) => {
+                                        self.error = Some(format!(
+                                            "Could not refresh transcript review items: {error}"
+                                        ));
+                                    }
+                                }
+                                self.refresh_edit_history(&project_path, &revision_id);
+                            }
+                            Err(error) => {
+                                self.error = Some(format!("Could not refresh transcript: {error}"));
+                            }
+                        }
+                    } else {
+                        self.transcript = None;
+                        self.review_items.clear();
+                        self.selected_segment_id = None;
+                        self.edit_buffer = None;
+                    }
+                    if self
+                        .selected_export_revision
+                        .as_ref()
+                        .is_none_or(|selected| {
+                            !self
+                                .revisions
+                                .iter()
+                                .any(|revision| revision.id.as_str() == selected)
+                        })
+                    {
+                        self.selected_export_revision = self
+                            .revisions
+                            .iter()
+                            .find(|revision| revision.status == "published")
+                            .or_else(|| self.revisions.first())
+                            .map(|revision| revision.id.as_str().to_owned());
+                    }
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not refresh transcript revisions: {error}"));
+                }
+            }
+        }
+        if export_changed {
+            match export_history(&project_path) {
+                Ok(exports) => self.exports = exports,
+                Err(error) => {
+                    self.error = Some(format!("Could not refresh export history: {error}"))
+                }
+            }
+        }
+        cx.notify();
+        true
     }
 
     fn current_source(&self) -> Option<&SourceSummary> {
@@ -1248,7 +1508,6 @@ impl Workspace {
                 workspace.run_control = None;
                 match result {
                     Ok(run) => {
-                        workspace.load_snapshot();
                         if let Ok(detail) =
                             run_detail_snapshot(&refresh_project_path, run.id.as_str())
                         {
@@ -1258,7 +1517,6 @@ impl Workspace {
                         workspace.error = None;
                     }
                     Err(error) => {
-                        workspace.load_snapshot();
                         workspace.error = Some(format!("Transcription run failed: {error}"));
                     }
                 }
@@ -1856,7 +2114,6 @@ impl Workspace {
             &right_text,
         ) {
             Ok(right_id) => {
-                self.load_snapshot();
                 self.selected_segment_id = Some(right_id.as_str().to_owned());
                 self.edit_buffer = None;
                 self.error = None;
@@ -1895,7 +2152,6 @@ impl Workspace {
         let revision_id = transcript.revision.id.as_str().to_owned();
         match merge_revision_segments(&project_path, &revision_id, &left_id, &right_id) {
             Ok(()) => {
-                self.load_snapshot();
                 self.selected_segment_id = Some(left_id);
                 self.edit_buffer = None;
                 self.error = None;
@@ -1923,7 +2179,6 @@ impl Workspace {
         let revision_id = transcript.revision.id.as_str().to_owned();
         match delete_revision_segment(&project_path, &revision_id, &segment_id) {
             Ok(()) => {
-                self.load_snapshot();
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("Could not delete segment: {error}")),
@@ -1955,7 +2210,6 @@ impl Workspace {
             "Needs manual review",
         ) {
             Ok(_) => {
-                self.load_snapshot();
                 self.selected_segment_id = Some(segment_id);
                 self.error = None;
             }
@@ -1983,7 +2237,6 @@ impl Workspace {
                     });
                 match result {
                     Ok(()) => {
-                        self.load_snapshot();
                         self.selected_segment_id = Some(segment_id);
                         self.error = None;
                     }

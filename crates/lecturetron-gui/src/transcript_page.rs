@@ -780,7 +780,6 @@ impl Workspace {
         match publish_revision(path, id) {
             Ok(()) => {
                 self.error = None;
-                self.load_snapshot();
             }
             Err(error) => self.error = Some(format!("Could not publish revision: {error}")),
         }
@@ -797,7 +796,6 @@ impl Workspace {
         match create_draft_revision(path, source_revision_id, name, "Local user") {
             Ok(_) => {
                 self.error = None;
-                self.load_snapshot();
             }
             Err(error) => self.error = Some(format!("Could not create draft: {error}")),
         }
