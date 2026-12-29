@@ -1,6 +1,7 @@
+use hound::{SampleFormat, WavSpec, WavWriter};
 use rodio::{Decoder, DeviceSinkBuilder, Player};
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -59,14 +60,48 @@ impl AudioPlayback {
                         return;
                     }
                 };
+                let mut temporary_wav = None;
                 let decoder = match Decoder::try_from(file) {
                     Ok(decoder) => decoder,
-                    Err(error) => {
-                        if let Ok(mut shared_error) = worker_error.lock() {
-                            *shared_error = Some(format!("Could not decode audio source: {error}"));
-                        }
-                        worker_playing.store(false, Ordering::Release);
-                        return;
+                    Err(original_error) => {
+                        let temporary_wav_path = match decode_to_temporary_wav(&path) {
+                            Ok(temporary_wav) => temporary_wav,
+                            Err(fallback_error) => {
+                                if let Ok(mut shared_error) = worker_error.lock() {
+                                    *shared_error = Some(format!(
+                                        "Could not decode audio source: {original_error}; fallback failed: {fallback_error}"
+                                    ));
+                                }
+                                worker_playing.store(false, Ordering::Release);
+                                return;
+                            }
+                        };
+                        let fallback_file = match File::open(&temporary_wav_path) {
+                            Ok(file) => file,
+                            Err(error) => {
+                                if let Ok(mut shared_error) = worker_error.lock() {
+                                    *shared_error = Some(format!(
+                                        "Could not open decoded audio source: {error}"
+                                    ));
+                                }
+                                worker_playing.store(false, Ordering::Release);
+                                return;
+                            }
+                        };
+                        let fallback_decoder = match Decoder::try_from(fallback_file) {
+                            Ok(decoder) => decoder,
+                            Err(error) => {
+                                if let Ok(mut shared_error) = worker_error.lock() {
+                                    *shared_error = Some(format!(
+                                        "Could not read decoded audio source: {error}"
+                                    ));
+                                }
+                                worker_playing.store(false, Ordering::Release);
+                                return;
+                            }
+                        };
+                        temporary_wav = Some(temporary_wav_path);
+                        fallback_decoder
                     }
                 };
                 player.append(decoder);
@@ -122,6 +157,7 @@ impl AudioPlayback {
                 worker_playing.store(false, Ordering::Release);
                 drop(player);
                 drop(stream);
+                drop(temporary_wav);
             })
             .ok();
         if worker.is_none()
@@ -186,11 +222,71 @@ impl AudioPlayback {
     }
 }
 
+fn decode_to_temporary_wav(path: &Path) -> Result<tempfile::TempPath, String> {
+    let temporary_wav = tempfile::Builder::new()
+        .suffix(".wav")
+        .tempfile()
+        .map_err(|error| format!("could not create temporary WAV: {error}"))?
+        .into_temp_path();
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 32,
+        sample_format: SampleFormat::Float,
+    };
+    let mut writer = WavWriter::create(&temporary_wav, spec)
+        .map_err(|error| format!("could not create temporary WAV writer: {error}"))?;
+    let sample_count = lecturetron_audio::stream_audio(path, 30, |block| {
+        for sample in block.samples {
+            writer
+                .write_sample(sample)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    })
+    .map_err(|error| format!("could not decode source: {error}"))?;
+    if sample_count == 0 {
+        return Err("audio source contained no samples".to_owned());
+    }
+    writer
+        .finalize()
+        .map_err(|error| format!("could not finalize temporary WAV: {error}"))?;
+    Ok(temporary_wav)
+}
+
 impl Drop for AudioPlayback {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Stop);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_to_temporary_wav;
+    use rodio::{Decoder, Source};
+    use std::fs::File;
+    use std::path::Path;
+
+    #[test]
+    fn converts_opus_to_a_seekable_rodio_source() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../lecturetron-audio/tests/fixtures/tone.ogg.fixture");
+        let direct_file = File::open(&source).expect("Opus fixture opens");
+        assert!(Decoder::try_from(direct_file).is_err());
+        let temporary_wav = decode_to_temporary_wav(&source).expect("Opus converts to WAV");
+        let file = File::open(&temporary_wav).expect("temporary WAV opens");
+        let mut decoder = Decoder::try_from(file).expect("Rodio opens converted WAV");
+
+        assert!(
+            decoder
+                .total_duration()
+                .is_some_and(|duration| duration.as_secs_f64() >= 0.9)
+        );
+        decoder
+            .try_seek(std::time::Duration::from_millis(500))
+            .expect("converted source supports transcript seeking");
     }
 }

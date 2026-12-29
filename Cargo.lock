@@ -3287,6 +3287,8 @@ dependencies = [
  "gpui",
  "gpui-base",
  "gpui_platform",
+ "hound",
+ "lecturetron-audio",
  "lecturetron-config",
  "lecturetron-domain",
  "lecturetron-models",

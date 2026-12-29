@@ -22,6 +22,8 @@ path = "src/main.rs"
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image"] }
 gpui-base = "=1.1.0"
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
+hound.workspace = true
+lecturetron-audio = { path = "../lecturetron-audio" }
 lecturetron-ops = { path = "../lecturetron-ops" }
 lecturetron-project = { path = "../lecturetron-project" }
 lecturetron-config = { path = "../lecturetron-config" }
@@ -29,7 +31,7 @@ lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-models = { path = "../lecturetron-models" }
 serde_json = "1.0"
 rodio = { version = "=0.23.0", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
+tempfile = "3.24"
 
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image", "test-support"] }
-tempfile = "3.24"
