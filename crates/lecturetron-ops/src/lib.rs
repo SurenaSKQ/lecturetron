@@ -1674,7 +1674,7 @@ mod tests {
     }
 
     #[test]
-    fn http_runtime_transcribes_and_resumes_without_a_local_model() {
+    fn http_run_resume_review_edit_and_export_without_a_local_model() {
         let control = RunControl::default();
         let server_control = control.clone();
         let listener = TcpListener::bind("127.0.0.1:0").expect("local ASR server binds");
@@ -1829,6 +1829,65 @@ mod tests {
         let revision = revision_snapshot(&project.path, revision_id.as_str())
             .expect("resumed remote transcript loads");
         assert_eq!(revision.segments[0].text, "remote lecture");
+
+        let draft_id = create_draft_revision(
+            &project.path,
+            revision_id.as_str(),
+            "Reviewed lecture",
+            "test reviewer",
+        )
+        .expect("engine transcript opens as an editable draft");
+        let segment_id = revision.segments[0].id.as_str();
+        edit_revision_segment(
+            &project.path,
+            draft_id.as_str(),
+            segment_id,
+            "remote lecture, corrected",
+        )
+        .expect("draft segment edit persists");
+        publish_revision(&project.path, draft_id.as_str()).expect("reviewed draft publishes");
+
+        assert_eq!(
+            revision_snapshot(&project.path, revision_id.as_str())
+                .expect("engine output remains recoverable")
+                .segments[0]
+                .text,
+            "remote lecture"
+        );
+        assert_eq!(
+            revision_snapshot(&project.path, draft_id.as_str())
+                .expect("published revision loads")
+                .segments[0]
+                .text,
+            "remote lecture, corrected"
+        );
+
+        let output_dir = root.path().join("reviewed-exports");
+        let formats = [ExportFormat::Text, ExportFormat::Json];
+        let exported = export_revision(ExportRequest {
+            project_path: Path::new(&project.path),
+            revision_id: draft_id.as_str(),
+            output_dir: &output_dir,
+            formats: &formats,
+            range_ms: None,
+            captions: lecturetron_config::ExportSettings::default(),
+        })
+        .expect("selected reviewed revision exports");
+        assert_eq!(exported.export.revision_id, draft_id);
+        assert_eq!(exported.export.state, "complete");
+        assert!(exported.files.iter().any(|path| {
+            path.extension().is_some_and(|extension| extension == "txt")
+                && std::fs::read_to_string(path)
+                    .is_ok_and(|text| text.contains("remote lecture, corrected"))
+        }));
+        assert_eq!(
+            export_history(&project.path)
+                .expect("export history reloads")
+                .first()
+                .map(|export| export.revision_id.as_str()),
+            Some(draft_id.as_str())
+        );
+
         server
             .join()
             .expect("mock ASR server completes both requests");
