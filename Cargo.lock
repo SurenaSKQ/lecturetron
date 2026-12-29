@@ -3337,6 +3337,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "ctrlc",
+ "hound",
  "lecturetron-config",
  "lecturetron-domain",
  "lecturetron-eval",
@@ -3344,6 +3345,7 @@ dependencies = [
  "lecturetron-project",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
 ]
 

@@ -1868,6 +1868,118 @@ mod tests {
     }
 
     #[test]
+    fn http_eval_runs_against_the_configured_server_without_local_weights() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = root.path().join("audio.wav");
+        let mut audio = hound::WavWriter::create(
+            &audio_path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 16_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .expect("WAV writer opens");
+        for index in 0..192_000 {
+            let phase = std::f32::consts::TAU * 220.0 * index as f32 / 16_000.0;
+            audio
+                .write_sample((phase.sin() * 12_000.0) as i16)
+                .expect("sample writes");
+        }
+        audio.finalize().expect("WAV finalizes");
+        std::fs::write(root.path().join("reference.txt"), "remote lecture\n")
+            .expect("reference writes");
+        let manifest = root.path().join("manifest.toml");
+        std::fs::write(
+            &manifest,
+            "name = \"http cli smoke\"\n\n[[item]]\nid = \"one\"\naudio = \"audio.wav\"\nreference = \"reference.txt\"\nlanguage = \"en\"\nseconds = 12.0\n",
+        )
+        .expect("manifest writes");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("mock ASR server binds");
+        let address = listener.local_addr().expect("mock ASR server address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("evaluation request arrives");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("read timeout applies");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 8192];
+            let (header_end, total) = loop {
+                let count = stream.read(&mut buffer).expect("request bytes read");
+                assert_ne!(count, 0, "request ends before complete headers");
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(header_end) =
+                    request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("multipart request has content length");
+                    break (header_end, header_end + 4 + content_len);
+                }
+            };
+            while request.len() < total {
+                let count = stream.read(&mut buffer).expect("multipart bytes read");
+                assert_ne!(count, 0, "request ends before complete body");
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let request_text = String::from_utf8_lossy(&request[..total]);
+            assert!(request_text.starts_with("POST /v1/audio/transcriptions "));
+            assert!(request_text.contains("name=\"model\"\r\n\r\ngpt-transcribe"));
+            assert!(request_text.contains("name=\"response_format\"\r\n\r\njson"));
+            assert!(header_end > 0);
+            let payload = br#"{"text":"remote lecture","language":"en"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .expect("response headers write");
+            stream.write_all(payload).expect("response body writes");
+        });
+
+        let report = run_eval_corpus(EvalRunRequest {
+            manifest_path: &manifest,
+            model_id: "gpt-transcribe",
+            model_path: None,
+            backend: AsrBackend::Http,
+            http_base_url: &format!("http://{address}/v1"),
+            http_api_key_env: "",
+            http_timeout_seconds: 10,
+            http_response_format: ResponseFormat::Json,
+            output_dir: &root.path().join("hypotheses"),
+            state_dir: &root.path().join("eval-state"),
+            profile: None,
+            device: DevicePreference::Auto,
+        })
+        .expect("HTTP evaluation finishes without local model weights");
+        server.join().expect("mock server completes");
+
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&report.items[0].transcript_path)
+                .expect("transcript output exists"),
+            "remote lecture"
+        );
+        let saved = project_effective_config(&report.project_path, None)
+            .expect("evaluation project saved HTTP settings");
+        assert_eq!(saved.model.base_url, format!("http://{address}/v1"));
+        assert_eq!(saved.model.response_format, ResponseFormat::Json);
+    }
+
+    #[test]
     fn parses_eval_score_paths() {
         let cli = Cli::try_parse_from([
             "lecturetron",
