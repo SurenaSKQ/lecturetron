@@ -66,6 +66,11 @@ impl TranscribeCppEngine {
         let model = self.model.as_ref().ok_or(InferenceError::NotLoaded)?;
         let session = self.session.as_mut().ok_or(InferenceError::NotLoaded)?;
         let capabilities = model.capabilities().map_err(adapter_error)?;
+        if let Some(language) = options.language_hint.as_deref()
+            && !language_is_supported(language, &capabilities.languages)
+        {
+            return Err(InferenceError::UnsupportedLanguage(language.to_owned()));
+        }
         if options.translate_to_english && !capabilities.supports_translate {
             return Err(InferenceError::UnsupportedTask(
                 "this transcribe.cpp model does not support translation".to_owned(),
@@ -290,6 +295,20 @@ fn initialize_backends() -> Result<(), InferenceError> {
 #[cfg(feature = "native")]
 fn adapter_error(error: impl std::fmt::Display) -> InferenceError {
     InferenceError::Adapter(error.to_string())
+}
+
+#[cfg(feature = "native")]
+fn language_is_supported(requested: &str, supported: &[String]) -> bool {
+    if supported.is_empty() {
+        return true;
+    }
+    let requested = requested.trim();
+    let requested_base = requested.split(['-', '_']).next().unwrap_or_default();
+    supported.iter().any(|candidate| {
+        let candidate_base = candidate.split(['-', '_']).next().unwrap_or_default();
+        candidate.eq_ignore_ascii_case(requested)
+            || candidate_base.eq_ignore_ascii_case(requested_base)
+    })
 }
 
 #[cfg(feature = "native")]
@@ -661,6 +680,18 @@ mod tests {
 
         assert!(acknowledged);
         assert!(native_token.is_cancelled());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn language_hints_follow_model_capabilities_and_allow_regional_tags() {
+        let qwen_languages = vec!["fa".to_owned(), "en".to_owned()];
+        let parakeet_languages = vec!["en".to_owned(), "pt".to_owned()];
+
+        assert!(language_is_supported("fa", &qwen_languages));
+        assert!(language_is_supported("pt-BR", &parakeet_languages));
+        assert!(!language_is_supported("fa", &parakeet_languages));
+        assert!(language_is_supported("fa", &[]));
     }
 
     #[test]
