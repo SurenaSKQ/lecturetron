@@ -388,6 +388,15 @@ fn saved_run_device_preference(actual_device_json: Option<&str>) -> Option<Devic
     })
 }
 
+fn saved_run_backend(engine_id: Option<&str>) -> Option<BackendArg> {
+    match engine_id {
+        Some("whisper.cpp") => Some(BackendArg::WhisperCpp),
+        Some("wavo") => Some(BackendArg::Wavo),
+        Some("transcribe.cpp") => Some(BackendArg::TranscribeCpp),
+        _ => None,
+    }
+}
+
 impl From<ExportFormatArg> for ExportFormat {
     fn from(format: ExportFormatArg) -> Self {
         match format {
@@ -747,11 +756,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 .or_else(|| {
                     previous_run
                         .as_ref()
-                        .and_then(|run| match run.engine_id.as_deref() {
-                            Some("whisper.cpp") => Some(BackendArg::WhisperCpp),
-                            Some("wavo") => Some(BackendArg::Wavo),
-                            _ => None,
-                        })
+                        .and_then(|run| saved_run_backend(run.engine_id.as_deref()))
                 })
                 .unwrap_or(BackendArg::Wavo)
                 .into();
@@ -2191,6 +2196,15 @@ mod tests {
                 }
             } if run_id == "run-1"
         ));
+    }
+
+    #[test]
+    fn resume_preserves_transcribe_cpp_backend() {
+        assert!(matches!(
+            saved_run_backend(Some("transcribe.cpp")),
+            Some(BackendArg::TranscribeCpp)
+        ));
+        assert_eq!(saved_run_backend(Some("unknown")), None);
     }
 
     #[test]
