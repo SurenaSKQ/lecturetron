@@ -167,7 +167,10 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            build-essential ca-certificates clang cmake curl git libclang-dev pkg-config
+            build-essential ca-certificates clang cmake curl git libclang-dev pkg-config \
+            libasound2-dev libx11-xcb-dev libxcb-cursor-dev libxcb-randr0-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xinput-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           components: clippy
@@ -175,9 +178,9 @@ jobs:
       - name: Verify CUDA compiler
         run: nvcc --version
       - name: Test feature-gated CUDA adapter
-        run: cargo test -p lecturetron-cli --features ${{ matrix.feature }}
+        run: cargo test -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.feature }}
       - name: Lint feature-gated CUDA adapter
-        run: cargo clippy -p lecturetron-cli --features ${{ matrix.feature }} -- -D warnings
+        run: cargo clippy -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.feature }} --all-targets -- -D warnings
 
   fast:
     name: lint + fast tests (no weights)
