@@ -21,7 +21,7 @@ use lecturetron_config::{
     DenoiseMethod, EffectiveConfig, Loudness, ResponseFormat, Runtime, VadBackend,
 };
 use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference};
-use lecturetron_models::ModelAdapter;
+use lecturetron_models::{MemoryFit, ModelAdapter, ModelVariant, variant_memory_fit};
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
     ModelFetchProgress, ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl,
@@ -6041,19 +6041,11 @@ impl Workspace {
                             let runtime_apis = runtime
                                 .map(|runtime| runtime.compute_apis.join("/") )
                                 .unwrap_or_else(|| "no APIs".to_owned());
-                            let fit_state = variant
-                                .memory_measurements
-                                .first()
-                                .map(|measurement| {
-                                    format!(
-                                        "measured peak {:.2} GB · {} {}",
-                                        measurement.measured_peak_vram_bytes as f64
-                                            / 1_000_000_000.0,
-                                        measurement.device_name,
-                                        measurement.compute_api
-                                    )
-                                })
-                                .unwrap_or_else(|| "VRAM fit unmeasured".to_owned());
+                            let fit_state = model_memory_status(
+                                variant,
+                                &diagnostics.devices,
+                                config.model.max_vram_gb,
+                            );
                             div()
                                 .flex()
                                 .flex_row()
@@ -7389,6 +7381,57 @@ fn compute_api_key(api: &ComputeApi) -> &'static str {
     }
 }
 
+const MODEL_MEMORY_RESERVE_BYTES: u64 = 1_000_000_000;
+
+fn model_memory_status(
+    variant: &ModelVariant,
+    devices: &[ComputeDevice],
+    budget_gb: Option<f32>,
+) -> String {
+    let Some(measurement) = variant.memory_measurements.first() else {
+        return budget_gb.map_or_else(
+            || "VRAM fit unmeasured".to_owned(),
+            |budget| format!("VRAM fit unmeasured · {:.1} GB budget", budget),
+        );
+    };
+    let peak_gb = measurement.measured_peak_vram_bytes as f64 / 1_000_000_000.0;
+    let budget_status = budget_gb.map(|budget| {
+        if peak_gb <= f64::from(budget) {
+            format!("within {:.1} GB budget", budget)
+        } else {
+            format!("over {:.1} GB budget", budget)
+        }
+    });
+    let current_fit = devices
+        .iter()
+        .find(|device| {
+            device.name.eq_ignore_ascii_case(&measurement.device_name)
+                && compute_api_key(&device.api).eq_ignore_ascii_case(&measurement.compute_api)
+        })
+        .map(|device| {
+            variant_memory_fit(
+                variant,
+                &device.name,
+                compute_api_key(&device.api),
+                device.free_memory_bytes,
+                MODEL_MEMORY_RESERVE_BYTES,
+            )
+        });
+    let fit_status = match current_fit {
+        Some(MemoryFit::Fits) => "fits current free memory with 1.0 GB reserve",
+        Some(MemoryFit::Tight) => "tight against current free memory and 1.0 GB reserve",
+        Some(MemoryFit::DoesNotFit) => "exceeds current free memory",
+        Some(MemoryFit::Unknown) | None => "current device fit unknown",
+    };
+    let budget_status = budget_status
+        .map(|status| format!(" · {status}"))
+        .unwrap_or_default();
+    format!(
+        "{peak_gb:.2} GB sampled peak · {} {} · {fit_status}{budget_status}",
+        measurement.device_name, measurement.compute_api
+    )
+}
+
 fn is_activation_key(key: &str) -> bool {
     matches!(key, "enter" | "space")
 }
@@ -7807,6 +7850,40 @@ mod tests {
         assert_eq!(devices[0].name, "Alpha GPU");
         sort_diagnostic_devices(&mut devices, DiagnosticSort::Memory);
         assert_eq!(devices[0].name, "Zeta GPU");
+    }
+
+    #[test]
+    fn model_memory_status_uses_exact_device_measurement_and_project_budget() {
+        let variant = model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "qwen3-asr-1.7b")
+            .expect("measured Qwen variant");
+        let exact_device = device(
+            "AMD Radeon RX 5700 XT",
+            ComputeApi::Vulkan {
+                adapter_id: Some("AMD Radeon RX 5700 XT".to_owned()),
+            },
+            DeviceKind::DiscreteGpu,
+            Some(4_000_000_000),
+        );
+
+        let status = model_memory_status(&variant, &[exact_device], Some(8.0));
+        assert!(status.contains("2.62 GB sampled peak"));
+        assert!(status.contains("fits current free memory with 1.0 GB reserve"));
+        assert!(status.contains("within 8.0 GB budget"));
+
+        let other_device = device(
+            "Different GPU",
+            ComputeApi::Vulkan { adapter_id: None },
+            DeviceKind::DiscreteGpu,
+            Some(8_000_000_000),
+        );
+        assert!(
+            model_memory_status(&variant, &[other_device], Some(2.0))
+                .contains("current device fit unknown")
+        );
+        assert!(model_memory_status(&variant, &[], Some(2.0)).contains("over 2.0 GB budget"));
     }
 
     #[test]
