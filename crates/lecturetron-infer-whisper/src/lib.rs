@@ -2,15 +2,21 @@
 
 use std::path::Path;
 
+#[cfg(any(feature = "whisper-cpp", test))]
+use lecturetron_domain::SegmentId;
 #[cfg(feature = "whisper-cpp")]
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DeviceKind, EngineCapabilities, EngineId, EngineSetting,
-    LanguageSupport, SegmentId, TimingSupport,
+    LanguageSupport, TimingSupport,
 };
 use lecturetron_domain::{DevicePreference, EngineDescriptor, ModelId, Segment};
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
 #[cfg(feature = "whisper-cpp")]
 use std::ffi::CStr;
+#[cfg(feature = "whisper-cpp")]
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 #[cfg(all(feature = "whisper-cuda", not(feature = "whisper-cpp")))]
 compile_error!("whisper-cuda requires whisper-cpp");
@@ -21,7 +27,13 @@ pub struct WhisperCppEngine {
     preference: DevicePreference,
     descriptor: Option<EngineDescriptor>,
     #[cfg(feature = "whisper-cpp")]
-    model: Option<transcribe_rs::whisper_cpp::WhisperEngine>,
+    model: Option<WhisperRuntime>,
+}
+
+#[cfg(feature = "whisper-cpp")]
+struct WhisperRuntime {
+    _context: WhisperContext,
+    state: WhisperState,
 }
 
 impl WhisperCppEngine {
@@ -257,33 +269,29 @@ impl AsrEngine for WhisperCppEngine {
                     model_path.display().to_string(),
                 ));
             }
-            if model_path.to_str().is_none() {
-                return Err(InferenceError::Adapter(
-                    "whisper.cpp requires a model path representable as UTF-8".to_owned(),
-                ));
-            }
-            let model = transcribe_rs::whisper_cpp::WhisperEngine::load_with_params(
-                model_path,
-                transcribe_rs::whisper_cpp::WhisperLoadParams {
-                    use_gpu,
-                    flash_attn: false,
-                    gpu_device: i32::try_from(device_index).map_err(|_| {
-                        InferenceError::UnsupportedDevice("GPU index is too large".to_owned())
-                    })?,
-                },
-            )
-            .map_err(adapter_error)?;
-            let capabilities = transcribe_rs::SpeechModel::capabilities(&model);
-            let language_tags = capabilities
-                .languages
-                .iter()
-                .map(|language| (*language).to_owned())
-                .collect::<Vec<_>>();
+            let gpu_device = i32::try_from(device_index).map_err(|_| {
+                InferenceError::UnsupportedDevice("GPU index is too large".to_owned())
+            })?;
+            let context_parameters = WhisperContextParameters {
+                use_gpu,
+                flash_attn: false,
+                gpu_device,
+                ..WhisperContextParameters::default()
+            };
+            let context = WhisperContext::new_with_params(model_path, context_parameters)
+                .map_err(adapter_error)?;
+            let is_multilingual = context.is_multilingual();
+            let state = context.create_state().map_err(adapter_error)?;
+            let model = WhisperRuntime {
+                _context: context,
+                state,
+            };
+            let language_tags = whisper_language_tags(is_multilingual);
             self.descriptor = Some(EngineDescriptor {
                 engine_id: EngineId::new("whisper.cpp").ok_or_else(|| {
                     InferenceError::Adapter("engine identifier cannot be empty".to_owned())
                 })?,
-                engine_version: "transcribe-rs/0.3.12+whisper.cpp".to_owned(),
+                engine_version: "whisper-rs/0.16.0".to_owned(),
                 model_id: self.model_id.clone(),
                 model_revision: None,
                 artifact_digest: None,
@@ -292,15 +300,20 @@ impl AsrEngine for WhisperCppEngine {
                 capabilities: EngineCapabilities {
                     compute_apis: vec![actual_compute_api],
                     language: LanguageSupport {
-                        multilingual: language_tags.len() > 1,
-                        detection: language_tags.len() > 1,
+                        multilingual: is_multilingual,
+                        detection: is_multilingual,
                         language_tags,
                     },
                     timing: TimingSupport::Segment,
                     max_window_seconds: Some(30),
                     hotwords: true,
                     streaming: false,
-                    settings: Vec::<EngineSetting>::new(),
+                    settings: vec![
+                        EngineSetting::Temperature,
+                        EngineSetting::FallbackTemperatures,
+                        EngineSetting::BeamSize,
+                        EngineSetting::BestOf,
+                    ],
                 },
             });
             self.model = Some(model);
@@ -336,42 +349,51 @@ impl AsrEngine for WhisperCppEngine {
         #[cfg(feature = "whisper-cpp")]
         {
             let model = self.model.as_mut().ok_or(InferenceError::NotLoaded)?;
-            let prompt = (!options.hotwords.is_empty()).then(|| options.hotwords.join(", "));
-            let result = model
-                .transcribe_with(
-                    &audio.samples,
-                    &transcribe_rs::whisper_cpp::WhisperInferenceParams {
-                        language: options.language_hint.clone(),
-                        translate: options.translate_to_english,
-                        initial_prompt: prompt,
-                        ..Default::default()
-                    },
-                )
+            let mut params = FullParams::new(decode_sampling_strategy(options));
+            params.set_language(options.language_hint.as_deref());
+            params.set_translate(options.translate_to_english);
+            params.set_print_special(false);
+            params.set_print_progress(false);
+            params.set_print_realtime(false);
+            params.set_print_timestamps(false);
+            params.set_suppress_blank(true);
+            params.set_suppress_nst(true);
+            params.set_no_speech_thold(0.2);
+            params.set_no_context(true);
+            params.set_temperature(options.temperature.unwrap_or(0.0));
+            if let Some(increment) =
+                fallback_temperature_increment(options.temperature, &options.fallback_temperatures)
+            {
+                params.set_temperature_inc(increment);
+            }
+            if !options.hotwords.is_empty() {
+                params.set_initial_prompt(&options.hotwords.join(", "));
+            }
+            model
+                .state
+                .full(params, &audio.samples)
                 .map_err(adapter_error)?;
-            let segments = result.segments.unwrap_or_default();
-            segments
-                .into_iter()
+            let detected_language =
+                whisper_rs::get_lang_str(model.state.full_lang_id_from_state()).map(str::to_owned);
+            let language_tag = result_language_tag(
+                options.language_hint.as_deref(),
+                options.translate_to_english,
+                detected_language.as_deref(),
+            );
+            model
+                .state
+                .as_iter()
                 .enumerate()
                 .map(|(index, segment)| {
-                    let id = SegmentId::new(format!("{}:whisper:{index}", audio.block_id))
-                        .ok_or_else(|| {
-                            InferenceError::InvalidAudioBlock(
-                                "block identifier is empty".to_owned(),
-                            )
-                        })?;
-                    Ok(Segment {
-                        id,
-                        start_seconds: audio.start_seconds + f64::from(segment.start),
-                        end_seconds: audio.start_seconds + f64::from(segment.end),
-                        text: segment.text,
-                        language_tag: result_language_tag(
-                            options.language_hint.as_deref(),
-                            options.translate_to_english,
-                        ),
-                        speaker: None,
-                        confidence: None,
-                        words: Vec::new(),
-                    })
+                    let text = segment.to_str().map_err(adapter_error)?.to_owned();
+                    materialize_whisper_segment(
+                        audio,
+                        index,
+                        segment.start_timestamp(),
+                        segment.end_timestamp(),
+                        text,
+                        language_tag.clone(),
+                    )
                 })
                 .collect()
         }
@@ -405,12 +427,100 @@ impl AsrEngine for WhisperCppEngine {
 }
 
 #[cfg(feature = "whisper-cpp")]
-fn result_language_tag(language_hint: Option<&str>, translate_to_english: bool) -> Option<String> {
+fn result_language_tag(
+    language_hint: Option<&str>,
+    translate_to_english: bool,
+    detected_language: Option<&str>,
+) -> Option<String> {
     if translate_to_english {
         Some("en".to_owned())
     } else {
-        language_hint.map(str::to_owned)
+        language_hint.or(detected_language).map(str::to_owned)
     }
+}
+
+#[cfg(any(feature = "whisper-cpp", test))]
+fn materialize_whisper_segment(
+    audio: &AudioBlock,
+    index: usize,
+    start_centiseconds: i64,
+    end_centiseconds: i64,
+    text: String,
+    language_tag: Option<String>,
+) -> Result<Segment, InferenceError> {
+    if end_centiseconds < start_centiseconds {
+        return Err(InferenceError::Adapter(
+            "whisper.cpp returned an invalid segment interval".to_owned(),
+        ));
+    }
+    let duration = audio.duration_seconds();
+    let relative_start = (start_centiseconds as f64 / 100.0).clamp(0.0, duration);
+    let relative_end = (end_centiseconds as f64 / 100.0).clamp(relative_start, duration);
+    let id = SegmentId::new(format!("{}:whisper:{index}", audio.block_id))
+        .ok_or_else(|| InferenceError::InvalidAudioBlock("block identifier is empty".to_owned()))?;
+    Ok(Segment {
+        id,
+        start_seconds: audio.start_seconds + relative_start,
+        end_seconds: audio.start_seconds + relative_end,
+        text,
+        language_tag,
+        speaker: None,
+        confidence: None,
+        words: Vec::new(),
+    })
+}
+
+#[cfg(feature = "whisper-cpp")]
+fn whisper_language_tags(is_multilingual: bool) -> Vec<String> {
+    if !is_multilingual {
+        return vec!["en".to_owned()];
+    }
+    (0..=whisper_rs::get_lang_max_id())
+        .filter_map(whisper_rs::get_lang_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(feature = "whisper-cpp")]
+fn decode_sampling_strategy(options: &DecodeOptions) -> SamplingStrategy {
+    let temperature = options.temperature.unwrap_or(0.0);
+    if temperature > 0.0 {
+        SamplingStrategy::Greedy {
+            best_of: i32::try_from(options.best_of).unwrap_or(i32::MAX).max(1),
+        }
+    } else {
+        SamplingStrategy::BeamSearch {
+            beam_size: i32::try_from(options.beam_size).unwrap_or(i32::MAX).max(1),
+            patience: -1.0,
+        }
+    }
+}
+
+#[cfg(feature = "whisper-cpp")]
+fn fallback_temperature_increment(base: Option<f32>, values: &[f32]) -> Option<f32> {
+    let base = base?;
+    let [first, second, rest @ ..] = values else {
+        return None;
+    };
+    if !base.is_finite() || !first.is_finite() || !second.is_finite() {
+        return None;
+    }
+    let tolerance = 0.0001_f32;
+    if (base - first).abs() > tolerance {
+        return None;
+    }
+    let increment = second - first;
+    if increment <= 0.0 {
+        return None;
+    }
+    let mut previous = *second;
+    for value in rest {
+        if !value.is_finite() || ((*value - previous) - increment).abs() > tolerance {
+            return None;
+        }
+        previous = *value;
+    }
+    Some(increment)
 }
 
 #[cfg(feature = "whisper-cpp")]
@@ -421,6 +531,35 @@ fn adapter_error(error: impl std::fmt::Display) -> InferenceError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn materializes_segment_times_with_absolute_offsets_and_block_bounds() {
+        let audio = AudioBlock {
+            block_id: "source:chunk:2".to_owned(),
+            start_seconds: 12.0,
+            sample_rate_hz: 16_000,
+            samples: vec![0.0; 32_000],
+        };
+        let segment = materialize_whisper_segment(
+            &audio,
+            0,
+            30,
+            230,
+            "سلام".to_owned(),
+            Some("fa".to_owned()),
+        )
+        .expect("segment materializes");
+
+        assert_eq!(segment.id.as_str(), "source:chunk:2:whisper:0");
+        assert_eq!(segment.start_seconds, 12.3);
+        assert_eq!(segment.end_seconds, 14.0);
+        assert_eq!(segment.text, "سلام");
+        assert_eq!(segment.language_tag.as_deref(), Some("fa"));
+        assert!(matches!(
+            materialize_whisper_segment(&audio, 1, 200, 100, "bad timing".to_owned(), None,),
+            Err(InferenceError::Adapter(_))
+        ));
+    }
 
     #[cfg(feature = "whisper-cpp")]
     #[test]
@@ -483,12 +622,48 @@ mod tests {
     #[cfg(feature = "whisper-cpp")]
     #[test]
     fn translated_segments_are_labeled_as_english() {
-        assert_eq!(result_language_tag(Some("fa"), true).as_deref(), Some("en"));
         assert_eq!(
-            result_language_tag(Some("fa"), false).as_deref(),
+            result_language_tag(Some("fa"), true, Some("fa")).as_deref(),
+            Some("en")
+        );
+        assert_eq!(
+            result_language_tag(Some("fa"), false, Some("en")).as_deref(),
             Some("fa")
         );
-        assert_eq!(result_language_tag(None, false), None);
+        assert_eq!(
+            result_language_tag(None, false, Some("fa")).as_deref(),
+            Some("fa")
+        );
+    }
+
+    #[cfg(feature = "whisper-cpp")]
+    #[test]
+    fn decode_settings_select_beam_or_best_of_and_map_temperature_fallbacks() {
+        let mut options = DecodeOptions {
+            beam_size: 7,
+            best_of: 4,
+            temperature: Some(0.0),
+            fallback_temperatures: vec![0.0, 0.2, 0.4],
+            ..DecodeOptions::default()
+        };
+        assert!(matches!(
+            decode_sampling_strategy(&options),
+            SamplingStrategy::BeamSearch { beam_size: 7, .. }
+        ));
+        assert_eq!(
+            fallback_temperature_increment(options.temperature, &options.fallback_temperatures),
+            Some(0.2)
+        );
+
+        options.temperature = Some(0.3);
+        assert!(matches!(
+            decode_sampling_strategy(&options),
+            SamplingStrategy::Greedy { best_of: 4 }
+        ));
+        assert_eq!(
+            fallback_temperature_increment(options.temperature, &options.fallback_temperatures),
+            None
+        );
     }
 
     #[cfg(not(feature = "whisper-cpp"))]

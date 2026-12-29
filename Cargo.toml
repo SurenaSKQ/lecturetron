@@ -31,7 +31,6 @@ thiserror = "2.0"
 regex = "1.11"
 unicode-normalization = "0.1"
 rustfft = "6.4"
-transcribe-rs = { version = "=0.3.12", default-features = false }
 symphonia = {
     version = "=0.6.1",
     default-features = false,

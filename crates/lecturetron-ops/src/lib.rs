@@ -1231,6 +1231,8 @@ fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
         word_timestamps: config.model.word_timestamps,
         temperature: Some(config.model.temperature),
         fallback_temperatures: config.model.fallback_temperatures.clone(),
+        beam_size: config.model.beam_size,
+        best_of: config.model.best_of,
     }
 }
 
@@ -2155,6 +2157,8 @@ mod tests {
             options.fallback_temperatures,
             config.model.fallback_temperatures
         );
+        assert_eq!(options.beam_size, config.model.beam_size);
+        assert_eq!(options.best_of, config.model.best_of);
         config.model.word_timestamps = false;
         assert!(!decode_options(&config).word_timestamps);
     }

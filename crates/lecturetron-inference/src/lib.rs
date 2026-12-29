@@ -68,6 +68,8 @@ pub struct DecodeOptions {
     pub temperature: Option<f32>,
     /// Ordered retry temperatures where an adapter supports fallback decoding.
     pub fallback_temperatures: Vec<f32>,
+    pub beam_size: u32,
+    pub best_of: u32,
 }
 
 /// Health information from an adapter after loading.
