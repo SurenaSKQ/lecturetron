@@ -15,7 +15,7 @@ use gpui::{
     div, px, rgb, size,
 };
 use gpui_base::Input;
-use gpui_base::input::InputState;
+use gpui_base::input::{InputAccessibility, InputState};
 use gpui_platform::application;
 use lecturetron_config::{
     DenoiseMethod, EffectiveConfig, Loudness, ResponseFormat, Runtime, VadBackend,
@@ -61,6 +61,42 @@ enum Page {
 
 const AUDIO_SEGMENT_PAGE_SIZE: usize = 200;
 const CANCEL_REQUESTED_STATUS: &str = "Cancellation requested; it will stop at the adapter's next checkpoint. An interrupted chunk can be retried.";
+
+struct TranscriptFilter<'a> {
+    search_query: String,
+    low_confidence: bool,
+    flagged: bool,
+    unresolved: bool,
+    flagged_segment_ids: &'a HashSet<String>,
+    unresolved_segment_ids: &'a HashSet<String>,
+}
+
+impl<'a> TranscriptFilter<'a> {
+    fn new(
+        search_query: &str,
+        low_confidence: bool,
+        flagged: bool,
+        unresolved: bool,
+        flagged_segment_ids: &'a HashSet<String>,
+        unresolved_segment_ids: &'a HashSet<String>,
+    ) -> Self {
+        TranscriptFilter {
+            search_query: search_query.trim().to_lowercase(),
+            low_confidence,
+            flagged,
+            unresolved,
+            flagged_segment_ids,
+            unresolved_segment_ids,
+        }
+    }
+
+    fn matches(&self, segment_id: &str, text: &str, confidence: Option<f32>) -> bool {
+        (self.search_query.is_empty() || text.to_lowercase().contains(self.search_query.as_str()))
+            && (!self.low_confidence || confidence.is_none_or(|value| value < 0.7))
+            && (!self.flagged || self.flagged_segment_ids.contains(segment_id))
+            && (!self.unresolved || self.unresolved_segment_ids.contains(segment_id))
+    }
+}
 
 #[derive(Clone, Copy)]
 enum PaletteCommand {
@@ -249,6 +285,9 @@ struct Workspace {
     command_palette_open: bool,
     command_palette_index: usize,
     command_palette_query: String,
+    transcript_search_input: Entity<InputState>,
+    transcript_search_query: String,
+    _transcript_search_observer: gpui::Subscription,
     transcript_review_filter: bool,
     transcript_flagged_filter: bool,
     transcript_unresolved_filter: bool,
@@ -278,6 +317,21 @@ impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let project_name_input =
             cx.new(|cx| InputState::new(window, cx).default_value("New Lecture"));
+        let transcript_search_input = cx.new(|cx| {
+            let mut state =
+                InputState::new(window, cx).placeholder("Search transcript in Persian or English");
+            state.set_accessibility(
+                InputAccessibility::new(Some(gpui::Role::TextInput))
+                    .with_label(Some("Search transcript text".into()))
+                    .with_placeholder(Some("Search transcript in Persian or English".into())),
+            );
+            state
+        });
+        let transcript_search_observer = cx.observe(&transcript_search_input, |this, input, cx| {
+            this.transcript_search_query = input.read(cx).value().to_string();
+            this.segment_offset = 0;
+            cx.notify();
+        });
         let dark = is_dark_appearance(cx.window_appearance());
         Self {
             page: Page::Projects,
@@ -330,6 +384,9 @@ impl Workspace {
             command_palette_open: false,
             command_palette_index: 0,
             command_palette_query: String::new(),
+            transcript_search_input,
+            transcript_search_query: String::new(),
+            _transcript_search_observer: transcript_search_observer,
             transcript_review_filter: false,
             transcript_flagged_filter: false,
             transcript_unresolved_filter: false,
@@ -3397,6 +3454,14 @@ impl Workspace {
             .filter(|item| !item.resolved)
             .map(|item| item.segment_id.as_str().to_owned())
             .collect();
+        let transcript_filter = TranscriptFilter::new(
+            &self.transcript_search_query,
+            self.transcript_review_filter,
+            self.transcript_flagged_filter,
+            self.transcript_unresolved_filter,
+            &flagged_segment_ids,
+            &unresolved_segment_ids,
+        );
         let filtered_segments: Vec<_> = transcript
             .segments
             .iter()
@@ -3405,14 +3470,10 @@ impl Workspace {
                     segment.end_seconds > start && segment.start_seconds < end
                 });
                 overlaps_range
-                    && transcript_segment_matches_filters(
+                    && transcript_filter.matches(
                         segment.id.as_str(),
+                        &segment.text,
                         segment.confidence,
-                        self.transcript_review_filter,
-                        self.transcript_flagged_filter,
-                        self.transcript_unresolved_filter,
-                        &flagged_segment_ids,
-                        &unresolved_segment_ids,
                     )
             })
             .collect();
@@ -3661,6 +3722,40 @@ impl Workspace {
                         })),
                 )
             })
+            .child(
+                div()
+                    .id("transcript-search-bar")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .text_size(px(TYPE_MICRO))
+                            .text_color(rgb(c.muted))
+                            .child("Search transcript"),
+                    )
+                    .child(
+                        div()
+                            .w(px(300.))
+                            .h(px(CONTROL_HEIGHT))
+                            .px(px(8.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .bg(rgb(c.paper))
+                            .child(Input::new(&self.transcript_search_input)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TYPE_MICRO))
+                            .text_color(rgb(c.muted))
+                            .child(format!("{} matching segments", filtered_segments.len())),
+                    ),
+            )
             .child(
                 div()
                     .id("transcript-review-filter")
@@ -7452,20 +7547,6 @@ fn compute_api_key(api: &ComputeApi) -> &'static str {
 
 const MODEL_MEMORY_RESERVE_BYTES: u64 = 1_000_000_000;
 
-fn transcript_segment_matches_filters(
-    segment_id: &str,
-    confidence: Option<f32>,
-    low_confidence: bool,
-    flagged: bool,
-    unresolved: bool,
-    flagged_segment_ids: &HashSet<String>,
-    unresolved_segment_ids: &HashSet<String>,
-) -> bool {
-    (!low_confidence || confidence.is_none_or(|value| value < 0.7))
-        && (!flagged || flagged_segment_ids.contains(segment_id))
-        && (!unresolved || unresolved_segment_ids.contains(segment_id))
-}
-
 fn model_memory_status(
     variant: &ModelVariant,
     devices: &[ComputeDevice],
@@ -7977,43 +8058,18 @@ mod tests {
     fn transcript_review_filters_compose_without_matching_other_segments() {
         let flagged = HashSet::from(["flagged".to_owned(), "both".to_owned()]);
         let unresolved = HashSet::from(["unresolved".to_owned(), "both".to_owned()]);
+        let filters = TranscriptFilter::new("FAIR", true, true, true, &flagged, &unresolved);
 
-        assert!(transcript_segment_matches_filters(
-            "both",
-            Some(0.3),
-            true,
-            true,
-            true,
-            &flagged,
-            &unresolved,
-        ));
-        assert!(!transcript_segment_matches_filters(
-            "flagged",
-            Some(0.3),
-            true,
-            true,
-            true,
-            &flagged,
-            &unresolved,
-        ));
-        assert!(!transcript_segment_matches_filters(
-            "both",
-            Some(0.95),
-            true,
-            true,
-            true,
-            &flagged,
-            &unresolved,
-        ));
-        assert!(transcript_segment_matches_filters(
-            "ordinary",
-            Some(0.95),
-            false,
-            false,
-            false,
-            &flagged,
-            &unresolved,
-        ));
+        assert!(filters.matches("both", "The fair quality should be kept", Some(0.3)));
+        assert!(!filters.matches("flagged", "unrelated words", Some(0.3)));
+        assert!(!filters.matches("both", "fair but too certain", Some(0.95)));
+
+        let persian_search =
+            TranscriptFilter::new("سلام", false, false, false, &flagged, &unresolved);
+        assert!(persian_search.matches("ordinary", "سلام lecture", Some(0.95)));
+        let missing_persian_search =
+            TranscriptFilter::new("وداع", false, false, false, &flagged, &unresolved);
+        assert!(!missing_persian_search.matches("ordinary", "سلام lecture", Some(0.95)));
     }
 
     #[test]
