@@ -62,12 +62,18 @@ enum Page {
 const AUDIO_SEGMENT_PAGE_SIZE: usize = 200;
 const CANCEL_REQUESTED_STATUS: &str = "Cancellation requested; it will stop at the adapter's next checkpoint. An interrupted chunk can be retried.";
 
-struct TranscriptFilter<'a> {
-    search_query: String,
+#[derive(Clone, Copy)]
+struct TranscriptFilterOptions<'a> {
     low_confidence: bool,
+    doubtful_words: bool,
     flagged: bool,
     unresolved: bool,
     speaker: Option<&'a str>,
+}
+
+struct TranscriptFilter<'a> {
+    search_query: String,
+    options: TranscriptFilterOptions<'a>,
     flagged_segment_ids: &'a HashSet<String>,
     unresolved_segment_ids: &'a HashSet<String>,
 }
@@ -75,19 +81,13 @@ struct TranscriptFilter<'a> {
 impl<'a> TranscriptFilter<'a> {
     fn new(
         search_query: &str,
-        low_confidence: bool,
-        flagged: bool,
-        unresolved: bool,
-        speaker: Option<&'a str>,
+        options: TranscriptFilterOptions<'a>,
         flagged_segment_ids: &'a HashSet<String>,
         unresolved_segment_ids: &'a HashSet<String>,
     ) -> Self {
         TranscriptFilter {
             search_query: search_query.trim().to_lowercase(),
-            low_confidence,
-            flagged,
-            unresolved,
-            speaker,
+            options,
             flagged_segment_ids,
             unresolved_segment_ids,
         }
@@ -99,12 +99,15 @@ impl<'a> TranscriptFilter<'a> {
         text: &str,
         confidence: Option<f32>,
         segment_speaker: Option<&str>,
+        has_doubtful_word: bool,
     ) -> bool {
         (self.search_query.is_empty() || text.to_lowercase().contains(self.search_query.as_str()))
-            && (!self.low_confidence || confidence.is_none_or(|value| value < 0.7))
-            && (!self.flagged || self.flagged_segment_ids.contains(segment_id))
-            && (!self.unresolved || self.unresolved_segment_ids.contains(segment_id))
+            && (!self.options.low_confidence || confidence.is_none_or(|value| value < 0.7))
+            && (!self.options.doubtful_words || has_doubtful_word)
+            && (!self.options.flagged || self.flagged_segment_ids.contains(segment_id))
+            && (!self.options.unresolved || self.unresolved_segment_ids.contains(segment_id))
             && self
+                .options
                 .speaker
                 .is_none_or(|speaker| segment_speaker == Some(speaker))
     }
@@ -308,6 +311,7 @@ struct Workspace {
     transcript_search_query: String,
     _transcript_search_observer: gpui::Subscription,
     transcript_review_filter: bool,
+    transcript_doubtful_word_filter: bool,
     transcript_flagged_filter: bool,
     transcript_unresolved_filter: bool,
     transcript_speaker_filter: Option<String>,
@@ -408,6 +412,7 @@ impl Workspace {
             transcript_search_query: String::new(),
             _transcript_search_observer: transcript_search_observer,
             transcript_review_filter: false,
+            transcript_doubtful_word_filter: false,
             transcript_flagged_filter: false,
             transcript_unresolved_filter: false,
             transcript_speaker_filter: None,
@@ -1345,6 +1350,7 @@ impl Workspace {
         self.revision_diff = None;
         self.transcript_range_filter = None;
         self.transcript_review_filter = false;
+        self.transcript_doubtful_word_filter = false;
         self.transcript_flagged_filter = false;
         self.transcript_unresolved_filter = false;
         self.transcript_speaker_filter = None;
@@ -3464,6 +3470,19 @@ impl Workspace {
                 overlaps_range && segment.confidence.is_none_or(|value| value < 0.7)
             })
             .count();
+        let stale_alignment_segment_ids: HashSet<String> = self
+            .review_items
+            .iter()
+            .filter(|item| item.kind == "alignment_stale")
+            .map(|item| item.segment_id.as_str().to_owned())
+            .collect();
+        let doubtful_word_count = transcript
+            .segments
+            .iter()
+            .filter(|segment| !stale_alignment_segment_ids.contains(segment.id.as_str()))
+            .flat_map(|segment| segment.words.iter())
+            .filter(|word| word.confidence.is_some_and(|value| value < 0.5))
+            .count();
         let flagged_segment_ids: HashSet<String> = self
             .review_items
             .iter()
@@ -3493,10 +3512,13 @@ impl Workspace {
         let keyboard_speakers = speakers.clone();
         let transcript_filter = TranscriptFilter::new(
             &self.transcript_search_query,
-            self.transcript_review_filter,
-            self.transcript_flagged_filter,
-            self.transcript_unresolved_filter,
-            speaker_filter,
+            TranscriptFilterOptions {
+                low_confidence: self.transcript_review_filter,
+                doubtful_words: self.transcript_doubtful_word_filter,
+                flagged: self.transcript_flagged_filter,
+                unresolved: self.transcript_unresolved_filter,
+                speaker: speaker_filter,
+            },
             &flagged_segment_ids,
             &unresolved_segment_ids,
         );
@@ -3513,6 +3535,11 @@ impl Workspace {
                         &segment.text,
                         segment.confidence,
                         segment.speaker.as_deref(),
+                        !stale_alignment_segment_ids.contains(segment.id.as_str())
+                            && segment
+                                .words
+                                .iter()
+                                .any(|word| word.confidence.is_some_and(|value| value < 0.5)),
                     )
             })
             .collect();
@@ -3847,6 +3874,31 @@ impl Workspace {
                                     }))
                                     .child("Low confidence"),
                             )
+                    .child(
+                        div()
+                            .id("transcript-filter-doubtful-words")
+                            .px(px(9.))
+                            .py(px(5.))
+                            .border_1()
+                            .border_color(rgb(if self.transcript_doubtful_word_filter { c.blue } else { c.line }))
+                            .bg(rgb(if self.transcript_doubtful_word_filter { c.selected } else { c.paper }))
+                            .cursor_pointer()
+                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label(if self.transcript_doubtful_word_filter { "Disable doubtful-word filter" } else { "Filter to segments containing non-stale words below 50% confidence" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.transcript_doubtful_word_filter = !this.transcript_doubtful_word_filter;
+                                this.segment_offset = 0;
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.transcript_doubtful_word_filter = !this.transcript_doubtful_word_filter;
+                                    this.segment_offset = 0;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(format!("Doubtful words ({doubtful_word_count})")),
+                    )
                             .child(
                                 div()
                                     .id("transcript-filter-flagged")
@@ -8137,10 +8189,13 @@ mod tests {
         let unresolved = HashSet::from(["unresolved".to_owned(), "both".to_owned()]);
         let filters = TranscriptFilter::new(
             "FAIR",
-            true,
-            true,
-            true,
-            Some("Professor"),
+            TranscriptFilterOptions {
+                low_confidence: true,
+                doubtful_words: true,
+                flagged: true,
+                unresolved: true,
+                speaker: Some("Professor"),
+            },
             &flagged,
             &unresolved,
         );
@@ -8149,23 +8204,58 @@ mod tests {
             "both",
             "The fair quality should be kept",
             Some(0.3),
-            Some("Professor")
+            Some("Professor"),
+            true,
         ));
-        assert!(!filters.matches("flagged", "unrelated words", Some(0.3), Some("Professor")));
+        assert!(!filters.matches(
+            "flagged",
+            "unrelated words",
+            Some(0.3),
+            Some("Professor"),
+            true,
+        ));
         assert!(!filters.matches(
             "both",
             "fair but too certain",
             Some(0.95),
-            Some("Professor")
+            Some("Professor"),
+            true,
         ));
-        assert!(!filters.matches("both", "fair quality", Some(0.3), Some("Student")));
+        assert!(!filters.matches("both", "fair quality", Some(0.3), Some("Student"), true,));
+        assert!(!filters.matches("both", "fair quality", Some(0.3), Some("Professor"), false,));
 
-        let persian_search =
-            TranscriptFilter::new("سلام", false, false, false, None, &flagged, &unresolved);
-        assert!(persian_search.matches("ordinary", "سلام lecture", Some(0.95), None));
-        let missing_persian_search =
-            TranscriptFilter::new("وداع", false, false, false, None, &flagged, &unresolved);
-        assert!(!missing_persian_search.matches("ordinary", "سلام lecture", Some(0.95), None));
+        let persian_search = TranscriptFilter::new(
+            "سلام",
+            TranscriptFilterOptions {
+                low_confidence: false,
+                doubtful_words: false,
+                flagged: false,
+                unresolved: false,
+                speaker: None,
+            },
+            &flagged,
+            &unresolved,
+        );
+        assert!(persian_search.matches("ordinary", "سلام lecture", Some(0.95), None, false));
+        let missing_persian_search = TranscriptFilter::new(
+            "وداع",
+            TranscriptFilterOptions {
+                low_confidence: false,
+                doubtful_words: false,
+                flagged: false,
+                unresolved: false,
+                speaker: None,
+            },
+            &flagged,
+            &unresolved,
+        );
+        assert!(!missing_persian_search.matches(
+            "ordinary",
+            "سلام lecture",
+            Some(0.95),
+            None,
+            false
+        ));
 
         let speakers = vec!["Professor".to_owned(), "Student".to_owned()];
         assert_eq!(
