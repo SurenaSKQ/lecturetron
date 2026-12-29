@@ -184,6 +184,19 @@ impl Page {
             .find(|(page, _, _)| *page == self)
             .map_or("Projects", |(_, _, title)| title)
     }
+
+    fn from_shortcut_key(key: &str) -> Option<Self> {
+        match key {
+            "1" => Some(Self::Projects),
+            "2" => Some(Self::Overview),
+            "3" => Some(Self::Transcript),
+            "4" => Some(Self::Audio),
+            "5" => Some(Self::Runs),
+            "6" => Some(Self::Exports),
+            "7" => Some(Self::Settings),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2902,6 +2915,11 @@ impl Render for Workspace {
                     }
                     return;
                 }
+                if let Some(page) = Page::from_shortcut_key(event.keystroke.key.as_str()) {
+                    cx.stop_propagation();
+                    this.navigate_to(page, cx);
+                    return;
+                }
                 match event.keystroke.key.as_str() {
                     "s" => {
                         cx.stop_propagation();
@@ -3691,7 +3709,7 @@ impl Workspace {
                     .text_size(px(TYPE_MICRO))
                     .text_color(rgb(c.muted))
                     .child(format!(
-                        "COMMAND PALETTE · {} · Ctrl/⌘ P to close",
+                        "COMMAND PALETTE · {} · Ctrl/⌘ P to close · Ctrl/⌘+1–7 switch pages",
                         if self.command_palette_query.is_empty() {
                             "Type to search".to_owned()
                         } else {
@@ -5252,6 +5270,18 @@ mod tests {
         assert!(is_activation_key("space"));
         assert!(!is_activation_key("escape"));
         assert!(!is_activation_key("tab"));
+    }
+
+    #[test]
+    fn workspace_page_shortcuts_cover_the_navigation_rail() {
+        assert_eq!(Page::from_shortcut_key("1"), Some(Page::Projects));
+        assert_eq!(Page::from_shortcut_key("2"), Some(Page::Overview));
+        assert_eq!(Page::from_shortcut_key("3"), Some(Page::Transcript));
+        assert_eq!(Page::from_shortcut_key("4"), Some(Page::Audio));
+        assert_eq!(Page::from_shortcut_key("5"), Some(Page::Runs));
+        assert_eq!(Page::from_shortcut_key("6"), Some(Page::Exports));
+        assert_eq!(Page::from_shortcut_key("7"), Some(Page::Settings));
+        assert_eq!(Page::from_shortcut_key("8"), None);
     }
 
     #[test]
