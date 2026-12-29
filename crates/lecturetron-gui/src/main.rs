@@ -7396,10 +7396,11 @@ fn model_memory_status(
     };
     let peak_gb = measurement.measured_peak_vram_bytes as f64 / 1_000_000_000.0;
     let budget_status = budget_gb.map(|budget| {
-        if peak_gb <= f64::from(budget) {
-            format!("within {:.1} GB budget", budget)
+        let required_gb = peak_gb + MODEL_MEMORY_RESERVE_BYTES as f64 / 1_000_000_000.0;
+        if required_gb <= f64::from(budget) {
+            format!("within {:.1} GB budget incl. 1.0 GB reserve", budget)
         } else {
-            format!("over {:.1} GB budget", budget)
+            format!("over {:.1} GB budget incl. 1.0 GB reserve", budget)
         }
     });
     let current_fit = devices
@@ -7871,7 +7872,7 @@ mod tests {
         let status = model_memory_status(&variant, &[exact_device], Some(8.0));
         assert!(status.contains("2.62 GB sampled peak"));
         assert!(status.contains("fits current free memory with 1.0 GB reserve"));
-        assert!(status.contains("within 8.0 GB budget"));
+        assert!(status.contains("within 8.0 GB budget incl. 1.0 GB reserve"));
 
         let other_device = device(
             "Different GPU",
@@ -7883,7 +7884,10 @@ mod tests {
             model_memory_status(&variant, &[other_device], Some(2.0))
                 .contains("current device fit unknown")
         );
-        assert!(model_memory_status(&variant, &[], Some(2.0)).contains("over 2.0 GB budget"));
+        assert!(
+            model_memory_status(&variant, &[], Some(3.0))
+                .contains("over 3.0 GB budget incl. 1.0 GB reserve")
+        );
     }
 
     #[test]
