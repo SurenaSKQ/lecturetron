@@ -13,7 +13,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const DATABASE_NAME: &str = "project.sqlite3";
-const CURRENT_SCHEMA_VERSION: u32 = 6;
+const CURRENT_SCHEMA_VERSION: u32 = 7;
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE projects (
@@ -178,6 +178,8 @@ pub struct RunSummary {
     pub model_artifact_path: Option<String>,
     pub model_artifact_digest: Option<String>,
     pub engine_id: Option<String>,
+    /// JSON-encoded capabilities reported by the loaded engine and model.
+    pub engine_capabilities_json: Option<String>,
     pub actual_device_json: Option<String>,
     pub effective_config_json: String,
     pub output_revision_id: Option<RevisionId>,
@@ -796,6 +798,17 @@ impl ProjectStore {
         range_ms: Option<(i64, i64)>,
         model_artifact_digest: Option<&str>,
     ) -> Result<RunId, ProjectError> {
+        self.start_run_with_capabilities(input, range_ms, model_artifact_digest, None)
+    }
+
+    /// Creates a run with the resolved model/runtime capabilities captured alongside its inputs.
+    pub fn start_run_with_capabilities(
+        &mut self,
+        input: RunStart<'_>,
+        range_ms: Option<(i64, i64)>,
+        model_artifact_digest: Option<&str>,
+        engine_capabilities_json: Option<&str>,
+    ) -> Result<RunId, ProjectError> {
         if range_ms.is_some_and(|(start, end)| start < 0 || end <= start) {
             return Err(ProjectError::InvalidRunData(
                 "run range must have non-negative start and end after start".to_owned(),
@@ -810,6 +823,10 @@ impl ProjectStore {
             let _: serde_json::Value = serde_json::from_str(device)
                 .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
         }
+        if let Some(capabilities) = engine_capabilities_json {
+            let _: serde_json::Value = serde_json::from_str(capabilities)
+                .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+        }
         let _: serde_json::Value = serde_json::from_str(input.effective_config_json)
             .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
         let id = RunId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
@@ -817,9 +834,9 @@ impl ProjectStore {
         let project_id = self.summary()?.id;
         self.connection.execute(
             "INSERT INTO runs(id, project_id, state, profile, model_id, model_artifact_path, model_artifact_digest, engine_id, \
-             actual_device_json, effective_config_json, plan_fingerprint, source_digest, started_at, \
+             engine_capabilities_json, actual_device_json, effective_config_json, plan_fingerprint, source_digest, started_at, \
              range_start_ms, range_end_ms) \
-             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             VALUES(?1, ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 id.as_str(),
                 project_id.as_str(),
@@ -828,6 +845,7 @@ impl ProjectStore {
                 input.model_artifact_path,
                 model_artifact_digest,
                 input.engine_id,
+                engine_capabilities_json,
                 input.actual_device_json,
                 input.effective_config_json,
                 input.plan_fingerprint,
@@ -1140,7 +1158,7 @@ impl ProjectStore {
              (SELECT id FROM revisions r WHERE r.source_run_id=runs.id AND r.status='engine' LIMIT 1), \
              source_digest, plan_fingerprint, chunks_total, chunks_done, chunks_failed, \
              cache_reused, elapsed_ms, error, started_at, finished_at, range_start_ms, range_end_ms, \
-             effective_config_json \
+             effective_config_json, engine_capabilities_json \
              FROM runs WHERE project_id=(SELECT id FROM projects LIMIT 1) \
              ORDER BY started_at DESC, id DESC",
         )?;
@@ -1168,6 +1186,7 @@ impl ProjectStore {
                 row.get::<_, Option<i64>>(19)?,
                 row.get::<_, Option<i64>>(20)?,
                 row.get::<_, String>(21)?,
+                row.get::<_, Option<String>>(22)?,
             ))
         })?;
         rows.map(|row| -> Result<RunSummary, ProjectError> {
@@ -1194,6 +1213,7 @@ impl ProjectStore {
                 range_start_ms,
                 range_end_ms,
                 effective_config_json,
+                engine_capabilities_json,
             ) = row?;
             let range_ms = match (range_start_ms, range_end_ms) {
                 (None, None) => None,
@@ -1212,6 +1232,7 @@ impl ProjectStore {
                 model_artifact_path,
                 model_artifact_digest,
                 engine_id,
+                engine_capabilities_json,
                 actual_device_json,
                 effective_config_json,
                 output_revision_id: match output_revision_id {
@@ -2177,6 +2198,13 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_digest TEXT;")?;
         transaction.pragma_update(None, "user_version", 6)?;
         transaction.commit()?;
+        version = 6;
+    }
+    if version == 6 {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch("ALTER TABLE runs ADD COLUMN engine_capabilities_json TEXT;")?;
+        transaction.pragma_update(None, "user_version", 7)?;
+        transaction.commit()?;
     }
     Ok(())
 }
@@ -2445,7 +2473,7 @@ mod tests {
         let project = ProjectStore::create(root.path(), "هفته سوم").expect("project creation");
         let store = ProjectStore::open(&project.path).expect("published project opens");
 
-        assert_eq!(store.schema_version().expect("schema version"), 6);
+        assert_eq!(store.schema_version().expect("schema version"), 7);
         assert_eq!(project.name, "هفته سوم");
         assert!(project.path.join("audio").is_dir());
         assert!(project.path.join("transcripts").is_dir());
@@ -2502,7 +2530,7 @@ mod tests {
 
         let store = ProjectStore::open(&path).expect("schema-one project migrates");
         let summary = store.summary().expect("project remains readable");
-        assert_eq!(store.schema_version().expect("schema version"), 6);
+        assert_eq!(store.schema_version().expect("schema version"), 7);
         assert_eq!(summary.name, "Existing project");
         assert_eq!(summary.title, "Existing title");
         assert_eq!(store.project_config_json().expect("default config"), "{}");
@@ -2512,6 +2540,10 @@ mod tests {
         );
         assert_eq!(
             store.runs().expect("existing run is preserved")[0].model_artifact_digest,
+            None
+        );
+        assert_eq!(
+            store.runs().expect("existing run is preserved")[0].engine_capabilities_json,
             None
         );
     }

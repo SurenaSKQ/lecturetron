@@ -112,6 +112,19 @@ pub struct LanguageSupport {
     pub language_tags: Vec<String>,
 }
 
+/// Runtime setting that a loaded adapter and model can honor for a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineSetting {
+    Temperature,
+    FallbackTemperatures,
+    BatchSize,
+    BeamSize,
+    BestOf,
+    Dtype,
+    VramLimit,
+}
+
 /// Capabilities supplied by a specific engine and model combination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineCapabilities {
@@ -121,6 +134,9 @@ pub struct EngineCapabilities {
     pub max_window_seconds: Option<u32>,
     pub hotwords: bool,
     pub streaming: bool,
+    /// Model and adapter controls accepted by this runtime.
+    #[serde(default)]
+    pub settings: Vec<EngineSetting>,
 }
 
 /// Resolved identity and capabilities of the engine actually loaded for a run.

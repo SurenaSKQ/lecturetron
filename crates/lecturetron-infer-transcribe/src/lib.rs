@@ -13,8 +13,8 @@ use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, 
 
 #[cfg(feature = "native")]
 use lecturetron_domain::{
-    ComputeApi, ComputeDevice, DeviceKind, EngineCapabilities, EngineId, LanguageSupport,
-    SegmentId, TimingSupport, Word,
+    ComputeApi, ComputeDevice, DeviceKind, EngineCapabilities, EngineId, EngineSetting,
+    LanguageSupport, SegmentId, TimingSupport, Word,
 };
 #[cfg(feature = "native")]
 use transcribe_cpp::{
@@ -229,6 +229,17 @@ impl AsrEngine for TranscribeCppEngine {
                     }),
                     hotwords: model.supports(transcribe_cpp::Feature::Vocabulary),
                     streaming: model_capabilities.supports_streaming,
+                    settings: if model.accepts_ext(
+                        ExtSlot::Run,
+                        transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_WHISPER_RUN,
+                    ) {
+                        vec![
+                            EngineSetting::Temperature,
+                            EngineSetting::FallbackTemperatures,
+                        ]
+                    } else {
+                        Vec::new()
+                    },
                 },
             });
             self.session = Some(model.session().map_err(adapter_error)?);

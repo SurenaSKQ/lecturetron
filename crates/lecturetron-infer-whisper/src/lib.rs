@@ -4,8 +4,8 @@ use std::path::Path;
 
 #[cfg(feature = "whisper-cpp")]
 use lecturetron_domain::{
-    ComputeApi, ComputeDevice, DeviceKind, EngineCapabilities, EngineId, LanguageSupport,
-    SegmentId, TimingSupport,
+    ComputeApi, ComputeDevice, DeviceKind, EngineCapabilities, EngineId, EngineSetting,
+    LanguageSupport, SegmentId, TimingSupport,
 };
 use lecturetron_domain::{DevicePreference, EngineDescriptor, ModelId, Segment};
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
@@ -300,6 +300,7 @@ impl AsrEngine for WhisperCppEngine {
                     max_window_seconds: Some(30),
                     hotwords: true,
                     streaming: false,
+                    settings: Vec::<EngineSetting>::new(),
                 },
             });
             self.model = Some(model);

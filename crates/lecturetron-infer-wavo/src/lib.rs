@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use lecturetron_domain::{
     ComputeApi, ComputeDevice, DeviceKind, DevicePreference, EngineCapabilities, EngineDescriptor,
-    EngineId, LanguageSupport, ModelId, Segment, SegmentId, TimingSupport, Word,
+    EngineId, EngineSetting, LanguageSupport, ModelId, Segment, SegmentId, TimingSupport, Word,
 };
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
 #[cfg(feature = "hub")]
@@ -304,6 +304,7 @@ impl AsrEngine for WavoEngine {
                 .map(|milliseconds| milliseconds.div_ceil(1000)),
             hotwords: false,
             streaming: false,
+            settings: Vec::<EngineSetting>::new(),
         };
         self.descriptor = Some(EngineDescriptor {
             engine_id: EngineId::new("wavo").ok_or_else(|| {

@@ -20,7 +20,9 @@ use gpui_platform::application;
 use lecturetron_config::{
     DenoiseMethod, EffectiveConfig, Loudness, ResponseFormat, Runtime, VadBackend,
 };
-use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference};
+use lecturetron_domain::{
+    ComputeApi, ComputeDevice, DevicePreference, EngineCapabilities, EngineSetting,
+};
 use lecturetron_models::{MemoryFit, ModelAdapter, ModelVariant, variant_memory_fit};
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
@@ -7055,6 +7057,9 @@ impl Workspace {
                     .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(
                         artifact_digest_summary(run.model_artifact_digest.as_deref()),
                     ))
+                    .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(
+                        engine_settings_summary(run.engine_capabilities_json.as_deref()),
+                    ))
             }))
             .into_any_element()
     }
@@ -7606,6 +7611,41 @@ fn artifact_digest_summary(digest: Option<&str>) -> String {
     } else {
         format!("Artifact SHA-256 {prefix}")
     }
+}
+
+fn engine_settings_summary(capabilities_json: Option<&str>) -> String {
+    let Some(capabilities_json) = capabilities_json else {
+        return "Runtime setting support was not recorded for this run.".to_owned();
+    };
+    let Ok(capabilities) = serde_json::from_str::<EngineCapabilities>(capabilities_json) else {
+        return "Runtime setting support could not be read.".to_owned();
+    };
+    let settings = [
+        (EngineSetting::Temperature, "temperature"),
+        (EngineSetting::FallbackTemperatures, "fallback temperatures"),
+        (EngineSetting::BatchSize, "batch size"),
+        (EngineSetting::BeamSize, "beam size"),
+        (EngineSetting::BestOf, "best-of"),
+        (EngineSetting::Dtype, "dtype"),
+        (EngineSetting::VramLimit, "VRAM limit"),
+    ];
+    let supported = settings
+        .iter()
+        .filter_map(|(setting, label)| capabilities.settings.contains(setting).then_some(*label))
+        .collect::<Vec<_>>();
+    let unsupported = settings
+        .iter()
+        .filter_map(|(setting, label)| (!capabilities.settings.contains(setting)).then_some(*label))
+        .collect::<Vec<_>>();
+    format!(
+        "Runtime controls: {} · Not exposed: {}",
+        if supported.is_empty() {
+            "none".to_owned()
+        } else {
+            supported.join(", ")
+        },
+        unsupported.join(", ")
+    )
 }
 
 fn sort_diagnostic_devices(devices: &mut [ComputeDevice], sort: DiagnosticSort) {
@@ -8326,6 +8366,20 @@ mod tests {
         assert_eq!(
             artifact_digest_summary(None),
             "Artifact SHA-256 unavailable"
+        );
+    }
+
+    #[test]
+    fn run_settings_summary_separates_supported_and_unexposed_controls() {
+        let capabilities = r#"{"compute_apis":[],"language":{"multilingual":true,"detection":true,"language_tags":[]},"timing":"word","max_window_seconds":null,"hotwords":true,"streaming":false,"settings":["temperature"]}"#;
+        let summary = engine_settings_summary(Some(capabilities));
+
+        assert!(summary.contains("Runtime controls: temperature"));
+        assert!(summary.contains("Not exposed: fallback temperatures"));
+        assert!(summary.contains("batch size"));
+        assert_eq!(
+            engine_settings_summary(None),
+            "Runtime setting support was not recorded for this run."
         );
     }
 

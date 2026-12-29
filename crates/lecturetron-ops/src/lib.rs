@@ -1112,6 +1112,8 @@ fn transcribe_source_in_range_with_control(
     let engine_version = descriptor.engine_version.clone();
     let actual_device_json = serde_json::to_string(&descriptor.actual_compute_api)
         .map_err(|error| OpsError::Run(error.to_string()))?;
+    let engine_capabilities_json = serde_json::to_string(&descriptor.capabilities)
+        .map_err(|error| OpsError::Run(error.to_string()))?;
     let range_fingerprint = range_ms.map_or_else(
         || "full-source".to_owned(),
         |(start, end)| format!("range-{start}-{end}"),
@@ -1144,7 +1146,7 @@ fn transcribe_source_in_range_with_control(
             )?;
             run_id
         }
-        None => project.start_run_with_range_and_artifact_digest(
+        None => project.start_run_with_capabilities(
             RunStart {
                 profile: request.profile,
                 model_id: Some(model_id_text),
@@ -1157,6 +1159,7 @@ fn transcribe_source_in_range_with_control(
             },
             range_ms,
             Some(&model_artifact_digest),
+            Some(&engine_capabilities_json),
         )?,
     };
     let run_started = Instant::now();
@@ -2483,6 +2486,19 @@ mod tests {
 
         assert_eq!(result.run.state, "paused");
         assert_eq!(result.run.engine_id.as_deref(), Some("http-asr"));
+        let capabilities: lecturetron_domain::EngineCapabilities = serde_json::from_str(
+            result
+                .run
+                .engine_capabilities_json
+                .as_deref()
+                .expect("loaded HTTP capabilities are persisted"),
+        )
+        .expect("persisted runtime capabilities decode");
+        assert!(
+            capabilities
+                .settings
+                .contains(&lecturetron_domain::EngineSetting::Temperature)
+        );
         assert_eq!(
             result.run.model_artifact_path.as_deref(),
             Some(endpoint.as_str())

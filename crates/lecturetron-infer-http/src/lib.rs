@@ -4,8 +4,8 @@ use std::io::Read;
 use std::path::Path;
 
 use lecturetron_domain::{
-    ComputeApi, EngineCapabilities, EngineDescriptor, EngineId, LanguageSupport, ModelId, Segment,
-    SegmentId, TimingSupport, Word,
+    ComputeApi, EngineCapabilities, EngineDescriptor, EngineId, EngineSetting, LanguageSupport,
+    ModelId, Segment, SegmentId, TimingSupport, Word,
 };
 use lecturetron_inference::{
     AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError, ResponseFormat,
@@ -205,6 +205,7 @@ impl AsrEngine for HttpAsrEngine {
                 max_window_seconds: None,
                 hotwords: true,
                 streaming: false,
+                settings: vec![EngineSetting::Temperature],
             },
         });
         Ok(())
