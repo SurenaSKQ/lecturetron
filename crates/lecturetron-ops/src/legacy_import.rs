@@ -14,7 +14,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::OpsError;
+use crate::{OpsError, WorkspaceEventKind, publish_workspace_event};
 
 /// Result of importing a Python project into a new Rust project directory.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -317,6 +317,12 @@ pub fn import_python_project(
 
     if result.is_err() {
         let _ = fs::remove_dir_all(&project_path);
+    } else if let Ok(summary) = &result {
+        publish_workspace_event(
+            &summary.project.path,
+            WorkspaceEventKind::Project,
+            Some(summary.project.id.as_str().to_owned()),
+        );
     }
     result
 }
@@ -989,8 +995,11 @@ fn copy_regular_tree(source: &Path, destination: &Path) -> Result<usize, OpsErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subscribe_workspace_events;
+
     #[test]
     fn imports_audio_and_engine_transcript_without_modifying_legacy_files() {
+        let events = subscribe_workspace_events();
         let root = tempfile::tempdir().expect("temporary root");
         let legacy = root.path().join("python-project");
         fs::create_dir_all(legacy.join("audio")).expect("legacy audio folder");
@@ -1109,6 +1118,12 @@ mod tests {
 
         let summary = import_python_project(&legacy, root.path().join("rust-projects"))
             .expect("legacy project imports");
+
+        assert!(events.try_iter().any(|event| {
+            event.kind == WorkspaceEventKind::Project
+                && event.project_path == summary.project.path
+                && event.entity_id.as_deref() == Some(summary.project.id.as_str())
+        }));
 
         assert_eq!(summary.project.language, "fa");
         assert_eq!(summary.imported_sources, 1);
