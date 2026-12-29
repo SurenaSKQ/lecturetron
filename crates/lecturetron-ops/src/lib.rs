@@ -2327,58 +2327,66 @@ mod tests {
     }
 
     #[test]
-    fn http_runtime_transcribes_without_a_local_model_and_persists_remote_identity() {
+    fn http_runtime_transcribes_and_resumes_without_a_local_model() {
+        let control = RunControl::default();
+        let server_control = control.clone();
         let listener = TcpListener::bind("127.0.0.1:0").expect("local ASR server binds");
         let endpoint = format!(
             "http://{}/v1",
             listener.local_addr().expect("server address")
         );
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("ASR request arrives");
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                .expect("read timeout applies");
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            let expected_len = loop {
-                let count =
-                    std::io::Read::read(&mut stream, &mut buffer).expect("request body reads");
-                assert_ne!(count, 0, "request ends before headers complete");
-                request.extend_from_slice(&buffer[..count]);
-                if let Some(header_end) =
-                    request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    let headers = String::from_utf8_lossy(&request[..header_end]);
-                    let content_len = headers
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .expect("multipart request has a content length");
-                    let total = header_end + 4 + content_len;
-                    while request.len() < total {
-                        let count = std::io::Read::read(&mut stream, &mut buffer)
-                            .expect("multipart body reads");
-                        assert_ne!(count, 0, "request ends before multipart body");
-                        request.extend_from_slice(&buffer[..count]);
+            for request_index in 0..2 {
+                let (mut stream, _) = listener.accept().expect("ASR request arrives");
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .expect("read timeout applies");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let expected_len = loop {
+                    let count =
+                        std::io::Read::read(&mut stream, &mut buffer).expect("request body reads");
+                    assert_ne!(count, 0, "request ends before headers complete");
+                    request.extend_from_slice(&buffer[..count]);
+                    if let Some(header_end) =
+                        request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&request[..header_end]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .expect("multipart request has a content length");
+                        let total = header_end + 4 + content_len;
+                        while request.len() < total {
+                            let count = std::io::Read::read(&mut stream, &mut buffer)
+                                .expect("multipart body reads");
+                            assert_ne!(count, 0, "request ends before multipart body");
+                            request.extend_from_slice(&buffer[..count]);
+                        }
+                        break total;
                     }
-                    break total;
+                };
+                assert!(
+                    String::from_utf8_lossy(&request[..expected_len])
+                        .contains("audio/transcriptions")
+                );
+                let payload = br#"{"text":"remote lecture","language":"en"}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                )
+                .expect("response headers write");
+                stream.write_all(payload).expect("response body writes");
+                if request_index == 0 {
+                    server_control.pause();
                 }
-            };
-            assert!(
-                String::from_utf8_lossy(&request[..expected_len]).contains("audio/transcriptions")
-            );
-            let payload = br#"{"text":"remote lecture","language":"en"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            )
-            .expect("response headers write");
-            stream.write_all(payload).expect("response body writes");
+            }
         });
 
         let root = tempfile::tempdir().expect("temporary root");
@@ -2390,7 +2398,7 @@ mod tests {
             sample_format: hound::SampleFormat::Float,
         };
         let mut writer = hound::WavWriter::create(&audio_path, spec).expect("WAV writer");
-        for index in 0..16_000 {
+        for index in 0..64_000 {
             let angle = std::f32::consts::TAU * 220.0 * index as f32 / 16_000.0;
             writer
                 .write_sample(0.4 * angle.sin())
@@ -2406,42 +2414,64 @@ mod tests {
         config.model.base_url = endpoint.clone();
         config.model.vad_filter = false;
         config.denoise.enabled = false;
-        config.chunking.target_seconds = 10.0;
+        config.chunking.target_seconds = 2.0;
         config.chunking.min_seconds = 1.0;
-        config.chunking.max_seconds = 12.0;
+        config.chunking.max_seconds = 2.0;
         config.chunking.context_before_seconds = 0.0;
         config.chunking.context_after_seconds = 0.0;
         set_project_config(&project.path, &config).expect("remote config persists");
 
-        let result = transcribe_source(RunRequest {
-            project_path: Path::new(&project.path),
-            source_id: None,
-            model_path: Path::new("missing-local-model"),
-            model_id: "remote-whisper",
-            backend: AsrBackend::Wavo,
-            profile: None,
-            language_override: None,
-            device: DevicePreference::Cpu,
-            resume_run_id: None,
-        })
-        .expect("remote transcription completes");
-        server.join().expect("mock ASR server completes");
+        let result = transcribe_source_with_control(
+            RunRequest {
+                project_path: Path::new(&project.path),
+                source_id: None,
+                model_path: Path::new("missing-local-model"),
+                model_id: "remote-whisper",
+                backend: AsrBackend::Wavo,
+                profile: None,
+                language_override: None,
+                device: DevicePreference::Cpu,
+                resume_run_id: None,
+            },
+            &control,
+        )
+        .expect("remote transcription pauses at a durable chunk boundary");
 
-        assert_eq!(result.run.state, "complete");
+        assert_eq!(result.run.state, "paused");
         assert_eq!(result.run.engine_id.as_deref(), Some("http-asr"));
         assert_eq!(
             result.run.model_artifact_path.as_deref(),
             Some(endpoint.as_str())
         );
         assert!(result.run.model_artifact_digest.is_some());
-        let revision_id = result
+
+        let resumed = transcribe_source(RunRequest {
+            project_path: Path::new(&project.path),
+            source_id: None,
+            model_path: Path::new("still-missing-local-model"),
+            model_id: "changed-request-model",
+            backend: AsrBackend::Wavo,
+            profile: None,
+            language_override: None,
+            device: DevicePreference::Auto,
+            resume_run_id: Some(result.run.id.as_str()),
+        })
+        .expect("remote run resumes without contacting the server or loading local weights");
+
+        assert_eq!(resumed.run.state, "complete");
+        assert_eq!(resumed.run.model_id.as_deref(), Some("remote-whisper"));
+        assert!(resumed.run.cache_reused > 0);
+        let revision_id = resumed
             .run
             .output_revision_id
             .as_ref()
-            .expect("remote transcript revision persists");
+            .expect("resumed remote transcript revision persists");
         let revision = revision_snapshot(&project.path, revision_id.as_str())
-            .expect("remote transcript loads");
+            .expect("resumed remote transcript loads");
         assert_eq!(revision.segments[0].text, "remote lecture");
+        server
+            .join()
+            .expect("mock ASR server completes both requests");
     }
 
     #[test]
