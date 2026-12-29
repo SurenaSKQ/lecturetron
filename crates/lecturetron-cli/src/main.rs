@@ -224,7 +224,11 @@ enum ProjectCommand {
             help = "Override the artifact path saved with the run"
         )]
         model: Option<std::path::PathBuf>,
-        #[arg(long, value_enum, help = "Override the backend saved with the run")]
+        #[arg(
+            long,
+            value_enum,
+            help = "Select a backend for legacy runs without a saved adapter"
+        )]
         backend: Option<BackendArg>,
         #[arg(long)]
         profile: Option<String>,
@@ -444,6 +448,22 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<BackendArg> {
         Some("http-asr") => Some(BackendArg::Http),
         _ => None,
     }
+}
+
+fn resume_backend(saved_engine_id: Option<&str>, requested: Option<BackendArg>) -> BackendArg {
+    saved_run_backend(saved_engine_id)
+        .or(requested)
+        .unwrap_or(BackendArg::Wavo)
+}
+
+fn resume_model_path(
+    override_path: Option<std::path::PathBuf>,
+    saved_path: Option<&str>,
+    backend: BackendArg,
+) -> Option<std::path::PathBuf> {
+    override_path
+        .or_else(|| saved_path.map(std::path::PathBuf::from))
+        .or_else(|| (backend == BackendArg::Http).then(std::path::PathBuf::new))
 }
 
 impl From<ExportFormatArg> for ExportFormat {
@@ -860,22 +880,21 @@ fn run(cli: Cli) -> Result<(), CliError> {
             let previous_run = list_runs(&project)?
                 .into_iter()
                 .find(|run| run.id.as_str() == run_id);
-            let model = model
-                .or_else(|| {
-                    previous_run
-                        .as_ref()
-                        .and_then(|run| run.model_artifact_path.as_ref())
-                        .map(std::path::PathBuf::from)
-                })
-                .ok_or_else(|| CliError::RunModelPathMissing(run_id.clone()))?;
-            let backend: AsrBackend = backend
-                .or_else(|| {
-                    previous_run
-                        .as_ref()
-                        .and_then(|run| saved_run_backend(run.engine_id.as_deref()))
-                })
-                .unwrap_or(BackendArg::Wavo)
-                .into();
+            let backend_arg = resume_backend(
+                previous_run
+                    .as_ref()
+                    .and_then(|run| run.engine_id.as_deref()),
+                backend,
+            );
+            let backend: AsrBackend = backend_arg.into();
+            let model = resume_model_path(
+                model,
+                previous_run
+                    .as_ref()
+                    .and_then(|run| run.model_artifact_path.as_deref()),
+                backend_arg,
+            )
+            .ok_or_else(|| CliError::RunModelPathMissing(run_id.clone()))?;
             let catalog_model_id = model_id_for_artifact_path(&model, backend);
             let model_id = catalog_model_id
                 .as_deref()
@@ -2624,6 +2643,31 @@ mod tests {
             Some(BackendArg::TranscribeCpp)
         ));
         assert_eq!(saved_run_backend(Some("unknown")), None);
+    }
+
+    #[test]
+    fn remote_resume_uses_saved_backend_without_a_local_artifact() {
+        assert_eq!(
+            resume_backend(Some("http-asr"), Some(BackendArg::Wavo)),
+            BackendArg::Http
+        );
+        assert_eq!(
+            resume_model_path(None, None, BackendArg::Http),
+            Some(std::path::PathBuf::new())
+        );
+        assert_eq!(resume_model_path(None, None, BackendArg::Wavo), None);
+    }
+
+    #[test]
+    fn local_resume_uses_the_saved_artifact_before_a_legacy_backend_choice() {
+        assert_eq!(
+            resume_backend(Some("wavo"), Some(BackendArg::Http)),
+            BackendArg::Wavo
+        );
+        assert_eq!(
+            resume_model_path(None, Some("models/saved.gguf"), BackendArg::Wavo),
+            Some(std::path::PathBuf::from("models/saved.gguf"))
+        );
     }
 
     #[test]
