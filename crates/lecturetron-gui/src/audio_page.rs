@@ -676,7 +676,10 @@ impl Workspace {
                                                 ),
                                                 |this| this.text_right().font_family("Vazirmatn"),
                                             )
-                                            .child(segment.text.clone()),
+                                            .child(isolate_rtl_text(
+                                                &segment.text,
+                                                segment.language_tag.as_deref(),
+                                            )),
                                     )
                             }),
                     ),

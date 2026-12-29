@@ -4779,6 +4779,14 @@ fn is_rtl_text(text: &str, language_tag: Option<&str>) -> bool {
         .unwrap_or(language_is_rtl)
 }
 
+fn isolate_rtl_text(text: &str, language_tag: Option<&str>) -> String {
+    if is_rtl_text(text, language_tag) {
+        format!("\u{2068}{text}\u{2069}")
+    } else {
+        text.to_owned()
+    }
+}
+
 fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
     match engine_id {
         Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
@@ -5504,5 +5512,17 @@ mod tests {
         assert!(is_rtl_text("... ۱۲۳", Some("fa")));
         assert!(is_rtl_text("עברית and English", None));
         assert!(!is_rtl_text("English و فارسی", None));
+    }
+
+    #[test]
+    fn rtl_display_text_is_isolated_without_changing_ltr_text() {
+        assert_eq!(
+            isolate_rtl_text("درس ۱۲: Whisper", Some("fa")),
+            "\u{2068}درس ۱۲: Whisper\u{2069}"
+        );
+        assert_eq!(
+            isolate_rtl_text("Whisper large-v3", Some("fa")),
+            "Whisper large-v3"
+        );
     }
 }

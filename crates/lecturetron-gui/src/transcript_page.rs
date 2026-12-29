@@ -346,7 +346,7 @@ impl Workspace {
                                     "{} · {:?} · {}{}{}{}",
                                     change.segment_id,
                                     change.kind,
-                                    content,
+                                    isolate_rtl_text(&content, None),
                                     if change.timing_changed { " · timing" } else { "" },
                                     if change.word_alignment_changed {
                                         " · word alignment"
@@ -751,7 +751,10 @@ impl Workspace {
                                                 ),
                                                 |this| this.text_right().font_family("Vazirmatn"),
                                             )
-                                            .child(segment.text.clone()),
+                                            .child(isolate_rtl_text(
+                                                &segment.text,
+                                                segment.language_tag.as_deref(),
+                                            )),
                                     )
                                     .child(
                                         div()
