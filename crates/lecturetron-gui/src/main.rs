@@ -3624,6 +3624,7 @@ impl Workspace {
         let latest_run = if let Some(run) = &snapshot.latest_run {
             let model = run.model_id.as_deref().unwrap_or("model not recorded");
             let profile = run.profile.as_deref().unwrap_or("custom profile");
+            let device = run_device_label(run.actual_device_json.as_deref());
             let elapsed = run
                 .elapsed_ms
                 .map_or_else(|| "in progress".to_owned(), format_millis);
@@ -3643,7 +3644,7 @@ impl Workspace {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("{} · {}", model, profile)),
+                                .child(format!("{} · {} · {}", model, profile, device)),
                         )
                         .child(status_badge(&run.state, c)),
                 )
@@ -4669,6 +4670,51 @@ fn compute_api_key(api: &ComputeApi) -> &'static str {
     }
 }
 
+fn run_device_label(actual_device_json: Option<&str>) -> String {
+    let Some(actual_device_json) = actual_device_json else {
+        return "device unknown".to_owned();
+    };
+    if let Ok(api) = serde_json::from_str::<ComputeApi>(actual_device_json) {
+        return match api {
+            ComputeApi::Cpu => "CPU".to_owned(),
+            ComputeApi::Cuda { device_index } => format!("CUDA · device {device_index}"),
+            ComputeApi::Vulkan {
+                adapter_id: Some(adapter_id),
+            } if !adapter_id.trim().is_empty() => {
+                format!("Vulkan · {adapter_id}")
+            }
+            ComputeApi::Vulkan { .. } => "Vulkan".to_owned(),
+            ComputeApi::Dx12 {
+                adapter_id: Some(adapter_id),
+            } if !adapter_id.trim().is_empty() => {
+                format!("DirectX 12 · {adapter_id}")
+            }
+            ComputeApi::Dx12 { .. } => "DirectX 12".to_owned(),
+            ComputeApi::DirectMl {
+                adapter_id: Some(adapter_id),
+            } if !adapter_id.trim().is_empty() => {
+                format!("DirectML · {adapter_id}")
+            }
+            ComputeApi::DirectMl { .. } => "DirectML".to_owned(),
+            ComputeApi::Metal {
+                adapter_id: Some(adapter_id),
+            } if !adapter_id.trim().is_empty() => {
+                format!("Metal · {adapter_id}")
+            }
+            ComputeApi::Metal { .. } => "Metal".to_owned(),
+            ComputeApi::CoreMl => "Core ML".to_owned(),
+            ComputeApi::Other { name } => name,
+        };
+    }
+    serde_json::from_str::<serde_json::Value>(actual_device_json)
+        .ok()
+        .and_then(|value| value.get("legacy_device")?.as_str().map(str::to_owned))
+        .map_or_else(
+            || "device unknown".to_owned(),
+            |device| format!("Legacy · {device}"),
+        )
+}
+
 const MODEL_MEMORY_RESERVE_BYTES: u64 = 1_000_000_000;
 
 fn model_memory_status(
@@ -5224,6 +5270,30 @@ mod tests {
         assert_eq!(devices[0].name, "Alpha GPU");
         sort_diagnostic_devices(&mut devices, DiagnosticSort::Memory);
         assert_eq!(devices[0].name, "Zeta GPU");
+    }
+
+    #[test]
+    fn latest_run_device_label_uses_the_persisted_compute_api() {
+        assert_eq!(run_device_label(Some("{\"api\":\"cpu\"}")), "CPU");
+        assert_eq!(
+            run_device_label(Some("{\"api\":\"cuda\",\"device_index\":1}")),
+            "CUDA · device 1"
+        );
+        assert_eq!(
+            run_device_label(Some(
+                "{\"api\":\"vulkan\",\"adapter_id\":\"AMD Radeon RX 5700 XT\"}"
+            )),
+            "Vulkan · AMD Radeon RX 5700 XT"
+        );
+        assert_eq!(
+            run_device_label(Some("{\"api\":\"vulkan\",\"adapter_id\":null}")),
+            "Vulkan"
+        );
+        assert_eq!(run_device_label(None), "device unknown");
+        assert_eq!(
+            run_device_label(Some("{\"legacy_device\":\"cuda:0\"}")),
+            "Legacy · cuda:0"
+        );
     }
 
     #[test]
