@@ -138,9 +138,11 @@ pub struct RunExecutionSummary {
     pub segment_count: usize,
 }
 
-/// Cooperative pause/cancellation token for a transcription job. A stop takes
-/// effect at the next audio or chunk boundary; an active model call is allowed
-/// to finish so its chunk can be saved atomically before the run stops.
+/// Cooperative pause/cancellation token for a transcription job. Pause takes
+/// effect after the active chunk is saved. Cancellation is checked at audio and
+/// chunk boundaries, and adapters that support in-call cancellation may stop
+/// the active inference early. An interrupted chunk remains retryable; chunks
+/// already committed to the project stay available for resume.
 #[derive(Clone, Default)]
 pub struct RunControl {
     directive: Arc<AtomicU8>,
