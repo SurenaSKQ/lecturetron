@@ -296,6 +296,11 @@ impl Workspace {
                                 export.files.len(),
                                 export.output_dir
                             )))
+                            .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(format!(
+                                "{} · {}",
+                                export_range_summary(export.start_ms, export.end_ms),
+                                export_caption_summary(&export.settings_json)
+                            )))
                             .when_some(export.error.as_ref(), |this, error| {
                                 this.child(div().text_color(rgb(c.teal)).child(error.clone()))
                             }),
@@ -503,5 +508,41 @@ impl Workspace {
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
+    }
+}
+
+pub(super) fn export_caption_summary(settings_json: &str) -> String {
+    let Some(captions) = serde_json::from_str::<serde_json::Value>(settings_json)
+        .ok()
+        .and_then(|value| value.get("captions").cloned())
+    else {
+        return "Caption settings not recorded".to_owned();
+    };
+    let width = captions
+        .get("max_chars_per_line")
+        .and_then(serde_json::Value::as_u64);
+    let lines = captions
+        .get("max_lines_per_caption")
+        .and_then(serde_json::Value::as_u64);
+    let duration = captions
+        .get("min_caption_duration_seconds")
+        .and_then(serde_json::Value::as_f64);
+    match (width, lines, duration) {
+        (Some(width), Some(lines), Some(duration)) => {
+            format!("Captions {width} chars · {lines} lines · {duration:.1}s minimum")
+        }
+        _ => "Caption settings not recorded".to_owned(),
+    }
+}
+
+pub(super) fn export_range_summary(start_ms: Option<i64>, end_ms: Option<i64>) -> String {
+    match (start_ms, end_ms) {
+        (Some(start), Some(end)) => format!(
+            "Range {}–{}",
+            format_timestamp(start as f64 / 1000.0),
+            format_timestamp(end as f64 / 1000.0)
+        ),
+        (None, None) => "Full transcript".to_owned(),
+        _ => "Range unavailable".to_owned(),
     }
 }

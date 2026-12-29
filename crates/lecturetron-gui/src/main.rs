@@ -5441,6 +5441,27 @@ mod tests {
     }
 
     #[test]
+    fn export_history_summarizes_saved_caption_settings_and_range() {
+        let settings = r#"{"captions":{"max_chars_per_line":32,"max_lines_per_caption":2,"min_caption_duration_seconds":1.2,"gap_seconds":0.1,"write_both_ends":false}}"#;
+        assert_eq!(
+            exports_page::export_caption_summary(settings),
+            "Captions 32 chars · 2 lines · 1.2s minimum"
+        );
+        assert_eq!(
+            exports_page::export_caption_summary("{}"),
+            "Caption settings not recorded"
+        );
+        assert_eq!(
+            exports_page::export_range_summary(Some(1000), Some(5000)),
+            "Range 00:00:01–00:00:05"
+        );
+        assert_eq!(
+            exports_page::export_range_summary(None, None),
+            "Full transcript"
+        );
+    }
+
+    #[test]
     fn artifact_digest_summary_marks_prefix_and_unknown_values() {
         assert_eq!(
             artifact_digest_summary(Some("0123456789abcdef")),
