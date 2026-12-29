@@ -3,6 +3,10 @@
 use std::path::Path;
 #[cfg(feature = "native")]
 use std::sync::OnceLock;
+#[cfg(feature = "native")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "native")]
+use std::time::Duration;
 
 use lecturetron_domain::{DevicePreference, EngineDescriptor, ModelId, Segment};
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
@@ -46,6 +50,62 @@ impl TranscribeCppEngine {
             #[cfg(feature = "native")]
             session: None,
         }
+    }
+
+    #[cfg(feature = "native")]
+    fn transcribe_native(
+        &mut self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+        cancellation: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Vec<Segment>, InferenceError> {
+        audio.validate()?;
+        if cancellation.is_some_and(|is_cancelled| is_cancelled()) {
+            return Err(InferenceError::Cancelled);
+        }
+        let model = self.model.as_ref().ok_or(InferenceError::NotLoaded)?;
+        let session = self.session.as_mut().ok_or(InferenceError::NotLoaded)?;
+        let capabilities = model.capabilities().map_err(adapter_error)?;
+        if options.translate_to_english && !capabilities.supports_translate {
+            return Err(InferenceError::UnsupportedTask(
+                "this transcribe.cpp model does not support translation".to_owned(),
+            ));
+        }
+        let run_options = RunOptions {
+            task: if options.translate_to_english {
+                Task::Translate
+            } else {
+                Task::Transcribe
+            },
+            timestamps: requested_timestamps(
+                options.word_timestamps,
+                capabilities.max_timestamp_kind,
+            ),
+            language: options.language_hint.clone(),
+            target_language: options.translate_to_english.then(|| "en".to_owned()),
+            vocabulary: options.hotwords.clone(),
+            ..RunOptions::default()
+        };
+        let transcript = if let Some(is_cancelled) = cancellation {
+            let native_token = transcribe_cpp::CancelToken::new();
+            session.set_cancel_token(&native_token);
+            let result = run_with_native_cancellation(&native_token, is_cancelled, || {
+                session
+                    .run(&audio.samples, &run_options)
+                    .map_err(adapter_error)
+            });
+            let aborted = native_token.is_cancelled() || session.was_aborted();
+            session.clear_cancel_token();
+            if aborted {
+                return Err(InferenceError::Cancelled);
+            }
+            result?
+        } else {
+            session
+                .run(&audio.samples, &run_options)
+                .map_err(adapter_error)?
+        };
+        transcript_segments(audio, transcript, options.language_hint.as_deref())
     }
 }
 
@@ -128,44 +188,37 @@ impl AsrEngine for TranscribeCppEngine {
         audio: &AudioBlock,
         options: &DecodeOptions,
     ) -> Result<Vec<Segment>, InferenceError> {
-        audio.validate()?;
         #[cfg(feature = "native")]
         {
-            let model = self.model.as_ref().ok_or(InferenceError::NotLoaded)?;
-            let session = self.session.as_mut().ok_or(InferenceError::NotLoaded)?;
-            let capabilities = model.capabilities().map_err(adapter_error)?;
-            if options.translate_to_english && !capabilities.supports_translate {
-                return Err(InferenceError::UnsupportedTask(
-                    "this transcribe.cpp model does not support translation".to_owned(),
-                ));
-            }
-            let timestamps =
-                requested_timestamps(options.word_timestamps, capabilities.max_timestamp_kind);
-            let transcript = session
-                .run(
-                    &audio.samples,
-                    &RunOptions {
-                        task: if options.translate_to_english {
-                            Task::Translate
-                        } else {
-                            Task::Transcribe
-                        },
-                        timestamps,
-                        language: options.language_hint.clone(),
-                        target_language: options.translate_to_english.then(|| "en".to_owned()),
-                        vocabulary: options.hotwords.clone(),
-                        ..RunOptions::default()
-                    },
-                )
-                .map_err(adapter_error)?;
-            transcript_segments(audio, transcript, options.language_hint.as_deref())
+            self.transcribe_native(audio, options, None)
         }
         #[cfg(not(feature = "native"))]
         {
+            let _ = audio;
             let _ = options;
             Err(InferenceError::UnsupportedDevice(
                 "transcribe.cpp support was not compiled into this build".to_owned(),
             ))
+        }
+    }
+
+    fn transcribe_with_cancellation(
+        &mut self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<Segment>, InferenceError> {
+        #[cfg(feature = "native")]
+        {
+            self.transcribe_native(audio, options, Some(is_cancelled))
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            if is_cancelled() {
+                Err(InferenceError::Cancelled)
+            } else {
+                self.transcribe(audio, options)
+            }
         }
     }
 
@@ -237,6 +290,36 @@ fn initialize_backends() -> Result<(), InferenceError> {
 #[cfg(feature = "native")]
 fn adapter_error(error: impl std::fmt::Display) -> InferenceError {
     InferenceError::Adapter(error.to_string())
+}
+
+#[cfg(feature = "native")]
+fn run_with_native_cancellation<T>(
+    native_token: &transcribe_cpp::CancelToken,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+    run: impl FnOnce() -> Result<T, InferenceError>,
+) -> Result<T, InferenceError> {
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher_token = native_token.clone();
+        let finished_ref = &finished;
+        let watcher = scope.spawn(move || {
+            while !finished_ref.load(Ordering::Acquire) {
+                if is_cancelled() {
+                    watcher_token.cancel();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let result = run();
+        finished.store(true, Ordering::Release);
+        watcher.join().map_err(|_| {
+            InferenceError::Adapter(
+                "transcribe.cpp cancellation watcher stopped unexpectedly".to_owned(),
+            )
+        })?;
+        result
+    })
 }
 
 #[cfg(feature = "native")]
@@ -554,6 +637,30 @@ mod tests {
             sample_rate_hz: 16_000,
             samples: vec![0.0; 32_000],
         }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_cancel_token_tracks_external_cancellation_during_a_running_call() {
+        let external_cancel = AtomicBool::new(false);
+        let native_token = transcribe_cpp::CancelToken::new();
+        let observer = native_token.clone();
+        let acknowledged = run_with_native_cancellation(
+            &native_token,
+            &|| external_cancel.load(Ordering::Acquire),
+            || {
+                external_cancel.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                while !observer.is_cancelled() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(observer.is_cancelled())
+            },
+        )
+        .expect("cancellation watcher completes");
+
+        assert!(acknowledged);
+        assert!(native_token.is_cancelled());
     }
 
     #[test]

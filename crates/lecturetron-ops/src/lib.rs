@@ -1642,6 +1642,7 @@ fn transcribe_speech_regions_in_range(
                     chunk.audio_end_seconds,
                     samples,
                     decode_options,
+                    control,
                 )
                 .map_err(|error| error.to_string())?;
                 next_region += 1;
@@ -1733,6 +1734,7 @@ fn transcribe_chunk(
     end_seconds: f64,
     samples: Vec<f32>,
     decode_options: &DecodeOptions,
+    control: &RunControl,
 ) -> Result<(), AudioError> {
     let cache_key = chunk_cache_key(plan_fingerprint, ordinal, start_seconds, end_seconds);
     if project
@@ -1748,7 +1750,8 @@ fn transcribe_chunk(
         samples,
     };
     let started = Instant::now();
-    let result = engine.transcribe(&block, decode_options);
+    let result =
+        engine.transcribe_with_cancellation(&block, decode_options, &|| control.is_cancelled());
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(segments) => project
@@ -1766,6 +1769,7 @@ fn transcribe_chunk(
             )
             .map_err(|error| AudioError::Consumer(error.to_string())),
         Err(error) => {
+            let cancelled = matches!(&error, InferenceError::Cancelled) && control.is_cancelled();
             let detail = error.to_string();
             project
                 .save_chunk(
@@ -1781,7 +1785,11 @@ fn transcribe_chunk(
                     },
                 )
                 .map_err(|save_error| AudioError::Consumer(save_error.to_string()))?;
-            Err(AudioError::Consumer(detail))
+            Err(AudioError::Consumer(if cancelled {
+                RUN_CANCELLED_MARKER.to_owned()
+            } else {
+                detail
+            }))
         }
     }
 }
@@ -1796,6 +1804,7 @@ mod tests {
     struct RecordingEngine {
         blocks: Vec<AudioBlock>,
         cancel_after_transcribe: Option<RunControl>,
+        cancel_during_inference: bool,
     }
 
     impl AsrEngine for RecordingEngine {
@@ -1817,6 +1826,24 @@ mod tests {
                 control.cancel();
             }
             Ok(Vec::new())
+        }
+
+        fn transcribe_with_cancellation(
+            &mut self,
+            audio: &AudioBlock,
+            options: &DecodeOptions,
+            is_cancelled: &(dyn Fn() -> bool + Sync),
+        ) -> Result<Vec<Segment>, InferenceError> {
+            if self.cancel_during_inference {
+                self.blocks.push(audio.clone());
+                if let Some(control) = self.cancel_after_transcribe.take() {
+                    control.cancel();
+                }
+                if is_cancelled() {
+                    return Err(InferenceError::Cancelled);
+                }
+            }
+            self.transcribe(audio, options)
         }
 
         fn unload(&mut self) -> Result<(), InferenceError> {
@@ -2754,6 +2781,7 @@ mod tests {
         let mut cancelling_engine = RecordingEngine {
             blocks: Vec::new(),
             cancel_after_transcribe: Some(control.clone()),
+            cancel_during_inference: false,
         };
         let cancelled = transcribe_speech_regions(
             &audio_path,
@@ -2899,6 +2927,59 @@ mod tests {
                 .state,
             "complete"
         );
+    }
+
+    #[test]
+    fn cancellation_during_inference_marks_the_chunk_for_retry() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project =
+            ProjectStore::create(root.path(), "Interrupted chunk").expect("project creation");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fake"),
+                model_artifact_path: None,
+                engine_id: Some("fake"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "fixture-audio",
+                plan_fingerprint: "cancel-in-flight-plan",
+            })
+            .expect("run starts");
+        let control = RunControl::default();
+        let mut engine = RecordingEngine {
+            cancel_after_transcribe: Some(control.clone()),
+            cancel_during_inference: true,
+            ..RecordingEngine::default()
+        };
+
+        let result = transcribe_chunk(
+            &mut engine,
+            &mut store,
+            &run_id,
+            "cancel-in-flight-plan",
+            0,
+            0.0,
+            2.0,
+            vec![0.0; 32_000],
+            &DecodeOptions::default(),
+            &control,
+        );
+
+        assert!(matches!(
+            &result,
+            Err(AudioError::Consumer(detail)) if detail == RUN_CANCELLED_MARKER
+        ));
+        let chunks = store.chunks(&run_id).expect("chunk diagnostics");
+        assert_eq!(chunks.len(), 1);
+        assert!(
+            chunks[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("cancelled"))
+        );
+        assert_eq!(terminal_run_state(result).0, "cancelled");
     }
 
     #[test]

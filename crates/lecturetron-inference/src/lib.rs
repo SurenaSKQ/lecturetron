@@ -76,6 +76,24 @@ pub trait AsrEngine: Send {
         options: &DecodeOptions,
     ) -> Result<Vec<Segment>, InferenceError>;
 
+    /// Transcribes a block with a cooperative cancellation predicate.
+    ///
+    /// Adapters that cannot interrupt an active model call may keep using
+    /// [`AsrEngine::transcribe`]; the workflow will still stop at the next
+    /// durable chunk boundary. Adapters with native cancellation can override
+    /// this method to stop the active call.
+    fn transcribe_with_cancellation(
+        &mut self,
+        audio: &AudioBlock,
+        options: &DecodeOptions,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<Segment>, InferenceError> {
+        if is_cancelled() {
+            return Err(InferenceError::Cancelled);
+        }
+        self.transcribe(audio, options)
+    }
+
     /// Releases runtime resources held by the adapter.
     fn unload(&mut self) -> Result<(), InferenceError>;
 
@@ -100,6 +118,8 @@ pub enum InferenceError {
     UnsupportedTask(String),
     #[error("engine is not loaded")]
     NotLoaded,
+    #[error("inference was cancelled")]
+    Cancelled,
     #[error("inference adapter failed: {0}")]
     Adapter(String),
 }
