@@ -3310,8 +3310,11 @@ dependencies = [
 name = "lecturetron-infer-transcribe"
 version = "0.1.0"
 dependencies = [
+ "lecturetron-audio",
  "lecturetron-domain",
  "lecturetron-inference",
+ "serde",
+ "serde_json",
  "transcribe-cpp",
 ]
 

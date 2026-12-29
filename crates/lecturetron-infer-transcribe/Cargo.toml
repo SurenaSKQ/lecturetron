@@ -15,3 +15,12 @@ vulkan = ["native", "transcribe-cpp/vulkan"]
 lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 transcribe-cpp = { workspace = true, optional = true }
+
+[dev-dependencies]
+lecturetron-audio = { path = "../lecturetron-audio" }
+serde.workspace = true
+serde_json = "1.0"
+
+[[example]]
+name = "backend_benchmark"
+required-features = ["vulkan"]
