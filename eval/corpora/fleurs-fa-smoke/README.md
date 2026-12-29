@@ -45,6 +45,7 @@ reference-weighted over these eight utterances only.
 | Qwen3-ASR 0.6B Q8_0 | Wavo / RX 5700 XT Vulkan | 34.04% | 63.13% | 38.42% | 66.67% |
 | Qwen3-ASR 1.7B Q8_0 | Wavo / RX 5700 XT Vulkan | 30.04% | 54.55% | 29.79% | 54.55% |
 | Qwen3-ASR 0.6B Q8_0 | transcribe.cpp / CPU | 43.93% | 71.72% | not run | not run |
+| Qwen3-ASR 0.6B Q8_0 | transcribe.cpp / RX 5700 XT Vulkan | 42.43% | 69.70% | not run | not run |
 | Whisper tiny Q8_0 | whisper.cpp / CPU | 49.56% | 95.96% | 66.71% | 99.49% |
 | Whisper tiny Q8_0 | whisper.cpp / RX 5700 XT Vulkan | 56.45% | 98.99% | 84.36% | 140.91% |
 
@@ -55,6 +56,14 @@ All eight runs reported CPU and returned one segment; combined recorded runtime
 was 47,334 ms for 129.92 seconds of audio (0.364 RTF). This is a local CPU
 adapter smoke comparison, not a quality qualification or a 4 GB/8 GB memory
 measurement.
+
+The transcribe.cpp Vulkan row used that same pinned artifact and the explicit
+AMD Radeon RX 5700 XT adapter. All eight runs completed, persisted one segment
+each, and recorded `{"api":"vulkan","adapter_id":"AMD Radeon RX 5700 XT"}`
+as the resolved device. Combined recorded inference time was 23,455 ms for
+129.92 seconds of audio (0.181 RTF). The runtime logged 805.3 MiB of model
+weights copied to Vulkan memory. This confirms VkCompute execution for this
+model and device; it is not a peak-memory measurement or a 4 GB fit result.
 
 A matched one-utterance Wavo CPU/Vulkan check used the same Qwen3-ASR 0.6B
 Q8_0 artifact (SHA-256 above), source digest, and effective settings apart
