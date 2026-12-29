@@ -4,11 +4,15 @@ use std::fs::File;
 use std::path::Path;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::audio::well_known::CODEC_ID_OPUS;
+use symphonia::core::codecs::registry::CodecRegistry;
+use symphonia::core::common::Tier;
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
+use symphonia_opus::OpusDecoder;
 
 use crate::{AudioError, OUTPUT_RATE, downmix, emit_resampled, flush_block};
 use lecturetron_inference::AudioBlock;
@@ -16,7 +20,7 @@ use lecturetron_inference::AudioBlock;
 /// Streams a supported audio container into bounded mono 16 kHz blocks.
 ///
 /// Supported formats are selected by the enabled Symphonia codecs: WAV, AIFF,
-/// CAF, FLAC, Ogg/Vorbis, MP3, AAC/MP4, ALAC, PCM, and ADPCM.
+/// CAF, FLAC, Ogg/Vorbis/Opus, MP3, AAC/MP4, ALAC, PCM, and ADPCM.
 pub fn stream_audio(
     path: impl AsRef<Path>,
     block_seconds: u32,
@@ -49,7 +53,11 @@ pub fn stream_audio(
         .as_ref()
         .and_then(|params| params.audio())
         .ok_or(AudioError::InvalidFormat)?;
-    let mut decoder = symphonia::default::get_codecs()
+    let is_opus = codec_params.codec == CODEC_ID_OPUS;
+    let mut codecs = CodecRegistry::new();
+    symphonia::default::register_enabled_codecs(&mut codecs);
+    codecs.register_audio_decoder_at_tier::<OpusDecoder>(Tier::Fallback);
+    let mut decoder = codecs
         .make_audio_decoder(codec_params, &AudioDecoderOptions::default())
         .map_err(|error| AudioError::Decode(error.to_string()))?;
 
@@ -74,7 +82,19 @@ pub fn stream_audio(
                 decoder.reset();
                 continue;
             }
-            Err(error) => return Err(AudioError::Decode(error.to_string())),
+            Err(SymphoniaError::IoError(error))
+                if is_opus
+                    && error.kind() == std::io::ErrorKind::UnexpectedEof
+                    && frame_index > 0 =>
+            {
+                // Some otherwise decodable Ogg/Opus messages omit a clean final
+                // page. Keep the packets already decoded instead of discarding
+                // the entire recording.
+                break;
+            }
+            Err(error) => {
+                return Err(AudioError::Decode(format!("reading audio packet: {error}")));
+            }
         };
         if packet.track_id != track_id {
             continue;
@@ -86,7 +106,11 @@ pub fn stream_audio(
                 decoder.reset();
                 continue;
             }
-            Err(error) => return Err(AudioError::Decode(error.to_string())),
+            Err(error) => {
+                return Err(AudioError::Decode(format!(
+                    "decoding audio packet: {error}"
+                )));
+            }
         };
         let sample_rate = decoded.spec().rate();
         let channels = decoded.spec().channels().count();
@@ -197,5 +221,29 @@ mod tests {
                     .all(|sample| sample.is_finite())
             );
         }
+    }
+
+    #[test]
+    fn decodes_ogg_opus_containers_into_bounded_blocks() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone.ogg.fixture");
+        let blocks = RefCell::new(Vec::new());
+        let sample_count = stream_audio(&path, 1, |block| {
+            blocks.borrow_mut().push(block);
+            Ok(())
+        })
+        .expect("Opus audio stream");
+        let blocks = blocks.into_inner();
+
+        assert!(
+            (15_000..=17_000).contains(&sample_count),
+            "Opus yielded {sample_count} canonical samples"
+        );
+        assert!(blocks.iter().all(|block| block.samples.len() <= 16_000));
+        assert!(
+            blocks
+                .iter()
+                .flat_map(|block| &block.samples)
+                .all(|sample| sample.is_finite())
+        );
     }
 }

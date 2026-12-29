@@ -12,6 +12,7 @@ lecturetron-inference = { path = "../lecturetron-inference" }
 rustfft.workspace = true
 serde.workspace = true
 symphonia.workspace = true
+symphonia-opus = "=0.1.3"
 thiserror.workspace = true
 
 [dev-dependencies]
