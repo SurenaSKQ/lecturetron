@@ -3633,9 +3633,9 @@ impl Workspace {
             || "Configuration unavailable".to_owned(),
             |config| {
                 if config.denoise.enabled {
-                    "Prepared during each run".to_owned()
+                    "Denoise on · applied per run".to_owned()
                 } else {
-                    "No denoise configured".to_owned()
+                    "Denoise off · resampled per run".to_owned()
                 }
             },
         );

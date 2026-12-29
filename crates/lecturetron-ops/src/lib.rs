@@ -816,19 +816,24 @@ pub fn workspace_snapshot(project_path: impl AsRef<Path>) -> Result<WorkspaceSna
     };
     let all_sources_unavailable =
         !sources.is_empty() && unavailable_source_ids.len() == sources.len();
-    let next_action =
-        if (sources.is_empty() || all_sources_unavailable) && latest_revision.is_none() {
-            WorkspaceNextAction::ImportAudio
-        } else if let Some(run) = &latest_run {
-            match run.state.as_str() {
-                "running" => WorkspaceNextAction::MonitorRun,
-                "paused" | "cancelled" | "failed" => WorkspaceNextAction::ResumeRun,
-                _ if latest_revision.is_none() => WorkspaceNextAction::ConfigureRun,
-                _ => workspace_revision_action(latest_revision.as_ref()),
-            }
-        } else {
-            workspace_revision_action(latest_revision.as_ref())
-        };
+    let next_action = if all_sources_unavailable {
+        latest_revision
+            .as_ref()
+            .map_or(WorkspaceNextAction::ImportAudio, |revision| {
+                workspace_revision_action(Some(revision))
+            })
+    } else if sources.is_empty() && latest_revision.is_none() {
+        WorkspaceNextAction::ImportAudio
+    } else if let Some(run) = &latest_run {
+        match run.state.as_str() {
+            "running" => WorkspaceNextAction::MonitorRun,
+            "paused" | "cancelled" | "failed" => WorkspaceNextAction::ResumeRun,
+            _ if latest_revision.is_none() => WorkspaceNextAction::ConfigureRun,
+            _ => workspace_revision_action(latest_revision.as_ref()),
+        }
+    } else {
+        workspace_revision_action(latest_revision.as_ref())
+    };
     Ok(WorkspaceSnapshot {
         schema_version: 3,
         project: summary,
