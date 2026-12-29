@@ -80,10 +80,7 @@ impl PersianNormalizer {
         if self.settings.drop_hallucinations && matches_any(text, &self.hallucination_patterns) {
             return true;
         }
-        if !text
-            .chars()
-            .any(|ch| is_arabic_letter(ch) || ch.is_ascii_alphabetic())
-        {
+        if !text.chars().any(char::is_alphabetic) {
             return true;
         }
         self.settings.min_segment_chars > 0
@@ -204,10 +201,7 @@ pub fn strip_tatweel(text: &str) -> String {
 
 pub fn persian_ratio(text: &str) -> f64 {
     let persian = text.chars().filter(|&ch| is_arabic_letter(ch)).count();
-    let total = text
-        .chars()
-        .filter(|&ch| is_persian_char(ch) || ch.is_ascii_alphabetic())
-        .count();
+    let total = text.chars().filter(|ch| ch.is_alphabetic()).count();
     if total == 0 {
         0.0
     } else {
@@ -615,6 +609,8 @@ mod tests {
     fn detects_persian_by_letter_ratio() {
         assert!(is_persian("این یک متن فارسی است"));
         assert!(!is_persian("this is english"));
+        assert!(!is_persian("فارسی это русский язык"));
+        assert!(!is_persian("فارسی école européenne"));
         assert_eq!(persian_ratio("123 …"), 0.0);
     }
 
@@ -634,6 +630,9 @@ mod tests {
         assert!(normalizer.should_drop("!!!"));
         assert!(normalizer.should_drop("123"));
         assert!(!normalizer.should_drop("درس"));
+        assert!(!normalizer.should_drop("добрый"));
+        assert!(!normalizer.should_drop("école"));
+        assert!(!normalizer.should_drop("你好"));
 
         let mut settings = EffectiveConfig::default().postprocess;
         settings.min_segment_chars = 4;
