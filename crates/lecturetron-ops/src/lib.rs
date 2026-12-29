@@ -62,8 +62,9 @@ use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_models::{
     ModelAdapter, ModelError, ModelMemoryMeasurement, ModelQualification, RuntimeCapability,
-    compatible_variants, runtime_capabilities_with_transcribe, validate_selection_with_transcribe,
-    verify_variant_artifact, whisper_cpp_variants,
+    compatible_variants, compatible_variants_for_language, runtime_capabilities_with_transcribe,
+    supports_language, validate_selection_with_transcribe, verify_variant_artifact,
+    whisper_cpp_variants,
 };
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RunResume, RunStart, RunSummary,
@@ -512,6 +513,19 @@ pub fn model_variants_for_device(device: &DevicePreference) -> Vec<ModelVariant>
         .collect()
 }
 
+/// Returns build/device-compatible model variants declared for a project
+/// language. Automatic language detection keeps all variants available.
+pub fn model_variants_for_device_and_language(
+    device: &DevicePreference,
+    language: Option<&str>,
+) -> Vec<ModelVariant> {
+    let report = model_catalog();
+    compatible_variants_for_language(&report.variants, &report.runtimes, device, language)
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
 /// Builds a bounded timeline snapshot through the shared audio workflow.
 pub fn waveform_snapshot(
     source_path: impl AsRef<Path>,
@@ -696,6 +710,7 @@ pub fn validate_model_selection(
     backend: AsrBackend,
     device: &DevicePreference,
     model_id: &str,
+    language: Option<&str>,
 ) -> Result<(), OpsError> {
     if ModelId::new(model_id).is_none() {
         return Err(OpsError::Run("model identifier cannot be empty".to_owned()));
@@ -729,6 +744,12 @@ pub fn validate_model_selection(
         .into_iter()
         .find(|variant| variant.adapter == adapter && variant.id == model_id)
     {
+        if !supports_language(&variant, language) {
+            return Err(OpsError::Model(ModelError::UnsupportedLanguage {
+                model: variant.id,
+                language: language.unwrap_or_default().to_owned(),
+            }));
+        }
         verify_variant_artifact(model_path, &variant)?;
     }
     Ok(())
@@ -1512,6 +1533,28 @@ mod tests {
                 .all(|variant| variant.adapter == ModelAdapter::Wavo)
         );
         assert!(model_variants_for_device(&DevicePreference::Cuda { device_index: 0 }).is_empty());
+        let persian_vulkan = model_variants_for_device_and_language(
+            &DevicePreference::Vulkan { adapter_id: None },
+            Some("fa-IR"),
+        );
+        assert!(
+            persian_vulkan
+                .iter()
+                .any(|variant| variant.id == "qwen3-asr-1.7b")
+        );
+        assert!(
+            !persian_vulkan
+                .iter()
+                .any(|variant| variant.id == "parakeet-v2")
+        );
+        assert_eq!(
+            model_variants_for_device_and_language(
+                &DevicePreference::Vulkan { adapter_id: None },
+                None,
+            )
+            .len(),
+            vulkan_variants.len()
+        );
     }
 
     #[test]
@@ -1552,7 +1595,8 @@ mod tests {
                 "no-local-artifact",
                 AsrBackend::Http,
                 &DevicePreference::Auto,
-                "server-model"
+                "server-model",
+                None,
             )
             .is_ok()
         );
@@ -1780,6 +1824,46 @@ mod tests {
             list_runs(&project.path)
                 .expect("read run history")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_catalog_model_without_declared_language_support() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let model_path = root.path().join("parakeet.gguf");
+        std::fs::write(&model_path, b"GGUFfixture").expect("write model fixture");
+
+        let result = validate_model_selection(
+            &model_path,
+            AsrBackend::Wavo,
+            &DevicePreference::Cpu,
+            "parakeet-v2",
+            Some("fa-IR"),
+        );
+
+        assert!(matches!(
+            result,
+            Err(OpsError::Model(ModelError::UnsupportedLanguage { .. }))
+        ));
+        assert!(
+            validate_model_selection(
+                &model_path,
+                AsrBackend::Wavo,
+                &DevicePreference::Cpu,
+                "parakeet-v2",
+                Some("en-US"),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_model_selection(
+                &model_path,
+                AsrBackend::Wavo,
+                &DevicePreference::Cpu,
+                "custom-model",
+                Some("fa"),
+            )
+            .is_ok()
         );
     }
 

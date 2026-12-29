@@ -12,13 +12,14 @@ use lecturetron_ops::{
     create_normalized_revision, create_project, delete_revision_segment, discover_http_asr_models,
     doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     fetch_model_variant_with_control, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_device,
-    preview_source_plan, profile_catalog, project_effective_config, publish_revision,
-    redo_revision_edit, reexport, relink_audio_source, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
-    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
-    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
-    validate_http_asr_settings, validate_model_selection, workspace_snapshot,
+    merge_revision_segments, model_catalog, model_id_for_artifact_path,
+    model_variants_for_device_and_language, preview_source_plan, profile_catalog,
+    project_effective_config, publish_revision, redo_revision_edit, reexport, relink_audio_source,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
+    set_project_config, split_revision_segment, transcribe_range_with_control,
+    transcribe_source_with_control, undo_revision_edit, validate_http_asr_settings,
+    validate_model_selection, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -119,6 +120,11 @@ enum ModelsCommand {
     Compatible {
         #[arg(long, value_enum, default_value_t)]
         device: ModelDeviceArg,
+        #[arg(
+            long,
+            help = "Filter declared support by language code, such as fa or en-US"
+        )]
+        language: Option<String>,
     },
     Fetch {
         variant_id: String,
@@ -524,6 +530,7 @@ enum Output {
     Models(ModelCatalogReport),
     CompatibleModels {
         device: ModelDeviceArg,
+        language: Option<String>,
         models: Vec<ModelVariant>,
     },
     ModelArtifact(ModelFetchSummary),
@@ -712,10 +719,11 @@ fn run(cli: Cli) -> Result<(), CliError> {
         })?),
         Command::Models { command: None } => Output::Models(model_catalog()),
         Command::Models {
-            command: Some(ModelsCommand::Compatible { device }),
+            command: Some(ModelsCommand::Compatible { device, language }),
         } => Output::CompatibleModels {
             device,
-            models: model_variants_for_device(&device.into()),
+            models: model_variants_for_device_and_language(&device.into(), language.as_deref()),
+            language,
         },
         Command::Models {
             command:
@@ -1276,7 +1284,16 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
     }
     let model_path = resolve_eval_model_path(model_path, backend, model_id)?;
     validate_eval_model_path(&model_path, backend)?;
-    validate_model_selection(&model_path, backend, &device, model_id)?;
+    validate_model_selection(&model_path, backend, &device, model_id, None)?;
+    for item in &corpus.items {
+        validate_model_selection(
+            &model_path,
+            backend,
+            &device,
+            model_id,
+            Some(&item.language),
+        )?;
+    }
     if backend == AsrBackend::Http {
         validate_http_asr_settings(http_base_url, model_id, http_timeout_seconds)?;
     }
@@ -1422,7 +1439,11 @@ fn print_text(output: Output) {
     match output {
         Output::Doctor(report) => print_doctor(report),
         Output::Models(report) => print_models(report),
-        Output::CompatibleModels { device, models } => print_compatible_models(device, models),
+        Output::CompatibleModels {
+            device,
+            language,
+            models,
+        } => print_compatible_models(device, language.as_deref(), models),
         Output::ModelArtifact(artifact) => {
             println!("Model variant: {}", artifact.variant_id);
             println!("Path: {}", artifact.path.display());
@@ -1923,8 +1944,15 @@ fn print_models(report: ModelCatalogReport) {
     }
 }
 
-fn print_compatible_models(device: ModelDeviceArg, models: Vec<ModelVariant>) {
-    println!("Compatible models for {device:?}:");
+fn print_compatible_models(
+    device: ModelDeviceArg,
+    language: Option<&str>,
+    models: Vec<ModelVariant>,
+) {
+    println!(
+        "Compatible models for {device:?} and language {}:",
+        language.unwrap_or("auto")
+    );
     if models.is_empty() {
         println!("No catalog variants are available for this device in the current build.");
         return;
@@ -1963,6 +1991,44 @@ mod tests {
             resolve_eval_model_path(None, AsrBackend::Wavo, "local-whisper"),
             Err(CliError::EvaluationModelPathRequired)
         ));
+    }
+
+    #[test]
+    fn eval_language_mismatch_fails_before_creating_output_or_state() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio = root.path().join("audio.wav");
+        let reference = root.path().join("reference.txt");
+        let manifest = root.path().join("manifest.toml");
+        let model_path = root.path().join("parakeet.gguf");
+        let output_dir = root.path().join("hypotheses");
+        let state_dir = root.path().join("state");
+        std::fs::write(&audio, b"audio placeholder").expect("audio fixture exists");
+        std::fs::write(&reference, "سلام").expect("reference fixture exists");
+        std::fs::write(&model_path, b"GGUFfixture").expect("GGUF fixture exists");
+        std::fs::write(
+            &manifest,
+            "name = \"Persian evaluation\"\n\n[[item]]\nid = \"one\"\naudio = \"audio.wav\"\nreference = \"reference.txt\"\nlanguage = \"fa\"\nseconds = 1.0\n",
+        )
+        .expect("manifest writes");
+
+        let result = run_eval_corpus(EvalRunRequest {
+            manifest_path: &manifest,
+            model_id: "parakeet-v2",
+            model_path: Some(&model_path),
+            backend: AsrBackend::Wavo,
+            http_base_url: "http://127.0.0.1:8080/v1",
+            http_api_key_env: "",
+            http_timeout_seconds: 10,
+            http_response_format: ResponseFormat::Json,
+            output_dir: &output_dir,
+            state_dir: &state_dir,
+            profile: None,
+            device: DevicePreference::Cpu,
+        });
+
+        assert!(result.is_err());
+        assert!(!output_dir.exists());
+        assert!(!state_dir.exists());
     }
 
     #[test]
@@ -3062,6 +3128,8 @@ mod tests {
             "compatible",
             "--device",
             "vulkan",
+            "--language",
+            "fa-IR",
         ])
         .expect("device-filtered model query is valid");
         assert!(cli.json);
@@ -3069,9 +3137,10 @@ mod tests {
             cli.command,
             Command::Models {
                 command: Some(ModelsCommand::Compatible {
-                    device: ModelDeviceArg::Vulkan
+                    device: ModelDeviceArg::Vulkan,
+                    language: Some(language),
                 })
-            }
+            } if language == "fa-IR"
         ));
         assert_eq!(
             DevicePreference::from(ModelDeviceArg::Cuda),

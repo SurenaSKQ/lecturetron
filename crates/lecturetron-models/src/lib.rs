@@ -325,6 +325,8 @@ pub enum ModelError {
         adapter: &'static str,
         device: &'static str,
     },
+    #[error("model {model} does not declare support for language {language}")]
+    UnsupportedLanguage { model: String, language: String },
 }
 
 /// Verifies a local artifact against the checksum pinned by its catalog variant.
@@ -452,6 +454,45 @@ pub fn compatible_variants<'a>(
                     && requested_api.is_none_or(|api| runtime.compute_apis.iter().any(|v| v == api))
             })
         })
+        .collect()
+}
+
+/// Returns whether a catalog variant is declared to support the requested
+/// language. `None`, `auto`, and `multilingual` leave language selection open.
+pub fn supports_language(variant: &ModelVariant, requested: Option<&str>) -> bool {
+    let Some(requested) = requested
+        .map(str::trim)
+        .filter(|language| !language.is_empty())
+    else {
+        return true;
+    };
+    if requested.eq_ignore_ascii_case("auto") || requested.eq_ignore_ascii_case("multilingual") {
+        return true;
+    }
+    let requested = requested
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    variant.language_tags.iter().any(|tag| {
+        tag.eq_ignore_ascii_case("multilingual")
+            || tag
+                .split(['-', '_'])
+                .next()
+                .is_some_and(|language| language.eq_ignore_ascii_case(&requested))
+    })
+}
+
+/// Filters build/device-compatible variants by their declared language tags.
+pub fn compatible_variants_for_language<'a>(
+    variants: &'a [ModelVariant],
+    runtimes: &[RuntimeCapability],
+    device: &DevicePreference,
+    language: Option<&str>,
+) -> Vec<&'a ModelVariant> {
+    compatible_variants(variants, runtimes, device)
+        .into_iter()
+        .filter(|variant| supports_language(variant, language))
         .collect()
 }
 
@@ -848,6 +889,52 @@ mod tests {
         );
         assert_eq!(vulkan.len(), 1);
         assert_eq!(vulkan[0].adapter, ModelAdapter::Wavo);
+    }
+
+    #[test]
+    fn language_filter_matches_locale_codes_and_keeps_auto_open() {
+        let persian = variant(ModelAdapter::Wavo, ModelArtifactFormat::Gguf, "persian");
+        let english_only = ModelVariant {
+            language_tags: vec!["en".to_owned()],
+            ..variant(ModelAdapter::Wavo, ModelArtifactFormat::Gguf, "english")
+        };
+
+        assert!(supports_language(&persian, Some("fa-IR")));
+        assert!(supports_language(&persian, Some("FA_ir")));
+        assert!(supports_language(&persian, Some("auto")));
+        assert!(supports_language(&persian, None));
+        assert!(!supports_language(&english_only, Some("fa")));
+        assert!(supports_language(&english_only, Some("en-US")));
+    }
+
+    #[test]
+    fn compatible_language_filter_composes_with_device_and_build_support() {
+        let variants = vec![
+            variant(ModelAdapter::Wavo, ModelArtifactFormat::Gguf, "persian"),
+            ModelVariant {
+                language_tags: vec!["en".to_owned()],
+                ..variant(ModelAdapter::Wavo, ModelArtifactFormat::Gguf, "english")
+            },
+        ];
+        let runtimes = runtime_capabilities(false, false, false);
+        let filtered = compatible_variants_for_language(
+            &variants,
+            &runtimes,
+            &DevicePreference::Cpu,
+            Some("fa-IR"),
+        );
+
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "persian");
+        assert!(
+            compatible_variants_for_language(
+                &variants,
+                &runtimes,
+                &DevicePreference::Cuda { device_index: 0 },
+                Some("fa"),
+            )
+            .is_empty()
+        );
     }
 
     #[test]

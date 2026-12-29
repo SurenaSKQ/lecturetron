@@ -53,10 +53,17 @@ impl Workspace {
         }
         let mut devices = diagnostics.devices.clone();
         sort_diagnostic_devices(&mut devices, self.diagnostic_sort);
-        let compatible_model_ids: Vec<_> = model_variants_for_device(&config.model.device)
+        let device_compatible_model_ids: Vec<_> = model_variants_for_device(&config.model.device)
             .into_iter()
             .map(|variant| variant.id)
             .collect();
+        let compatible_model_ids: Vec<_> = model_variants_for_device_and_language(
+            &config.model.device,
+            config.model.language.as_deref(),
+        )
+        .into_iter()
+        .map(|variant| variant.id)
+        .collect();
         let model_name = config.model.model_id.as_deref().unwrap_or("Automatic");
         let selected_variant = self.model_catalog.as_ref().and_then(|catalog| {
             config.model.model_id.as_deref().and_then(|model_id| {
@@ -991,8 +998,12 @@ impl Workspace {
                             let selected_model_id = variant.id.clone();
                             let keyboard_model_id = variant.id.clone();
                             let selected = config.model.model_id.as_deref() == Some(&variant.id);
-                            let device_compatible =
-                                compatible_model_ids.iter().any(|id| id == &variant.id);
+                            let device_compatible = device_compatible_model_ids
+                                .iter()
+                                .any(|id| id == &variant.id);
+                            let language_compatible =
+                                supports_language(variant, config.model.language.as_deref());
+                            let selectable = device_compatible && language_compatible;
                             let runtime = catalog
                                 .runtimes
                                 .iter()
@@ -1012,6 +1023,12 @@ impl Workspace {
                                 &diagnostics.devices,
                                 config.model.max_vram_gb,
                             );
+                            let language_state = if language_compatible {
+                                "language supported"
+                            } else {
+                                "language unsupported"
+                            };
+                            let language_tags = variant.language_tags.join("/");
                             div()
                                 .flex()
                                 .flex_row()
@@ -1023,7 +1040,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .child(format!(
-                                    "{} · {:?} · {:?} · {:?} · {} MB · {} ({}) · {}",
+                                    "{} · {:?} · {:?} · {:?} · {} MB · {} ({}) · {} · {} · {}",
                                     variant.id,
                                     variant.adapter,
                                     variant.qualification,
@@ -1031,7 +1048,9 @@ impl Workspace {
                                     variant.artifact_bytes / 1_000_000,
                                     runtime_state,
                                     runtime_apis,
-                                    fit_state
+                                    fit_state,
+                                    language_state,
+                                    language_tags,
                                 ))
                                 .child(
                                     div()
@@ -1042,7 +1061,7 @@ impl Workspace {
                                         .border_1()
                                         .border_color(rgb(if selected { c.teal } else { c.line }))
                                         .aria_label(format!("Select {} as the project model", variant.id))
-                                        .when(editing_enabled && device_compatible, |this| {
+                                        .when(editing_enabled && selectable, |this| {
                                             this.cursor_pointer()
                                                 .focusable()
                                                 .focus_visible(|style| {
@@ -1059,12 +1078,16 @@ impl Workspace {
                                         })
                                         .child(if selected && !device_compatible {
                                             "Selected · unavailable for device"
+                                        } else if selected && !language_compatible {
+                                            "Selected · language unsupported"
                                         } else if selected {
                                             "Selected"
                                         } else if !editing_enabled {
                                             "Preview only"
                                         } else if !device_compatible {
                                             "Unavailable for device"
+                                        } else if !language_compatible {
+                                            "Unavailable for language"
                                         } else {
                                             "Select"
                                         }),
@@ -1079,7 +1102,7 @@ impl Workspace {
                                         .border_color(rgb(c.blue))
                                         .when(self.model_fetch_active, |this| this.text_color(rgb(c.muted)))
                                         .aria_label(format!("Download model {}", variant.id))
-                                        .when(device_compatible && runtime.is_some_and(|runtime| runtime.build_enabled), |this| {
+                                        .when(selectable && runtime.is_some_and(|runtime| runtime.build_enabled), |this| {
                                             this.cursor_pointer()
                                                 .focusable()
                                                 .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
@@ -1094,7 +1117,7 @@ impl Workspace {
                                         })
                                         .child(if self.model_fetch_active {
                                             "Busy"
-                                        } else if device_compatible && runtime.is_some_and(|runtime| runtime.build_enabled) {
+                                        } else if selectable && runtime.is_some_and(|runtime| runtime.build_enabled) {
                                             "Download"
                                         } else {
                                             "Unavailable"

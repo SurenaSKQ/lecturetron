@@ -85,7 +85,13 @@ fn transcribe_source_in_range_with_control(
     let model_id = ModelId::new(model_id_text)
         .ok_or_else(|| OpsError::Run("model identifier cannot be empty".to_owned()))?;
     if backend != AsrBackend::Http {
-        validate_model_selection(request.model_path, backend, &device, model_id_text)?;
+        validate_model_selection(
+            request.model_path,
+            backend,
+            &device,
+            model_id_text,
+            config.model.language.as_deref(),
+        )?;
     }
     let (model_artifact_path, model_artifact_path_text, model_artifact_digest) =
         if backend == AsrBackend::Http {
