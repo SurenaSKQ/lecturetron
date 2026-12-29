@@ -39,8 +39,8 @@ pub use workspace::{
 };
 
 use lecturetron_audio::{
-    AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, SpeechRegion,
-    WaveformBucket, plan_chunks, stream_audio, stream_waveform,
+    AudioDenoiser, AudioError, DEFAULT_BLOCK_SECONDS, EnergyVad, EnergyVadConfig, PlannedChunk,
+    SpeechRegion, WaveformBucket, plan_chunks, stream_audio, stream_waveform,
 };
 use lecturetron_config::{
     ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, ResponseFormat, Runtime, Task,
@@ -1164,12 +1164,11 @@ fn transcribe_chunk(
         samples,
     };
     let started = Instant::now();
-    let result =
-        engine.transcribe_with_cancellation(&block, decode_options, &|| control.is_cancelled());
+    let result = transcribe_with_oom_recovery(engine, &block, decode_options, control, 0);
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
-        Ok(segments) => project
-            .save_chunk(
+        Ok((segments, oom_retry_count)) => project
+            .save_chunk_with_oom_retries(
                 run_id,
                 ChunkSave {
                     ordinal,
@@ -1180,13 +1179,14 @@ fn transcribe_chunk(
                     error: None,
                     cache_key: &cache_key,
                 },
+                oom_retry_count,
             )
             .map_err(|error| AudioError::Consumer(error.to_string())),
-        Err(error) => {
+        Err((error, oom_retry_count)) => {
             let cancelled = matches!(&error, InferenceError::Cancelled) && control.is_cancelled();
             let detail = error.to_string();
             project
-                .save_chunk(
+                .save_chunk_with_oom_retries(
                     run_id,
                     ChunkSave {
                         ordinal,
@@ -1197,6 +1197,7 @@ fn transcribe_chunk(
                         error: Some(&detail),
                         cache_key: &cache_key,
                     },
+                    oom_retry_count,
                 )
                 .map_err(|save_error| AudioError::Consumer(save_error.to_string()))?;
             Err(AudioError::Consumer(if cancelled {
@@ -1205,6 +1206,96 @@ fn transcribe_chunk(
                 detail
             }))
         }
+    }
+}
+
+const OOM_RETRY_MAX_DEPTH: u8 = 4;
+const OOM_RETRY_MIN_SAMPLES: usize = 2 * 16_000;
+const OOM_RETRY_OVERLAP_SECONDS: f64 = 0.3;
+
+/// Retries typed allocation failures on smaller overlapping audio windows.
+/// The retry tree is bounded, and all leaves are merged back into one durable
+/// planned chunk so resume/cache identity stays tied to the original plan.
+fn transcribe_with_oom_recovery(
+    engine: &mut dyn AsrEngine,
+    audio: &AudioBlock,
+    options: &DecodeOptions,
+    control: &RunControl,
+    depth: u8,
+) -> Result<(Vec<Segment>, u32), (InferenceError, u32)> {
+    match engine.transcribe_with_cancellation(audio, options, &|| control.is_cancelled()) {
+        Ok(segments) => Ok((segments, 0)),
+        Err(InferenceError::OutOfMemory(_))
+            if depth < OOM_RETRY_MAX_DEPTH && audio.samples.len() >= OOM_RETRY_MIN_SAMPLES =>
+        {
+            let midpoint_sample = audio.samples.len() / 2;
+            let rate = usize::try_from(audio.sample_rate_hz)
+                .unwrap_or(16_000)
+                .max(1);
+            let overlap_samples = ((rate as f64 * OOM_RETRY_OVERLAP_SECONDS).round() as usize)
+                .min(midpoint_sample / 2);
+            let left_end = midpoint_sample.saturating_add(overlap_samples);
+            let right_start = midpoint_sample.saturating_sub(overlap_samples);
+            let midpoint_seconds = audio.start_seconds + midpoint_sample as f64 / rate as f64;
+            let left_audio_end = audio.start_seconds + left_end as f64 / rate as f64;
+            let left_result = {
+                let left = AudioBlock {
+                    block_id: format!("{}:oom:{}:left", audio.block_id, depth + 1),
+                    start_seconds: audio.start_seconds,
+                    sample_rate_hz: audio.sample_rate_hz,
+                    samples: audio.samples[..left_end].to_vec(),
+                };
+                transcribe_with_oom_recovery(engine, &left, options, control, depth + 1)
+            };
+            let (left_segments, left_retries) = match left_result {
+                Ok(result) => result,
+                Err((error, retries)) => {
+                    return Err((error, retries.saturating_add(1)));
+                }
+            };
+            let right_audio_start = audio.start_seconds + right_start as f64 / rate as f64;
+            let right_result = {
+                let right = AudioBlock {
+                    block_id: format!("{}:oom:{}:right", audio.block_id, depth + 1),
+                    start_seconds: right_audio_start,
+                    sample_rate_hz: audio.sample_rate_hz,
+                    samples: audio.samples[right_start..].to_vec(),
+                };
+                transcribe_with_oom_recovery(engine, &right, options, control, depth + 1)
+            };
+            let (right_segments, right_retries) = match right_result {
+                Ok(result) => result,
+                Err((error, retries)) => {
+                    return Err((
+                        error,
+                        left_retries.saturating_add(retries).saturating_add(2),
+                    ));
+                }
+            };
+            let plan = [
+                PlannedChunk {
+                    ordinal: 0,
+                    core_start_seconds: audio.start_seconds,
+                    core_end_seconds: midpoint_seconds,
+                    audio_start_seconds: audio.start_seconds,
+                    audio_end_seconds: left_audio_end,
+                },
+                PlannedChunk {
+                    ordinal: 1,
+                    core_start_seconds: midpoint_seconds,
+                    core_end_seconds: audio.start_seconds + audio.duration_seconds(),
+                    audio_start_seconds: right_audio_start,
+                    audio_end_seconds: audio.start_seconds + audio.duration_seconds(),
+                },
+            ];
+            let results = BTreeMap::from([(0, left_segments), (1, right_segments)]);
+            let (segments, _) = merge::merge_chunk_results(&results, &plan, 8);
+            Ok((
+                segments,
+                left_retries.saturating_add(right_retries).saturating_add(2),
+            ))
+        }
+        Err(error) => Err((error, 0)),
     }
 }
 
@@ -1272,6 +1363,91 @@ mod tests {
                 detail: None,
             }
         }
+    }
+
+    struct MemoryLimitedEngine {
+        max_samples: usize,
+        successful_windows: Vec<usize>,
+    }
+
+    impl AsrEngine for MemoryLimitedEngine {
+        fn descriptor(&self) -> Option<&lecturetron_domain::EngineDescriptor> {
+            None
+        }
+
+        fn load(&mut self, _model_path: &Path) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn transcribe(
+            &mut self,
+            audio: &AudioBlock,
+            _options: &DecodeOptions,
+        ) -> Result<Vec<Segment>, InferenceError> {
+            if audio.samples.len() > self.max_samples {
+                return Err(InferenceError::OutOfMemory(
+                    "test budget exceeded".to_owned(),
+                ));
+            }
+            self.successful_windows.push(audio.samples.len());
+            Ok(vec![Segment {
+                id: SegmentId::new(format!("{}:segment", audio.block_id))
+                    .expect("test segment ID is valid"),
+                start_seconds: audio.start_seconds,
+                end_seconds: audio.start_seconds + audio.duration_seconds(),
+                text: "speech tokens".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            }])
+        }
+
+        fn unload(&mut self) -> Result<(), InferenceError> {
+            Ok(())
+        }
+
+        fn health(&self) -> EngineHealth {
+            EngineHealth {
+                ready: true,
+                detail: None,
+            }
+        }
+    }
+
+    #[test]
+    fn oom_recovery_retries_smaller_overlapping_windows_and_merges_them() {
+        let mut engine = MemoryLimitedEngine {
+            max_samples: 3 * 16_000,
+            successful_windows: Vec::new(),
+        };
+        let audio = AudioBlock {
+            block_id: "planned-chunk".to_owned(),
+            start_seconds: 10.0,
+            sample_rate_hz: 16_000,
+            samples: vec![0.0; 8 * 16_000],
+        };
+
+        let (segments, retry_count) = transcribe_with_oom_recovery(
+            &mut engine,
+            &audio,
+            &DecodeOptions::default(),
+            &RunControl::default(),
+            0,
+        )
+        .expect("smaller windows fit the fake engine budget");
+
+        assert_eq!(retry_count, 6);
+        assert_eq!(engine.successful_windows.len(), 4);
+        assert!(
+            engine
+                .successful_windows
+                .iter()
+                .all(|samples| *samples <= 3 * 16_000)
+        );
+        assert!(!segments.is_empty());
+        assert!(segments.iter().all(|segment| segment.start_seconds >= 10.0));
+        assert!(segments.iter().all(|segment| segment.end_seconds <= 18.0));
     }
 
     #[test]

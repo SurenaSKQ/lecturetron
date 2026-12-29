@@ -1067,6 +1067,16 @@ impl ProjectStore {
 
     /// Atomically saves one completed or failed chunk and its engine segments.
     pub fn save_chunk(&mut self, run_id: &RunId, chunk: ChunkSave<'_>) -> Result<(), ProjectError> {
+        self.save_chunk_with_oom_retries(run_id, chunk, 0)
+    }
+
+    /// Atomically saves one chunk and records bounded in-memory OOM recovery attempts.
+    pub fn save_chunk_with_oom_retries(
+        &mut self,
+        run_id: &RunId,
+        chunk: ChunkSave<'_>,
+        oom_retry_count: u32,
+    ) -> Result<(), ProjectError> {
         if !chunk.start_seconds.is_finite()
             || !chunk.end_seconds.is_finite()
             || chunk.start_seconds < 0.0
@@ -1087,6 +1097,7 @@ impl ProjectStore {
             "elapsed_ms": chunk.elapsed_ms,
             "segment_count": chunk.segments.len(),
             "word_count": chunk.segments.iter().map(|segment| segment.words.len()).sum::<usize>(),
+            "oom_retry_count": oom_retry_count,
         }))
         .map_err(|failure| ProjectError::InvalidRunData(failure.to_string()))?;
         let chunk_id = format!("{}:{}", run_id.as_str(), chunk.ordinal);

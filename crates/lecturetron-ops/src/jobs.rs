@@ -359,7 +359,16 @@ pub fn run_detail_snapshot(
                     .and_then(|value| value.get("word_count"))
                     .and_then(serde_json::Value::as_u64)
                     .and_then(|value| usize::try_from(value).ok()),
-                retry_count: u64::try_from(chunk.attempts.saturating_sub(1)).unwrap_or_default(),
+                retry_count: u64::try_from(chunk.attempts.saturating_sub(1))
+                    .unwrap_or_default()
+                    .saturating_add(
+                        chunk
+                            .diagnostics
+                            .as_ref()
+                            .and_then(|value| value.get("oom_retry_count"))
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or_default(),
+                    ),
                 error: chunk.error,
             }
         })
@@ -472,22 +481,36 @@ mod tests {
                 confidence: Some(0.8),
             }],
         };
-        for _ in 0..2 {
-            store
-                .save_chunk(
-                    &run_id,
-                    ChunkSave {
-                        ordinal: 0,
-                        start_seconds: 0.0,
-                        end_seconds: 2.0,
-                        segments: std::slice::from_ref(&segment),
-                        elapsed_ms: 1_000,
-                        error: None,
-                        cache_key: "chunk-key",
-                    },
-                )
-                .expect("chunk attempt saves");
-        }
+        store
+            .save_chunk_with_oom_retries(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    segments: std::slice::from_ref(&segment),
+                    elapsed_ms: 1_000,
+                    error: None,
+                    cache_key: "chunk-key",
+                },
+                3,
+            )
+            .expect("chunk with OOM retries saves");
+        store
+            .save_chunk_with_oom_retries(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    segments: std::slice::from_ref(&segment),
+                    elapsed_ms: 1_000,
+                    error: None,
+                    cache_key: "chunk-key",
+                },
+                3,
+            )
+            .expect("second chunk attempt saves");
 
         let detail = run_detail_snapshot(&project.path, run_id.as_str()).expect("run details load");
         assert_eq!(detail.run.id, run_id);
@@ -496,6 +519,6 @@ mod tests {
         assert_eq!(detail.chunks[0].realtime_factor, Some(0.5));
         assert_eq!(detail.chunks[0].segment_count, Some(1));
         assert_eq!(detail.chunks[0].word_count, Some(1));
-        assert_eq!(detail.chunks[0].retry_count, 1);
+        assert_eq!(detail.chunks[0].retry_count, 4);
     }
 }
