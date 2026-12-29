@@ -3169,6 +3169,107 @@ mod tests {
     }
 
     #[test]
+    fn imported_revision_rolls_back_segments_when_review_metadata_is_invalid() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Atomic revision").expect("project");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("fixture-model"),
+                model_artifact_path: None,
+                engine_id: Some("fixture-engine"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "atomic-revision-plan",
+            })
+            .expect("run starts");
+        let segment = Segment {
+            id: SegmentId::new("atomic-segment").expect("segment ID"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "hello".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        };
+        store
+            .finish_run_with_segments(
+                &run_id,
+                "complete",
+                10,
+                None,
+                Some(std::slice::from_ref(&segment)),
+            )
+            .expect("engine revision materializes");
+        let source_id = store.runs().expect("runs")[0]
+            .output_revision_id
+            .clone()
+            .expect("engine revision ID");
+        let imported_id = RevisionId::new("atomic-imported-revision").expect("revision ID");
+        let missing_segment_id = SegmentId::new("missing-segment").expect("missing segment ID");
+        let invalid_review = [ImportedReviewItem {
+            segment_id: &missing_segment_id,
+            kind: "flag",
+            body: "should not persist",
+            resolved: false,
+        }];
+
+        let result = store.import_revision_snapshot(ImportedRevision {
+            id: &imported_id,
+            parent_id: Some(&source_id),
+            source_id: &source_id,
+            name: "Imported draft",
+            author_label: "test",
+            status: "draft",
+            segments: std::slice::from_ref(&segment),
+            review_items: &invalid_review,
+        });
+
+        assert!(matches!(result, Err(ProjectError::InvalidRunData(_))));
+        assert_eq!(
+            store.revisions().expect("revisions after rollback").len(),
+            1
+        );
+        assert!(store.revision_snapshot(&imported_id).is_err());
+
+        let valid_review = [ImportedReviewItem {
+            segment_id: &segment.id,
+            kind: "flag",
+            body: "saved after rollback",
+            resolved: false,
+        }];
+        store
+            .import_revision_snapshot(ImportedRevision {
+                id: &imported_id,
+                parent_id: Some(&source_id),
+                source_id: &source_id,
+                name: "Imported draft",
+                author_label: "test",
+                status: "draft",
+                segments: std::slice::from_ref(&segment),
+                review_items: &valid_review,
+            })
+            .expect("same revision ID can be saved after rollback");
+        assert_eq!(
+            store
+                .revision_snapshot(&imported_id)
+                .expect("committed imported revision")
+                .segments,
+            vec![segment]
+        );
+        assert_eq!(
+            store
+                .review_items(&imported_id)
+                .expect("review items")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn rejects_non_json_effective_run_configuration() {
         let root = tempfile::tempdir().expect("temporary root");
         let project = ProjectStore::create(root.path(), "Invalid run").expect("project creation");
