@@ -20,17 +20,18 @@ use lecturetron_config::{DenoiseMethod, EffectiveConfig, Loudness, VadBackend};
 use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference};
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
-    AsrBackend, DoctorReport, ExportFormat, ExportRequest, ModelCatalogReport, ModelFetchProgress,
-    ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl, RunDetailSnapshot,
-    RunRequest, WaveformSnapshot, WorkspaceSnapshot, add_audio_source, add_revision_review_item,
-    compare_revisions, create_draft_revision, create_project, delete_revision_segment,
-    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
-    fetch_model_variant_with_progress, list_projects, list_runs, merge_revision_segments,
-    model_catalog, model_id_for_artifact_path, model_variants_for_device, profile_catalog,
-    project_effective_config, project_source_path, project_waveform_snapshot, publish_revision,
-    redo_revision_edit, reexport, resolve_revision_review_item, restore_engine_segment,
-    revision_catalog, revision_edit_history_state, revision_review_items, revision_snapshot,
-    run_detail_snapshot, set_project_config, split_revision_segment, transcribe_range_with_control,
+    AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
+    ModelFetchProgress, ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl,
+    RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceSnapshot, add_audio_source,
+    add_revision_review_item, compare_revisions, create_draft_revision, create_project,
+    delete_revision_segment, doctor_report, edit_revision_segment, effective_config,
+    export_history, export_revision, fetch_model_variant_with_progress, import_python_project,
+    list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
+    model_variants_for_device, profile_catalog, project_effective_config, project_source_path,
+    project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
+    set_project_config, split_revision_segment, transcribe_range_with_control,
     transcribe_source_with_control, undo_revision_edit, workspace_snapshot,
 };
 use lecturetron_project::{
@@ -58,6 +59,7 @@ const AUDIO_SEGMENT_PAGE_SIZE: usize = 200;
 #[derive(Clone, Copy)]
 enum PaletteCommand {
     NewProject,
+    ImportPython,
     AddAudio,
     StartRun,
     PauseRun,
@@ -66,8 +68,9 @@ enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, &'static str); 12] = [
+    const ALL: [(Self, &'static str); 13] = [
         (Self::NewProject, "Create project"),
+        (Self::ImportPython, "Import Python project"),
         (Self::AddAudio, "Add or import audio"),
         (Self::StartRun, "Start transcription run"),
         (Self::PauseRun, "Pause active run after chunk"),
@@ -252,6 +255,7 @@ struct Workspace {
     project_creation_open: bool,
     project_name_input: Entity<InputState>,
     project_audio_files: Vec<PathBuf>,
+    project_import_active: bool,
 }
 
 impl Workspace {
@@ -321,6 +325,7 @@ impl Workspace {
             project_creation_open: false,
             project_name_input,
             project_audio_files: Vec::new(),
+            project_import_active: false,
         }
     }
 
@@ -578,6 +583,76 @@ impl Workspace {
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn import_python_project(&mut self, cx: &mut Context<Self>) {
+        if self.project_import_active {
+            return;
+        }
+        self.project_import_active = true;
+        self.error = None;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a LectureTron Python project folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = receiver.await;
+            let source = this.update(cx, |workspace, cx| match picked {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => {
+                    workspace.project_import_active = false;
+                    cx.notify();
+                    None
+                }
+                Ok(Err(error)) => {
+                    workspace.project_import_active = false;
+                    workspace.error =
+                        Some(format!("Could not open project folder picker: {error}"));
+                    cx.notify();
+                    None
+                }
+                Err(error) => {
+                    workspace.project_import_active = false;
+                    workspace.error =
+                        Some(format!("Could not read project folder selection: {error}"));
+                    cx.notify();
+                    None
+                }
+            })?;
+            let Some(source) = source else {
+                this.update(cx, |workspace, cx| {
+                    workspace.project_import_active = false;
+                    cx.notify();
+                })?;
+                return Ok::<(), gpui::private::anyhow::Error>(());
+            };
+            let imported = cx
+                .background_spawn(async move {
+                    import_python_project(source, "projects").map_err(|error| error.to_string())
+                })
+                .await;
+            this.update(cx, |workspace, cx| {
+                workspace.project_import_active = false;
+                match imported {
+                    Ok(summary) => {
+                        let project_path = summary.project.path.clone();
+                        let report = legacy_import_status(&summary);
+                        workspace.load_projects();
+                        workspace.select_project(project_path, cx);
+                        workspace.error = report;
+                    }
+                    Err(error) => {
+                        workspace.error = Some(format!("Could not import Python project: {error}"));
+                    }
+                }
+                cx.notify();
+            })?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+        cx.notify();
     }
 
     fn create_project_from_form(&mut self, cx: &mut Context<Self>) {
@@ -2542,6 +2617,65 @@ impl Workspace {
                     .child("Projects"),
             )
             .child(div().text_color(rgb(c.muted)).child(sub))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(SPACE_CONTROL))
+                    .child(
+                        div()
+                            .id("projects-create-project")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .bg(rgb(c.blue))
+                            .text_color(rgb(c.on_accent))
+                            .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label("Create a new project")
+                            .on_click(cx.listener(|this, _, _, cx| this.create_empty_project(cx)))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.create_empty_project(cx);
+                                }
+                            }))
+                            .child("New project"),
+                    )
+                    .child(
+                        div()
+                            .id("projects-import-python")
+                            .px(px(10.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .when(self.project_import_active, |this| {
+                                this.text_color(rgb(c.muted))
+                            })
+                            .when(!self.project_import_active, |this| {
+                                this.focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_python_project(cx);
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.import_python_project(cx);
+                                            }
+                                        },
+                                    ))
+                            })
+                            .aria_label("Import a project created by LectureTron Python")
+                            .child(if self.project_import_active {
+                                "Importing Python project…"
+                            } else {
+                                "Import Python project…"
+                            }),
+                    ),
+            )
             .child(
                 div()
                     .flex_1()
@@ -5589,6 +5723,7 @@ impl Workspace {
         self.command_palette_query.clear();
         match command {
             PaletteCommand::NewProject => self.create_empty_project(cx),
+            PaletteCommand::ImportPython => self.import_python_project(cx),
             PaletteCommand::AddAudio => self.pick_audio_files(cx),
             PaletteCommand::StartRun => {
                 self.page = Page::Runs;
@@ -6913,6 +7048,46 @@ fn compact_diff_text(text: Option<&str>) -> String {
     } else {
         compact
     }
+}
+
+fn legacy_import_status(summary: &LegacyImportSummary) -> Option<String> {
+    let mut notes = Vec::new();
+    if !summary.missing_sources.is_empty() {
+        notes.push(format!(
+            "{} audio source(s) were missing",
+            summary.missing_sources.len()
+        ));
+    }
+    if !summary.unimported_runs.is_empty() {
+        notes.push(format!(
+            "{} run record(s) could not be imported",
+            summary.unimported_runs.len()
+        ));
+    }
+    if !summary.unimported_chunk_diagnostics.is_empty() {
+        notes.push(format!(
+            "{} chunk diagnostic(s) could not be imported",
+            summary.unimported_chunk_diagnostics.len()
+        ));
+    }
+    if !summary.unimported_revisions.is_empty() {
+        notes.push(format!(
+            "{} transcript revision(s) could not be imported",
+            summary.unimported_revisions.len()
+        ));
+    }
+    if !summary.unimported_exports.is_empty() {
+        notes.push(format!(
+            "{} export record(s) could not be imported",
+            summary.unimported_exports.len()
+        ));
+    }
+    (!notes.is_empty()).then(|| {
+        format!(
+            "Python project imported with compatibility notes: {}.",
+            notes.join("; ")
+        )
+    })
 }
 
 fn is_rtl_text(text: &str, language_tag: Option<&str>) -> bool {
