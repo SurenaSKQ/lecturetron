@@ -246,6 +246,7 @@ fn transcribe_source_in_range_with_control(
         .clamp(1.0, f64::from(DEFAULT_BLOCK_SECONDS)) as u32;
     let streamed = transcribe_speech_regions_in_range(
         &source_path,
+        Some(&source.id),
         block_seconds,
         &plan_fingerprint,
         &run_id,

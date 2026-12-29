@@ -614,13 +614,15 @@ pub fn project_source_path(
 }
 
 /// Analyzes a project source and previews the same VAD/chunking logic used by
-/// transcription, without loading a model or creating a run.
+/// transcription, without loading a model or creating a run. The measured source
+/// duration is saved as derived project metadata for workspace read models.
 pub fn preview_source_plan(
     project_path: impl AsRef<Path>,
     source_id: Option<&str>,
     profile: Option<&str>,
 ) -> Result<SourcePlanSummary, OpsError> {
-    let project = ProjectStore::open(project_path)?;
+    let project_path = project_path.as_ref();
+    let mut project = ProjectStore::open(project_path)?;
     let sources = project.sources()?;
     let source = match source_id {
         Some(id) => sources.iter().find(|source| source.id.as_str() == id),
@@ -648,6 +650,7 @@ pub fn preview_source_plan(
         &config.chunking,
         &RunControl::default(),
     )?;
+    persist_source_duration(&mut project, &source.id, duration_seconds)?;
     let plan = plan_chunks(
         &regions,
         duration_seconds,
@@ -948,8 +951,23 @@ fn transcribe_speech_regions(
     project: &mut ProjectStore,
     control: &RunControl,
 ) -> Result<(), AudioError> {
+    let source_id = project
+        .sources()
+        .map_err(|error| AudioError::Consumer(error.to_string()))?
+        .into_iter()
+        .find(|source| {
+            let stored_path = PathBuf::from(&source.path);
+            let stored_path = if stored_path.is_absolute() {
+                stored_path
+            } else {
+                project.path().join(stored_path)
+            };
+            stored_path == source_path
+        })
+        .map(|source| source.id);
     transcribe_speech_regions_in_range(
         source_path,
+        source_id.as_ref(),
         block_seconds,
         plan_fingerprint,
         run_id,
@@ -968,6 +986,7 @@ fn transcribe_speech_regions(
 #[allow(clippy::too_many_arguments)]
 fn transcribe_speech_regions_in_range(
     source_path: &Path,
+    source_id: Option<&SourceId>,
     block_seconds: u32,
     plan_fingerprint: &str,
     run_id: &RunId,
@@ -988,6 +1007,9 @@ fn transcribe_speech_regions_in_range(
         chunking,
         control,
     )?;
+    if let Some(source_id) = source_id {
+        persist_source_duration(project, source_id, duration)?;
+    }
     if duration <= 0.0 {
         return Ok(Vec::new());
     }
@@ -1093,6 +1115,33 @@ fn transcribe_speech_regions_in_range(
         chunking.overlap_dedup_tokens as usize,
     );
     Ok(merged)
+}
+
+fn persist_source_duration(
+    project: &mut ProjectStore,
+    source_id: &SourceId,
+    duration_seconds: f64,
+) -> Result<(), AudioError> {
+    if !duration_seconds.is_finite() || duration_seconds <= 0.0 {
+        return Ok(());
+    }
+    let milliseconds = duration_seconds * 1000.0;
+    if milliseconds > i64::MAX as f64 {
+        return Err(AudioError::Consumer(
+            "source duration exceeds the project metadata range".to_owned(),
+        ));
+    }
+    let changed = project
+        .set_source_duration_ms(source_id, milliseconds.round() as i64)
+        .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    if changed {
+        publish_workspace_event(
+            project.path().to_path_buf(),
+            WorkspaceEventKind::Source,
+            Some(source_id.as_str().to_owned()),
+        );
+    }
+    Ok(())
 }
 
 fn analyze_audio_source(
@@ -2666,6 +2715,7 @@ mod tests {
         range_chunking.max_seconds = 1.0;
         transcribe_speech_regions_in_range(
             &audio_path,
+            None,
             2,
             "range-plan",
             &range_run,
@@ -2716,6 +2766,7 @@ mod tests {
             WorkspaceNextAction::ImportAudio
         );
         let source = add_audio_source(&project.path, &audio_path, true).expect("source added");
+        let events = subscribe_workspace_events();
         let workspace = workspace_snapshot(&project.path).expect("workspace snapshot");
         assert_eq!(workspace.next_action, WorkspaceNextAction::ConfigureRun);
         assert_eq!(workspace.sources.len(), 1);
@@ -2725,6 +2776,23 @@ mod tests {
         assert_eq!(plan.source_id, source.id.as_str());
         assert_eq!(plan.profile.as_deref(), Some("balanced"));
         assert!((plan.duration_seconds - 2.6).abs() < 0.01);
+        let saved_sources = ProjectStore::open(&project.path)
+            .expect("project opens after analysis")
+            .sources()
+            .expect("source metadata loads");
+        assert_eq!(saved_sources[0].duration_ms, Some(2_600));
+        assert_eq!(
+            workspace_snapshot(&project.path)
+                .expect("updated workspace snapshot")
+                .sources[0]
+                .duration_ms,
+            Some(2_600)
+        );
+        assert!(events.try_iter().any(|event| {
+            event.project_path == project.path
+                && event.kind == WorkspaceEventKind::Source
+                && event.entity_id.as_deref() == Some(source.id.as_str())
+        }));
         assert!(
             plan.speech_ratio
                 .is_some_and(|ratio| ratio > 0.0 && ratio < 1.0)

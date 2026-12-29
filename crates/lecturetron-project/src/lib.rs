@@ -390,6 +390,8 @@ pub enum ProjectError {
     SourceContentMismatch,
     #[error("source file size exceeds the project store limit")]
     SourceTooLarge,
+    #[error("source duration cannot be negative")]
+    InvalidSourceDuration,
     #[error("run record contains invalid transcript data: {0}")]
     InvalidRunData(String),
     #[error("system clock returned a time before the Unix epoch")]
@@ -742,6 +744,36 @@ impl ProjectStore {
             copied: copy_into_project,
             added_at,
         })
+    }
+
+    /// Stores the duration measured by the streaming audio analyzer.
+    ///
+    /// Returns `true` only when a source record changed, so callers can avoid
+    /// publishing redundant workspace events during repeated analysis.
+    pub fn set_source_duration_ms(
+        &mut self,
+        source_id: &SourceId,
+        duration_ms: i64,
+    ) -> Result<bool, ProjectError> {
+        if duration_ms < 0 {
+            return Err(ProjectError::InvalidSourceDuration);
+        }
+        let updated_at = unix_time()?;
+        let transaction = self.connection.transaction()?;
+        let changed = transaction.execute(
+            "UPDATE sources SET duration_ms = ?1 WHERE id = ?2 \
+             AND project_id = (SELECT id FROM projects LIMIT 1) \
+             AND (duration_ms IS NULL OR duration_ms != ?1)",
+            params![duration_ms, source_id.as_str()],
+        )?;
+        if changed > 0 {
+            transaction.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE id = (SELECT id FROM projects LIMIT 1)",
+                [updated_at],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(changed > 0)
     }
 
     /// Reconnects a missing source to byte-identical audio while keeping its stable ID.
@@ -2789,6 +2821,36 @@ mod tests {
         assert!(saved.is_file());
         assert_eq!(store.sources().expect("source list"), [source]);
         assert_eq!(store.summary().expect("project summary").source_count, 1);
+    }
+
+    #[test]
+    fn measured_source_duration_is_persisted_only_when_it_changes() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio = root.path().join("lecture.wav");
+        fs::write(&audio, b"generated test audio bytes").expect("audio fixture");
+        let project = ProjectStore::create(root.path().join("projects"), "Duration test")
+            .expect("project creation");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+        let source = store.add_source(&audio, true).expect("source copy");
+
+        assert!(
+            store
+                .set_source_duration_ms(&source.id, 2_600)
+                .expect("duration updates")
+        );
+        assert!(
+            !store
+                .set_source_duration_ms(&source.id, 2_600)
+                .expect("same duration is a no-op")
+        );
+        assert_eq!(
+            store.sources().expect("source list")[0].duration_ms,
+            Some(2_600)
+        );
+        assert!(matches!(
+            store.set_source_duration_ms(&source.id, -1),
+            Err(ProjectError::InvalidSourceDuration)
+        ));
     }
 
     #[test]
