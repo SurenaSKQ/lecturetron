@@ -698,10 +698,12 @@ impl Workspace {
                                 let selected = self.selected_segment_id.as_deref()
                                     == Some(segment.id.as_str());
                                 let segment_id = segment.id.as_str().to_owned();
+                                let debug_id = format!("transcript-segment-{}", segment.id.as_str());
                                 let key_segment_id = segment_id.clone();
                                 let start_seconds = segment.start_seconds;
                                 div()
                                     .id(format!("segment-{}", segment.id.as_str()))
+                                    .debug_selector(move || debug_id.clone())
                                     .flex()
                                     .flex_row()
                                     .gap(px(12.))

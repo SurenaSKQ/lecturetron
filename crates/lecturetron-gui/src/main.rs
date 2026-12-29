@@ -5419,6 +5419,67 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn clicking_transcript_segment_moves_the_shared_audio_playhead(cx: &mut TestAppContext) {
+        let (workspace, visual) = cx.add_window_view(Workspace::new);
+        let segment_id =
+            lecturetron_domain::SegmentId::new("segment-second").expect("segment ID is valid");
+        let revision = RevisionSnapshot {
+            revision: RevisionSummary {
+                id: lecturetron_domain::RevisionId::new("draft-review")
+                    .expect("revision ID is valid"),
+                parent_revision_id: None,
+                source_revision_id: None,
+                source_run_id: None,
+                name: "Review draft".to_owned(),
+                author_label: "Test user".to_owned(),
+                status: "draft".to_owned(),
+                created_at: 1,
+                published_at: None,
+            },
+            segments: vec![lecturetron_domain::Segment {
+                id: segment_id.clone(),
+                start_seconds: 12.0,
+                end_seconds: 17.0,
+                text: "lecture segment".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: Some(0.95),
+                words: Vec::new(),
+            }],
+        };
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.page = Page::Transcript;
+            workspace.selected = Some(PathBuf::from("test-project"));
+            workspace.transcript = Some(revision);
+            cx.notify();
+        });
+        visual.run_until_parked();
+
+        let segment = visual
+            .debug_bounds("transcript-segment-segment-second")
+            .expect("transcript segment is rendered as an interactive row");
+        visual.simulate_click(
+            point(
+                segment.origin.x + segment.size.width / 2.0,
+                segment.origin.y + segment.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+
+        let selected = workspace.read_with(visual, |workspace, _cx| {
+            (
+                workspace.selected_segment_id.clone(),
+                workspace.playhead_seconds,
+                workspace.edit_buffer.is_some(),
+            )
+        });
+        assert_eq!(selected.0.as_deref(), Some(segment_id.as_str()));
+        assert_eq!(selected.1, 12.0);
+        assert!(selected.2, "draft selection opens its editable text input");
+    }
+
     fn device(name: &str, api: ComputeApi, kind: DeviceKind, memory: Option<u64>) -> ComputeDevice {
         ComputeDevice {
             name: name.to_owned(),
