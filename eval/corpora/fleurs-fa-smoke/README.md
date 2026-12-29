@@ -56,6 +56,14 @@ was 47,334 ms for 129.92 seconds of audio (0.364 RTF). This is a local CPU
 adapter smoke comparison, not a quality qualification or a 4 GB/8 GB memory
 measurement.
 
+A matched one-utterance Wavo CPU/Vulkan check used the same Qwen3-ASR 0.6B
+Q8_0 artifact (SHA-256 above), source digest, and effective settings apart
+from the requested device. Both backends returned identical text. Persisted
+inference time was 125,765 ms on CPU and 2,447 ms on the RX 5700 XT Vulkan
+adapter (9.98 versus 0.19 RTF for this 12.6-second clip). This single-item
+timing is diagnostic only and does not replace a multi-item CPU quality or
+performance comparison.
+
 The 1.7B artifact was 2,185,030,624 bytes with SHA-256
 `9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7`.
 The synthetic-noise aggregate is nearly unchanged from clean audio, but
