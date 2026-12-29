@@ -103,13 +103,13 @@ enum EvalCommand {
         state_dir: std::path::PathBuf,
         #[arg(long)]
         profile: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["cuda_device", "vulkan"])]
         cpu: bool,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["cpu", "vulkan"], value_name = "INDEX")]
         cuda_device: Option<u32>,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["cpu", "cuda_device"])]
         vulkan: bool,
-        #[arg(long)]
+        #[arg(long, requires = "vulkan", value_name = "NAME")]
         vulkan_adapter: Option<String>,
     },
 }
@@ -2165,6 +2165,32 @@ mod tests {
                 && output_dir == std::path::Path::new("out/whisper-vulkan")
                 && state_dir == std::path::Path::new("out/state")
         ));
+    }
+
+    #[test]
+    fn eval_device_flags_reject_ambiguous_compute_requests() {
+        let base = [
+            "lecturetron",
+            "eval",
+            "transcribe",
+            "--manifest",
+            "eval/manifest.toml",
+            "--model-id",
+            "whisper-model",
+        ];
+        for args in [
+            vec!["--cpu", "--vulkan"],
+            vec!["--cpu", "--cuda-device", "0"],
+            vec!["--vulkan", "--cuda-device", "0"],
+            vec!["--vulkan-adapter", "AMD Radeon"],
+        ] {
+            let mut command = base.to_vec();
+            command.extend(args.iter().copied());
+            assert!(
+                Cli::try_parse_from(command).is_err(),
+                "accepted conflicting or incomplete device flags: {args:?}"
+            );
+        }
     }
 
     #[test]
