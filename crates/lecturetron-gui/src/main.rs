@@ -11,8 +11,8 @@ use design::{
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, FontWeight, IntoElement, KeyDownEvent,
-    PathPromptOptions, Render, SharedString, Window, WindowBounds, WindowOptions, div, px, rgb,
-    size,
+    PathPromptOptions, Render, SharedString, Window, WindowAppearance, WindowBounds, WindowOptions,
+    div, px, rgb, size,
 };
 use gpui_base::Input;
 use gpui_base::input::InputState;
@@ -264,6 +264,7 @@ impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let project_name_input =
             cx.new(|cx| InputState::new(window, cx).default_value("New Lecture"));
+        let dark = is_dark_appearance(cx.window_appearance());
         Self {
             page: Page::Projects,
             projects: Vec::new(),
@@ -307,7 +308,7 @@ impl Workspace {
             error: None,
             explorer_open: true,
             inspector_open: true,
-            dark: false,
+            dark,
             edit_history: RevisionEditHistoryState {
                 can_undo: false,
                 can_redo: false,
@@ -550,6 +551,16 @@ impl Workspace {
         self.project_audio_files.clear();
         self.page = Page::Projects;
         self.error = None;
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark = !self.dark;
+        cx.set_window_appearance(Some(if self.dark {
+            WindowAppearance::Dark
+        } else {
+            WindowAppearance::Light
+        }));
         cx.notify();
     }
 
@@ -2334,14 +2345,10 @@ impl Workspace {
                         "Switch to dark theme"
                     })
                     .text_size(px(TYPE_MICRO))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dark = !this.dark;
-                        cx.notify();
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.dark = !this.dark;
-                            cx.notify();
+                            this.toggle_theme(cx);
                         }
                     }))
                     .child(if self.dark { "Light" } else { "Dark" }),
@@ -6970,6 +6977,13 @@ fn is_activation_key(key: &str) -> bool {
     matches!(key, "enter" | "space")
 }
 
+fn is_dark_appearance(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
 fn can_start_export(is_active: bool, has_revision: bool, has_formats: bool) -> bool {
     !is_active && has_revision && has_formats
 }
@@ -7383,6 +7397,14 @@ mod tests {
         assert!(is_activation_key("space"));
         assert!(!is_activation_key("escape"));
         assert!(!is_activation_key("tab"));
+    }
+
+    #[test]
+    fn initial_theme_follows_light_or_dark_platform_appearance() {
+        assert!(!is_dark_appearance(WindowAppearance::Light));
+        assert!(!is_dark_appearance(WindowAppearance::VibrantLight));
+        assert!(is_dark_appearance(WindowAppearance::Dark));
+        assert!(is_dark_appearance(WindowAppearance::VibrantDark));
     }
 
     #[test]
