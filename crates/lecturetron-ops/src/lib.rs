@@ -1460,6 +1460,25 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "whisper-vulkan")]
+    #[test]
+    fn whisper_vulkan_feature_enables_whisper_runtime_preflight() {
+        let report = model_catalog();
+        let whisper = report
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.adapter == ModelAdapter::WhisperCpp)
+            .expect("whisper runtime is listed");
+
+        assert!(whisper.build_enabled);
+        assert!(whisper.compute_apis.iter().any(|api| api == "vulkan"));
+        assert!(
+            model_variants_for_device(&DevicePreference::Vulkan { adapter_id: None })
+                .iter()
+                .any(|variant| variant.adapter == ModelAdapter::WhisperCpp)
+        );
+    }
+
     #[test]
     fn doctor_report_includes_platform_and_cpu_fields() {
         let report = doctor_report();
@@ -1560,11 +1579,10 @@ mod tests {
         );
         let vulkan_variants =
             model_variants_for_device(&DevicePreference::Vulkan { adapter_id: None });
-        assert!(
-            vulkan_variants
-                .iter()
-                .all(|variant| variant.adapter == ModelAdapter::Wavo)
-        );
+        assert!(vulkan_variants.iter().all(|variant| {
+            variant.adapter == ModelAdapter::Wavo
+                || (cfg!(feature = "whisper-vulkan") && variant.adapter == ModelAdapter::WhisperCpp)
+        }));
         assert!(model_variants_for_device(&DevicePreference::Cuda { device_index: 0 }).is_empty());
         let persian_vulkan = model_variants_for_device_and_language(
             &DevicePreference::Vulkan { adapter_id: None },
@@ -1590,7 +1608,12 @@ mod tests {
         );
         let translation_vulkan =
             model_variants_for_request(&DevicePreference::Vulkan { adapter_id: None }, None, true);
-        assert!(translation_vulkan.is_empty());
+        assert_eq!(
+            translation_vulkan
+                .iter()
+                .any(|variant| variant.adapter == ModelAdapter::WhisperCpp),
+            cfg!(feature = "whisper-vulkan")
+        );
     }
 
     #[test]
