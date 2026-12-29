@@ -5241,6 +5241,45 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn opening_project_loads_snapshot_and_workspace_pages(cx: &mut TestAppContext) {
+        let temporary_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+        let project_root = tempfile::tempdir_in(temporary_root).expect("temporary project root");
+        let project = create_project(project_root.path(), "GPUI workflow smoke")
+            .expect("project creation succeeds");
+        let (workspace, visual) = cx.add_window_view(Workspace::new);
+
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.select_project(project.path.clone(), cx);
+        });
+        visual.run_until_parked();
+
+        let loaded = workspace.read_with(visual, |workspace, _cx| {
+            (
+                workspace.selected.clone(),
+                workspace.page,
+                workspace
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.project.title.clone()),
+                workspace.error.clone(),
+            )
+        });
+        assert_eq!(loaded.0.as_deref(), Some(project.path.as_path()));
+        assert_eq!(loaded.1, Page::Overview);
+        assert_eq!(loaded.2.as_deref(), Some("GPUI workflow smoke"));
+        assert_eq!(loaded.3, None);
+
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.navigate_to(Page::Runs, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            workspace.read_with(visual, |workspace, _cx| workspace.page),
+            Page::Runs
+        );
+    }
+
     fn device(name: &str, api: ComputeApi, kind: DeviceKind, memory: Option<u64>) -> ComputeDevice {
         ComputeDevice {
             name: name.to_owned(),

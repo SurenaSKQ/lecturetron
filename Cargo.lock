@@ -3293,6 +3293,7 @@ dependencies = [
  "lecturetron-project",
  "rodio",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

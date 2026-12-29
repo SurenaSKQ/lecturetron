@@ -32,3 +32,4 @@ rodio = { version = "=0.23.0", default-features = false, features = ["playback",
 
 [dev-dependencies]
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", default-features = false, features = ["image", "test-support"] }
+tempfile = "3.24"
