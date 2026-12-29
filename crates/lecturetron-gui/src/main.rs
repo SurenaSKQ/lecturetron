@@ -3628,10 +3628,13 @@ impl Workspace {
             let elapsed = run
                 .elapsed_ms
                 .map_or_else(|| "in progress".to_owned(), format_millis);
-            let factor = run.elapsed_ms.filter(|_| duration > 0).map_or_else(
-                || "—".to_owned(),
-                |elapsed| format!("{:.2}×", elapsed as f64 / duration as f64),
-            );
+            let factor = run_realtime_factor(
+                run.elapsed_ms,
+                run.range_ms,
+                &run.source_digest,
+                &snapshot.sources,
+            )
+            .map_or_else(|| "—".to_owned(), |factor| format!("{factor:.2}×"));
             div()
                 .flex()
                 .flex_col()
@@ -4881,6 +4884,24 @@ fn source_for_run<'a>(
     sources.iter().find(|source| source.digest == source_digest)
 }
 
+fn run_realtime_factor(
+    elapsed_ms: Option<i64>,
+    range_ms: Option<(i64, i64)>,
+    source_digest: &str,
+    sources: &[SourceSummary],
+) -> Option<f64> {
+    let elapsed_ms = elapsed_ms?;
+    let audio_duration_ms = range_ms
+        .map(|(start_ms, end_ms)| end_ms.checked_sub(start_ms))
+        .unwrap_or_else(|| {
+            source_for_run(sources, source_digest).and_then(|source| source.duration_ms)
+        })?;
+    if elapsed_ms < 0 || audio_duration_ms <= 0 {
+        return None;
+    }
+    Some(elapsed_ms as f64 / audio_duration_ms as f64)
+}
+
 fn segment_page_offset(index: usize, page_size: usize) -> usize {
     index
         .checked_div(page_size)
@@ -5632,6 +5653,59 @@ mod tests {
         );
         assert_eq!(source_for_run(&sources, "missing-digest"), None);
         assert_eq!(choose_audio_source([].iter(), None), None);
+    }
+
+    #[test]
+    fn realtime_factor_uses_the_run_source_or_selected_range_duration() {
+        let sources = [
+            SourceSummary {
+                id: lecturetron_domain::SourceId::new("first").expect("source ID"),
+                path: "audio/first.wav".to_owned(),
+                original_name: "first.wav".to_owned(),
+                digest: "digest-first".to_owned(),
+                size_bytes: 10,
+                duration_ms: Some(120_000),
+                copied: true,
+                added_at: 0,
+            },
+            SourceSummary {
+                id: lecturetron_domain::SourceId::new("second").expect("source ID"),
+                path: "audio/second.wav".to_owned(),
+                original_name: "second.wav".to_owned(),
+                digest: "digest-second".to_owned(),
+                size_bytes: 10,
+                duration_ms: Some(60_000),
+                copied: true,
+                added_at: 0,
+            },
+        ];
+
+        assert_eq!(
+            run_realtime_factor(Some(30_000), None, "digest-second", &sources),
+            Some(0.5)
+        );
+        assert_eq!(
+            run_realtime_factor(
+                Some(15_000),
+                Some((10_000, 40_000)),
+                "digest-first",
+                &sources
+            ),
+            Some(0.5)
+        );
+        assert_eq!(
+            run_realtime_factor(Some(15_000), None, "missing", &sources),
+            None
+        );
+        assert_eq!(
+            run_realtime_factor(
+                Some(15_000),
+                Some((40_000, 10_000)),
+                "digest-first",
+                &sources
+            ),
+            None
+        );
     }
 
     #[test]
