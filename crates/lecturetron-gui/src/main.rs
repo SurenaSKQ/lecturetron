@@ -55,6 +55,7 @@ enum Page {
 }
 
 const AUDIO_SEGMENT_PAGE_SIZE: usize = 200;
+const CANCEL_REQUESTED_STATUS: &str = "Cancellation requested; it will stop at the adapter's next checkpoint. An interrupted chunk can be retried.";
 
 #[derive(Clone, Copy)]
 enum PaletteCommand {
@@ -74,7 +75,7 @@ impl PaletteCommand {
         (Self::AddAudio, "Add or import audio"),
         (Self::StartRun, "Start transcription run"),
         (Self::PauseRun, "Pause active run after chunk"),
-        (Self::CancelRun, "Cancel active run after chunk"),
+        (Self::CancelRun, "Cancel active run"),
         (Self::Page(Page::Projects), "Go to Projects"),
         (Self::Page(Page::Overview), "Go to Overview"),
         (Self::Page(Page::Transcript), "Go to Transcript"),
@@ -835,10 +836,7 @@ impl Workspace {
     fn cancel_active_run(&mut self, cx: &mut Context<Self>) {
         if let Some(control) = &self.run_control {
             control.cancel();
-            self.error = Some(
-                "Cancellation requested; it will take effect after the current chunk is saved."
-                    .to_owned(),
-            );
+            self.error = Some(CANCEL_REQUESTED_STATUS.to_owned());
         }
         cx.notify();
     }
@@ -5744,10 +5742,7 @@ impl Workspace {
             PaletteCommand::CancelRun => {
                 if let Some(control) = &self.run_control {
                     control.cancel();
-                    self.error = Some(
-                        "Cancellation requested; it will take effect after the current chunk is saved."
-                            .to_owned(),
-                    );
+                    self.error = Some(CANCEL_REQUESTED_STATUS.to_owned());
                 } else {
                     self.error = Some("There is no active run to cancel.".to_owned());
                 }
@@ -5956,7 +5951,9 @@ impl Workspace {
                                 .cursor_pointer()
                                 .focusable()
                                 .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                                .aria_label("Cancel the active run after its current chunk")
+                                .aria_label(
+                                    "Cancel the active run at the adapter's next checkpoint",
+                                )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_active_run(cx);
                                 }))
@@ -7228,6 +7225,17 @@ mod tests {
         assert!(report.contains("1 audio source(s) were missing"));
         assert!(report.contains("1 run record(s) could not be imported"));
         assert!(report.contains("1 transcript revision(s) could not be imported"));
+    }
+
+    #[test]
+    fn cancel_run_command_describes_adapter_checkpoint_and_retry_behavior() {
+        assert!(
+            PaletteCommand::matching("cancel active run")
+                .iter()
+                .any(|(command, _)| matches!(command, PaletteCommand::CancelRun))
+        );
+        assert!(CANCEL_REQUESTED_STATUS.contains("adapter's next checkpoint"));
+        assert!(CANCEL_REQUESTED_STATUS.contains("can be retried"));
     }
 
     #[gpui::test]
