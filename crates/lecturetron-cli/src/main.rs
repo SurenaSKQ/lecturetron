@@ -12,14 +12,13 @@ use lecturetron_ops::{
     create_normalized_revision, create_project, delete_revision_segment, discover_http_asr_models,
     doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     fetch_model_variant_with_control, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, model_id_for_artifact_path,
-    model_variants_for_device_and_language, preview_source_plan, profile_catalog,
-    project_effective_config, publish_revision, redo_revision_edit, reexport, relink_audio_source,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
-    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
-    set_project_config, split_revision_segment, transcribe_range_with_control,
-    transcribe_source_with_control, undo_revision_edit, validate_http_asr_settings,
-    validate_model_selection, workspace_snapshot,
+    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_request,
+    preview_source_plan, profile_catalog, project_effective_config, publish_revision,
+    redo_revision_edit, reexport, relink_audio_source, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
+    validate_http_asr_settings, validate_model_selection, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -125,6 +124,8 @@ enum ModelsCommand {
             help = "Filter declared support by language code, such as fa or en-US"
         )]
         language: Option<String>,
+        #[arg(long, value_enum, default_value_t)]
+        task: ModelTaskArg,
     },
     Fetch {
         variant_id: String,
@@ -151,6 +152,20 @@ impl From<ModelDeviceArg> for DevicePreference {
             ModelDeviceArg::Cuda => Self::Cuda { device_index: 0 },
             ModelDeviceArg::Vulkan => Self::Vulkan { adapter_id: None },
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum ModelTaskArg {
+    #[default]
+    Transcribe,
+    TranslateToEnglish,
+}
+
+impl ModelTaskArg {
+    const fn translates(self) -> bool {
+        matches!(self, Self::TranslateToEnglish)
     }
 }
 
@@ -531,6 +546,7 @@ enum Output {
     CompatibleModels {
         device: ModelDeviceArg,
         language: Option<String>,
+        task: ModelTaskArg,
         models: Vec<ModelVariant>,
     },
     ModelArtifact(ModelFetchSummary),
@@ -719,11 +735,21 @@ fn run(cli: Cli) -> Result<(), CliError> {
         })?),
         Command::Models { command: None } => Output::Models(model_catalog()),
         Command::Models {
-            command: Some(ModelsCommand::Compatible { device, language }),
+            command:
+                Some(ModelsCommand::Compatible {
+                    device,
+                    language,
+                    task,
+                }),
         } => Output::CompatibleModels {
             device,
-            models: model_variants_for_device_and_language(&device.into(), language.as_deref()),
+            models: model_variants_for_request(
+                &device.into(),
+                language.as_deref(),
+                task.translates(),
+            ),
             language,
+            task,
         },
         Command::Models {
             command:
@@ -1272,7 +1298,7 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
         device,
     } = request;
     let corpus = lecturetron_eval::load_eval_set(manifest_path)?;
-    let _ = effective_config(profile)?;
+    let config = effective_config(profile)?;
     for item in &corpus.items {
         if !item.audio.is_file() {
             return Err(CliError::Io(std::io::Error::new(
@@ -1284,7 +1310,15 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
     }
     let model_path = resolve_eval_model_path(model_path, backend, model_id)?;
     validate_eval_model_path(&model_path, backend)?;
-    validate_model_selection(&model_path, backend, &device, model_id, None)?;
+    let translate_to_english = config.model.task == lecturetron_config::Task::TranslateToEnglish;
+    validate_model_selection(
+        &model_path,
+        backend,
+        &device,
+        model_id,
+        None,
+        translate_to_english,
+    )?;
     for item in &corpus.items {
         validate_model_selection(
             &model_path,
@@ -1292,6 +1326,7 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
             &device,
             model_id,
             Some(&item.language),
+            translate_to_english,
         )?;
     }
     if backend == AsrBackend::Http {
@@ -1442,8 +1477,9 @@ fn print_text(output: Output) {
         Output::CompatibleModels {
             device,
             language,
+            task,
             models,
-        } => print_compatible_models(device, language.as_deref(), models),
+        } => print_compatible_models(device, language.as_deref(), task, models),
         Output::ModelArtifact(artifact) => {
             println!("Model variant: {}", artifact.variant_id);
             println!("Path: {}", artifact.path.display());
@@ -1947,11 +1983,12 @@ fn print_models(report: ModelCatalogReport) {
 fn print_compatible_models(
     device: ModelDeviceArg,
     language: Option<&str>,
+    task: ModelTaskArg,
     models: Vec<ModelVariant>,
 ) {
     println!(
-        "Compatible models for {device:?} and language {}:",
-        language.unwrap_or("auto")
+        "Compatible models for {device:?}, language {}, and task {task:?}:",
+        language.unwrap_or("auto"),
     );
     if models.is_empty() {
         println!("No catalog variants are available for this device in the current build.");
@@ -1959,7 +1996,7 @@ fn print_compatible_models(
     }
     for model in models {
         println!(
-            "{} | {} | {} | {:?} | {} bytes | languages: {} | word timing: {}",
+            "{} | {} | {} | {:?} | {} bytes | languages: {} | word timing: {} | translation: {}",
             model.id,
             model.adapter.as_str(),
             model.family,
@@ -1967,6 +2004,11 @@ fn print_compatible_models(
             model.artifact_bytes,
             model.language_tags.join(", "),
             if model.word_timing { "yes" } else { "no" },
+            match model.supports_translation {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "runtime-determined",
+            },
         );
         println!("  Fetch: lecturetron models fetch {}", model.id);
     }
@@ -3130,6 +3172,8 @@ mod tests {
             "vulkan",
             "--language",
             "fa-IR",
+            "--task",
+            "translate-to-english",
         ])
         .expect("device-filtered model query is valid");
         assert!(cli.json);
@@ -3139,6 +3183,7 @@ mod tests {
                 command: Some(ModelsCommand::Compatible {
                     device: ModelDeviceArg::Vulkan,
                     language: Some(language),
+                    task: ModelTaskArg::TranslateToEnglish,
                 })
             } if language == "fa-IR"
         ));

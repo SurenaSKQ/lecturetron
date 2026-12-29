@@ -91,6 +91,7 @@ fn transcribe_source_in_range_with_control(
             &device,
             model_id_text,
             config.model.language.as_deref(),
+            config.model.task == Task::TranslateToEnglish,
         )?;
     }
     let (model_artifact_path, model_artifact_path_text, model_artifact_digest) =

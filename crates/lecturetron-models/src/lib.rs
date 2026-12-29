@@ -105,6 +105,8 @@ pub struct ModelVariant {
     pub artifact_bytes: u64,
     pub word_timing: bool,
     pub hotwords: bool,
+    /// `None` means the runtime determines task support after loading this model.
+    pub supports_translation: Option<bool>,
     pub qualification: ModelQualification,
     pub memory_measurements: Vec<ModelMemoryMeasurement>,
 }
@@ -190,6 +192,7 @@ pub fn whisper_cpp_variants() -> Vec<ModelVariant> {
                 artifact_bytes: *artifact_bytes,
                 word_timing: false,
                 hotwords: true,
+                supports_translation: Some(true),
                 qualification: ModelQualification::Candidate,
                 memory_measurements: Vec::new(),
             },
@@ -227,6 +230,7 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
             artifact_bytes: 850_423_456,
             word_timing: false,
             hotwords: false,
+            supports_translation: None,
             qualification: ModelQualification::Candidate,
             memory_measurements: Vec::new(),
         },
@@ -253,6 +257,7 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
             artifact_bytes: 739_508_576,
             word_timing: true,
             hotwords: false,
+            supports_translation: None,
             qualification: ModelQualification::Candidate,
             memory_measurements: Vec::new(),
         },
@@ -327,6 +332,8 @@ pub enum ModelError {
     },
     #[error("model {model} does not declare support for language {language}")]
     UnsupportedLanguage { model: String, language: String },
+    #[error("model {model} does not support translation to English")]
+    UnsupportedTask { model: String },
 }
 
 /// Verifies a local artifact against the checksum pinned by its catalog variant.
@@ -483,6 +490,17 @@ pub fn supports_language(variant: &ModelVariant, requested: Option<&str>) -> boo
     })
 }
 
+/// Returns whether a catalog variant declares translation to English support.
+pub fn supports_translation(variant: &ModelVariant) -> Option<bool> {
+    variant.supports_translation
+}
+
+/// Returns whether the catalog can rule out a requested translation task.
+/// Unknown model-specific support is left for the runtime to inspect on load.
+pub fn supports_requested_task(variant: &ModelVariant, translate_to_english: bool) -> bool {
+    !translate_to_english || variant.supports_translation != Some(false)
+}
+
 /// Filters build/device-compatible variants by their declared language tags.
 pub fn compatible_variants_for_language<'a>(
     variants: &'a [ModelVariant],
@@ -493,6 +511,20 @@ pub fn compatible_variants_for_language<'a>(
     compatible_variants(variants, runtimes, device)
         .into_iter()
         .filter(|variant| supports_language(variant, language))
+        .collect()
+}
+
+/// Filters by device, declared language support, and known translation support.
+pub fn compatible_variants_for_request<'a>(
+    variants: &'a [ModelVariant],
+    runtimes: &[RuntimeCapability],
+    device: &DevicePreference,
+    language: Option<&str>,
+    translate_to_english: bool,
+) -> Vec<&'a ModelVariant> {
+    compatible_variants_for_language(variants, runtimes, device, language)
+        .into_iter()
+        .filter(|variant| supports_requested_task(variant, translate_to_english))
         .collect()
 }
 
@@ -649,6 +681,7 @@ mod tests {
             artifact_bytes: 1024,
             word_timing: true,
             hotwords: true,
+            supports_translation: None,
             qualification: ModelQualification::Candidate,
             memory_measurements: Vec::new(),
         }
@@ -938,6 +971,45 @@ mod tests {
     }
 
     #[test]
+    fn translation_filter_excludes_known_unsupported_models_and_keeps_dynamic_models() {
+        let variants = vec![
+            ModelVariant {
+                supports_translation: Some(false),
+                ..variant(ModelAdapter::Wavo, ModelArtifactFormat::Gguf, "wavo-asr")
+            },
+            ModelVariant {
+                supports_translation: Some(true),
+                ..variant(
+                    ModelAdapter::WhisperCpp,
+                    ModelArtifactFormat::Ggml,
+                    "whisper",
+                )
+            },
+            variant(
+                ModelAdapter::TranscribeCpp,
+                ModelArtifactFormat::Gguf,
+                "runtime-probed",
+            ),
+        ];
+        let runtimes = runtime_capabilities_with_transcribe(true, false, false, true, false, false);
+        let filtered = compatible_variants_for_request(
+            &variants,
+            &runtimes,
+            &DevicePreference::Cpu,
+            None,
+            true,
+        );
+
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|variant| variant.id.as_str())
+                .collect::<Vec<_>>(),
+            ["whisper", "runtime-probed"]
+        );
+    }
+
+    #[test]
     fn whisper_cpp_catalog_has_pinned_quantized_persian_capable_variants() {
         let variants = whisper_cpp_variants();
 
@@ -957,6 +1029,7 @@ mod tests {
                     .is_some_and(|revision| revision.len() == 40)
                 && variant.qualification == ModelQualification::Candidate
                 && variant.memory_measurements.is_empty()
+                && variant.supports_translation == Some(true)
         }));
         assert!(variants.iter().any(|variant| {
             variant.id == "whisper-cpp-large-v3-turbo-q5_0"
@@ -978,7 +1051,9 @@ mod tests {
 
         assert!(qwen.language_tags.iter().any(|language| language == "fa"));
         assert!(!qwen.word_timing);
+        assert_eq!(qwen.supports_translation, None);
         assert!(parakeet.word_timing);
+        assert_eq!(parakeet.supports_translation, None);
         assert!(
             !parakeet
                 .language_tags

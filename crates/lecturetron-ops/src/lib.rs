@@ -62,9 +62,9 @@ use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_models::{
     ModelAdapter, ModelError, ModelMemoryMeasurement, ModelQualification, RuntimeCapability,
-    compatible_variants, compatible_variants_for_language, runtime_capabilities_with_transcribe,
-    supports_language, validate_selection_with_transcribe, verify_variant_artifact,
-    whisper_cpp_variants,
+    compatible_variants, compatible_variants_for_language, compatible_variants_for_request,
+    runtime_capabilities_with_transcribe, supports_language, supports_requested_task,
+    validate_selection_with_transcribe, verify_variant_artifact, whisper_cpp_variants,
 };
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RunResume, RunStart, RunSummary,
@@ -436,6 +436,7 @@ pub fn model_catalog() -> ModelCatalogReport {
                 artifact_bytes: model.artifact_bytes,
                 word_timing: model.word_timing,
                 hotwords: model.hotwords,
+                supports_translation: Some(false),
                 qualification: ModelQualification::Candidate,
                 memory_measurements: if model.id == "qwen3-asr-1.7b" {
                     vec![ModelMemoryMeasurement {
@@ -524,6 +525,26 @@ pub fn model_variants_for_device_and_language(
         .into_iter()
         .cloned()
         .collect()
+}
+
+/// Returns model variants compatible with the selected device, language, and
+/// transcription or English-translation task.
+pub fn model_variants_for_request(
+    device: &DevicePreference,
+    language: Option<&str>,
+    translate_to_english: bool,
+) -> Vec<ModelVariant> {
+    let report = model_catalog();
+    compatible_variants_for_request(
+        &report.variants,
+        &report.runtimes,
+        device,
+        language,
+        translate_to_english,
+    )
+    .into_iter()
+    .cloned()
+    .collect()
 }
 
 /// Builds a bounded timeline snapshot through the shared audio workflow.
@@ -711,6 +732,7 @@ pub fn validate_model_selection(
     device: &DevicePreference,
     model_id: &str,
     language: Option<&str>,
+    translate_to_english: bool,
 ) -> Result<(), OpsError> {
     if ModelId::new(model_id).is_none() {
         return Err(OpsError::Run("model identifier cannot be empty".to_owned()));
@@ -727,6 +749,11 @@ pub fn validate_model_selection(
     let Some(adapter) = adapter else {
         return Ok(());
     };
+    if translate_to_english && adapter == ModelAdapter::Wavo {
+        return Err(OpsError::Model(ModelError::UnsupportedTask {
+            model: model_id.to_owned(),
+        }));
+    }
     let model_path = model_path.as_ref();
     validate_selection_with_transcribe(
         model_path,
@@ -748,6 +775,11 @@ pub fn validate_model_selection(
             return Err(OpsError::Model(ModelError::UnsupportedLanguage {
                 model: variant.id,
                 language: language.unwrap_or_default().to_owned(),
+            }));
+        }
+        if !supports_requested_task(&variant, translate_to_english) {
+            return Err(OpsError::Model(ModelError::UnsupportedTask {
+                model: variant.id,
             }));
         }
         verify_variant_artifact(model_path, &variant)?;
@@ -1490,6 +1522,7 @@ mod tests {
         assert!(report.variants.iter().any(|variant| {
             variant.id == "qwen3-asr-1.7b"
                 && variant.adapter == ModelAdapter::Wavo
+                && variant.supports_translation == Some(false)
                 && variant.source_revision.as_deref()
                     == Some("0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f")
                 && variant.source_sha256.as_deref()
@@ -1555,6 +1588,9 @@ mod tests {
             .len(),
             vulkan_variants.len()
         );
+        let translation_vulkan =
+            model_variants_for_request(&DevicePreference::Vulkan { adapter_id: None }, None, true);
+        assert!(translation_vulkan.is_empty());
     }
 
     #[test]
@@ -1597,6 +1633,7 @@ mod tests {
                 &DevicePreference::Auto,
                 "server-model",
                 None,
+                false,
             )
             .is_ok()
         );
@@ -1839,6 +1876,7 @@ mod tests {
             &DevicePreference::Cpu,
             "parakeet-v2",
             Some("fa-IR"),
+            false,
         );
 
         assert!(matches!(
@@ -1852,6 +1890,7 @@ mod tests {
                 &DevicePreference::Cpu,
                 "parakeet-v2",
                 Some("en-US"),
+                false,
             )
             .is_ok()
         );
@@ -1862,9 +1901,31 @@ mod tests {
                 &DevicePreference::Cpu,
                 "custom-model",
                 Some("fa"),
+                false,
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn translation_preflight_rejects_wavo_before_loading_custom_models() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let model_path = root.path().join("custom.gguf");
+        std::fs::write(&model_path, b"GGUFfixture").expect("write model fixture");
+
+        let result = validate_model_selection(
+            &model_path,
+            AsrBackend::Wavo,
+            &DevicePreference::Cpu,
+            "custom-model",
+            Some("fa"),
+            true,
+        );
+
+        assert!(matches!(
+            result,
+            Err(OpsError::Model(ModelError::UnsupportedTask { .. }))
+        ));
     }
 
     #[test]

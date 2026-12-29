@@ -57,9 +57,12 @@ impl Workspace {
             .into_iter()
             .map(|variant| variant.id)
             .collect();
-        let compatible_model_ids: Vec<_> = model_variants_for_device_and_language(
+        let translate_to_english =
+            config.model.task == lecturetron_config::Task::TranslateToEnglish;
+        let compatible_model_ids: Vec<_> = model_variants_for_request(
             &config.model.device,
             config.model.language.as_deref(),
+            translate_to_english,
         )
         .into_iter()
         .map(|variant| variant.id)
@@ -1003,7 +1006,10 @@ impl Workspace {
                                 .any(|id| id == &variant.id);
                             let language_compatible =
                                 supports_language(variant, config.model.language.as_deref());
-                            let selectable = device_compatible && language_compatible;
+                            let task_compatible =
+                                supports_requested_task(variant, translate_to_english);
+                            let selectable =
+                                device_compatible && language_compatible && task_compatible;
                             let runtime = catalog
                                 .runtimes
                                 .iter()
@@ -1028,6 +1034,12 @@ impl Workspace {
                             } else {
                                 "language unsupported"
                             };
+                            let task_state = match supports_translation(variant) {
+                                Some(true) => "translation supported",
+                                Some(false) => "transcription only",
+                                None if translate_to_english => "translation checked at load",
+                                None => "task checked at load",
+                            };
                             let language_tags = variant.language_tags.join("/");
                             div()
                                 .flex()
@@ -1040,7 +1052,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .child(format!(
-                                    "{} · {:?} · {:?} · {:?} · {} MB · {} ({}) · {} · {} · {}",
+                                    "{} · {:?} · {:?} · {:?} · {} MB · {} ({}) · {} · {} · {} · {}",
                                     variant.id,
                                     variant.adapter,
                                     variant.qualification,
@@ -1051,6 +1063,7 @@ impl Workspace {
                                     fit_state,
                                     language_state,
                                     language_tags,
+                                    task_state,
                                 ))
                                 .child(
                                     div()
@@ -1080,6 +1093,8 @@ impl Workspace {
                                             "Selected · unavailable for device"
                                         } else if selected && !language_compatible {
                                             "Selected · language unsupported"
+                                        } else if selected && !task_compatible {
+                                            "Selected · task unsupported"
                                         } else if selected {
                                             "Selected"
                                         } else if !editing_enabled {
@@ -1088,6 +1103,8 @@ impl Workspace {
                                             "Unavailable for device"
                                         } else if !language_compatible {
                                             "Unavailable for language"
+                                        } else if !task_compatible {
+                                            "Unavailable for task"
                                         } else {
                                             "Select"
                                         }),

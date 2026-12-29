@@ -30,7 +30,8 @@ use lecturetron_domain::{
     ComputeApi, ComputeDevice, DevicePreference, EngineCapabilities, EngineSetting,
 };
 use lecturetron_models::{
-    MemoryFit, ModelAdapter, ModelVariant, supports_language, variant_memory_fit,
+    MemoryFit, ModelAdapter, ModelVariant, supports_language, supports_requested_task,
+    supports_translation, variant_memory_fit,
 };
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
@@ -41,14 +42,13 @@ use lecturetron_ops::{
     discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
     export_history, export_revision, fetch_model_variant_with_progress, import_python_project,
     list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
-    model_variants_for_device, model_variants_for_device_and_language, preview_source_plan,
-    profile_catalog, project_effective_config, project_source_path, project_waveform_snapshot,
-    publish_revision, redo_revision_edit, reexport, relink_audio_source,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
-    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
-    set_project_config, split_revision_segment, subscribe_workspace_events,
-    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
-    workspace_snapshot,
+    model_variants_for_device, model_variants_for_request, preview_source_plan, profile_catalog,
+    project_effective_config, project_source_path, project_waveform_snapshot, publish_revision,
+    redo_revision_edit, reexport, relink_audio_source, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    subscribe_workspace_events, transcribe_range_with_control, transcribe_source_with_control,
+    undo_revision_edit, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary,
