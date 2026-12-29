@@ -41,7 +41,7 @@ use lecturetron_ops::{
     list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
     model_variants_for_device, preview_source_plan, profile_catalog, project_effective_config,
     project_source_path, project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    relink_audio_source, resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
     set_project_config, split_revision_segment, subscribe_workspace_events,
     transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
@@ -1397,6 +1397,57 @@ impl Workspace {
                     }
                 }
                 cx.notify();
+            });
+            update_result?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn relink_missing_source(&mut self, source_id: String, cx: &mut Context<Self>) {
+        let Some(project_path) = self.selected.clone() else {
+            self.error = Some("Select a project before restoring its audio source.".to_owned());
+            cx.notify();
+            return;
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Locate the original audio file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(replacement_path) => {
+                        let operation_project = project_path.clone();
+                        cx.background_spawn(async move {
+                            relink_audio_source(&operation_project, &source_id, &replacement_path)
+                                .map(|source| source.original_name)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .map(Some)
+                    }
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(format!("Could not open audio picker: {error}")),
+                Err(error) => Err(format!("Could not read audio selection: {error}")),
+            };
+            let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
+                if workspace.selected.as_ref() == Some(&project_path) {
+                    match outcome {
+                        Ok(Some(name)) => {
+                            workspace.error = Some(format!(
+                                "Restored {name}; transcript and run history remain linked."
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(error) => workspace.error = Some(error),
+                    }
+                    cx.notify();
+                }
             });
             update_result?;
             Ok::<(), gpui::private::anyhow::Error>(())

@@ -236,6 +236,78 @@ impl Workspace {
                 ]),
                 c,
             ))
+            .when(unavailable_sources > 0, |this| {
+                this.child(section_card(
+                    "MISSING AUDIO SOURCES",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_color(rgb(c.muted))
+                                .child("Select byte-identical audio to restore each source and preserve its transcript and run links."),
+                        )
+                        .children(
+                            snapshot
+                                .sources
+                                .iter()
+                                .filter(|source| {
+                                    snapshot
+                                        .unavailable_source_ids
+                                        .iter()
+                                        .any(|id| id == source.id.as_str())
+                                })
+                                .map(|source| {
+                                    let source_id = source.id.as_str().to_owned();
+                                    let click_id = source_id.clone();
+                                    let key_id = source_id;
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .child(source.original_name.clone())
+                                        .child(
+                                            div()
+                                                .id(format!("relink-source-{click_id}"))
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| {
+                                                    style.border_2().border_color(rgb(c.blue))
+                                                })
+                                                .aria_label(format!(
+                                                    "Locate audio for {}",
+                                                    source.original_name
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.relink_missing_source(
+                                                        click_id.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .on_key_down(cx.listener(
+                                                    move |this, event: &KeyDownEvent, _, cx| {
+                                                        if is_activation_key(&event.keystroke.key) {
+                                                            this.relink_missing_source(
+                                                                key_id.clone(),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ))
+                                                .child("Locate file"),
+                                        )
+                                }),
+                        ),
+                    c,
+                ))
+            })
             .child(
                 div()
                     .grid()

@@ -28,7 +28,7 @@ use lecturetron_config::{
 };
 use lecturetron_domain::RunId;
 use lecturetron_domain::{
-    ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, Segment, SegmentId,
+    ComputeApi, ComputeDevice, DevicePreference, ModelId, RevisionId, Segment, SegmentId, SourceId,
 };
 use lecturetron_infer_http::{
     HttpAsrConfig, HttpAsrEngine, discover_models as discover_http_models,
@@ -955,6 +955,24 @@ pub fn add_audio_source(
     let project_path = project_path.as_ref();
     let mut project = ProjectStore::open(project_path)?;
     let source = project.add_source(audio_path, copy_into_project)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Source,
+        Some(source.id.as_str().to_owned()),
+    );
+    Ok(source)
+}
+
+/// Relinks a missing source to byte-identical audio through the project store.
+pub fn relink_audio_source(
+    project_path: impl AsRef<Path>,
+    source_id: &str,
+    replacement_path: impl AsRef<Path>,
+) -> Result<SourceSummary, OpsError> {
+    let project_path = project_path.as_ref();
+    let source_id = SourceId::new(source_id.to_owned()).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    let source = project.relink_source(&source_id, replacement_path)?;
     publish_workspace_event(
         project_path,
         WorkspaceEventKind::Source,
@@ -3272,6 +3290,35 @@ mod tests {
             vec![source.id.as_str().to_owned()]
         );
         assert_eq!(workspace.schema_version, 3);
+    }
+
+    #[test]
+    fn relink_audio_source_restores_availability_and_emits_source_event() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let audio_path = root.path().join("lecture.wav");
+        let replacement_path = root.path().join("restored-lecture.wav");
+        std::fs::write(&audio_path, b"same audio bytes").expect("source file");
+        std::fs::write(&replacement_path, b"same audio bytes").expect("replacement file");
+        let project = create_project(root.path().join("projects"), "Relink source")
+            .expect("project creation");
+        let source = add_audio_source(&project.path, &audio_path, false).expect("source reference");
+        std::fs::remove_file(&audio_path).expect("remove original source");
+        let events = subscribe_workspace_events();
+
+        let relinked = relink_audio_source(&project.path, source.id.as_str(), &replacement_path)
+            .expect("relink source");
+        let snapshot = workspace_snapshot(&project.path).expect("read workspace");
+        let event = events
+            .try_iter()
+            .find(|event| {
+                event.kind == WorkspaceEventKind::Source
+                    && event.entity_id.as_deref() == Some(source.id.as_str())
+            })
+            .expect("source event");
+
+        assert_eq!(relinked.id, source.id);
+        assert!(snapshot.unavailable_source_ids.is_empty());
+        assert_eq!(event.project_path, project.path);
     }
 
     #[test]

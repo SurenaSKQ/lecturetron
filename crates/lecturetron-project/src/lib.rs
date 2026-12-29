@@ -385,6 +385,8 @@ pub enum ProjectError {
     InvalidIdentifier,
     #[error("source file does not exist or is not a file: {0}")]
     InvalidSource(PathBuf),
+    #[error("replacement audio does not match the saved source digest")]
+    SourceContentMismatch,
     #[error("source file size exceeds the project store limit")]
     SourceTooLarge,
     #[error("run record contains invalid transcript data: {0}")]
@@ -738,6 +740,72 @@ impl ProjectStore {
             duration_ms: None,
             copied: copy_into_project,
             added_at,
+        })
+    }
+
+    /// Reconnects a missing source to byte-identical audio while keeping its stable ID.
+    /// Copied sources are restored inside the project; referenced sources retain a canonical path.
+    pub fn relink_source(
+        &mut self,
+        source_id: &SourceId,
+        replacement_path: impl AsRef<Path>,
+    ) -> Result<SourceSummary, ProjectError> {
+        let replacement_path = replacement_path.as_ref();
+        if !replacement_path.is_file() {
+            return Err(ProjectError::InvalidSource(replacement_path.to_path_buf()));
+        }
+        let canonical = replacement_path.canonicalize()?;
+        let existing = self
+            .sources()?
+            .into_iter()
+            .find(|source| source.id == *source_id)
+            .ok_or(ProjectError::InvalidIdentifier)?;
+        let (digest, size) = digest_file(&canonical)?;
+        if digest != existing.digest {
+            return Err(ProjectError::SourceContentMismatch);
+        }
+        let size_bytes = i64::try_from(size).map_err(|_| ProjectError::SourceTooLarge)?;
+        let updated_at = unix_time()?;
+
+        let (stored_path, copied_destination) = if existing.copied {
+            let (stored_path, copied_digest, copied_size) =
+                self.copy_source_into_project(&canonical, &existing.id)?;
+            if copied_digest != existing.digest || copied_size != size {
+                let _ = fs::remove_file(self.path.join(&stored_path));
+                return Err(ProjectError::SourceContentMismatch);
+            }
+            (stored_path, true)
+        } else {
+            (canonical.to_string_lossy().into_owned(), false)
+        };
+        let update = (|| -> Result<(), ProjectError> {
+            let transaction = self.connection.transaction()?;
+            let changed = transaction.execute(
+                "UPDATE sources SET path = ?1, size_bytes = ?2 WHERE id = ?3 \
+                 AND project_id = (SELECT id FROM projects LIMIT 1)",
+                params![stored_path, size_bytes, source_id.as_str()],
+            )?;
+            if changed != 1 {
+                return Err(ProjectError::InvalidIdentifier);
+            }
+            transaction.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE id = (SELECT id FROM projects LIMIT 1)",
+                [updated_at],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = update {
+            if copied_destination {
+                let _ = fs::remove_file(self.path.join(&stored_path));
+            }
+            return Err(error);
+        }
+
+        Ok(SourceSummary {
+            path: stored_path,
+            size_bytes,
+            ..existing
         })
     }
 
@@ -2723,6 +2791,73 @@ mod tests {
         assert_eq!(
             PathBuf::from(source.path),
             audio.canonicalize().expect("canonical path")
+        );
+    }
+
+    #[test]
+    fn relinking_reference_source_preserves_identity_and_requires_matching_bytes() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let original = root.path().join("original.wav");
+        let replacement = root.path().join("restored.wav");
+        let different = root.path().join("different.wav");
+        fs::write(&original, b"lecture bytes").expect("original audio");
+        fs::write(&replacement, b"lecture bytes").expect("matching replacement");
+        fs::write(&different, b"different lecture").expect("different audio");
+        let project = ProjectStore::create(root.path().join("projects"), "Relink reference")
+            .expect("project creation");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+        let source = store
+            .add_source(&original, false)
+            .expect("source reference");
+        fs::remove_file(&original).expect("original goes missing");
+
+        assert!(matches!(
+            store.relink_source(&source.id, &different),
+            Err(ProjectError::SourceContentMismatch)
+        ));
+        assert_eq!(
+            store.sources().expect("source remains unchanged")[0],
+            source
+        );
+
+        let relinked = store
+            .relink_source(&source.id, &replacement)
+            .expect("matching audio relinks");
+
+        assert_eq!(relinked.id, source.id);
+        assert_eq!(relinked.digest, source.digest);
+        assert!(!relinked.copied);
+        assert_eq!(
+            PathBuf::from(relinked.path),
+            replacement.canonicalize().expect("canonical replacement")
+        );
+    }
+
+    #[test]
+    fn relinking_copied_source_restores_audio_inside_project() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let original = root.path().join("original.wav");
+        let replacement = root.path().join("renamed.wav");
+        fs::write(&original, b"copied lecture bytes").expect("original audio");
+        fs::write(&replacement, b"copied lecture bytes").expect("replacement audio");
+        let project = ProjectStore::create(root.path().join("projects"), "Relink copy")
+            .expect("project creation");
+        let mut store = ProjectStore::open(project.path).expect("project opens");
+        let source = store.add_source(&original, true).expect("source is copied");
+        let missing_copy = store.path().join(&source.path);
+        fs::remove_file(&missing_copy).expect("project copy goes missing");
+
+        let relinked = store
+            .relink_source(&source.id, &replacement)
+            .expect("copied audio is restored");
+
+        assert_eq!(relinked.id, source.id);
+        assert!(relinked.copied);
+        let restored = store.path().join(&relinked.path);
+        assert!(restored.is_file());
+        assert_eq!(
+            fs::read(restored).expect("restored bytes"),
+            b"copied lecture bytes"
         );
     }
 
