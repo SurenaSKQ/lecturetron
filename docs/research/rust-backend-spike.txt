@@ -73,11 +73,24 @@ WHISPER.CPP BUILD CHECK
 =======================
 
 The `whisper-cpp` CPU feature builds on this Windows toolchain, and its adapter
-tests pass. Enabling `whisper-vulkan` fails in `whisper-rs-sys` because the
-Vulkan SDK headers are absent and `VULKAN_SDK` is unset. The Vulkan loader is
-present, and wavo's independent wgpu Vulkan path runs on the AMD adapter. That
-does not establish ggml `VkCompute` support through whisper.cpp. CUDA has not
-been built or qualified on this AMD-only machine.
+tests pass. The Vulkan SDK is installed at `C:\VulkanSDK\1.4.370.0`; because
+`VULKAN_SDK` is not exported by this shell, builds set it for the process.
+Whisper.cpp's Vulkan shader generator needed a fallback for this SDK's
+`glslc -O` failure, which is patched in the vendored `whisper-rs-sys` source.
+With that patch, a fresh short-path CLI build succeeds, and combined CLI/GPUI
+tests pass with both whisper.cpp and transcribe.cpp Vulkan features enabled.
+The tests enumerate the AMD Radeon RX 5700 XT. CUDA has not been built or
+qualified on this AMD-only machine.
+
+On 30 December 2026, all 28 locally supplied Persian Telegram Opus messages
+decoded successfully through the bounded Rust audio stream: 4,510.02 seconds
+of audio total, with no failures and blocks no longer than 30 seconds. A
+47.94-second message also completed a one-chunk Whisper tiny Q8_0 run on the
+RX 5700 XT through Vulkan in 11,730 ms; the persisted run record identifies
+the Vulkan adapter. The supplied messages have no reference transcripts, so
+this confirms decode and inference execution only, not Persian accuracy. The
+audio, copied project source, and transcript output remain local under ignored
+`tmp/` and are not included in Git.
 
 The shared model catalog now includes eight quantized Whisper GGML variants
 for whisper.cpp, including tiny/base/small/medium and large-v3/turbo options.
@@ -117,12 +130,11 @@ hypotheses, and run journals remain local under ignored `tmp/`.
      same fixtures before selecting the release adapter matrix.
   5. Review source, runtime, and model-artifact licenses for every selected
      combination.
-  6. The Windows CI workflow now checksum-pins and installs a Vulkan SDK before
-     compiling/testing the feature-gated `whisper-vulkan` adapter. That hosted
-     job has not run yet. A manually dispatched CI job now builds/tests the
-     feature-gated CUDA adapter with NVIDIA's CUDA devel container; this is a
-     compile gate only. Verify ggml `VkCompute` on AMD after its compile gate
-     and qualify CUDA separately on physical NVIDIA hardware.
+  6. Local Windows builds and tests now cover `whisper-vulkan` and
+     `transcribe-vulkan` together, and the whisper.cpp tests discover the
+     physical RX 5700 XT. The Windows Vulkan CI job and manual CUDA CI job have
+     not run yet. The CUDA container lane is a compile gate only; qualify CUDA
+     separately on physical NVIDIA hardware.
 
 The Phase 0 gate remains open. This implementation is an AMD Vulkan candidate,
 not a final decision for the Rust rewrite.
