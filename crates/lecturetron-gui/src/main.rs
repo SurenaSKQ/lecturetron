@@ -38,8 +38,8 @@ use lecturetron_ops::{
     discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
     export_history, export_revision, fetch_model_variant_with_progress, import_python_project,
     list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
-    model_variants_for_device, profile_catalog, project_effective_config, project_source_path,
-    project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
+    model_variants_for_device, preview_source_plan, profile_catalog, project_effective_config,
+    project_source_path, project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
     resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
     set_project_config, split_revision_segment, subscribe_workspace_events,
@@ -275,6 +275,10 @@ struct Workspace {
     selected: Option<PathBuf>,
     snapshot: Option<WorkspaceSnapshot>,
     selected_source_id: Option<String>,
+    speech_ratio: Option<f64>,
+    speech_ratio_loading: bool,
+    speech_ratio_error: Option<String>,
+    speech_ratio_generation: u64,
     runs: Vec<RunSummary>,
     selected_run: Option<RunDetailSnapshot>,
     run_compare_id: Option<String>,
@@ -374,6 +378,10 @@ impl Workspace {
             selected: None,
             snapshot: None,
             selected_source_id: None,
+            speech_ratio: None,
+            speech_ratio_loading: false,
+            speech_ratio_error: None,
+            speech_ratio_generation: 0,
             runs: Vec::new(),
             selected_run: None,
             run_compare_id: None,
@@ -529,6 +537,10 @@ impl Workspace {
             .iter()
             .any(|event| event.kind == WorkspaceEventKind::Export);
 
+        if project_changed {
+            self.reset_speech_ratio();
+        }
+
         match workspace_snapshot(&project_path) {
             Ok(snapshot) => self.snapshot = Some(snapshot),
             Err(error) => {
@@ -553,6 +565,7 @@ impl Workspace {
             }
         }
         if source_changed {
+            self.reset_speech_ratio();
             let selected_source_exists = self.snapshot.as_ref().is_some_and(|snapshot| {
                 self.selected_source_id.as_ref().is_some_and(|selected_id| {
                     snapshot
@@ -576,7 +589,12 @@ impl Workspace {
             }
             if self.page == Page::Audio {
                 self.load_waveform(cx);
+            } else if self.page == Page::Overview {
+                self.analyze_speech_ratio(cx);
             }
+        }
+        if project_changed && !source_changed && self.page == Page::Overview {
+            self.analyze_speech_ratio(cx);
         }
         if run_changed {
             match list_runs(&project_path) {
@@ -768,7 +786,88 @@ impl Workspace {
         }
     }
 
+    fn reset_speech_ratio(&mut self) {
+        self.speech_ratio_generation = self.speech_ratio_generation.wrapping_add(1);
+        self.speech_ratio = None;
+        self.speech_ratio_loading = false;
+        self.speech_ratio_error = None;
+    }
+
+    fn analyze_speech_ratio(&mut self, cx: &mut Context<Self>) {
+        if self.speech_ratio_loading {
+            return;
+        }
+        let Some(project_path) = self.selected.clone() else {
+            return;
+        };
+        let Some(snapshot) = self.snapshot.as_ref() else {
+            return;
+        };
+        let source_ids: Vec<_> = snapshot
+            .sources
+            .iter()
+            .map(|source| source.id.as_str().to_owned())
+            .collect();
+        if source_ids.is_empty() {
+            self.speech_ratio = None;
+            self.speech_ratio_error = None;
+            cx.notify();
+            return;
+        }
+
+        self.speech_ratio_generation = self.speech_ratio_generation.wrapping_add(1);
+        let generation = self.speech_ratio_generation;
+        let profile = self.selected_profile.clone();
+        self.speech_ratio_loading = true;
+        self.speech_ratio_error = None;
+        cx.notify();
+
+        let worker_project_path = project_path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let measurements = source_ids
+                        .iter()
+                        .map(|source_id| {
+                            preview_source_plan(
+                                &worker_project_path,
+                                Some(source_id),
+                                profile.as_deref(),
+                            )
+                            .map(|plan| (plan.duration_seconds, plan.speech_ratio))
+                            .map_err(|error| error.to_string())
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok::<_, String>(aggregate_speech_ratios(measurements.into_iter()))
+                })
+                .await;
+            let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
+                if workspace.speech_ratio_generation != generation
+                    || workspace.selected.as_ref() != Some(&project_path)
+                {
+                    return;
+                }
+                workspace.speech_ratio_loading = false;
+                match result {
+                    Ok(ratio) => {
+                        workspace.speech_ratio = ratio;
+                        workspace.speech_ratio_error = None;
+                    }
+                    Err(error) => {
+                        workspace.speech_ratio = None;
+                        workspace.speech_ratio_error = Some(error);
+                    }
+                }
+                cx.notify();
+            });
+            update_result?;
+            Ok::<(), gpui::private::anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.reset_speech_ratio();
         self.selected = Some(path);
         self.selected_source_id = None;
         self.remote_model_discovery_status = None;
@@ -778,15 +877,30 @@ impl Workspace {
         self.page = Page::Overview;
         self.error = None;
         self.load_snapshot();
+        self.analyze_speech_ratio(cx);
         cx.notify();
     }
 
     fn navigate_to(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
-        if page == Page::Audio {
-            self.edit_buffer = None;
-            self.sync_transcript_to_audio_source(cx);
-            self.load_waveform(cx);
+        match page {
+            Page::Audio => {
+                self.edit_buffer = None;
+                self.sync_transcript_to_audio_source(cx);
+                self.load_waveform(cx);
+            }
+            Page::Overview
+                if self.speech_ratio.is_none()
+                    && !self.speech_ratio_loading
+                    && self.speech_ratio_error.is_none()
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| !snapshot.sources.is_empty()) =>
+            {
+                self.analyze_speech_ratio(cx);
+            }
+            _ => {}
         }
         cx.notify();
     }
@@ -1604,6 +1718,7 @@ impl Workspace {
     }
 
     fn load_snapshot(&mut self) {
+        self.reset_speech_ratio();
         self.runs.clear();
         self.selected_run = None;
         self.exports.clear();
@@ -1880,6 +1995,10 @@ impl Workspace {
             Ok(config) => {
                 self.selected_profile = next_profile;
                 self.effective_config = Some(config);
+                self.reset_speech_ratio();
+                if self.page == Page::Overview {
+                    self.analyze_speech_ratio(cx);
+                }
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("Could not apply profile preview: {error}")),
@@ -1892,6 +2011,10 @@ impl Workspace {
             Ok(config) => {
                 self.selected_profile = None;
                 self.effective_config = Some(config);
+                self.reset_speech_ratio();
+                if self.page == Page::Overview {
+                    self.analyze_speech_ratio(cx);
+                }
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("Could not load project defaults: {error}")),
@@ -3108,7 +3231,7 @@ impl Workspace {
     ) -> impl IntoElement {
         let body = match self.page {
             Page::Projects => self.projects_page(c, cx),
-            Page::Overview => self.overview_page(c, layout),
+            Page::Overview => self.overview_page(c, layout, cx),
             Page::Transcript => self.transcript_page(c, cx),
             Page::Audio => self.audio_page(c, cx),
             Page::Runs => self.runs_page(c, cx),
@@ -3460,7 +3583,12 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn overview_page(&self, c: Palette, layout: WorkspaceLayout) -> gpui::AnyElement {
+    fn overview_page(
+        &self,
+        c: Palette,
+        layout: WorkspaceLayout,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let Some(snapshot) = &self.snapshot else {
             return self
                 .placeholder_page(
@@ -3475,6 +3603,23 @@ impl Workspace {
             .iter()
             .filter_map(|source| source.duration_ms)
             .sum::<i64>();
+        let speech_ratio_label = self
+            .speech_ratio
+            .map_or_else(|| "—".to_owned(), |ratio| format!("{:.1}%", ratio * 100.0));
+        let speech_analysis_message = if self.speech_ratio_loading {
+            format!(
+                "Estimating speech across {} audio source(s) in the background.",
+                snapshot.sources.len()
+            )
+        } else if let Some(error) = &self.speech_ratio_error {
+            format!("Could not estimate speech ratio: {error}")
+        } else if snapshot.sources.is_empty() {
+            "Add audio to estimate the speech ratio.".to_owned()
+        } else if self.speech_ratio.is_some() {
+            "Duration-weighted estimate using the current energy VAD settings.".to_owned()
+        } else {
+            "Unavailable with the current VAD settings.".to_owned()
+        };
         let action = format!("Next: {}", format_action(snapshot.next_action));
         let latest_run = if let Some(run) = &snapshot.latest_run {
             let model = run.model_id.as_deref().unwrap_or("model not recorded");
@@ -3639,6 +3784,7 @@ impl Workspace {
                     .gap(px(10.))
                     .children([
                         stat_card("Audio duration", format_duration(duration), c),
+                        stat_card("Speech ratio", speech_ratio_label, c),
                         stat_card("Sources", snapshot.sources.len().to_string(), c),
                         stat_card(
                             "Review items",
@@ -3656,6 +3802,71 @@ impl Workspace {
                             c,
                         ),
                     ]),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .bg(rgb(c.white))
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_MICRO))
+                                    .text_color(rgb(c.muted))
+                                    .child("AUDIO ANALYSIS"),
+                            )
+                            .child(
+                                div()
+                                    .when(self.speech_ratio_error.is_some(), |this| {
+                                        this.text_color(rgb(c.red))
+                                    })
+                                    .child(speech_analysis_message),
+                            ),
+                    )
+                    .when(
+                        !self.speech_ratio_loading && !snapshot.sources.is_empty(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .id("analyze-speech-ratio")
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label("Analyze project speech ratio")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.analyze_speech_ratio(cx);
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.analyze_speech_ratio(cx);
+                                            }
+                                        },
+                                    ))
+                                    .child(if self.speech_ratio.is_some() {
+                                        "Re-analyze"
+                                    } else {
+                                        "Analyze speech"
+                                    }),
+                            )
+                        },
+                    ),
             )
             .child(
                 div()
@@ -4652,6 +4863,29 @@ fn format_duration(duration_ms: i64) -> String {
     )
 }
 
+fn aggregate_speech_ratios(
+    mut measurements: impl Iterator<Item = (f64, Option<f64>)>,
+) -> Option<f64> {
+    let (weighted_seconds, total_seconds) = measurements.try_fold(
+        (0.0, 0.0),
+        |(weighted_seconds, total_seconds), (duration_seconds, ratio)| {
+            let ratio = ratio?;
+            if !duration_seconds.is_finite() || !ratio.is_finite() || !(0.0..=1.0).contains(&ratio)
+            {
+                return None;
+            }
+            if duration_seconds <= 0.0 {
+                return Some((weighted_seconds, total_seconds));
+            }
+            Some((
+                weighted_seconds + duration_seconds * ratio,
+                total_seconds + duration_seconds,
+            ))
+        },
+    )?;
+    (total_seconds > 0.0).then_some(weighted_seconds / total_seconds)
+}
+
 fn format_timestamp(seconds: f64) -> String {
     let total = seconds.max(0.0).floor() as u64;
     format!(
@@ -5328,6 +5562,18 @@ mod tests {
         );
         assert_eq!(source_for_run(&sources, "missing-digest"), None);
         assert_eq!(choose_audio_source([].iter(), None), None);
+    }
+
+    #[test]
+    fn speech_ratio_aggregates_by_duration_and_rejects_incomplete_analysis() {
+        let ratio = aggregate_speech_ratios([(10.0, Some(0.5)), (30.0, Some(0.25))].into_iter())
+            .expect("all source ratios are available");
+
+        assert!((ratio - 0.3125).abs() < f64::EPSILON);
+        assert_eq!(
+            aggregate_speech_ratios([(10.0, Some(0.5)), (30.0, None)].into_iter()),
+            None
+        );
     }
 
     #[test]
