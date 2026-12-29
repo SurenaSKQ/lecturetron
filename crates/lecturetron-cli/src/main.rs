@@ -5,20 +5,20 @@ use lecturetron_config::{EffectiveConfig, ResponseFormat, Runtime};
 use lecturetron_domain::{ComputeApi, DevicePreference};
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
-    LegacyImportSummary, ModelCatalogReport, ModelFetchError, ModelFetchSummary, OpsError,
-    ProfileSummary, ReviewItemSummary, RevisionDiff, RunControl, RunDetailSnapshot,
+    LegacyImportSummary, ModelCatalogReport, ModelFetchError, ModelFetchSummary, ModelVariant,
+    OpsError, ProfileSummary, ReviewItemSummary, RevisionDiff, RunControl, RunDetailSnapshot,
     RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot, add_audio_source,
     add_revision_review_item, compare_revisions, configure_http_asr, create_draft_revision,
     create_normalized_revision, create_project, delete_revision_segment, discover_http_asr_models,
     doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
     fetch_model_variant_with_control, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, model_id_for_artifact_path, preview_source_plan,
-    profile_catalog, project_effective_config, publish_revision, redo_revision_edit, reexport,
-    relink_audio_source, resolve_revision_review_item, restore_engine_segment, revision_catalog,
-    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
-    set_project_config, split_revision_segment, transcribe_range_with_control,
-    transcribe_source_with_control, undo_revision_edit, validate_http_asr_settings,
-    validate_model_selection, workspace_snapshot,
+    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_device,
+    preview_source_plan, profile_catalog, project_effective_config, publish_revision,
+    redo_revision_edit, reexport, relink_audio_source, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
+    validate_http_asr_settings, validate_model_selection, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -116,11 +116,36 @@ enum EvalCommand {
 
 #[derive(Debug, Subcommand)]
 enum ModelsCommand {
+    Compatible {
+        #[arg(long, value_enum, default_value_t)]
+        device: ModelDeviceArg,
+    },
     Fetch {
         variant_id: String,
         #[arg(long, default_value = "models")]
         models_dir: std::path::PathBuf,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+enum ModelDeviceArg {
+    #[default]
+    Auto,
+    Cpu,
+    Cuda,
+    Vulkan,
+}
+
+impl From<ModelDeviceArg> for DevicePreference {
+    fn from(value: ModelDeviceArg) -> Self {
+        match value {
+            ModelDeviceArg::Auto => Self::Auto,
+            ModelDeviceArg::Cpu => Self::Cpu,
+            ModelDeviceArg::Cuda => Self::Cuda { device_index: 0 },
+            ModelDeviceArg::Vulkan => Self::Vulkan { adapter_id: None },
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -497,6 +522,10 @@ enum ConfigCommand {
 enum Output {
     Doctor(DoctorReport),
     Models(ModelCatalogReport),
+    CompatibleModels {
+        device: ModelDeviceArg,
+        models: Vec<ModelVariant>,
+    },
     ModelArtifact(ModelFetchSummary),
     Profiles(Vec<ProfileSummary>),
     Project(ProjectSummary),
@@ -682,6 +711,12 @@ fn run(cli: Cli) -> Result<(), CliError> {
             device: device_preference(cpu, cuda_device, vulkan, vulkan_adapter),
         })?),
         Command::Models { command: None } => Output::Models(model_catalog()),
+        Command::Models {
+            command: Some(ModelsCommand::Compatible { device }),
+        } => Output::CompatibleModels {
+            device,
+            models: model_variants_for_device(&device.into()),
+        },
         Command::Models {
             command:
                 Some(ModelsCommand::Fetch {
@@ -1387,6 +1422,7 @@ fn print_text(output: Output) {
     match output {
         Output::Doctor(report) => print_doctor(report),
         Output::Models(report) => print_models(report),
+        Output::CompatibleModels { device, models } => print_compatible_models(device, models),
         Output::ModelArtifact(artifact) => {
             println!("Model variant: {}", artifact.variant_id);
             println!("Path: {}", artifact.path.display());
@@ -1882,6 +1918,27 @@ fn print_models(report: ModelCatalogReport) {
             if model.word_timing { "yes" } else { "no" },
             model.qualification,
             model.memory_measurements.len(),
+        );
+        println!("  Fetch: lecturetron models fetch {}", model.id);
+    }
+}
+
+fn print_compatible_models(device: ModelDeviceArg, models: Vec<ModelVariant>) {
+    println!("Compatible models for {device:?}:");
+    if models.is_empty() {
+        println!("No catalog variants are available for this device in the current build.");
+        return;
+    }
+    for model in models {
+        println!(
+            "{} | {} | {} | {:?} | {} bytes | languages: {} | word timing: {}",
+            model.id,
+            model.adapter.as_str(),
+            model.family,
+            model.artifact_format,
+            model.artifact_bytes,
+            model.language_tags.join(", "),
+            if model.word_timing { "yes" } else { "no" },
         );
         println!("  Fetch: lecturetron models fetch {}", model.id);
     }
@@ -2968,5 +3025,31 @@ mod tests {
             } if variant_id == "whisper-cpp-small-q5_1"
                 && models_dir == std::path::Path::new("local-models")
         ));
+    }
+
+    #[test]
+    fn model_compatibility_command_selects_the_shared_device_filter() {
+        let cli = Cli::try_parse_from([
+            "lecturetron",
+            "--json",
+            "models",
+            "compatible",
+            "--device",
+            "vulkan",
+        ])
+        .expect("device-filtered model query is valid");
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Command::Models {
+                command: Some(ModelsCommand::Compatible {
+                    device: ModelDeviceArg::Vulkan
+                })
+            }
+        ));
+        assert_eq!(
+            DevicePreference::from(ModelDeviceArg::Cuda),
+            DevicePreference::Cuda { device_index: 0 }
+        );
     }
 }

@@ -18,6 +18,7 @@ pub use jobs::{
     RunChunkSnapshot, RunDetailSnapshot, list_runs, run_detail_snapshot,
     transcribe_range_with_control, transcribe_source, transcribe_source_with_control,
 };
+pub use lecturetron_models::ModelVariant;
 pub use lecturetron_project::{ReviewItemSummary, RevisionEditHistoryState};
 pub use legacy_import::{LegacyImportSummary, import_python_project};
 pub use model_fetch::{
@@ -60,9 +61,9 @@ use lecturetron_infer_wavo::{
 use lecturetron_infer_whisper::WhisperCppEngine;
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, InferenceError};
 use lecturetron_models::{
-    ModelAdapter, ModelError, ModelMemoryMeasurement, ModelQualification, ModelVariant,
-    RuntimeCapability, compatible_variants, runtime_capabilities_with_transcribe,
-    validate_selection_with_transcribe, verify_variant_artifact, whisper_cpp_variants,
+    ModelAdapter, ModelError, ModelMemoryMeasurement, ModelQualification, RuntimeCapability,
+    compatible_variants, runtime_capabilities_with_transcribe, validate_selection_with_transcribe,
+    verify_variant_artifact, whisper_cpp_variants,
 };
 use lecturetron_project::{
     ChunkSave, ProjectError, ProjectStore, ProjectSummary, RunResume, RunStart, RunSummary,
