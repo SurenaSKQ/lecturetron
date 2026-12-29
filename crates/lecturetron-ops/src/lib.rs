@@ -438,16 +438,24 @@ pub fn model_catalog() -> ModelCatalogReport {
                 hotwords: model.hotwords,
                 supports_translation: Some(false),
                 qualification: ModelQualification::Candidate,
-                memory_measurements: if model.id == "qwen3-asr-1.7b" {
-                    vec![ModelMemoryMeasurement {
+                memory_measurements: match model.id.as_str() {
+                    "qwen3-asr-0.6b" => vec![ModelMemoryMeasurement {
+                        adapter: ModelAdapter::Wavo,
+                        device_name: "AMD Radeon RX 5700 XT".to_owned(),
+                        compute_api: "vulkan".to_owned(),
+                        measured_peak_vram_bytes: 1_312_751_616,
+                        fixture_id: "fleurs-fa-smoke-1-clip-q8_0-20ms-dxgi-adapter-usage"
+                            .to_owned(),
+                    }],
+                    "qwen3-asr-1.7b" => vec![ModelMemoryMeasurement {
                         adapter: ModelAdapter::Wavo,
                         device_name: "AMD Radeon RX 5700 XT".to_owned(),
                         compute_api: "vulkan".to_owned(),
                         measured_peak_vram_bytes: 2_621_243_392,
-                        fixture_id: "fleurs-fa-smoke-8-clip-q8_0-20ms-sampled".to_owned(),
-                    }]
-                } else {
-                    Vec::new()
+                        fixture_id: "fleurs-fa-smoke-8-clip-q8_0-20ms-dxgi-adapter-usage"
+                            .to_owned(),
+                    }],
+                    _ => Vec::new(),
                 },
             }
         })
@@ -1715,6 +1723,18 @@ mod tests {
                 && variant.source_sha256.is_some()
         }));
         assert!(report.variants.iter().any(|variant| {
+            variant.id == "qwen3-asr-0.6b"
+                && variant.adapter == ModelAdapter::Wavo
+                && variant.memory_measurements.iter().any(|measurement| {
+                    measurement.adapter == ModelAdapter::Wavo
+                        && measurement.device_name == "AMD Radeon RX 5700 XT"
+                        && measurement.compute_api == "vulkan"
+                        && measurement.measured_peak_vram_bytes == 1_312_751_616
+                        && measurement.fixture_id
+                            == "fleurs-fa-smoke-1-clip-q8_0-20ms-dxgi-adapter-usage"
+                })
+        }));
+        assert!(report.variants.iter().any(|variant| {
             variant.id == "qwen3-asr-1.7b"
                 && variant.adapter == ModelAdapter::Wavo
                 && variant.supports_translation == Some(false)
@@ -1727,7 +1747,8 @@ mod tests {
                         && measurement.device_name == "AMD Radeon RX 5700 XT"
                         && measurement.compute_api == "vulkan"
                         && measurement.measured_peak_vram_bytes == 2_621_243_392
-                        && measurement.fixture_id == "fleurs-fa-smoke-8-clip-q8_0-20ms-sampled"
+                        && measurement.fixture_id
+                            == "fleurs-fa-smoke-8-clip-q8_0-20ms-dxgi-adapter-usage"
                 })
         }));
         assert!(report.variants.iter().any(|variant| {
