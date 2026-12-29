@@ -63,7 +63,14 @@ each, and recorded `{"api":"vulkan","adapter_id":"AMD Radeon RX 5700 XT"}`
 as the resolved device. Combined recorded inference time was 23,455 ms for
 129.92 seconds of audio (0.181 RTF). The runtime logged 805.3 MiB of model
 weights copied to Vulkan memory. This confirms VkCompute execution for this
-model and device; it is not a peak-memory measurement or a 4 GB fit result.
+model and device; it is not a 4 GB fit result.
+
+A separate 20 ms DXGI sampler benchmarked the same first clip through
+transcribe.cpp. Adapter-wide usage was 831,586,432 bytes before model load and
+2,164,068,480 bytes at the sampled peak, an observed increase of 1,332,482,048
+bytes. Load took 1,224 ms and inference took 3,122 ms. The sampler includes
+other adapter users and can miss brief peaks, so the catalog retains both the
+baseline and peak and uses their difference only as an advisory estimate.
 
 A matched one-utterance Wavo CPU/Vulkan check used the same Qwen3-ASR 0.6B
 Q8_0 artifact (SHA-256 above), source digest, and effective settings apart
