@@ -506,7 +506,7 @@ fn backend_for_kind(kind: &str) -> Result<Backend, InferenceError> {
 
 #[cfg(feature = "native")]
 fn resolved_api(backend: &str, device: &Device) -> ComputeApi {
-    match backend.to_ascii_lowercase().as_str() {
+    match normalized_backend_kind(backend).as_str() {
         "cpu" => ComputeApi::Cpu,
         "cuda" => device
             .index
@@ -524,6 +524,15 @@ fn resolved_api(backend: &str, device: &Device) -> ComputeApi {
             name: other.to_owned(),
         },
     }
+}
+
+#[cfg(feature = "native")]
+fn normalized_backend_kind(backend: &str) -> String {
+    backend
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(|character: char| character.is_ascii_digit())
+        .to_owned()
 }
 
 #[cfg(feature = "native")]
@@ -719,6 +728,15 @@ fn token_confidence(tokens: &[transcribe_cpp::Token], first_token: i32, count: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn numbered_backend_names_keep_their_compute_api() {
+        assert_eq!(normalized_backend_kind("Vulkan0"), "vulkan");
+        assert_eq!(normalized_backend_kind("CUDA12"), "cuda");
+        assert_eq!(normalized_backend_kind(" CPU "), "cpu");
+        assert_eq!(normalized_backend_kind("other-backend"), "other-backend");
+    }
 
     #[cfg(feature = "native")]
     #[test]
