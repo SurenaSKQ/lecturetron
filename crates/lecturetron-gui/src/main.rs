@@ -7183,6 +7183,53 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use lecturetron_domain::DeviceKind;
 
+    fn imported_project_summary() -> LegacyImportSummary {
+        LegacyImportSummary {
+            project: ProjectSummary {
+                id: lecturetron_domain::ProjectId::new("legacy-project").expect("valid project ID"),
+                name: "legacy-project".to_owned(),
+                title: "Legacy project".to_owned(),
+                language: "fa".to_owned(),
+                state: "ready".to_owned(),
+                source_count: 0,
+                created_at: 1,
+                path: PathBuf::from("projects/legacy-project"),
+            },
+            imported_sources: 0,
+            missing_sources: Vec::new(),
+            imported_runs: 0,
+            unimported_runs: Vec::new(),
+            imported_chunk_diagnostics: 0,
+            unimported_chunk_diagnostics: Vec::new(),
+            imported_engine_segments: 0,
+            imported_revisions: 0,
+            unimported_revisions: Vec::new(),
+            imported_exports: 0,
+            unimported_exports: Vec::new(),
+            archived_legacy_files: 0,
+        }
+    }
+
+    #[test]
+    fn python_project_import_is_discoverable_and_reports_compatibility_gaps() {
+        assert!(
+            PaletteCommand::matching("import python")
+                .iter()
+                .any(|(command, _)| matches!(command, PaletteCommand::ImportPython))
+        );
+
+        let mut summary = imported_project_summary();
+        assert_eq!(legacy_import_status(&summary), None);
+        summary.missing_sources.push(PathBuf::from("lecture.wav"));
+        summary.unimported_runs.push("old-run".to_owned());
+        summary.unimported_revisions.push("old-revision".to_owned());
+
+        let report = legacy_import_status(&summary).expect("compatibility report is shown");
+        assert!(report.contains("1 audio source(s) were missing"));
+        assert!(report.contains("1 run record(s) could not be imported"));
+        assert!(report.contains("1 transcript revision(s) could not be imported"));
+    }
+
     #[gpui::test]
     async fn workspace_panes_follow_compact_and_wide_window_sizes(cx: &mut TestAppContext) {
         let window = cx
