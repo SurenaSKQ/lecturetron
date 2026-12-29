@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 lecturetron-domain = { path = "../lecturetron-domain" }
+serde.workspace = true
 thiserror.workspace = true

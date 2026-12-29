@@ -17,7 +17,9 @@ use gpui::{
 use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
-use lecturetron_config::{DenoiseMethod, EffectiveConfig, Loudness, Runtime, VadBackend};
+use lecturetron_config::{
+    DenoiseMethod, EffectiveConfig, Loudness, ResponseFormat, Runtime, VadBackend,
+};
 use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference};
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
@@ -260,6 +262,7 @@ struct Workspace {
     http_base_url_input: Entity<InputState>,
     http_model_input: Entity<InputState>,
     http_api_key_env_input: Entity<InputState>,
+    http_response_format: ResponseFormat,
     remote_model_discovery_active: bool,
     remote_model_discovery_status: Option<String>,
     remote_models: Vec<String>,
@@ -340,6 +343,7 @@ impl Workspace {
             http_model_input: cx.new(|cx| InputState::new(window, cx)),
             http_api_key_env_input: cx
                 .new(|cx| InputState::new(window, cx).default_value("LECTURETRON_ASR_API_KEY")),
+            http_response_format: ResponseFormat::default(),
             remote_model_discovery_active: false,
             remote_model_discovery_status: None,
             remote_models: Vec::new(),
@@ -584,6 +588,7 @@ impl Workspace {
             &model_id,
             &api_key_env,
             config.model.request_timeout_seconds,
+            self.http_response_format,
         ) {
             Ok(config) => {
                 self.project_config = Some(config.clone());
@@ -660,6 +665,14 @@ impl Workspace {
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
+    }
+
+    fn toggle_http_response_format(&mut self, cx: &mut Context<Self>) {
+        self.http_response_format = match self.http_response_format {
+            ResponseFormat::Json => ResponseFormat::VerboseJson,
+            ResponseFormat::VerboseJson => ResponseFormat::Json,
+        };
+        cx.notify();
     }
 
     fn use_local_asr_runtime(&mut self, cx: &mut Context<Self>) {
@@ -5188,6 +5201,7 @@ impl Workspace {
             let base_url = saved.model.base_url.clone();
             let model_id = saved.model.model_id.clone().unwrap_or_default();
             let api_key_env = saved.model.api_key_env.clone();
+            self.http_response_format = saved.model.response_format;
             self.http_base_url_input
                 .update(cx, |state, cx| state.set_value(base_url, window, cx));
             self.http_model_input
@@ -5701,6 +5715,38 @@ impl Workspace {
                             .child(Input::new(&self.http_model_input))
                             .child(div().mt(px(8.)).mb(px(4.)).child("API key environment variable (optional)"))
                             .child(Input::new(&self.http_api_key_env_input))
+                            .child(
+                                div()
+                                    .id("toggle-http-response-format")
+                                    .mt(px(8.))
+                                    .px(px(9.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label(format!(
+                                        "Switch remote ASR response format; current format is {:?}",
+                                        self.http_response_format
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_http_response_format(cx)
+                                    }))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.toggle_http_response_format(cx);
+                                        }
+                                    }))
+                                    .child(match self.http_response_format {
+                                        ResponseFormat::Json => {
+                                            "Response: JSON · use for text-only ASR models"
+                                        }
+                                        ResponseFormat::VerboseJson => {
+                                            "Response: Verbose JSON · request timestamps when supported"
+                                        }
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("discover-remote-asr-models")

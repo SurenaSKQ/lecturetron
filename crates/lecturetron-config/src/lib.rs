@@ -1,6 +1,7 @@
 //! Typed defaults and named workflow profiles.
 
 use lecturetron_domain::DevicePreference;
+pub use lecturetron_inference::ResponseFormat;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -79,6 +80,9 @@ pub struct ModelSettings {
     /// Maximum wait for a single remote transcription request.
     #[serde(default = "default_asr_timeout_seconds")]
     pub request_timeout_seconds: u64,
+    /// JSON response shape requested from an HTTP ASR server.
+    #[serde(default)]
+    pub response_format: ResponseFormat,
     pub device: DevicePreference,
     pub dtype: Dtype,
     pub max_vram_gb: Option<f32>,
@@ -309,6 +313,7 @@ impl Default for EffectiveConfig {
                 base_url: default_asr_base_url(),
                 api_key_env: default_asr_api_key_env(),
                 request_timeout_seconds: default_asr_timeout_seconds(),
+                response_format: ResponseFormat::default(),
                 device: DevicePreference::Auto,
                 dtype: Dtype::Auto,
                 max_vram_gb: None,
@@ -996,6 +1001,7 @@ mod tests {
         model.remove("base_url");
         model.remove("api_key_env");
         model.remove("request_timeout_seconds");
+        model.remove("response_format");
         let denoise = value
             .get_mut("denoise")
             .and_then(serde_json::Value::as_object_mut)
@@ -1052,6 +1058,7 @@ mod tests {
         assert_eq!(decoded.model.base_url, "http://127.0.0.1:8080/v1");
         assert_eq!(decoded.model.api_key_env, "LECTURETRON_ASR_API_KEY");
         assert_eq!(decoded.model.request_timeout_seconds, 600);
+        assert_eq!(decoded.model.response_format, ResponseFormat::VerboseJson);
     }
 
     #[test]

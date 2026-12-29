@@ -7,7 +7,9 @@ use lecturetron_domain::{
     ComputeApi, EngineCapabilities, EngineDescriptor, EngineId, LanguageSupport, ModelId, Segment,
     SegmentId, TimingSupport, Word,
 };
-use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError};
+use lecturetron_inference::{
+    AsrEngine, AudioBlock, DecodeOptions, EngineHealth, InferenceError, ResponseFormat,
+};
 use serde_json::Value;
 
 /// Remote OpenAI-compatible ASR endpoint configuration.
@@ -21,6 +23,8 @@ pub struct HttpAsrConfig {
     pub api_key_env: Option<String>,
     /// Request timeout in seconds. Transcription requests should allow minutes.
     pub timeout_seconds: u64,
+    /// Response shape requested from the endpoint.
+    pub response_format: ResponseFormat,
 }
 
 /// Adapter for servers implementing `POST /audio/transcriptions`.
@@ -46,10 +50,17 @@ impl HttpAsrEngine {
         audio.validate()?;
         let boundary = format!("lecturetron-{}", audio.block_id.replace('-', ""));
         let wav = encode_wav_pcm16(&audio.samples, audio.sample_rate_hz)?;
-        let body = multipart_body(&boundary, &self.config.model, &wav, options);
+        let body = multipart_body(
+            &boundary,
+            &self.config.model,
+            &wav,
+            options,
+            response_format_for(options, self.config.response_format),
+        );
         let url = format!(
-            "{}/audio/transcriptions",
-            self.config.base_url.trim_end_matches('/')
+            "{}/{}",
+            self.config.base_url.trim_end_matches('/'),
+            request_route(options)
         );
         let mut request = ureq::post(&url)
             .header(
@@ -187,7 +198,10 @@ impl AsrEngine for HttpAsrEngine {
                     detection: true,
                     language_tags: Vec::new(),
                 },
-                timing: TimingSupport::Segment,
+                timing: match self.config.response_format {
+                    ResponseFormat::Json => TimingSupport::None,
+                    ResponseFormat::VerboseJson => TimingSupport::Segment,
+                },
                 max_window_seconds: None,
                 hotwords: true,
                 streaming: false,
@@ -258,7 +272,13 @@ fn encode_wav_pcm16(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, Infere
     Ok(wav)
 }
 
-fn multipart_body(boundary: &str, model: &str, wav: &[u8], options: &DecodeOptions) -> Vec<u8> {
+fn multipart_body(
+    boundary: &str,
+    model: &str,
+    wav: &[u8],
+    options: &DecodeOptions,
+    response_format: ResponseFormat,
+) -> Vec<u8> {
     let mut body = Vec::new();
     let mut field = |name: &str, value: &str| {
         body.extend_from_slice(
@@ -269,22 +289,45 @@ fn multipart_body(boundary: &str, model: &str, wav: &[u8], options: &DecodeOptio
         );
     };
     field("model", model);
-    field("response_format", "verbose_json");
-    field("token_timestamps", "true");
-    if let Some(language) = options.language_hint.as_deref() {
+    match response_format {
+        ResponseFormat::Json => field("response_format", "json"),
+        ResponseFormat::VerboseJson => {
+            field("response_format", "verbose_json");
+            field("timestamp_granularities[]", "segment");
+            if options.word_timestamps {
+                field("timestamp_granularities[]", "word");
+            }
+        }
+    }
+    if !options.translate_to_english
+        && let Some(language) = options.language_hint.as_deref()
+    {
         field("language", language);
     }
-    if options.translate_to_english {
-        field("task", "translate");
-    }
     if !options.hotwords.is_empty() {
-        field("hotwords", &options.hotwords.join(", "));
+        field("prompt", &options.hotwords.join(", "));
     }
     drop(field);
     body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
     body.extend_from_slice(wav);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     body
+}
+
+fn request_route(options: &DecodeOptions) -> &'static str {
+    if options.translate_to_english {
+        "audio/translations"
+    } else {
+        "audio/transcriptions"
+    }
+}
+
+fn response_format_for(options: &DecodeOptions, configured: ResponseFormat) -> ResponseFormat {
+    if options.translate_to_english {
+        ResponseFormat::Json
+    } else {
+        configured
+    }
 }
 
 fn parse_response(
@@ -555,12 +598,86 @@ mod tests {
     }
 
     #[test]
+    fn multipart_uses_standard_prompt_and_selectable_response_format() {
+        let options = DecodeOptions {
+            language_hint: Some("fa".to_owned()),
+            hotwords: vec!["LectureTron".to_owned(), "Vulkan".to_owned()],
+            word_timestamps: true,
+            ..DecodeOptions::default()
+        };
+        let verbose = String::from_utf8(multipart_body(
+            "test-boundary",
+            "whisper-1",
+            &[],
+            &options,
+            ResponseFormat::VerboseJson,
+        ))
+        .expect("multipart contains valid UTF-8 around empty WAV bytes");
+        assert!(verbose.contains("name=\"response_format\"\r\n\r\nverbose_json"));
+        assert!(verbose.contains("name=\"timestamp_granularities[]\"\r\n\r\nsegment"));
+        assert!(verbose.contains("name=\"timestamp_granularities[]\"\r\n\r\nword"));
+        assert!(verbose.contains("name=\"prompt\"\r\n\r\nLectureTron, Vulkan"));
+        assert!(!verbose.contains("name=\"hotwords\""));
+
+        let json = String::from_utf8(multipart_body(
+            "test-boundary",
+            "gpt-transcribe",
+            &[],
+            &options,
+            ResponseFormat::Json,
+        ))
+        .expect("multipart contains valid UTF-8 around empty WAV bytes");
+        assert!(json.contains("name=\"response_format\"\r\n\r\njson"));
+        assert!(!json.contains("timestamp_granularities[]"));
+    }
+
+    #[test]
+    fn translation_requests_use_the_openai_translation_route() {
+        assert_eq!(
+            request_route(&DecodeOptions::default()),
+            "audio/transcriptions"
+        );
+        assert_eq!(
+            request_route(&DecodeOptions {
+                translate_to_english: true,
+                ..DecodeOptions::default()
+            }),
+            "audio/translations"
+        );
+        assert_eq!(
+            response_format_for(
+                &DecodeOptions {
+                    translate_to_english: true,
+                    ..DecodeOptions::default()
+                },
+                ResponseFormat::VerboseJson
+            ),
+            ResponseFormat::Json
+        );
+        let translation = String::from_utf8(multipart_body(
+            "test-boundary",
+            "whisper-1",
+            &[],
+            &DecodeOptions {
+                translate_to_english: true,
+                language_hint: Some("fa".to_owned()),
+                ..DecodeOptions::default()
+            },
+            ResponseFormat::Json,
+        ))
+        .expect("multipart contains valid UTF-8 around empty WAV bytes");
+        assert!(!translation.contains("name=\"language\""));
+        assert!(translation.contains("name=\"response_format\"\r\n\r\njson"));
+    }
+
+    #[test]
     fn loading_rejects_non_http_endpoints() {
         let config = HttpAsrConfig {
             base_url: "localhost:8080/v1".to_owned(),
             model: "whisper".to_owned(),
             api_key_env: None,
             timeout_seconds: 600,
+            response_format: ResponseFormat::VerboseJson,
         };
         let mut engine = HttpAsrEngine::new(config);
 
@@ -593,6 +710,7 @@ mod tests {
             model: String::new(),
             api_key_env: None,
             timeout_seconds: 3,
+            response_format: ResponseFormat::VerboseJson,
         })
         .expect("model response parses");
         server.join().expect("server completes");

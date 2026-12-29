@@ -3,7 +3,19 @@
 use std::path::Path;
 
 use lecturetron_domain::{EngineDescriptor, Segment};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// JSON response shape requested from a compatible HTTP transcription server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// Returns text with optional model-specific details and no required timing.
+    Json,
+    /// Requests segment and word timing where the server/model supports it.
+    #[default]
+    VerboseJson,
+}
 
 /// A bounded mono audio block after conversion to LectureTron's canonical format.
 #[derive(Clone, Debug, PartialEq)]

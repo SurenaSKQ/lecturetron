@@ -11,10 +11,11 @@ Supported endpoint
 
 Configure the server's API root, usually ending in `/v1`. It must accept
 `POST /audio/transcriptions` with a multipart WAV file and a `model` field.
-LectureTron requests `verbose_json` and token timestamps. Timings and
-confidence are kept when the server returns them. Text-only responses remain
-available in the transcript with the request block as their coarse timeline
-envelope and no word-level timing.
+LectureTron defaults to `verbose_json` with segment timing and requests word
+timing when enabled in project settings. Use `json` for models that reject
+verbose output. Timings and confidence are kept when the server returns them.
+Text-only responses remain available with the request block as their coarse
+timeline envelope and no word-level timing.
 
 Set up a project from the CLI
 -----------------------------
@@ -23,7 +24,13 @@ Set up a project from the CLI
     --base-url http://127.0.0.1:8080/v1 \
     --model-id my-server-model \
     --api-key-env LECTURETRON_ASR_API_KEY \
-    --timeout-seconds 600
+    --timeout-seconds 600 \
+    --response-format verbose-json
+
+Use `--response-format json` for servers or models that do not accept verbose
+timestamped output. The default is `verbose-json`; it requests segment times
+and word times when project settings request them. Translation jobs use the
+`/audio/translations` route; transcription jobs use `/audio/transcriptions`.
 
 Set the optional token in the shell before launching LectureTron. PowerShell:
 

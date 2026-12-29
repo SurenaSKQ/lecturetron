@@ -20,8 +20,8 @@ use lecturetron_audio::{
     WaveformBucket, plan_chunks, stream_audio, stream_waveform,
 };
 use lecturetron_config::{
-    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, Runtime, Task, VadBackend,
-    apply_profile, profiles, validate,
+    ChunkingSettings, ConfigError, DenoiseSettings, EffectiveConfig, ResponseFormat, Runtime, Task,
+    VadBackend, apply_profile, profiles, validate,
 };
 use lecturetron_domain::RunId;
 use lecturetron_domain::{
@@ -430,6 +430,7 @@ pub fn configure_http_asr(
     model_id: &str,
     api_key_env: &str,
     request_timeout_seconds: u64,
+    response_format: ResponseFormat,
 ) -> Result<EffectiveConfig, OpsError> {
     if model_id.trim().is_empty() {
         return Err(OpsError::Run(
@@ -442,6 +443,7 @@ pub fn configure_http_asr(
     config.model.model_id = Some(model_id.to_owned());
     config.model.api_key_env = api_key_env.to_owned();
     config.model.request_timeout_seconds = request_timeout_seconds;
+    config.model.response_format = response_format;
     set_project_config(&project_path, &config)?;
     Ok(config)
 }
@@ -459,6 +461,7 @@ pub fn discover_http_asr_models(
         model: String::new(),
         api_key_env: (!api_key_env.trim().is_empty()).then(|| api_key_env.trim().to_owned()),
         timeout_seconds: request_timeout_seconds,
+        response_format: ResponseFormat::default(),
     })
     .map_err(|error| OpsError::Run(error.to_string()))
 }
@@ -1026,6 +1029,7 @@ fn transcribe_source_in_range_with_control(
             api_key_env: (!config.model.api_key_env.trim().is_empty())
                 .then(|| config.model.api_key_env.clone()),
             timeout_seconds: config.model.request_timeout_seconds,
+            response_format: config.model.response_format,
         })) as Box<dyn AsrEngine>
     } else {
         build_engine(backend, model_id, device)?
@@ -2288,6 +2292,7 @@ mod tests {
             "lecture-model",
             "LECTURETRON_TEST_ASR_KEY",
             720,
+            ResponseFormat::Json,
         )
         .expect("remote settings save");
 
@@ -2296,6 +2301,7 @@ mod tests {
         assert_eq!(configured.model.model_id.as_deref(), Some("lecture-model"));
         assert_eq!(configured.model.api_key_env, "LECTURETRON_TEST_ASR_KEY");
         assert_eq!(configured.model.request_timeout_seconds, 720);
+        assert_eq!(configured.model.response_format, ResponseFormat::Json);
         assert_eq!(configured.chunking.target_seconds, 37.0);
         assert_eq!(
             project_effective_config(&project.path, None)

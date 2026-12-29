@@ -3352,6 +3352,7 @@ name = "lecturetron-config"
 version = "0.1.0"
 dependencies = [
  "lecturetron-domain",
+ "lecturetron-inference",
  "regex",
  "serde",
  "serde_json",
@@ -3444,6 +3445,7 @@ name = "lecturetron-inference"
 version = "0.1.0"
 dependencies = [
  "lecturetron-domain",
+ "serde",
  "thiserror 2.0.24",
 ]
 

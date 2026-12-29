@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use lecturetron_config::{EffectiveConfig, Runtime};
+use lecturetron_config::{EffectiveConfig, ResponseFormat, Runtime};
 use lecturetron_domain::{ComputeApi, DevicePreference};
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportError, ExportExecutionSummary, ExportFormat, ExportRequest,
@@ -148,6 +148,8 @@ enum ProjectCommand {
         api_key_env: String,
         #[arg(long, default_value_t = 600)]
         timeout_seconds: u64,
+        #[arg(long, value_enum, default_value_t)]
+        response_format: ResponseFormatArg,
     },
     HttpModels {
         #[arg(long, default_value = "http://127.0.0.1:8080/v1")]
@@ -368,6 +370,22 @@ enum BackendArg {
     WhisperCpp,
     TranscribeCpp,
     Http,
+}
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum ResponseFormatArg {
+    Json,
+    #[default]
+    VerboseJson,
+}
+
+impl From<ResponseFormatArg> for ResponseFormat {
+    fn from(value: ResponseFormatArg) -> Self {
+        match value {
+            ResponseFormatArg::Json => Self::Json,
+            ResponseFormatArg::VerboseJson => Self::VerboseJson,
+        }
+    }
 }
 
 impl From<BackendArg> for AsrBackend {
@@ -689,6 +707,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     model_id,
                     api_key_env,
                     timeout_seconds,
+                    response_format,
                 },
         } => Output::EffectiveConfig(configure_http_asr(
             &project,
@@ -696,6 +715,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             &model_id,
             &api_key_env,
             timeout_seconds,
+            response_format.into(),
         )?),
         Command::Project {
             command:
@@ -1600,6 +1620,7 @@ fn print_text(output: Output) {
                     "Request timeout: {} seconds",
                     config.model.request_timeout_seconds
                 );
+                println!("Response format: {:?}", config.model.response_format);
             }
             println!("Device: {:?}", config.model.device);
             match config.model.max_vram_gb {
@@ -2032,6 +2053,8 @@ mod tests {
             "whisper-large-v3",
             "--timeout-seconds",
             "900",
+            "--response-format",
+            "json",
         ])
         .expect("HTTP ASR setup command is valid");
         assert!(matches!(
@@ -2041,6 +2064,7 @@ mod tests {
                     base_url,
                     model_id,
                     timeout_seconds: 900,
+                    response_format: ResponseFormatArg::Json,
                     ..
                 }
             } if base_url == "http://127.0.0.1:9000/v1" && model_id == "whisper-large-v3"
