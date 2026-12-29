@@ -5526,6 +5526,16 @@ impl Workspace {
             .map(|variant| variant.id)
             .collect();
         let model_name = config.model.model_id.as_deref().unwrap_or("Automatic");
+        let selected_variant = self.model_catalog.as_ref().and_then(|catalog| {
+            config.model.model_id.as_deref().and_then(|model_id| {
+                catalog
+                    .variants
+                    .iter()
+                    .find(|variant| variant.id == model_id)
+            })
+        });
+        let selected_adapter = selected_variant.map(|variant| variant.adapter);
+        let word_timing_support = selected_variant.map(|variant| variant.word_timing);
         let device_name = format!("{:?}", config.model.device);
         let profile_name = self
             .selected_profile
@@ -5654,6 +5664,7 @@ impl Workspace {
                     .child(div().mt(px(3.)).child(format!("Model: {model_name} · Runtime: {:?} · Device: {device_name}", config.model.runtime)))
                     .child(div().mt(px(3.)).child(format!("Quantization: {} · Precision: {:?} · VRAM budget: {}", config.model.quantization.as_deref().unwrap_or("automatic"), config.model.dtype, config.model.max_vram_gb.map(|budget| format!("{budget:.1} GB")).unwrap_or_else(|| "automatic".to_owned()))))
                     .child(div().mt(px(3.)).child(format!("Batch {} · Beam {} · Word timestamps {} · VAD filter {}", config.model.batch_size, config.model.beam_size, config.model.word_timestamps, config.model.vad_filter)))
+                    .child(div().mt(px(6.)).text_color(rgb(c.muted)).child(settings_support_preview(config.model.runtime, selected_adapter, word_timing_support)))
                     .child(div().mt(px(3.)).child(format!("Chunk target {:.0}s · max {:.0}s · parallel {} · VAD {:?}", config.chunking.target_seconds, config.chunking.max_seconds, config.chunking.parallel_chunks, config.chunking.vad_backend)))
                     .child(div().mt(px(3.)).child(format!("Denoise {} · method {:?} · loudness {:?}", config.denoise.enabled, config.denoise.method, config.denoise.loudness)))
                     .child(div().mt(px(3.)).child(format!("Persian normalization {} · digits {} · half-space {} · cache {}", config.postprocess.persian_normalize, config.postprocess.persian_digits, config.postprocess.fix_half_space, config.use_cache)))
@@ -7648,6 +7659,22 @@ fn engine_settings_summary(capabilities_json: Option<&str>) -> String {
     )
 }
 
+fn settings_support_preview(
+    runtime: Runtime,
+    adapter: Option<ModelAdapter>,
+    word_timing_support: Option<bool>,
+) -> String {
+    if runtime == Runtime::Http {
+        return "HTTP request controls: temperature. Fallback temperatures, batch size, beam size, best-of, dtype, and VRAM limit are not exposed by this request.".to_owned();
+    }
+    match adapter {
+        Some(ModelAdapter::WhisperCpp) => "Whisper.cpp controls: temperature, fallback temperatures, beam size, and best-of. It returns segment timings only; batch size, dtype, and VRAM limit are not exposed.".to_owned(),
+        Some(ModelAdapter::Wavo) => format!("Wavo does not expose temperature, fallback temperatures, batch size, beam size, best-of, dtype, or a VRAM limit. {}", word_timing_support.map_or_else(|| "Word timing support is model-specific.".to_owned(), |supported| if supported { "This model supports word timestamps.".to_owned() } else { "This model does not support word timestamps.".to_owned() })),
+        Some(ModelAdapter::TranscribeCpp) => "transcribe.cpp setting support depends on the loaded GGUF model. Whisper-family controls are detected at model load and recorded with the run.".to_owned(),
+        None => "Choose a catalog model to preview adapter controls. Exact model-level support is recorded when a run loads the model.".to_owned(),
+    }
+}
+
 fn sort_diagnostic_devices(devices: &mut [ComputeDevice], sort: DiagnosticSort) {
     match sort {
         DiagnosticSort::Name => devices.sort_by_key(|device| device.name.to_lowercase()),
@@ -8381,6 +8408,24 @@ mod tests {
             engine_settings_summary(None),
             "Runtime setting support was not recorded for this run."
         );
+    }
+
+    #[test]
+    fn settings_preview_matches_known_adapters_and_marks_gguf_support_dynamic() {
+        let whisper =
+            settings_support_preview(Runtime::Auto, Some(ModelAdapter::WhisperCpp), Some(false));
+        assert!(whisper.contains("temperature, fallback temperatures, beam size, and best-of"));
+        assert!(whisper.contains("segment timings only"));
+
+        let remote = settings_support_preview(Runtime::Http, None, None);
+        assert!(remote.contains("HTTP request controls: temperature"));
+        assert!(remote.contains("beam size"));
+
+        let gguf = settings_support_preview(Runtime::Auto, Some(ModelAdapter::TranscribeCpp), None);
+        assert!(gguf.contains("depends on the loaded GGUF model"));
+
+        let wavo = settings_support_preview(Runtime::Auto, Some(ModelAdapter::Wavo), Some(true));
+        assert!(wavo.contains("supports word timestamps"));
     }
 
     #[test]
