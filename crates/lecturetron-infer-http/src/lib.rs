@@ -307,6 +307,9 @@ fn multipart_body(
     if !options.hotwords.is_empty() {
         field("prompt", &options.hotwords.join(", "));
     }
+    if let Some(temperature) = options.temperature {
+        field("temperature", &temperature.to_string());
+    }
     drop(field);
     body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"chunk.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
     body.extend_from_slice(wav);
@@ -603,6 +606,7 @@ mod tests {
             language_hint: Some("fa".to_owned()),
             hotwords: vec!["LectureTron".to_owned(), "Vulkan".to_owned()],
             word_timestamps: true,
+            temperature: Some(0.25),
             ..DecodeOptions::default()
         };
         let verbose = String::from_utf8(multipart_body(
@@ -617,6 +621,7 @@ mod tests {
         assert!(verbose.contains("name=\"timestamp_granularities[]\"\r\n\r\nsegment"));
         assert!(verbose.contains("name=\"timestamp_granularities[]\"\r\n\r\nword"));
         assert!(verbose.contains("name=\"prompt\"\r\n\r\nLectureTron, Vulkan"));
+        assert!(verbose.contains("name=\"temperature\"\r\n\r\n0.25"));
         assert!(!verbose.contains("name=\"hotwords\""));
 
         let json = String::from_utf8(multipart_body(

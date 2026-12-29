@@ -57,13 +57,15 @@ impl AudioBlock {
 }
 
 /// Shared decode controls that adapters can map to their native options.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DecodeOptions {
     pub language_hint: Option<String>,
     pub translate_to_english: bool,
     pub hotwords: Vec<String>,
     /// Requests word-level times from adapters that can provide them for this model.
     pub word_timestamps: bool,
+    /// Sampling temperature for adapters whose API exposes this control.
+    pub temperature: Option<f32>,
 }
 
 /// Health information from an adapter after loading.
