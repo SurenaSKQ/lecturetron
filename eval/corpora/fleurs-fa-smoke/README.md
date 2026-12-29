@@ -45,6 +45,8 @@ reference-weighted over these eight utterances only.
 | Qwen3-ASR 0.6B Q8_0 | Wavo / RX 5700 XT Vulkan | 34.04% | 63.13% | 38.42% | 66.67% |
 | Qwen3-ASR 1.7B Q8_0 | Wavo / RX 5700 XT Vulkan | 30.04% | 54.55% | 29.79% | 54.55% |
 | Qwen3-ASR 0.6B Q8_0 | transcribe.cpp / CPU | 43.93% | 71.72% | not run | not run |
+| Whisper tiny Q8_0 | whisper.cpp / CPU | 49.56% | 95.96% | 66.71% | 99.49% |
+| Whisper tiny Q8_0 | whisper.cpp / RX 5700 XT Vulkan | 56.45% | 98.99% | 84.36% | 140.91% |
 
 The transcribe.cpp CPU row uses the same eight clean clips and the pinned
 Q8_0 artifact at revision `7e7c69a577fa2725dfedbe34b5e999336e30a19b`
@@ -62,6 +64,17 @@ robustness. These results are diagnostic smoke evidence, not representative
 quality measurements, model rankings, or 4 GB/8 GB VRAM qualification. The
 GPU memory observation available for this machine was system-wide and cannot
 be attributed precisely to this model.
+
+The Whisper rows used the same pinned GGML file on CPU and Vulkan, SHA-256
+`c2085835d3f50733e2ff6e4b41ae8a2b8d8110461e18821b09a15c40c42d1cca`. All 32
+run records completed; all 16 Vulkan records identify the physical AMD Radeon
+RX 5700 XT. Summed persisted inference times were 34,832 ms (CPU clean),
+61,200 ms (CPU synthetic noise), 44,976 ms (Vulkan clean), and 66,619 ms
+(Vulkan synthetic noise). On this small subset, Vulkan was slower and scored
+worse than CPU in both conditions. The tiny model's Persian results are poor
+on both devices, so this is negative quality evidence for this model/backend
+tuple as well as evidence that the Vulkan path executed; it is not a general
+Whisper or hardware qualification.
 
 After preparing the audio and generating hypotheses with `lecturetron eval
 transcribe`, score an output directory with:
