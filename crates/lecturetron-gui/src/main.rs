@@ -4257,6 +4257,68 @@ fn model_memory_status(
     )
 }
 
+fn measured_model_budget_recommendation(
+    runtime: Runtime,
+    catalog: Option<&ModelCatalogReport>,
+    compatible_model_ids: &[String],
+    devices: &[ComputeDevice],
+    budget_gb: Option<f32>,
+) -> String {
+    if runtime == Runtime::Http {
+        return "Remote HTTP inference does not use local GPU VRAM.".to_owned();
+    }
+    let Some(budget_gb) = budget_gb else {
+        return "Choose a VRAM profile to compare measured model fits for this device.".to_owned();
+    };
+    let Some(catalog) = catalog else {
+        return "Model memory evidence is unavailable; GPU fit remains unknown.".to_owned();
+    };
+
+    let candidate = catalog
+        .variants
+        .iter()
+        .filter(|variant| compatible_model_ids.contains(&variant.id))
+        .flat_map(|variant| {
+            variant
+                .memory_measurements
+                .iter()
+                .filter_map(move |measurement| {
+                    devices
+                        .iter()
+                        .find(|device| {
+                            device.kind != lecturetron_domain::DeviceKind::Cpu
+                                && device.kind != lecturetron_domain::DeviceKind::SoftwareGpu
+                                && device.name.eq_ignore_ascii_case(&measurement.device_name)
+                                && compute_api_key(&device.api)
+                                    .eq_ignore_ascii_case(&measurement.compute_api)
+                        })
+                        .filter(|device| {
+                            let required = measurement
+                                .measured_peak_vram_bytes
+                                .saturating_add(MODEL_MEMORY_RESERVE_BYTES);
+                            f64::from(budget_gb) * 1_000_000_000.0 >= required as f64
+                                && device
+                                    .free_memory_bytes
+                                    .is_some_and(|free| free >= required)
+                        })
+                        .map(|device| (variant, measurement, device))
+                })
+        })
+        .min_by_key(|(_, measurement, _)| measurement.measured_peak_vram_bytes);
+
+    let Some((variant, measurement, _device)) = candidate else {
+        return format!(
+            "No exact-device measured model fits the {:.1} GB target with a 1.0 GB reserve; use CPU or treat GPU fit as unknown.",
+            budget_gb
+        );
+    };
+    let peak_gb = measurement.measured_peak_vram_bytes as f64 / 1_000_000_000.0;
+    format!(
+        "Measured fit candidate: {} · {} {} · {:.2} GB sampled peak plus 1.0 GB reserve fits the {:.1} GB target. This model/backend pair is not quality-qualified.",
+        variant.id, measurement.device_name, measurement.compute_api, peak_gb, budget_gb
+    )
+}
+
 fn is_activation_key(key: &str) -> bool {
     matches!(key, "enter" | "space")
 }
@@ -4712,6 +4774,60 @@ mod tests {
             model_memory_status(&variant, &[], Some(3.0))
                 .contains("over 3.0 GB budget incl. 1.0 GB reserve")
         );
+    }
+
+    #[test]
+    fn model_budget_recommendation_requires_exact_device_memory_evidence() {
+        let catalog = model_catalog();
+        let variant = catalog
+            .variants
+            .iter()
+            .find(|variant| variant.id == "qwen3-asr-1.7b")
+            .expect("measured Qwen variant");
+        let compatible = vec![variant.id.clone()];
+        let exact_device = device(
+            "AMD Radeon RX 5700 XT",
+            ComputeApi::Vulkan {
+                adapter_id: Some("AMD Radeon RX 5700 XT".to_owned()),
+            },
+            DeviceKind::DiscreteGpu,
+            Some(4_000_000_000),
+        );
+
+        let recommendation = measured_model_budget_recommendation(
+            Runtime::Auto,
+            Some(&catalog),
+            &compatible,
+            &[exact_device],
+            Some(4.0),
+        );
+        assert!(recommendation.contains("Measured fit candidate: qwen3-asr-1.7b"));
+        assert!(recommendation.contains("fits the 4.0 GB target"));
+        assert!(recommendation.contains("not quality-qualified"));
+
+        let other_device = device(
+            "Different GPU",
+            ComputeApi::Vulkan { adapter_id: None },
+            DeviceKind::DiscreteGpu,
+            Some(8_000_000_000),
+        );
+        let unknown = measured_model_budget_recommendation(
+            Runtime::Auto,
+            Some(&catalog),
+            &compatible,
+            &[other_device],
+            Some(8.0),
+        );
+        assert!(unknown.contains("No exact-device measured model fits"));
+
+        let remote = measured_model_budget_recommendation(
+            Runtime::Http,
+            Some(&catalog),
+            &compatible,
+            &[],
+            Some(4.0),
+        );
+        assert!(remote.contains("does not use local GPU VRAM"));
     }
 
     #[test]
