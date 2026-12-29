@@ -5480,6 +5480,156 @@ mod tests {
         assert!(selected.2, "draft selection opens its editable text input");
     }
 
+    #[gpui::test]
+    async fn transcript_editor_saves_undoes_redoes_and_publishes_a_draft(cx: &mut TestAppContext) {
+        let temporary_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+        let root = tempfile::tempdir_in(temporary_root).expect("temporary project root");
+        let project = create_project(root.path(), "Transcript editor smoke")
+            .expect("project creation succeeds");
+        let segment = lecturetron_domain::Segment {
+            id: lecturetron_domain::SegmentId::new("segment-review").expect("segment ID is valid"),
+            start_seconds: 1.0,
+            end_seconds: 4.0,
+            text: "engine original".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: Some(0.94),
+            words: Vec::new(),
+        };
+        let engine_revision_id = {
+            let mut store = lecturetron_project::ProjectStore::open(&project.path)
+                .expect("created project opens");
+            let run_id = store
+                .start_run(lecturetron_project::RunStart {
+                    profile: None,
+                    model_id: Some("fixture-model"),
+                    model_artifact_path: None,
+                    engine_id: Some("fixture-engine"),
+                    actual_device_json: Some(r#"{"api":"cpu"}"#),
+                    effective_config_json: "{}",
+                    source_digest: "fixture-source",
+                    plan_fingerprint: "fixture-plan",
+                })
+                .expect("fixture engine run starts");
+            store
+                .save_chunk(
+                    &run_id,
+                    lecturetron_project::ChunkSave {
+                        ordinal: 0,
+                        start_seconds: 0.0,
+                        end_seconds: 5.0,
+                        segments: std::slice::from_ref(&segment),
+                        elapsed_ms: 100,
+                        error: None,
+                        cache_key: "fixture-chunk",
+                    },
+                )
+                .expect("fixture engine output persists");
+            store
+                .finish_run_with_segments(
+                    &run_id,
+                    "complete",
+                    100,
+                    None,
+                    Some(std::slice::from_ref(&segment)),
+                )
+                .expect("fixture engine output becomes an immutable revision");
+            store
+                .revisions()
+                .expect("engine revision catalog loads")
+                .into_iter()
+                .find(|revision| revision.status == "engine")
+                .expect("engine output revision exists")
+                .id
+        };
+        let draft_id = create_draft_revision(
+            &project.path,
+            engine_revision_id.as_str(),
+            "Review draft",
+            "Test user",
+        )
+        .expect("review draft is created");
+        let draft =
+            revision_snapshot(&project.path, draft_id.as_str()).expect("draft snapshot loads");
+
+        let (workspace, visual) = cx.add_window_view(Workspace::new);
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.page = Page::Transcript;
+            workspace.selected = Some(project.path.clone());
+            workspace.transcript = Some(draft);
+            cx.notify();
+        });
+        visual.run_until_parked();
+
+        let row = visual
+            .debug_bounds("transcript-segment-segment-review")
+            .expect("draft segment row is visible");
+        visual.simulate_click(
+            point(
+                row.origin.x + row.size.width / 2.0,
+                row.origin.y + row.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+        workspace.update_in(visual, |workspace, window, cx| {
+            let input = workspace
+                .edit_buffer
+                .as_ref()
+                .expect("draft selection opens the editor")
+                .clone();
+            input.update(cx, |state, cx| {
+                state.set_value("reviewed correction", window, cx);
+            });
+            workspace.save_selected_segment(window, cx);
+        });
+        assert_eq!(
+            revision_snapshot(&project.path, draft_id.as_str())
+                .expect("saved draft reloads")
+                .segments[0]
+                .text,
+            "reviewed correction"
+        );
+        workspace.update_in(visual, |workspace, window, cx| {
+            workspace.undo_edit(window, cx);
+        });
+        assert_eq!(
+            revision_snapshot(&project.path, draft_id.as_str())
+                .expect("undo snapshot reloads")
+                .segments[0]
+                .text,
+            "engine original"
+        );
+        workspace.update_in(visual, |workspace, window, cx| {
+            workspace.redo_edit(window, cx);
+        });
+        assert_eq!(
+            revision_snapshot(&project.path, draft_id.as_str())
+                .expect("redo snapshot reloads")
+                .segments[0]
+                .text,
+            "reviewed correction"
+        );
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.publish_transcript_revision(&project.path, draft_id.as_str(), cx);
+        });
+
+        assert_eq!(
+            revision_snapshot(&project.path, engine_revision_id.as_str())
+                .expect("immutable engine revision remains available")
+                .segments[0]
+                .text,
+            "engine original"
+        );
+        assert_eq!(
+            revision_snapshot(&project.path, draft_id.as_str())
+                .expect("published revision reloads")
+                .revision
+                .status,
+            "published"
+        );
+    }
+
     fn device(name: &str, api: ComputeApi, kind: DeviceKind, memory: Option<u64>) -> ComputeDevice {
         ComputeDevice {
             name: name.to_owned(),

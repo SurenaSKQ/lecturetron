@@ -776,7 +776,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn publish_transcript_revision(
+    pub(super) fn publish_transcript_revision(
         &mut self,
         path: &std::path::Path,
         id: &str,
