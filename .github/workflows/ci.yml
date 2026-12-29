@@ -80,6 +80,19 @@ jobs:
         run: cargo test -p lecturetron-cli -p lecturetron-gui --features "whisper-cpp transcribe-cpp"
       - name: Lint both native adapters
         run: cargo clippy -p lecturetron-cli -p lecturetron-gui --features "whisper-cpp transcribe-cpp" --all-targets -- -D warnings
+      - name: Build and smoke-test the release runtime bundle
+        shell: pwsh
+        run: |
+          cargo build --release -p lecturetron-cli -p lecturetron-gui --features "whisper-cpp transcribe-cpp"
+          foreach ($runtimeFile in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll')) {
+            if (-not (Test-Path -LiteralPath (Join-Path 'target/release' $runtimeFile))) {
+              throw "Native runtime dependency was not bundled: $runtimeFile"
+            }
+          }
+          & .\target\release\lecturetron.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release CLI smoke test failed with exit code $LASTEXITCODE"
+          }
 
   cpp-vulkan:
     name: ${{ matrix.adapter }} Vulkan feature build
