@@ -156,32 +156,48 @@ line to hear it, and the transcript follows the playhead.
 RUST REWRITE STATUS
 ===================
 
-The Rust workspace has an early local transcription path in addition to device
-diagnostics, model metadata, profile listing, and effective configuration
-validation. It streams WAV, FLAC, MP3, AAC/M4A, Ogg/Vorbis, AIFF, and CAF audio
-into bounded mono 16 kHz blocks and exposes streamed min/max/RMS waveform
-summaries for timeline views, runs a
-selected local model through the chosen inference adapter, and persists run,
-chunk, and engine-segment records. The default wavo adapter accepts GGUF and
-provides the Vulkan path; the optional whisper.cpp adapter accepts GGML files
-and provides CPU or CUDA execution. Persian cleanup is available as an explicit
-revision command: it applies the text-level letter, digit, punctuation,
-half-space, filler and repetition rules into a new draft while preserving the
-raw engine revision. Segment and word timing reflow preserves total duration,
-and transcript edits remain separate from raw engine output. The optional HTTP
-adapter supports OpenAI-compatible ASR servers through the same project run,
-checkpoint and revision store. See docs/rust-http-asr.txt for setup.
-Interrupted runs resume only when the source,
-model artifact, profile settings, and resolved device still match; completed
-chunks reuse their saved output. The run path uses energy VAD and a
-configuration-driven chunk planner to skip long silences, pack nearby speech,
-optionally retain silence chunks, and bound context to the adapter window.
-Audio preparation applies the configured high-pass, pre-emphasis, spectral gate
-and loudness controls on bounded blocks, using a reusable noise profile.
-Fine-grained acoustic boundary refinement, Silero VAD, and model-quality
-qualification remain future work. The AMD Vulkan smoke test uses
-generated silence and does not establish transcription quality, long-form
-behavior, or VRAM fit.
+The Rust workspace now has a shared workflow core, CLI, and GPUI desktop
+workspace. The GPUI app includes project creation and Python-project import,
+overview, transcript revisions, audio review, run history, exports, settings,
+machine diagnostics, and a command palette. Both surfaces call the same ops
+services. Workspace events refresh affected project data after workflow
+changes; persisted project records remain authoritative.
+
+The audio path streams WAV, FLAC, MP3, AAC/M4A, Ogg/Vorbis, AIFF, and CAF into
+bounded mono 16 kHz blocks, and it exposes streamed min/max/RMS waveform
+summaries. Runs persist chunk output and diagnostics, resume only when source,
+model artifact, profile settings, and resolved device still match, and reuse
+completed chunks. Energy VAD and the configuration-driven planner skip long
+silences, pack nearby speech, optionally retain silence chunks, and bound
+context to the adapter window. Audio preparation applies configured high-pass,
+pre-emphasis, spectral gate, and loudness controls on bounded blocks.
+
+The default wavo adapter accepts GGUF models and provides CPU and Vulkan
+execution. The optional whisper.cpp adapter accepts GGML models and provides
+CPU builds with feature-gated CUDA and Vulkan support. The optional
+transcribe.cpp adapter accepts GGUF models and provides CPU and Vulkan builds
+on Windows and Linux; its upstream CUDA route is Linux/NVIDIA. Native CUDA and
+Vulkan builds are feature-gated and require the relevant SDK or toolkit at
+build time. Backend build support does not establish model quality or hardware
+qualification. The optional HTTP adapter supports OpenAI-compatible ASR servers
+through the same project run, checkpoint, and revision store. See
+docs/rust-http-asr.txt for setup.
+
+Persian cleanup is an explicit revision command. It applies letter, digit,
+punctuation, half-space, filler, and repetition rules to a new draft while
+preserving engine output. Segment and word timing reflow preserves total
+duration, and transcript edits remain separate from the raw engine revision.
+The Python-project importer copies projects into a new Rust project and keeps
+the original manifest, transcripts, exports, and legacy state database in an
+archive.
+
+The AMD Radeon RX 5700 XT Vulkan path has run real model smoke and benchmark
+inference. A Qwen3-ASR 1.7B Q8_0 sample over eight clean Persian FLEURS clips
+measured about 2.62 GB peak device use at 20 ms sampling. This is not a quality
+qualification, an allocation limit, a noisy or multi-hour result, or a 4 GB
+device test. CUDA needs a real NVIDIA device for runtime qualification.
+Acoustic boundary refinement, Silero VAD, and the model quality matrix remain
+open release gates.
 
   cargo run -p lecturetron-cli -- doctor
   cargo run -p lecturetron-cli -- models
@@ -199,6 +215,9 @@ behavior, or VRAM fit.
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-small.gguf --backend wavo --vulkan
   cargo run -p lecturetron-cli --features whisper-cpp -- project transcribe projects/project-id models/whisper-small.bin --backend whisper-cpp
   cargo run -p lecturetron-cli --features whisper-cuda -- project transcribe projects/project-id models/whisper-small.bin --backend whisper-cpp --cuda-device 0
+  cargo run -p lecturetron-cli --features whisper-vulkan -- project transcribe projects/project-id models/whisper-small.bin --backend whisper-cpp --vulkan
+  cargo run -p lecturetron-cli --features transcribe-cpp -- project transcribe projects/project-id models/Qwen3-ASR-0.6B-Q8_0.gguf --backend transcribe-cpp --cpu
+  cargo run -p lecturetron-cli --features transcribe-vulkan -- project transcribe projects/project-id models/Qwen3-ASR-0.6B-Q8_0.gguf --backend transcribe-cpp --vulkan
   cargo run -p lecturetron-cli -- project transcribe projects/project-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
   cargo run -p lecturetron-cli -- project resume projects/project-id run-id models/whisper-tiny-Q8_0.gguf --cpu --profile lecture
   cargo run -p lecturetron-cli -- project revisions projects/project-id
