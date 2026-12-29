@@ -4583,6 +4583,55 @@ fn settings_support_preview(
     }
 }
 
+fn unsupported_configured_settings(
+    config: &EffectiveConfig,
+    adapter: Option<ModelAdapter>,
+) -> Vec<&'static str> {
+    let model = &config.model;
+    let unsupported = match model.runtime {
+        Runtime::Http => vec![
+            (
+                model.fallback_temperatures != [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                "fallback temperatures",
+            ),
+            (model.batch_size != 1, "batch size"),
+            (model.beam_size != 5, "beam size"),
+            (model.best_of != 5, "best-of"),
+            (model.dtype != lecturetron_config::Dtype::Auto, "precision"),
+            (model.max_vram_gb.is_some(), "VRAM limit"),
+        ],
+        Runtime::Auto => match adapter {
+            Some(ModelAdapter::WhisperCpp) => vec![
+                (false, "fallback temperatures"),
+                (model.batch_size != 1, "batch size"),
+                (false, "beam size"),
+                (false, "best-of"),
+                (model.dtype != lecturetron_config::Dtype::Auto, "precision"),
+                (model.max_vram_gb.is_some(), "VRAM limit"),
+            ],
+            Some(ModelAdapter::Wavo) => vec![
+                (model.temperature != 0.0, "temperature"),
+                (
+                    model.fallback_temperatures != [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                    "fallback temperatures",
+                ),
+                (model.batch_size != 1, "batch size"),
+                (model.beam_size != 5, "beam size"),
+                (model.best_of != 5, "best-of"),
+                (model.dtype != lecturetron_config::Dtype::Auto, "precision"),
+                (model.max_vram_gb.is_some(), "VRAM limit"),
+            ],
+            // transcribe.cpp capabilities depend on the loaded model. Unknown adapters
+            // cannot be accurately checked before a model is loaded.
+            Some(ModelAdapter::TranscribeCpp) | None => return Vec::new(),
+        },
+    };
+    unsupported
+        .into_iter()
+        .filter_map(|(is_configured, name)| is_configured.then_some(name))
+        .collect()
+}
+
 fn sort_diagnostic_devices(devices: &mut [ComputeDevice], sort: DiagnosticSort) {
     match sort {
         DiagnosticSort::Name => devices.sort_by_key(|device| device.name.to_lowercase()),
@@ -5667,6 +5716,50 @@ mod tests {
 
         let wavo = settings_support_preview(Runtime::Auto, Some(ModelAdapter::Wavo), Some(true));
         assert!(wavo.contains("supports word timestamps"));
+    }
+
+    #[test]
+    fn settings_preview_identifies_configured_controls_the_backend_ignores() {
+        let mut config = EffectiveConfig::default();
+        config.model.batch_size = 4;
+        config.model.temperature = 0.2;
+        config.model.dtype = lecturetron_config::Dtype::Float16;
+        config.model.max_vram_gb = Some(4.0);
+
+        assert_eq!(
+            unsupported_configured_settings(&config, Some(ModelAdapter::Wavo)),
+            ["temperature", "batch size", "precision", "VRAM limit"]
+        );
+        assert_eq!(
+            unsupported_configured_settings(&config, Some(ModelAdapter::WhisperCpp)),
+            ["batch size", "precision", "VRAM limit"]
+        );
+
+        config.model.fallback_temperatures = vec![0.0, 0.3];
+        config.model.beam_size = 2;
+        config.model.runtime = Runtime::Http;
+        assert_eq!(
+            unsupported_configured_settings(&config, None),
+            [
+                "fallback temperatures",
+                "batch size",
+                "beam size",
+                "precision",
+                "VRAM limit"
+            ]
+        );
+
+        config.model.batch_size = 1;
+        config.model.temperature = 0.0;
+        config.model.runtime = Runtime::Auto;
+        config.model.fallback_temperatures = vec![0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+        config.model.beam_size = 5;
+        config.model.dtype = lecturetron_config::Dtype::Auto;
+        config.model.max_vram_gb = None;
+        assert!(unsupported_configured_settings(&config, Some(ModelAdapter::Wavo)).is_empty());
+        assert!(
+            unsupported_configured_settings(&config, Some(ModelAdapter::TranscribeCpp)).is_empty()
+        );
     }
 
     #[test]

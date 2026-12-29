@@ -78,6 +78,7 @@ impl Workspace {
         });
         let selected_adapter = selected_variant.map(|variant| variant.adapter);
         let word_timing_support = selected_variant.map(|variant| variant.word_timing);
+        let unsupported_settings = unsupported_configured_settings(config, selected_adapter);
         let memory_recommendation = measured_model_budget_recommendation(
             config.model.runtime,
             self.model_catalog.as_ref(),
@@ -214,6 +215,17 @@ impl Workspace {
                     .child(div().mt(px(3.)).child(format!("Quantization: {} · Precision: {:?} · VRAM budget: {}", config.model.quantization.as_deref().unwrap_or("automatic"), config.model.dtype, config.model.max_vram_gb.map(|budget| format!("{budget:.1} GB")).unwrap_or_else(|| "automatic".to_owned()))))
                     .child(div().mt(px(3.)).child(format!("Batch {} · Beam {} · Word timestamps {} · VAD filter {}", config.model.batch_size, config.model.beam_size, config.model.word_timestamps, config.model.vad_filter)))
                     .child(div().mt(px(6.)).text_color(rgb(c.muted)).child(settings_support_preview(config.model.runtime, selected_adapter, word_timing_support)))
+                    .when(!unsupported_settings.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mt(px(6.))
+                                .text_color(rgb(c.amber))
+                                .child(format!(
+                                    "Configured values not used by this backend: {}",
+                                    unsupported_settings.join(", ")
+                                )),
+                        )
+                    })
                     .child(div().mt(px(3.)).text_color(rgb(c.muted)).child(memory_recommendation))
                     .child(div().mt(px(3.)).child(format!("Chunk target {:.0}s · max {:.0}s · parallel {} · VAD {:?}", config.chunking.target_seconds, config.chunking.max_seconds, config.chunking.parallel_chunks, config.chunking.vad_backend)))
                     .child(div().mt(px(3.)).child(format!("Denoise {} · method {:?} · loudness {:?}", config.denoise.enabled, config.denoise.method, config.denoise.loudness)))
