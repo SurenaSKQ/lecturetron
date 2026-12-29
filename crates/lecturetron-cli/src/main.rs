@@ -1109,12 +1109,7 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
         }
         lecturetron_eval::read_reference(&item.reference)?;
     }
-    if !model_path.is_file() {
-        return Err(CliError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("model artifact not found: {}", model_path.display()),
-        )));
-    }
+    validate_eval_model_path(model_path, backend)?;
     validate_model_selection(model_path, backend, &device, model_id)?;
     if output_dir.exists() {
         return Err(CliError::OutputDirectoryExists(output_dir.to_path_buf()));
@@ -1195,6 +1190,19 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
         output_dir: output_dir.to_path_buf(),
         items,
     })
+}
+
+fn validate_eval_model_path(
+    model_path: &std::path::Path,
+    backend: AsrBackend,
+) -> Result<(), CliError> {
+    if backend == AsrBackend::Http || model_path.is_file() {
+        return Ok(());
+    }
+    Err(CliError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        format!("model artifact not found: {}", model_path.display()),
+    )))
 }
 
 fn write_new_transcript(path: &std::path::Path, text: &[u8]) -> Result<(), CliError> {
@@ -1700,6 +1708,14 @@ fn print_models(report: ModelCatalogReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_eval_skips_local_artifact_validation() {
+        let missing = std::path::Path::new("tmp/no-such-remote-model-artifact");
+
+        assert!(validate_eval_model_path(missing, AsrBackend::Http).is_ok());
+        assert!(validate_eval_model_path(missing, AsrBackend::Wavo).is_err());
+    }
 
     #[test]
     fn parses_eval_score_paths() {
