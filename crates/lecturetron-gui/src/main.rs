@@ -3287,6 +3287,7 @@ impl Workspace {
                 let active = self.page == page;
                 div()
                     .id(format!("nav-{label}"))
+                    .debug_selector(move || format!("workspace-nav-{label}"))
                     .w(px(CONTROL_LARGE_HEIGHT))
                     .h(px(CONTROL_LARGE_HEIGHT))
                     .flex()
@@ -5123,7 +5124,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
     use lecturetron_domain::DeviceKind;
 
     fn imported_project_summary() -> LegacyImportSummary {
@@ -5270,9 +5271,23 @@ mod tests {
         assert_eq!(loaded.2.as_deref(), Some("GPUI workflow smoke"));
         assert_eq!(loaded.3, None);
 
-        workspace.update_in(visual, |workspace, _window, cx| {
-            workspace.navigate_to(Page::Runs, cx);
-        });
+        let projects_nav = visual
+            .debug_bounds("workspace-nav-Projects")
+            .expect("project navigation control is visible");
+        visual.simulate_click(
+            point(
+                projects_nav.origin.x + projects_nav.size.width / 2.0,
+                projects_nav.origin.y + projects_nav.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+        assert_eq!(
+            workspace.read_with(visual, |workspace, _cx| workspace.page),
+            Page::Projects
+        );
+
+        visual.simulate_keystrokes("ctrl-5");
         visual.run_until_parked();
         assert_eq!(
             workspace.read_with(visual, |workspace, _cx| workspace.page),
