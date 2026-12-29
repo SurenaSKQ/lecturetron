@@ -333,6 +333,7 @@ pub fn doctor_report() -> DoctorReport {
     devices.extend(transcribe_available_devices().unwrap_or_default());
     #[cfg(feature = "whisper-cpp")]
     devices.extend(lecturetron_infer_whisper::available_devices());
+    merge_device_memory_snapshots(&mut devices);
     DoctorReport {
         schema_version: 2,
         operating_system: std::env::consts::OS.to_owned(),
@@ -340,6 +341,25 @@ pub fn doctor_report() -> DoctorReport {
         cpu_available: true,
         devices,
         device_probe_error,
+    }
+}
+
+fn merge_device_memory_snapshots(devices: &mut [ComputeDevice]) {
+    let memory_by_name: BTreeMap<String, (Option<u64>, Option<u64>)> = devices
+        .iter()
+        .filter(|device| device.total_memory_bytes.is_some() || device.free_memory_bytes.is_some())
+        .map(|device| {
+            (
+                device.name.trim().to_lowercase(),
+                (device.total_memory_bytes, device.free_memory_bytes),
+            )
+        })
+        .collect();
+    for device in devices {
+        if let Some((total, free)) = memory_by_name.get(&device.name.trim().to_lowercase()) {
+            device.total_memory_bytes = device.total_memory_bytes.or(*total);
+            device.free_memory_bytes = device.free_memory_bytes.or(*free);
+        }
     }
 }
 
@@ -2025,6 +2045,33 @@ mod tests {
 
         assert_eq!(report.schema_version, 2);
         assert!(report.cpu_available);
+    }
+
+    #[test]
+    fn doctor_memory_snapshot_is_shared_across_runtime_rows_for_the_same_gpu() {
+        let mut devices = vec![
+            ComputeDevice {
+                name: "AMD Radeon RX 5700 XT".to_owned(),
+                api: ComputeApi::Vulkan { adapter_id: None },
+                kind: lecturetron_domain::DeviceKind::DiscreteGpu,
+                driver: "wavo".to_owned(),
+                total_memory_bytes: Some(8_000_000_000),
+                free_memory_bytes: Some(7_000_000_000),
+            },
+            ComputeDevice {
+                name: "amd radeon rx 5700 xt".to_owned(),
+                api: ComputeApi::Vulkan { adapter_id: None },
+                kind: lecturetron_domain::DeviceKind::DiscreteGpu,
+                driver: "whisper.cpp".to_owned(),
+                total_memory_bytes: None,
+                free_memory_bytes: None,
+            },
+        ];
+
+        merge_device_memory_snapshots(&mut devices);
+
+        assert_eq!(devices[1].total_memory_bytes, Some(8_000_000_000));
+        assert_eq!(devices[1].free_memory_bytes, Some(7_000_000_000));
     }
 
     #[test]

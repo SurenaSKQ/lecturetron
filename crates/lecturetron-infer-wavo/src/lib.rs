@@ -1,5 +1,8 @@
 //! wavo adapter for CPU and explicitly selected Vulkan devices.
 
+#[cfg(windows)]
+mod windows_memory;
+
 #[cfg(feature = "hub")]
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -39,32 +42,43 @@ pub struct WavoModelSummary {
 pub fn available_devices() -> Result<Vec<ComputeDevice>, InferenceError> {
     wavo::devices()
         .map(|devices| {
+            #[cfg(windows)]
+            let memory_by_name = windows_memory::snapshot();
             devices
                 .into_iter()
-                .map(|device| ComputeDevice {
-                    name: device.name,
-                    api: match device.api {
-                        Api::Cpu => ComputeApi::Cpu,
-                        Api::Vulkan => ComputeApi::Vulkan { adapter_id: None },
-                        Api::Dx12 => ComputeApi::Dx12 { adapter_id: None },
-                        Api::Metal => ComputeApi::Metal { adapter_id: None },
-                        Api::CoreMl => ComputeApi::CoreMl,
-                        _ => ComputeApi::Other {
-                            name: format!("{:?}", device.api),
+                .map(|device| {
+                    #[cfg(windows)]
+                    let (total_memory_bytes, free_memory_bytes) = memory_by_name
+                        .get(&windows_memory::normalize_name(&device.name))
+                        .copied()
+                        .unwrap_or((None, None));
+                    #[cfg(not(windows))]
+                    let (total_memory_bytes, free_memory_bytes) = (None, None);
+                    ComputeDevice {
+                        name: device.name,
+                        api: match device.api {
+                            Api::Cpu => ComputeApi::Cpu,
+                            Api::Vulkan => ComputeApi::Vulkan { adapter_id: None },
+                            Api::Dx12 => ComputeApi::Dx12 { adapter_id: None },
+                            Api::Metal => ComputeApi::Metal { adapter_id: None },
+                            Api::CoreMl => ComputeApi::CoreMl,
+                            _ => ComputeApi::Other {
+                                name: format!("{:?}", device.api),
+                            },
                         },
-                    },
-                    kind: match device.kind {
-                        wavo::DeviceKind::DiscreteGpu => DeviceKind::DiscreteGpu,
-                        wavo::DeviceKind::IntegratedGpu => DeviceKind::IntegratedGpu,
-                        wavo::DeviceKind::SoftwareGpu => DeviceKind::SoftwareGpu,
-                        wavo::DeviceKind::OtherGpu => DeviceKind::OtherGpu,
-                        wavo::DeviceKind::Cpu => DeviceKind::Cpu,
-                        wavo::DeviceKind::NeuralEngine => DeviceKind::NeuralEngine,
-                        _ => DeviceKind::Unknown,
-                    },
-                    driver: device.driver,
-                    total_memory_bytes: None,
-                    free_memory_bytes: None,
+                        kind: match device.kind {
+                            wavo::DeviceKind::DiscreteGpu => DeviceKind::DiscreteGpu,
+                            wavo::DeviceKind::IntegratedGpu => DeviceKind::IntegratedGpu,
+                            wavo::DeviceKind::SoftwareGpu => DeviceKind::SoftwareGpu,
+                            wavo::DeviceKind::OtherGpu => DeviceKind::OtherGpu,
+                            wavo::DeviceKind::Cpu => DeviceKind::Cpu,
+                            wavo::DeviceKind::NeuralEngine => DeviceKind::NeuralEngine,
+                            _ => DeviceKind::Unknown,
+                        },
+                        driver: device.driver,
+                        total_memory_bytes,
+                        free_memory_bytes,
+                    }
                 })
                 .collect()
         })
