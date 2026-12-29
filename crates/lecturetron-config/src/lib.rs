@@ -611,7 +611,7 @@ pub fn profiles() -> Vec<Profile> {
         },
         Profile {
             name: "tiny-vram",
-            description: "Conservative memory use for a small GPU or CPU fallback.",
+            description: "Conservative single-worker settings for a 4 GB VRAM target.",
             patch: ProfilePatch {
                 target_seconds: Some(25.0),
                 max_seconds: Some(30.0),
@@ -619,6 +619,23 @@ pub fn profiles() -> Vec<Profile> {
                 device: Some(DevicePreference::Auto),
                 dtype: Some(Dtype::Auto),
                 max_vram_gb: Some(4.0),
+                batch_size: Some(1),
+                beam_size: Some(1),
+                best_of: Some(1),
+                quantization: Some("auto".to_owned()),
+                ..ProfilePatch::default()
+            },
+        },
+        Profile {
+            name: "vram-8gb",
+            description: "Conservative single-worker settings for an 8 GB VRAM target.",
+            patch: ProfilePatch {
+                target_seconds: Some(30.0),
+                max_seconds: Some(45.0),
+                parallel_chunks: Some(1),
+                device: Some(DevicePreference::Auto),
+                dtype: Some(Dtype::Auto),
+                max_vram_gb: Some(8.0),
                 batch_size: Some(1),
                 beam_size: Some(1),
                 best_of: Some(1),
@@ -917,6 +934,7 @@ mod tests {
                 "fast",
                 "accurate",
                 "tiny-vram",
+                "vram-8gb",
                 "cpu-only",
                 "noisy",
                 "persian",
@@ -938,6 +956,21 @@ mod tests {
         assert_eq!(config.model.max_vram_gb, Some(4.0));
         assert_eq!(config.model.batch_size, 1);
         assert_eq!(config.chunking.parallel_chunks, 1);
+    }
+
+    #[test]
+    fn eight_gb_profile_keeps_backend_selection_portable_and_sequential() {
+        let mut config = EffectiveConfig::default();
+
+        apply_profile(&mut config, "vram-8gb").expect("profile is valid");
+
+        assert_eq!(config.model.device, DevicePreference::Auto);
+        assert_eq!(config.model.max_vram_gb, Some(8.0));
+        assert_eq!(config.model.batch_size, 1);
+        assert_eq!(config.model.beam_size, 1);
+        assert_eq!(config.chunking.parallel_chunks, 1);
+        assert_eq!(config.chunking.target_seconds, 30.0);
+        assert_eq!(config.chunking.max_seconds, 45.0);
     }
 
     #[test]

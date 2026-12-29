@@ -1995,8 +1995,9 @@ mod tests {
     fn reports_all_profiles_through_the_shared_operation() {
         let catalog = profile_catalog();
 
-        assert_eq!(catalog.len(), 11);
+        assert_eq!(catalog.len(), 12);
         assert!(catalog.iter().any(|profile| profile.name == "tiny-vram"));
+        assert!(catalog.iter().any(|profile| profile.name == "vram-8gb"));
     }
 
     #[test]
