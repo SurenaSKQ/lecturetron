@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = []
-native = ["dep:transcribe-cpp"]
+native = ["dep:transcribe-cpp", "transcribe-cpp/shared"]
 cuda = ["native", "transcribe-cpp/cuda"]
 vulkan = ["native", "transcribe-cpp/vulkan"]
 
