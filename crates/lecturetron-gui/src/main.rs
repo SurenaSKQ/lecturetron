@@ -17,7 +17,7 @@ use gpui::{
 use gpui_base::Input;
 use gpui_base::input::InputState;
 use gpui_platform::application;
-use lecturetron_config::{DenoiseMethod, EffectiveConfig, Loudness, VadBackend};
+use lecturetron_config::{DenoiseMethod, EffectiveConfig, Loudness, Runtime, VadBackend};
 use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference};
 use lecturetron_models::ModelAdapter;
 use lecturetron_ops::{
@@ -256,6 +256,10 @@ struct Workspace {
     downloaded_model: Option<(String, PathBuf)>,
     project_creation_open: bool,
     project_name_input: Entity<InputState>,
+    http_base_url_input: Entity<InputState>,
+    http_model_input: Entity<InputState>,
+    http_api_key_env_input: Entity<InputState>,
+    remote_settings_project: Option<PathBuf>,
     project_audio_files: Vec<PathBuf>,
     project_import_active: bool,
 }
@@ -327,6 +331,12 @@ impl Workspace {
             downloaded_model: None,
             project_creation_open: false,
             project_name_input,
+            http_base_url_input: cx
+                .new(|cx| InputState::new(window, cx).default_value("http://127.0.0.1:8080/v1")),
+            http_model_input: cx.new(|cx| InputState::new(window, cx)),
+            http_api_key_env_input: cx
+                .new(|cx| InputState::new(window, cx).default_value("LECTURETRON_ASR_API_KEY")),
+            remote_settings_project: None,
             project_audio_files: Vec::new(),
             project_import_active: false,
         }
@@ -526,7 +536,62 @@ impl Workspace {
     fn select_project_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
         self.update_project_config(cx, |config| {
             config.model.model_id = Some(model_id.to_owned());
+            config.model.runtime = Runtime::Auto;
         });
+    }
+
+    fn save_remote_asr_settings(&mut self, start_run: bool, cx: &mut Context<Self>) {
+        let Some(project_path) = self.selected.clone() else {
+            self.error = Some("Select a project before configuring remote ASR.".to_owned());
+            cx.notify();
+            return;
+        };
+        let Some(mut config) = self.project_config.clone() else {
+            self.error = Some("Project settings are not available.".to_owned());
+            cx.notify();
+            return;
+        };
+        let base_url = self.http_base_url_input.read(cx).value().trim().to_owned();
+        let model_id = self.http_model_input.read(cx).value().trim().to_owned();
+        let api_key_env = self
+            .http_api_key_env_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            self.error = Some("Remote ASR URL must start with http:// or https://.".to_owned());
+            cx.notify();
+            return;
+        }
+        if model_id.is_empty() {
+            self.error = Some("Enter the model name exposed by the ASR server.".to_owned());
+            cx.notify();
+            return;
+        }
+        config.model.runtime = Runtime::Http;
+        config.model.base_url = base_url;
+        config.model.model_id = Some(model_id.clone());
+        config.model.api_key_env = api_key_env;
+        match set_project_config(&project_path, &config) {
+            Ok(()) => {
+                self.project_config = Some(config.clone());
+                self.effective_config = Some(config);
+                self.error = None;
+                cx.notify();
+                if start_run {
+                    self.start_run(PathBuf::from(model_id), None, None, cx);
+                }
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not save remote ASR settings: {error}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn use_local_asr_runtime(&mut self, cx: &mut Context<Self>) {
+        self.update_project_config(cx, |config| config.model.runtime = Runtime::Auto);
     }
 
     fn load_projects(&mut self) {
@@ -913,24 +978,30 @@ impl Workspace {
                 .iter()
                 .find(|variant| variant.file_name == file_name)
         });
-        let backend = saved_run_backend(previous_run.and_then(|run| run.engine_id.as_deref()))
-            .or_else(|| {
-                catalog_entry.map(|variant| match variant.adapter {
-                    ModelAdapter::WhisperCpp => AsrBackend::WhisperCpp,
-                    ModelAdapter::Wavo => AsrBackend::Wavo,
-                    ModelAdapter::TranscribeCpp => AsrBackend::TranscribeCpp,
-                })
-            })
-            .or_else(|| {
-                model_path
-                    .extension()
-                    .and_then(|extension| match extension.to_str() {
-                        Some("bin" | "ggml") => Some(AsrBackend::WhisperCpp),
-                        Some("gguf") => Some(AsrBackend::Wavo),
-                        _ => None,
+        let discovered_backend =
+            saved_run_backend(previous_run.and_then(|run| run.engine_id.as_deref()))
+                .or_else(|| {
+                    catalog_entry.map(|variant| match variant.adapter {
+                        ModelAdapter::WhisperCpp => AsrBackend::WhisperCpp,
+                        ModelAdapter::Wavo => AsrBackend::Wavo,
+                        ModelAdapter::TranscribeCpp => AsrBackend::TranscribeCpp,
                     })
-            })
-            .unwrap_or(AsrBackend::Wavo);
+                })
+                .or_else(|| {
+                    model_path
+                        .extension()
+                        .and_then(|extension| match extension.to_str() {
+                            Some("bin" | "ggml") => Some(AsrBackend::WhisperCpp),
+                            Some("gguf") => Some(AsrBackend::Wavo),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(AsrBackend::Wavo);
+        let backend = if previous_run.is_some() {
+            discovered_backend
+        } else {
+            backend_for_runtime(config.model.runtime, discovered_backend)
+        };
         let model_id = previous_run
             .and_then(|run| run.model_id.clone())
             .or_else(|| model_id_for_artifact_path(&model_path, backend))
@@ -2248,7 +2319,7 @@ impl Render for Workspace {
                     .when(self.explorer_open && !layout.compact, |this| {
                         this.child(self.render_explorer(colors, cx))
                     })
-                    .child(self.render_page(colors, layout, cx))
+                    .child(self.render_page(colors, layout, window, cx))
                     .when(self.inspector_open && !layout.compact, |this| {
                         this.child(self.render_inspector(colors, layout.inspector_width, cx))
                     }),
@@ -2577,9 +2648,10 @@ impl Workspace {
     }
 
     fn render_page(
-        &self,
+        &mut self,
         c: Palette,
         layout: WorkspaceLayout,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let body = match self.page {
@@ -2589,7 +2661,7 @@ impl Workspace {
             Page::Audio => self.audio_page(c, cx),
             Page::Runs => self.runs_page(c, cx),
             Page::Exports => self.exports_page(c, cx),
-            Page::Settings => self.settings_page(c, cx),
+            Page::Settings => self.settings_page(c, window, cx),
         };
         div()
             .id("workspace-page")
@@ -5003,7 +5075,12 @@ impl Workspace {
         .detach_and_log_err(cx);
     }
 
-    fn settings_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn settings_page(
+        &mut self,
+        c: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let Some(project_path) = self.selected.clone() else {
             return self
                 .placeholder_page(
@@ -5031,6 +5108,20 @@ impl Workspace {
                 )
                 .into_any_element();
         };
+        if self.remote_settings_project.as_ref() != Some(&project_path)
+            && let Some(saved) = self.project_config.as_ref()
+        {
+            let base_url = saved.model.base_url.clone();
+            let model_id = saved.model.model_id.clone().unwrap_or_default();
+            let api_key_env = saved.model.api_key_env.clone();
+            self.http_base_url_input
+                .update(cx, |state, cx| state.set_value(base_url, window, cx));
+            self.http_model_input
+                .update(cx, |state, cx| state.set_value(model_id, window, cx));
+            self.http_api_key_env_input
+                .update(cx, |state, cx| state.set_value(api_key_env, window, cx));
+            self.remote_settings_project = Some(project_path.clone());
+        }
         let mut devices = diagnostics.devices.clone();
         sort_diagnostic_devices(&mut devices, self.diagnostic_sort);
         let compatible_model_ids: Vec<_> = model_variants_for_device(&config.model.device)
@@ -5516,6 +5607,98 @@ impl Workspace {
                         ),
                 )
             })
+            .child(
+                div()
+                    .p(px(14.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Remote ASR endpoint"))
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .text_color(rgb(c.muted))
+                            .child("Connect to an OpenAI-compatible audio transcription server. The API key stays in the named environment variable."),
+                    )
+                    .when(editing_enabled, |this| {
+                        this.child(div().mt(px(10.)).mb(px(4.)).child("Base URL"))
+                            .child(Input::new(&self.http_base_url_input))
+                            .child(div().mt(px(8.)).mb(px(4.)).child("Server model name"))
+                            .child(Input::new(&self.http_model_input))
+                            .child(div().mt(px(8.)).mb(px(4.)).child("API key environment variable (optional)"))
+                            .child(Input::new(&self.http_api_key_env_input))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .mt(px(10.))
+                                    .child(
+                                        div()
+                                            .id("save-remote-asr-settings")
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .bg(rgb(c.blue))
+                                            .hover(|style| style.bg(rgb(c.blue_hover)))
+                                            .text_color(rgb(c.on_accent))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Save remote ASR settings")
+                                            .on_click(cx.listener(|this, _, _, cx| this.save_remote_asr_settings(false, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.save_remote_asr_settings(false, cx);
+                                                }
+                                            }))
+                                            .child("Save remote settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("save-and-run-remote-asr")
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .border_1()
+                                            .border_color(rgb(c.blue))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Save remote settings and start a run")
+                                            .on_click(cx.listener(|this, _, _, cx| this.save_remote_asr_settings(true, cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.save_remote_asr_settings(true, cx);
+                                                }
+                                            }))
+                                            .child("Save and run"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("use-local-asr-runtime")
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                            .aria_label("Use a local ASR runtime")
+                                            .on_click(cx.listener(|this, _, _, cx| this.use_local_asr_runtime(cx)))
+                                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.use_local_asr_runtime(cx);
+                                                }
+                                            }))
+                                            .child("Use local runtime"),
+                                    ),
+                            )
+                    })
+                    .when(!editing_enabled, |this| {
+                        this.child(div().mt(px(8.)).text_color(rgb(c.muted)).child("Select Project defaults to change the remote endpoint."))
+                    })
+                    .child(div().mt(px(8.)).text_color(rgb(c.muted)).child(format!("Effective runtime: {:?} · endpoint {} · model {}", config.model.runtime, config.model.base_url, config.model.model_id.as_deref().unwrap_or("not selected")))),
+            )
             .child(
                 div()
                     .p(px(14.))
@@ -7155,7 +7338,16 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
         Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
         Some("wavo") => Some(AsrBackend::Wavo),
         Some("transcribe.cpp") => Some(AsrBackend::TranscribeCpp),
+        Some("http-asr") => Some(AsrBackend::Http),
         _ => None,
+    }
+}
+
+fn backend_for_runtime(runtime: Runtime, local_backend: AsrBackend) -> AsrBackend {
+    if runtime == Runtime::Http {
+        AsrBackend::Http
+    } else {
+        local_backend
     }
 }
 
@@ -7513,6 +7705,19 @@ mod tests {
         );
         assert_eq!(saved_run_backend(Some("wavo")), Some(AsrBackend::Wavo));
         assert_eq!(saved_run_backend(None), None);
+    }
+
+    #[test]
+    fn settings_runtime_selects_http_for_new_runs_and_saved_http_for_resume() {
+        assert_eq!(
+            backend_for_runtime(Runtime::Http, AsrBackend::Wavo),
+            AsrBackend::Http
+        );
+        assert_eq!(
+            backend_for_runtime(Runtime::Auto, AsrBackend::TranscribeCpp),
+            AsrBackend::TranscribeCpp
+        );
+        assert_eq!(saved_run_backend(Some("http-asr")), Some(AsrBackend::Http));
     }
 
     #[test]
