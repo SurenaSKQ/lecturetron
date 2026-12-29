@@ -158,11 +158,7 @@ impl AsrEngine for TranscribeCppEngine {
                     },
                 )
                 .map_err(adapter_error)?;
-            Ok(transcript_segments(
-                audio,
-                transcript,
-                options.language_hint.as_deref(),
-            ))
+            transcript_segments(audio, transcript, options.language_hint.as_deref())
         }
         #[cfg(not(feature = "native"))]
         {
@@ -448,7 +444,7 @@ fn transcript_segments(
     audio: &AudioBlock,
     transcript: transcribe_cpp::Transcript,
     language_hint: Option<&str>,
-) -> Vec<Segment> {
+) -> Result<Vec<Segment>, InferenceError> {
     let block_start = audio.start_seconds;
     let block_end = block_start + audio.duration_seconds();
     let transcribe_cpp::Transcript {
@@ -487,9 +483,8 @@ fn transcript_segments(
                     }
                 })
                 .collect();
-            Segment {
-                id: SegmentId::new(format!("{}-{index:06}", audio.block_id))
-                    .expect("audio block id is validated"),
+            Ok(Segment {
+                id: segment_id(&audio.block_id, index)?,
                 start_seconds,
                 end_seconds,
                 text: source.text,
@@ -497,16 +492,15 @@ fn transcript_segments(
                 speaker: (source.speaker_id >= 0).then(|| source.speaker_id.to_string()),
                 confidence: token_confidence(&tokens, source.first_token, source.n_tokens),
                 words,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, InferenceError>>()?;
     if converted.is_empty() {
         if text.trim().is_empty() {
-            return converted;
+            return Ok(converted);
         }
-        return vec![Segment {
-            id: SegmentId::new(format!("{}-000000", audio.block_id))
-                .expect("audio block id is validated"),
+        return Ok(vec![Segment {
+            id: segment_id(&audio.block_id, 0)?,
             start_seconds: block_start,
             end_seconds: block_end,
             text,
@@ -514,9 +508,16 @@ fn transcript_segments(
             speaker: None,
             confidence: None,
             words: Vec::new(),
-        }];
+        }]);
     }
-    converted
+    Ok(converted)
+}
+
+#[cfg(feature = "native")]
+fn segment_id(block_id: &str, index: usize) -> Result<SegmentId, InferenceError> {
+    SegmentId::new(format!("{block_id}-{index:06}")).ok_or_else(|| {
+        InferenceError::InvalidAudioBlock("segment identifier could not be created".to_owned())
+    })
 }
 
 #[cfg(feature = "native")]
@@ -529,20 +530,31 @@ fn token_confidence(tokens: &[transcribe_cpp::Token], first_token: i32, count: i
     let start = usize::try_from(first_token).ok()?;
     let count = usize::try_from(count).ok()?;
     let end = start.checked_add(count)?;
-    let probabilities: Vec<_> = tokens
+    let (sum, count) = tokens
         .get(start..end)?
         .iter()
         .filter_map(|token| {
             (token.p.is_finite() && (0.0..=1.0).contains(&token.p)).then_some(token.p)
         })
-        .collect();
-    (!probabilities.is_empty())
-        .then(|| probabilities.iter().sum::<f32>() / probabilities.len() as f32)
+        .fold((0.0_f32, 0_usize), |(sum, count), probability| {
+            (sum + probability, count + 1)
+        });
+    (count > 0).then(|| sum / count as f32)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "native")]
+    fn audio_block(block_id: &str) -> AudioBlock {
+        AudioBlock {
+            block_id: block_id.to_owned(),
+            start_seconds: 10.0,
+            sample_rate_hz: 16_000,
+            samples: vec![0.0; 32_000],
+        }
+    }
 
     #[test]
     fn unloaded_adapter_reports_model_and_requested_device_without_claiming_readiness() {
@@ -553,6 +565,73 @@ mod tests {
         assert!(engine.descriptor().is_none());
         assert!(!engine.health().ready);
         assert!(engine.health().detail.unwrap().contains("qwen3-asr-0.6b"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn transcript_conversion_offsets_segment_times_and_preserves_block_identity() {
+        let transcript = transcribe_cpp::Transcript {
+            segments: vec![transcribe_cpp::Segment {
+                t0_ms: 500,
+                t1_ms: 1_500,
+                text: "spoken text".to_owned(),
+                ..transcribe_cpp::Segment::default()
+            }],
+            language: Some("en".to_owned()),
+            ..transcribe_cpp::Transcript::default()
+        };
+
+        let segments = transcript_segments(&audio_block("chunk-0007"), transcript, None)
+            .expect("valid transcript conversion");
+
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].id.as_str(), "chunk-0007-000000");
+        assert_eq!(segments[0].start_seconds, 10.5);
+        assert_eq!(segments[0].end_seconds, 11.5);
+        assert_eq!(segments[0].text, "spoken text");
+        assert_eq!(segments[0].language_tag.as_deref(), Some("en"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn transcript_conversion_preserves_text_when_engine_omits_segment_records() {
+        let transcript = transcribe_cpp::Transcript {
+            text: "complete fallback text".to_owned(),
+            language: Some("fa".to_owned()),
+            ..transcribe_cpp::Transcript::default()
+        };
+
+        let segments = transcript_segments(&audio_block("chunk-0008"), transcript, None)
+            .expect("valid fallback conversion");
+
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, "complete fallback text");
+        assert_eq!(segments[0].start_seconds, 10.0);
+        assert_eq!(segments[0].end_seconds, 12.0);
+        assert_eq!(segments[0].language_tag.as_deref(), Some("fa"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn confidence_averaging_skips_invalid_token_probabilities() {
+        let tokens = [
+            transcribe_cpp::Token {
+                p: 0.6,
+                ..transcribe_cpp::Token::default()
+            },
+            transcribe_cpp::Token {
+                p: f32::NAN,
+                ..transcribe_cpp::Token::default()
+            },
+            transcribe_cpp::Token {
+                p: 0.8,
+                ..transcribe_cpp::Token::default()
+            },
+        ];
+
+        let confidence = token_confidence(&tokens, 0, 3).expect("valid probabilities");
+        assert!((confidence - 0.7).abs() < f32::EPSILON);
+        assert_eq!(token_confidence(&tokens, 3, 0), None);
     }
 
     #[cfg(not(feature = "native"))]
