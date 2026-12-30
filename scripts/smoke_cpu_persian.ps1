@@ -57,9 +57,16 @@ function Invoke-LectureTronJson {
         [Parameter(Mandatory)] [string]$LogPath,
         [Parameter(Mandatory)] [string]$Operation
     )
-    & $LectureTronExe @Arguments 1> $OutputPath 2> $LogPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "LectureTron $Operation failed (exit $LASTEXITCODE); inspect the ignored log at $LogPath."
+    $previousErrorActionPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $LectureTronExe @Arguments 1> $OutputPath 2> $LogPath
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    if ($exitCode -ne 0) {
+        throw "LectureTron $Operation failed (exit $exitCode); inspect the ignored log at $LogPath."
     }
     Get-Content -LiteralPath $OutputPath -Raw | ConvertFrom-Json
 }
