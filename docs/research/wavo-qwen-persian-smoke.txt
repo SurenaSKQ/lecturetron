@@ -1,0 +1,28 @@
+Wavo Qwen3-ASR Persian audio smoke
+==================================
+
+Date: 30 December 2026
+
+Purpose
+-------
+
+Verify that the pinned Wavo Qwen3-ASR artifact completes a short Persian
+recording through the Vulkan adapter. The recording was supplied by the user
+and remains under ignored `tmp/real-test-data`; its transcript is not included
+in this report or the repository.
+
+Environment and result
+----------------------
+
+Windows release CLI, Wavo backend, AMD Radeon RX 5700 XT over Vulkan, and a
+73.32-second Persian Opus recording. The Qwen3-ASR-0.6B Q8_0 artifact SHA-256
+was
+`f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`.
+The run completed with two chunks, zero failed chunks, one output segment, and
+2,057 ms persisted elapsed time. A transcript revision was saved.
+
+This confirms model loading, Persian transcription workflow, Vulkan device
+selection, and revision persistence for this short input. There is no
+reference transcript or quality score, and this one recording does not
+establish recognition accuracy, noisy long-form behavior, or memory fit on a
+4 GB GPU.
