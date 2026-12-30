@@ -215,6 +215,12 @@ Vulkan, and pinned Persian evaluation checks into a versioned report under
 ignored `tmp/rust-qualification`; use the same harness for NVIDIA CUDA and 4 GB
 qualification when those devices are available.
 
+Models Hub and `lecturetron models fetch` use the platform user-data directory
+`lecturetron/models` by default, matching the Python configuration contract.
+The GUI still searches the old working-directory `models` folder as a legacy
+fallback; pass `--models-dir` to the CLI when an explicit artifact root is
+needed.
+
   cargo run -p lecturetron-cli -- doctor
   cargo run -p lecturetron-cli -- models
   cargo run -p lecturetron-cli -- profiles
