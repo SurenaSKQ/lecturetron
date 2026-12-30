@@ -160,6 +160,9 @@ Work:
 
 * Add crash-injection coverage around project migrations, revision saves,
   chunk commits, model downloads, and export publication.
+* Keep export failure cleanup covered: if a later format cannot be written,
+  outputs already written by that export are removed and the export history
+  row is retained as failed with its error.
 * Verify restart behavior after cancellation or failure during native inference
   for every qualified adapter.
 * Keep incomplete chunks retryable and completed chunks reusable when the
@@ -306,11 +309,11 @@ export flow, responsive layouts, RTL/mixed-script editing, keyboard coverage,
 focus/accessibility names, and non-blocking worker behavior pass on the
 supported desktop builds.
 
-M4 recovery/cancellation: durable-boundary behavior is implemented and
-covered; crash injection and native in-flight cancellation remain open. M4 is
-complete only when interruption leaves an old valid state or a new complete
-state, never a partial publication, and restart reuses matching completed
-chunks.
+M4 recovery/cancellation: durable-boundary behavior and export failure cleanup
+are implemented and covered; crash injection and native in-flight cancellation
+remain open. M4 is complete only when interruption leaves an old valid state or
+a new complete state, never a partial publication, and restart reuses matching
+completed chunks.
 
 M5 model/backend expansion: intentionally deferred. New families must pass
 language, timing, quality, artifact, and device evidence before entering the
