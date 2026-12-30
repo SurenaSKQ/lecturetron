@@ -236,11 +236,31 @@ Acceptance criteria:
 BEST NEXT TASK
 ==============
 
-Use `scripts/qualify_rust.ps1` on a physical NVIDIA CUDA machine and a physical
-4 GB GPU, using the same pinned artifacts and report format as the current AMD
-run. The harness is now implemented and passed on the current machine; the
-remaining value is closing the external M1 qualification cells rather than
-adding another unmeasured model family.
+Best overall next task: use `scripts/qualify_rust.ps1` on a physical NVIDIA
+CUDA machine and a physical 4 GB GPU, using the same pinned artifacts and
+report format as the current AMD run. The harness is implemented and passed on
+the current machine; the highest-value evidence now comes from closing the
+external M1 qualification cells rather than adding another unmeasured model
+family.
+
+Best repository task while those devices are unavailable: add crash-injection
+and restart tests for revision publication, export publication, migration,
+model download, and native cancellation. Keep this work behind the existing
+atomic publication and durable chunk boundaries; it must not change the
+resolved model, quantization, device, profile, or plan fingerprint during
+recovery.
+
+Execution order:
+
+1. Run the qualification harness on NVIDIA CUDA and the physical 4 GB target.
+2. Freeze the resulting device/model evidence and repeat the quality matrix for
+   any tuple that passes the smoke gate.
+3. Run the desktop workflow/accessibility checklist against the qualified
+   build, recording defects as reproducible GUI tests where possible.
+4. Land crash/restart and native in-flight cancellation coverage, then rerun
+   the full workspace suite and qualification harness.
+5. Expand model families only after the required paths have evidence, and then
+   produce the transition packages and offline-install documentation.
 
 The harness converts the scattered smoke evidence into M1/M2 inputs, keeps
 model recommendations honest, and checks the Rust-only planner improvements:
@@ -262,4 +282,41 @@ runtime/accessibility QA, crash injection and native in-flight cancellation
 coverage, deliberate expansion of unqualified model families, and final
 packaging/transition release work. The current AMD clean/noisy matrix is
 recorded as diagnostic evidence and does not close the cross-device gate.
+
+MILESTONE SCORECARD
+===================
+
+M0 compatibility baseline: substantially complete. The matrix and additive
+change rule are tracked; keep updating them when a Rust-only improvement is
+added or a migration path changes.
+
+M1 backend/device qualification: open and release-blocking. CPU and AMD
+Vulkan have real evidence; NVIDIA CUDA and physical 4 GB evidence are still
+required. M1 is complete only when every required hardware cell has a passing
+or explicitly unsupported result with the resolved API/device recorded.
+
+M2 quality/recommendations: partially evidenced on AMD only. M2 is complete
+only when the pinned multilingual/Persian/noisy/long-form matrix reproduces
+from a clean checkout and every recommendation has matching quality and
+memory evidence.
+
+M3 desktop/accessibility: implementation substantially complete; runtime QA
+open. M3 is complete only after the full import -> run -> review -> edit ->
+export flow, responsive layouts, RTL/mixed-script editing, keyboard coverage,
+focus/accessibility names, and non-blocking worker behavior pass on the
+supported desktop builds.
+
+M4 recovery/cancellation: durable-boundary behavior is implemented and
+covered; crash injection and native in-flight cancellation remain open. M4 is
+complete only when interruption leaves an old valid state or a new complete
+state, never a partial publication, and restart reuses matching completed
+chunks.
+
+M5 model/backend expansion: intentionally deferred. New families must pass
+language, timing, quality, artifact, and device evidence before entering the
+catalog as supported recommendations.
+
+M6 packaging/transition: open. M6 requires clean-machine CPU install,
+feature-specific Vulkan/CUDA packaging guidance, license/model attribution,
+offline verified artifacts, and documented Python import/rollback behavior.
 

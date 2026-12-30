@@ -1,102 +1,47 @@
-+==================================================================+
-| ROADMAP                                                          |
-+==================================================================+
+LECTURETRON RUST REWRITE ROADMAP
+================================
 
-Ordered by what unblocks the most. "Skeleton" means the interface exists and
-the implementation is a deliberate stub.
+This file is the short roadmap index. The canonical remaining-work assessment,
+milestone priorities, concrete acceptance criteria, gate status, and best next
+task are maintained in `docs/rust-rewrite-status.txt`.
 
-PHASE 1: MAKE ONE MODEL WORK (NEXT)
-====================================
+Current order
+-------------
 
-* Fill in the checkpoint ids in docs/research/*.txt.
-* Implement WhisperBackend tuning for 4 GB: confirm compute_type, beam_size,
-  window length, and whether OOM recovery triggers.
-* Wire the Nezamisafa Persian finetune. Highest expected quality gain.
-* Decide the default model per profile with measured numbers.
-* Build a Persian evaluation set: about 30 min of lecture audio with a
-  hand-corrected reference, CER as the metric.
-* Implement lecturetron convert (CTranslate2 conversion) properly.
+1. Close physical backend/device qualification with
+   `scripts/qualify_rust.ps1` on NVIDIA CUDA and a physical 4 GB GPU.
+2. Repeat the pinned multilingual/Persian/noisy/long-form quality matrix on
+   every required device tuple and publish only evidence-backed model
+   recommendations.
+3. Complete manual desktop runtime, RTL, keyboard, accessibility, and
+   responsive-layout acceptance for the GPUI workspace.
+4. Add crash-injection, restart, atomic-publication, and native in-flight
+   cancellation coverage.
+5. Expand model/backend families only when their language, timing, quality,
+   artifact, and device evidence passes the catalog gate.
+6. Build the transition release with clean-machine CPU packaging, Vulkan/CUDA
+   runtime guidance, offline verified model installation, licenses, and
+   Python-project import/rollback documentation.
 
-PHASE 2: QUALITY
-================
+One-directional compatibility rule
+-----------------------------------
 
-* Persian punctuation restoration as a model pass, outside normalisation.
-* Glossary-driven correction as a first-class feature. Already supported; needs
-  a UI and a term-file template.
-* Forced alignment for engines without timestamps (vibevoice): gives every
-  engine working subtitles.
-* Number normalisation: صد و بیست و سه → decide whether to preserve or
-  canonicalise.
-* Cross-chunk prompting: feed the tail of the previous chunk's text as
-  initial_prompt. The hook exists in _transcribe_one; needs care to avoid
-  repetition loops.
-* Speaker diarization: prefer a backend that provides it natively (VibeVoice),
-  otherwise pyannote as an optional extra.
+The Rust rewrite is an additive successor to Python. Existing Python behavior
+must remain importable and usable, while Rust-only improvements remain part of
+the contract. In particular, model-window-aware chunking, silence-aware
+boundaries, bounded decoding, range planning, and durable per-chunk resume must
+not be removed merely to match older Python behavior. See
+`docs/rust-compatibility-matrix.txt` for the preserved, migrated, added, and
+open behavior ledger.
 
-PHASE 3: MODELS
-===============
+While hardware is unavailable
+------------------------------
 
-* VibeVoice ASR backend.
-* Qwen3-ASR backend, including inline timestamp parsing.
-* Parakeet and Audio8, both dropped for the same reason: no fa. Parakeet's
-  language list excludes it. Audio8 is zh+en only and documents no timestamps
-  either, so it could not make subtitles. Both are recoverable from git history
-  if upstream adds Persian.
-* Backend auto-selection: pick by VRAM, language and measured quality.
+The best repository task is M4 recovery hardening: crash-injection and restart
+tests for revision/export publication, migrations, model downloads, and native
+cancellation. This work must preserve atomic publication and never silently
+change a run's model, quantization, device, profile, or plan fingerprint.
 
-PHASE 4: INTERFACE
-==================
-
-* Live transcription (lecturetron watch) reusing the streaming session.
-* TUI: jump between timestamps in the transcript, and keep the live run log
-  across a project switch. The three surfaces run every command through
-  lecturetron.ops, so a command missing from one is missing from all three.
-* --watch-dir: pick up new recordings automatically (the multi-part lecture
-  case).
-* Subtitle styling options (font size for Persian, RTL markers).
-* Translation export (en from a fa lecture) using model.task=translate plus the
-  LLM corrector.
-* The PyQt window reaches parity with the CLI today. Next on it: a transcript
-  editor that writes a correction back to the project, and an audio player
-  that follows the transcript while a run progresses.
-
-PHASE 5: OPERATIONS
-===================
-
-* parallel_chunks on GPU via CUDA streams (currently forced to 1).
-* Batch size auto-tuning from measured free VRAM instead of a static 1.
-* Cost/energy reporting for a full run (GPU seconds, peak memory).
-* Cache pruning and project archiving.
-* Export to PDF (docx already exists).
-* The AMD card without ROCm reaches the GPU through the Vulkan build of
-  whisper.cpp behind the HTTP transport. Three changes in the tree stand
-  between that route and a working run: the doctor probe, the prompt, and the
-  device report. docs/research/amd-vulkan.txt holds the details.
-
-EXPLICITLY OUT OF SCOPE
-=======================
-
-* Training or fine-tuning models. LECTURETRON consumes checkpoints.
-* A web front end. The desktop window (lecturetron gui, PyQt6) covers that
-  ground and shares one command layer with the CLI and the TUI.
-* Speaker-voice separation (source separation). Out of scope for text output.
-* ROCm. The target AMD card does not take a ROCm installation, so every HIP
-  based route is closed on that machine.
-
-KNOWN ROUGH EDGES
-=================
-
-+--------------------------------------------------------------+------------------------------+
-| issue                                                        | where                        |
-+--------------------------------------------------------------+------------------------------+
-| --parallel is ignored on CUDA                                | pipeline/runner.py           |
-+--------------------------------------------------------------+------------------------------+
-| Multimodal correction only sends the first 64 segments       | PipelineRunner._audio_blocks |
-| Energy VAD is weaker than Silero on noisy halls              | audio/vad.py                 |
-| llm-corrector catalog entry has no backend class (it is a    | types/model.py               |
-| post-processor, not ASR)                                     |                              |
-| Subtitle cue building ignores reading speed for very long    | export/__init__.py           |
-| single segments                                              |                              |
-| _audio_blocks re-encodes per segment, which is slow for long | pipeline/runner.py           |
-| transcripts                                                  |                              |
-+--------------------------------------------------------------+------------------------------+
+Historical research and the detailed implementation sequence remain in
+`docs/implementation-plan.txt` and the dated working ledger in
+`tmp/rust-rewrite-plan.md`.

@@ -208,6 +208,8 @@ criteria are maintained in `docs/rust-rewrite-status.txt`; the explicit
 Python-to-Rust compatibility matrix is in
 `docs/rust-compatibility-matrix.txt`; the detailed dated evidence ledger
 remains in the ignored working file `tmp/rust-rewrite-plan.md`.
+The short roadmap index is `docs/roadmap.txt`; it points to the status
+assessment rather than maintaining a second, stale task list.
 
 The current release-qualification harness is
 `scripts/qualify_rust.ps1`. It combines planner, cancellation/resume, CPU,
