@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use lecturetron_audio::stream_audio;
 use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference, ModelId};
 use lecturetron_infer_whisper::{WhisperCppEngine, available_devices};
-use lecturetron_inference::{AsrEngine, DecodeOptions};
+use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -21,6 +21,7 @@ struct BenchmarkResult {
     audio_path: String,
     requested_device: String,
     language_hint: Option<String>,
+    audio_range_ms: Option<AudioRange>,
     actual_device: ComputeApi,
     load_ms: u128,
     audio_seconds: f64,
@@ -31,6 +32,12 @@ struct BenchmarkResult {
     device_memory_peak_delta_bytes: Option<u64>,
     segment_count: usize,
     transcript: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct AudioRange {
+    start_ms: u64,
+    end_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,10 +158,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut args = std::env::args_os().skip(1);
     let model_path = args.next().ok_or(
-        "usage: cargo run -p lecturetron-infer-whisper --features whisper-cpp --example backend_benchmark -- <model.bin> <audio-file> <cpu|cuda[:index]|vulkan[:adapter-name]> [language]",
+        "usage: cargo run -p lecturetron-infer-whisper --features whisper-cpp --example backend_benchmark -- <model.bin> <audio-file> <cpu|cuda[:index]|vulkan[:adapter-name]> [language] [start-ms end-ms]",
     )?;
     let audio_path = args.next().ok_or(
-        "usage: cargo run -p lecturetron-infer-whisper --features whisper-cpp --example backend_benchmark -- <model.bin> <audio-file> <cpu|cuda[:index]|vulkan[:adapter-name]> [language]",
+        "usage: cargo run -p lecturetron-infer-whisper --features whisper-cpp --example backend_benchmark -- <model.bin> <audio-file> <cpu|cuda[:index]|vulkan[:adapter-name]> [language] [start-ms end-ms]",
     )?;
     let requested_device = args
         .next()
@@ -168,6 +175,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .map_err(|_| "language hint must be valid UTF-8")
         })
         .transpose()?;
+    let audio_range_ms = parse_audio_range(args.next(), args.next())?;
     if args.next().is_some() {
         return Err("too many arguments".into());
     }
@@ -201,6 +209,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut segment_count = 0_usize;
     let mut transcript = Vec::new();
     stream_audio(audio_path, 30, |audio| {
+        let Some(audio) = select_audio_range(audio, audio_range_ms) else {
+            return Ok(());
+        };
         audio_samples += audio.samples.len() as u64;
         let inference_started = Instant::now();
         let segments = engine
@@ -211,6 +222,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         transcript.extend(segments.into_iter().map(|segment| segment.text));
         Ok(())
     })?;
+    if audio_samples == 0 {
+        return Err("selected audio range does not overlap the source audio".into());
+    }
     let (device_memory_baseline_bytes, device_memory_peak_delta_bytes) =
         memory_sampler.finish(&actual_device);
     engine.unload()?;
@@ -225,6 +239,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         audio_path: audio_path.display().to_string(),
         requested_device,
         language_hint,
+        audio_range_ms,
         actual_device,
         load_ms,
         audio_seconds,
@@ -240,6 +255,60 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+fn parse_audio_range(
+    start: Option<std::ffi::OsString>,
+    end: Option<std::ffi::OsString>,
+) -> Result<Option<AudioRange>, Box<dyn Error>> {
+    match (start, end) {
+        (None, None) => Ok(None),
+        (Some(start), Some(end)) => {
+            let start = start
+                .into_string()
+                .map_err(|_| "range start must be valid UTF-8")?
+                .parse::<u64>()?;
+            let end = end
+                .into_string()
+                .map_err(|_| "range end must be valid UTF-8")?
+                .parse::<u64>()?;
+            if start >= end {
+                return Err("range start must be less than range end".into());
+            }
+            Ok(Some(AudioRange {
+                start_ms: start,
+                end_ms: end,
+            }))
+        }
+        _ => Err("range start and end must be supplied together".into()),
+    }
+}
+
+fn select_audio_range(audio: AudioBlock, range: Option<AudioRange>) -> Option<AudioBlock> {
+    let Some(range) = range else {
+        return Some(audio);
+    };
+    let rate = f64::from(audio.sample_rate_hz);
+    let range_start = range.start_ms as f64 / 1000.0;
+    let range_end = range.end_ms as f64 / 1000.0;
+    let block_end = audio.start_seconds + audio.duration_seconds();
+    if range_start >= block_end || range_end <= audio.start_seconds {
+        return None;
+    }
+    let from = ((range_start - audio.start_seconds).max(0.0) * rate).round() as usize;
+    let to = ((range_end - audio.start_seconds).min(audio.duration_seconds()) * rate)
+        .round()
+        .clamp(0.0, audio.samples.len() as f64) as usize;
+    let from = from.min(audio.samples.len());
+    if from >= to {
+        return None;
+    }
+    Some(AudioBlock {
+        block_id: format!("{}-range", audio.block_id),
+        start_seconds: audio.start_seconds + from as f64 / rate,
+        sample_rate_hz: audio.sample_rate_hz,
+        samples: audio.samples[from..to].to_vec(),
+    })
 }
 
 fn parse_device(value: &str) -> Result<DevicePreference, Box<dyn Error>> {
@@ -296,6 +365,58 @@ fn ensure_requested_device(requested: &str, actual: &ComputeApi) -> Result<(), B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_only_complete_increasing_audio_ranges() {
+        assert_eq!(parse_audio_range(None, None).unwrap(), None);
+        assert_eq!(
+            parse_audio_range(Some("1200".into()), Some("2400".into())).unwrap(),
+            Some(AudioRange {
+                start_ms: 1200,
+                end_ms: 2400,
+            })
+        );
+        assert!(parse_audio_range(Some("1200".into()), None).is_err());
+        assert!(parse_audio_range(Some("2400".into()), Some("1200".into())).is_err());
+        assert!(parse_audio_range(Some("start".into()), Some("2400".into())).is_err());
+    }
+
+    #[test]
+    fn selects_only_samples_inside_the_requested_audio_range() {
+        let audio = AudioBlock {
+            block_id: "audio-1".to_owned(),
+            start_seconds: 10.0,
+            sample_rate_hz: 16_000,
+            samples: vec![0.25; 16_000],
+        };
+
+        let selected = select_audio_range(
+            audio,
+            Some(AudioRange {
+                start_ms: 10_250,
+                end_ms: 10_750,
+            }),
+        )
+        .expect("range overlaps block");
+
+        assert_eq!(selected.start_seconds, 10.25);
+        assert_eq!(selected.samples.len(), 8_000);
+        assert!(
+            select_audio_range(
+                AudioBlock {
+                    block_id: "audio-2".to_owned(),
+                    start_seconds: 10.0,
+                    sample_rate_hz: 16_000,
+                    samples: vec![0.0; 1_000],
+                },
+                Some(AudioRange {
+                    start_ms: 11_000,
+                    end_ms: 12_000,
+                })
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn memory_sampler_tracks_baseline_and_peak_by_device_name() {
