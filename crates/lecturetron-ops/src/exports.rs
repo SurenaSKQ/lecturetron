@@ -1,8 +1,10 @@
 //! Revision-aware transcript rendering and atomic local export jobs.
 
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use docx_rs::{Docx, Paragraph, ParagraphProperty, Run};
 use lecturetron_config::ExportSettings;
@@ -65,6 +67,52 @@ pub struct ExportExecutionSummary {
     pub export: ExportSummary,
     pub files: Vec<PathBuf>,
     pub segment_count: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ExportJournal {
+    export_id: String,
+    files: Vec<String>,
+    staging_files: Vec<String>,
+}
+
+fn active_exports() -> &'static Mutex<HashSet<String>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct ActiveExportGuard(String);
+
+impl ActiveExportGuard {
+    fn new(export_id: &str) -> Self {
+        if let Ok(mut active) = active_exports().lock() {
+            active.insert(export_id.to_owned());
+        }
+        Self(export_id.to_owned())
+    }
+}
+
+impl Drop for ActiveExportGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = active_exports().lock() {
+            active.remove(&self.0);
+        }
+    }
+}
+
+fn is_export_active(export_id: &str) -> bool {
+    active_exports()
+        .lock()
+        .map(|active| active.contains(export_id))
+        .unwrap_or(false)
+}
+
+fn export_journal_path(output_dir: &Path, export_id: &str) -> PathBuf {
+    output_dir.join(format!(".lecturetron-export-{export_id}.json"))
+}
+
+fn export_prefix(export_id: &str) -> &str {
+    export_id.get(..8).unwrap_or(export_id)
 }
 
 /// Export service errors.
@@ -187,6 +235,7 @@ pub fn export_revisions(
         request.output_dir,
         &settings_json,
     )?;
+    let _active_export = ActiveExportGuard::new(export_id.as_str());
     let mut aggregate_snapshot = snapshot;
     aggregate_snapshot.segments = segments.clone();
     let write_result = write_formats(
@@ -249,12 +298,51 @@ fn write_formats(
     fs::create_dir_all(output_dir)?;
     let mut files = Vec::with_capacity(formats.len());
     let mut staging_files = Vec::with_capacity(formats.len());
+    let journal_path = export_journal_path(output_dir, export_id);
+    let mut journal_created = false;
     let result = (|| {
+        let targets: Vec<_> = formats
+            .iter()
+            .map(|format| {
+                format!(
+                    "lecturetron-{}.{}",
+                    export_prefix(export_id),
+                    format.extension()
+                )
+            })
+            .collect();
+        let staging: Vec<_> = formats
+            .iter()
+            .map(|format| format!(".{}.{}.tmp", export_prefix(export_id), format.extension()))
+            .collect();
+        let journal = ExportJournal {
+            export_id: export_id.to_owned(),
+            files: targets,
+            staging_files: staging,
+        };
+        let mut journal_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&journal_path)?;
+        journal_file.write_all(
+            serde_json::to_string(&journal)
+                .map_err(|failure| ExportError::Serialization(failure.to_string()))?
+                .as_bytes(),
+        )?;
+        journal_file.sync_all()?;
+        journal_created = true;
         for format in formats {
-            let file_name = format!("lecturetron-{}.{}", &export_id[..8], format.extension());
+            let file_name = format!(
+                "lecturetron-{}.{}",
+                export_prefix(export_id),
+                format.extension()
+            );
             let target = output_dir.join(file_name);
-            let staging =
-                output_dir.join(format!(".{}.{}.tmp", &export_id[..8], format.extension()));
+            let staging = output_dir.join(format!(
+                ".{}.{}.tmp",
+                export_prefix(export_id),
+                format.extension()
+            ));
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -271,11 +359,16 @@ fn write_formats(
             fs::rename(&staging, &target)?;
             files.push(target);
         }
+        fs::remove_file(&journal_path)?;
+        journal_created = false;
         Ok::<(), ExportError>(())
     })();
     if let Err(error) = result {
         for path in staging_files.iter().chain(&files) {
             let _ = fs::remove_file(path);
+        }
+        if journal_created {
+            let _ = fs::remove_file(&journal_path);
         }
         return Err(error);
     }
@@ -284,7 +377,89 @@ fn write_formats(
 
 /// Reads persisted export jobs through the export workflow service.
 pub fn export_history(project_path: impl AsRef<Path>) -> Result<Vec<ExportSummary>, ExportError> {
+    let project_path = project_path.as_ref();
+    recover_interrupted_exports(project_path)?;
     Ok(ProjectStore::open(project_path)?.exports()?)
+}
+
+/// Recovers exports left pending by a process interruption.
+///
+/// Active exports in this process are skipped. A later process can call this
+/// operation at startup or before reading export history; it removes the
+/// journaled staging/final files and records a failed export instead of
+/// exposing a partial result as complete.
+pub fn recover_interrupted_exports(
+    project_path: impl AsRef<Path>,
+) -> Result<Vec<ExportSummary>, ExportError> {
+    let project_path = project_path.as_ref();
+    let mut project = ProjectStore::open(project_path)?;
+    let pending = project
+        .exports()?
+        .into_iter()
+        .filter(|export| export.state == "pending" && !is_export_active(export.id.as_str()))
+        .collect::<Vec<_>>();
+    for export in pending {
+        let cleanup_error = cleanup_interrupted_export(&export);
+        let error =
+            cleanup_error.unwrap_or_else(|| "export interrupted before completion".to_owned());
+        project.finish_export(&export.id, &[], Some(&error))?;
+        publish_workspace_event(
+            project_path,
+            WorkspaceEventKind::Export,
+            Some(export.id.as_str().to_owned()),
+        );
+    }
+    Ok(project.exports()?)
+}
+
+fn cleanup_interrupted_export(export: &ExportSummary) -> Option<String> {
+    let output_dir = PathBuf::from(&export.output_dir);
+    let journal_path = export_journal_path(&output_dir, export.id.as_str());
+    let mut paths = Vec::new();
+    if let Ok(contents) = fs::read_to_string(&journal_path)
+        && let Ok(journal) = serde_json::from_str::<ExportJournal>(&contents)
+    {
+        for name in journal.files.into_iter().chain(journal.staging_files) {
+            if let Some(path) = journal_child_path(&output_dir, &name) {
+                paths.push(path);
+            }
+        }
+    }
+    let prefix = export_prefix(export.id.as_str());
+    if let Ok(entries) = fs::read_dir(&output_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name.starts_with(&format!("lecturetron-{prefix}."))
+                || name.starts_with(&format!(".{prefix}."))
+            {
+                paths.push(path);
+            }
+        }
+    }
+    paths.push(journal_path);
+    let mut failures = Vec::new();
+    for path in paths {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
+        }
+    }
+    (!failures.is_empty()).then(|| {
+        format!(
+            "export interrupted; cleanup failed: {}",
+            failures.join("; ")
+        )
+    })
+}
+
+fn journal_child_path(output_dir: &Path, name: &str) -> Option<PathBuf> {
+    let path = Path::new(name);
+    (path.file_name().and_then(|file_name| file_name.to_str()) == Some(name) && !path.is_absolute())
+        .then(|| output_dir.join(name))
 }
 
 /// Re-runs a prior export with its saved revision, range, formats, and directory.
@@ -292,6 +467,7 @@ pub fn reexport(
     project_path: impl AsRef<Path>,
     export_id: &str,
 ) -> Result<ExportExecutionSummary, ExportError> {
+    recover_interrupted_exports(project_path.as_ref())?;
     let export_id = ExportId::new(export_id).ok_or(ExportError::EmptyExportId)?;
     let project = ProjectStore::open(project_path)?;
     let previous = project
@@ -703,6 +879,53 @@ mod tests {
         }
     }
 
+    fn completed_revision(
+        root: &Path,
+        name: &str,
+    ) -> (lecturetron_project::ProjectSummary, RevisionId) {
+        let project_summary =
+            ProjectStore::create(root.join("projects"), name).expect("project creation");
+        let mut project = ProjectStore::open(&project_summary.path).expect("project opens");
+        let run_id = project
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("fixture"),
+                model_artifact_path: None,
+                engine_id: Some("fake"),
+                actual_device_json: None,
+                effective_config_json: "{}",
+                source_digest: "source",
+                plan_fingerprint: "plan",
+            })
+            .expect("run starts");
+        let segments = [segment("fixture-segment", 0.0, 1.0, "سلام")];
+        project
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 1.0,
+                    segments: &segments,
+                    elapsed_ms: 10,
+                    error: None,
+                    cache_key: "key-0",
+                },
+            )
+            .expect("chunk persists");
+        project
+            .finish_run(&run_id, "complete", 10, None)
+            .expect("run completes");
+        let revision_id = project
+            .runs()
+            .expect("runs load")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .and_then(|run| run.output_revision_id)
+            .expect("engine revision exists");
+        (project_summary, revision_id)
+    }
+
     #[test]
     fn renders_persian_srt_and_webvtt_timestamps() {
         let snapshot = snapshot();
@@ -861,6 +1084,58 @@ mod tests {
         );
         assert!(history[0].files.is_empty());
         assert!(output_blocker.is_file());
+    }
+
+    #[test]
+    fn pending_export_is_recovered_after_a_process_interruption() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let (project_summary, revision_id) = completed_revision(root.path(), "Export recovery");
+        let output_dir = root.path().join("exports");
+        let mut project = ProjectStore::open(&project_summary.path).expect("project opens");
+        let export_id = project
+            .start_export(&revision_id, None, &["txt".to_owned()], &output_dir, "{}")
+            .expect("pending export starts");
+        let prefix = export_prefix(export_id.as_str());
+        let final_path = output_dir.join(format!("lecturetron-{prefix}.txt"));
+        let staging_path = output_dir.join(format!(".{prefix}.txt.tmp"));
+        let sentinel = root.path().join("keep-me.txt");
+        fs::create_dir_all(&output_dir).expect("output directory");
+        fs::write(&final_path, b"partial final output").expect("final output");
+        fs::write(&staging_path, b"partial staging output").expect("staging output");
+        fs::write(&sentinel, b"do not remove").expect("sentinel writes");
+        let journal_path = export_journal_path(&output_dir, export_id.as_str());
+        fs::write(
+            &journal_path,
+            serde_json::to_vec(&ExportJournal {
+                export_id: export_id.as_str().to_owned(),
+                files: vec![
+                    format!("lecturetron-{prefix}.txt"),
+                    sentinel.to_string_lossy().into_owned(),
+                ],
+                staging_files: vec![format!(".{prefix}.txt.tmp")],
+            })
+            .expect("journal serializes"),
+        )
+        .expect("journal writes");
+        drop(project);
+
+        let history = export_history(&project_summary.path).expect("history recovers");
+        let recovered = history
+            .into_iter()
+            .find(|export| export.id == export_id)
+            .expect("recovered export remains in history");
+        assert_eq!(recovered.state, "failed");
+        assert!(
+            recovered
+                .error
+                .as_deref()
+                .is_some_and(|error| { error.contains("interrupted before completion") })
+        );
+        assert!(recovered.files.is_empty());
+        assert!(!final_path.exists());
+        assert!(!staging_path.exists());
+        assert!(!journal_path.exists());
+        assert!(sentinel.exists());
     }
 
     #[test]
