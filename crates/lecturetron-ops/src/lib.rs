@@ -3120,6 +3120,9 @@ mod tests {
         ));
         let chunks = store.chunks(&run_id).expect("chunk diagnostics");
         assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].state, "failed");
+        assert_eq!(chunks[0].attempts, 1);
+        assert_eq!(chunks[0].ordinal, 0);
         assert!(
             chunks[0]
                 .error
@@ -3127,6 +3130,24 @@ mod tests {
                 .is_some_and(|error| error.contains("cancelled"))
         );
         assert_eq!(terminal_run_state(result).0, "cancelled");
+
+        store
+            .finish_run(&run_id, "cancelled", 17, None)
+            .expect("cancelled run is persisted");
+        drop(store);
+
+        let reopened = ProjectStore::open(&project.path).expect("project reopens");
+        let run = reopened
+            .runs()
+            .expect("run history loads")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("cancelled run remains in history");
+        assert_eq!(run.state, "cancelled");
+        assert_eq!(run.elapsed_ms, Some(17));
+        let reopened_chunks = reopened.chunks(&run_id).expect("chunk diagnostics reload");
+        assert_eq!(reopened_chunks.len(), 1);
+        assert_eq!(reopened_chunks[0].state, "failed");
     }
 
     #[test]
