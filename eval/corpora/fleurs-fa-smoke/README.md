@@ -40,6 +40,11 @@ The first two rows used Qwen3-ASR Q8_0 through Wavo on a Windows AMD Radeon
 RX 5700 XT with the Vulkan adapter selected explicitly. Scores are
 reference-weighted over these eight utterances only.
 
+The two Wavo Qwen rows above predate immutable artifact pinning, and their
+artifact digests were not recorded. Do not compare them directly with the
+pinned-artifact rerun below or treat their score difference as a runtime
+regression.
+
 | Model | Runtime/device | Clean CER | Clean WER | Synthetic 10 dB CER | Synthetic 10 dB WER |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Qwen3-ASR 0.6B Q8_0 | Wavo / RX 5700 XT Vulkan | 34.04% | 63.13% | 38.42% | 66.67% |
@@ -123,6 +128,29 @@ worse than CPU in both conditions. The tiny model's Persian results are poor
 on both devices, so this is negative quality evidence for this model/backend
 tuple as well as evidence that the Vulkan path executed; it is not a general
 Whisper or hardware qualification.
+
+## Pinned Qwen3-ASR 0.6B rerun through the project workflow
+
+On 30 December 2026, the pinned Qwen3-ASR 0.6B Q8_0 artifact at revision
+`7e7c69a577fa2725dfedbe34b5e999336e30a19b` (SHA-256
+`f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`) was
+evaluated through the Rust CLI's project workflow on the RX 5700 XT Vulkan
+adapter. The same artifact was used for both adapters. Each run processed all
+eight items, returned one segment per item, and skipped none. The default
+project configuration enabled VAD and denoising. The corpus contains 129.92
+seconds of audio, 799 reference characters, and 198 reference words.
+
+| Adapter | Clean CER | Clean WER | Clean inference | Synthetic 10 dB CER | Synthetic 10 dB WER | Noisy inference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wavo Vulkan | 43.30% | 70.71% | 4,996 ms | 47.18% | 73.74% | 5,049 ms |
+| transcribe.cpp VkCompute | 42.43% | 69.70% | 4,526 ms | 47.06% | 72.22% | 4,098 ms |
+
+Repeating the Wavo clean run produced the same weighted CER and WER. Both
+adapters were close on this small subset; neither score supports a Persian
+quality recommendation. The difference from the earlier Wavo rows cannot be
+attributed to an adapter change because those earlier artifact digests were
+not captured. Full hypothesis text and project state were written only under
+ignored `tmp/` during this rerun.
 
 After preparing the audio and generating hypotheses with `lecturetron eval
 transcribe`, score an output directory with:
