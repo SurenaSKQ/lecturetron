@@ -433,6 +433,7 @@ pub fn model_catalog() -> ModelCatalogReport {
                 id: model.id.clone(),
                 family: model.family.clone(),
                 maker: model.maker.clone(),
+                license: None,
                 adapter: ModelAdapter::Wavo,
                 artifact_format: lecturetron_models::ModelArtifactFormat::Gguf,
                 file_name: model.file_name.clone(),
@@ -473,7 +474,7 @@ pub fn model_catalog() -> ModelCatalogReport {
     variants.extend(whisper_cpp_variants());
     variants.extend(lecturetron_models::transcribe_cpp_variants());
     ModelCatalogReport {
-        schema_version: 5,
+        schema_version: 6,
         engine: "shared".to_owned(),
         models,
         runtimes: runtime_capabilities_with_transcribe(
@@ -1769,7 +1770,7 @@ mod tests {
     fn model_catalog_includes_whisper_tiny_without_network_access() {
         let report = model_catalog();
 
-        assert_eq!(report.schema_version, 5);
+        assert_eq!(report.schema_version, 6);
         assert_eq!(report.engine, "shared");
         assert!(report.variants.iter().any(|model| {
             model.id == "whisper-tiny"
@@ -1850,6 +1851,16 @@ mod tests {
                     .language_tags
                     .iter()
                     .any(|language| language == "fa")
+        }));
+        assert!(report.variants.iter().any(|variant| {
+            variant.id == "transcribe-whisper-large-v3-turbo-persian-q4_k_m"
+                && variant.adapter == ModelAdapter::TranscribeCpp
+                && variant.license.as_deref() == Some("CC-BY-4.0")
+                && variant.language_tags == ["fa"]
+                && variant.artifact_bytes == 536_069_888
+                && variant.supports_translation == Some(false)
+                && variant.source_revision.as_deref()
+                    == Some("2016bfae1540e1bcd3bc97aab53bbf02a91b1760")
         }));
         let transcribe_runtime = report
             .runtimes
@@ -1938,6 +1949,14 @@ mod tests {
             )
             .as_deref(),
             Some("transcribe-qwen3-asr-1.7b-q8_0")
+        );
+        assert_eq!(
+            model_id_for_artifact_path(
+                "models/whisper-large-v3-turbo-persian-Q4_K_M.gguf",
+                AsrBackend::TranscribeCpp
+            )
+            .as_deref(),
+            Some("transcribe-whisper-large-v3-turbo-persian-q4_k_m")
         );
         assert_eq!(
             saved_run_backend(Some("transcribe.cpp")),

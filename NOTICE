@@ -14,3 +14,17 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Persian Whisper large-v3-turbo Q4_K_M model candidate
+-----------------------------------------------------
+
+The optional model artifact `whisper-large-v3-turbo-persian-Q4_K_M.gguf` is
+published by givia under CC BY 4.0. It is downloaded separately and is not
+included in LectureTron binaries. Preserve attribution to givia and the model
+card when redistributing the artifact or derivative versions:
+
+https://huggingface.co/givia/whisper-large-v3-turbo-persian-gguf/tree/2016bfae1540e1bcd3bc97aab53bbf02a91b1760
+
+The pinned model card credits FLEURS (Google), YODAS2 (ESPnet / CMU), and the
+creators of the Creative Commons video channels used in training. Its full
+channel attribution list is part of the model card.

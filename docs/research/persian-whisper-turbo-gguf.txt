@@ -1,0 +1,80 @@
+PERSIAN WHISPER LARGE-V3-TURBO GGUF
+==================================
+
+Purpose
+-------
+
+This is a Persian-specific alternative to general multilingual Whisper and
+Qwen3-ASR for local CPU or Vulkan runs. It is an optional transcribe.cpp
+candidate, not a LectureTron quality recommendation.
+
+Pinned artifact
+---------------
+
+Model ID: transcribe-whisper-large-v3-turbo-persian-q4_k_m
+Repository: givia/whisper-large-v3-turbo-persian-gguf
+Repository revision: 2016bfae1540e1bcd3bc97aab53bbf02a91b1760
+Model card version: v6 (2026-12-13)
+File: whisper-large-v3-turbo-persian-Q4_K_M.gguf
+Bytes: 536,069,888
+SHA-256: 43f7fe2f3b3eb9b1f24274f6c9d720ec54f708143650c1871d547f1b09ddbbb6
+License: CC BY 4.0
+Language: Persian (fa)
+Timing: segment-level timestamps; no word-level alignment
+Translation: not offered for this Persian-specific variant
+Runtime: transcribe.cpp GGUF adapter
+Qualification: candidate; peak VRAM and LectureTron quality are unmeasured
+
+The model card's author-reported WER for Q4_K_M is 6.9 on FLEURS, 14.3 on
+YouTube, 23.2 on YODAS2, 6.2 on Neyshekar, 12.7 mean, and 12.5 on an unseen
+70-minute podcast. The author reports that Q4_K_M is within 0.2 mean WER of
+the F16 GGUF. These are upstream results on the card's own subsets, not an
+independent LectureTron result or a substitute for our own benchmark.
+
+The upstream usage example selects Persian and requests segment timestamps.
+Its card warns that joined plain text can repeat words around resumed windows;
+the LectureTron adapter materializes the runtime's segment output. Upstream
+evaluation uses the segment output as well.
+
+Attribution
+-----------
+
+The pinned card marks the model CC BY 4.0. Credit givia and preserve the
+attribution on the pinned card, including its credits to FLEURS (Google),
+YODAS2 (ESPnet / CMU), and the listed Creative Commons video-channel creators.
+The full source attribution is recorded at:
+
+  https://huggingface.co/givia/whisper-large-v3-turbo-persian-gguf/tree/2016bfae1540e1bcd3bc97aab53bbf02a91b1760
+
+Do not infer 4 GB or 8 GB fit from the 536 MB artifact size. Run the pinned
+artifact through a real adapter/device and measure peak memory before making a
+hardware recommendation.
+
+LectureTron execution smoke
+---------------------------
+
+On 2026-12-30, the pinned Q4_K_M artifact was fetched through the LectureTron
+model service and its SHA-256 was checked locally. A 47.94-second
+user-provided Persian Opus message completed one chunk with zero failures on
+both CPU (13,917 ms) and AMD Radeon RX 5700 XT Vulkan (3,835 ms). Each run
+materialized one segment. The source recording, project databases, complete
+JSON, and logs remain under ignored `tmp/real-test-data`; no transcript text is
+recorded here.
+
+Reproduce with a release CLI built using `transcribe-vulkan` and a local Opus
+fixture under `tmp/real-test-data`:
+
+  .\scripts\smoke_persian_whisper_turbo.ps1 -LectureTronExe target\release\lecturetron.exe
+
+The script runs both CPU and Vulkan by default. Use `-Devices cpu` or
+`-Devices vulkan` to exercise one path. These are single-file runtime smokes,
+not an independent quality result or a 4 GB memory qualification.
+
+Vulkan memory sample
+--------------------
+
+A separate 47.94-second user-provided Persian Opus run on the RX 5700 XT
+sampled adapter-wide usage every 20 ms: baseline was 831,586,432 bytes and
+observed peak was 1,470,115,968 bytes (638,529,536 bytes above baseline). This
+single adapter-wide sample can include other processes and can miss short
+peaks; it does not establish fit on a 4 GB card or a general memory bound.

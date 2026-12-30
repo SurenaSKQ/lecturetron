@@ -525,6 +525,25 @@ mod tests {
     }
 
     #[test]
+    fn pinned_transcribe_persian_whisper_uses_the_verified_model_revision() {
+        let variant = super::super::model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "transcribe-whisper-large-v3-turbo-persian-q4_k_m")
+            .expect("Persian Whisper Q4 variant");
+        let revision = variant.source_revision.as_deref().expect("pinned revision");
+
+        assert_eq!(
+            artifact_url(&variant, revision),
+            "https://huggingface.co/givia/whisper-large-v3-turbo-persian-gguf/resolve/2016bfae1540e1bcd3bc97aab53bbf02a91b1760/whisper-large-v3-turbo-persian-Q4_K_M.gguf"
+        );
+        assert_eq!(
+            variant.source_sha256.as_deref(),
+            Some("43f7fe2f3b3eb9b1f24274f6c9d720ec54f708143650c1871d547f1b09ddbbb6")
+        );
+    }
+
+    #[test]
     fn publishes_a_download_only_after_checksum_verification() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let partial = directory.path().join("download.partial");

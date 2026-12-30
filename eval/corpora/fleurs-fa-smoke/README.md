@@ -198,6 +198,46 @@ and interval sampling can miss short peaks. It is useful 8 GB execution
 evidence, but it does not qualify a 4 GB card or represent an isolated model
 allocation.
 
+## Persian-tuned Whisper large-v3-turbo Q4_K_M
+
+On 30 December 2026, the pinned `givia/whisper-large-v3-turbo-persian-gguf`
+Q4_K_M artifact (536,069,888 bytes; SHA-256
+`43f7fe2f3b3eb9b1f24274f6c9d720ec54f708143650c1871d547f1b09ddbbb6`) completed
+the same eight-item FLEURS-R Persian subset through transcribe.cpp on CPU and
+AMD Radeon RX 5700 XT Vulkan. Each run completed all items, skipped none, and
+returned one segment per item. The CLI used the same default VAD, denoising,
+and post-processing workflow as the Qwen runs above.
+
+| Condition | Device | CER | WER | Inference time |
+| --- | --- | ---: | ---: | ---: |
+| Clean | CPU | 30.91% | 46.97% | 114,477 ms |
+| Clean | RX 5700 XT Vulkan | 31.04% | 46.46% | 8,711 ms |
+| Synthetic 10 dB | CPU | 30.66% | 41.92% | 114,763 ms |
+| Synthetic 10 dB | RX 5700 XT Vulkan | 31.04% | 42.93% | 8,739 ms |
+
+These local scores are substantially better than the Qwen smoke scores above,
+but eight read-speech items are too small to establish a Persian quality
+recommendation. Synthetic white noise is not classroom noise. The model card's
+own larger WER evaluation is recorded separately in
+`docs/research/persian-whisper-turbo-gguf.txt`; it is not a LectureTron result.
+The model is CC BY 4.0 and is not bundled; attribution is recorded in
+`NOTICE`. A separate 47.94-second user-provided Persian Opus run on the same
+RX 5700 XT sampled adapter-wide usage every 20 ms: baseline was 831,586,432
+bytes and peak was 1,470,115,968 bytes (638,529,536 bytes growth). This is one
+adapter-wide sample that can include other processes and can miss short peaks;
+it does not establish fit on a 4 GB card or a general memory bound.
+
+Reproduce clean/noisy CPU and Vulkan runs with a release CLI built using
+`transcribe-vulkan`:
+
+```powershell
+.\scripts\eval_persian_whisper_fleurs.ps1 -LectureTronExe target\release\lecturetron.exe
+```
+
+The script prepares the pinned FLEURS-R subset and stores corpus audio,
+hypotheses, project databases, logs, and complete JSON only under ignored
+`tmp/`.
+
 After preparing the audio and generating hypotheses with `lecturetron eval
 transcribe`, score an output directory with:
 

@@ -104,6 +104,9 @@ pub struct ModelVariant {
     pub id: String,
     pub family: String,
     pub maker: String,
+    /// Declared license for this exact model artifact, when cataloged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
     pub adapter: ModelAdapter,
     pub artifact_format: ModelArtifactFormat,
     pub file_name: String,
@@ -194,6 +197,7 @@ pub fn whisper_cpp_variants() -> Vec<ModelVariant> {
                 id: (*id).to_owned(),
                 family: "whisper".to_owned(),
                 maker: "OpenAI / ggml-org".to_owned(),
+                license: Some("MIT".to_owned()),
                 adapter: ModelAdapter::WhisperCpp,
                 artifact_format: ModelArtifactFormat::Ggml,
                 file_name: (*file_name).to_owned(),
@@ -224,6 +228,7 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
             id: "transcribe-qwen3-asr-0.6b-q8_0".to_owned(),
             family: "qwen3-asr".to_owned(),
             maker: "Qwen / handy-computer".to_owned(),
+            license: None,
             adapter: ModelAdapter::TranscribeCpp,
             artifact_format: ModelArtifactFormat::Gguf,
             file_name: "Qwen3-ASR-0.6B-Q8_0.gguf".to_owned(),
@@ -259,6 +264,7 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
             id: "transcribe-qwen3-asr-1.7b-q8_0".to_owned(),
             family: "qwen3-asr".to_owned(),
             maker: "Qwen / handy-computer".to_owned(),
+            license: None,
             adapter: ModelAdapter::TranscribeCpp,
             artifact_format: ModelArtifactFormat::Gguf,
             file_name: "Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
@@ -291,9 +297,39 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
             }],
         },
         ModelVariant {
+            id: "transcribe-whisper-large-v3-turbo-persian-q4_k_m".to_owned(),
+            family: "whisper-large-v3-turbo-persian".to_owned(),
+            maker: "givia".to_owned(),
+            license: Some("CC-BY-4.0".to_owned()),
+            adapter: ModelAdapter::TranscribeCpp,
+            artifact_format: ModelArtifactFormat::Gguf,
+            file_name: "whisper-large-v3-turbo-persian-Q4_K_M.gguf".to_owned(),
+            repository: "givia/whisper-large-v3-turbo-persian-gguf".to_owned(),
+            quantization: Some("q4_k_m".to_owned()),
+            source_revision: Some("2016bfae1540e1bcd3bc97aab53bbf02a91b1760".to_owned()),
+            source_sha256: Some(
+                "43f7fe2f3b3eb9b1f24274f6c9d720ec54f708143650c1871d547f1b09ddbbb6".to_owned(),
+            ),
+            language_tags: vec!["fa".to_owned()],
+            artifact_bytes: 536_069_888,
+            word_timing: false,
+            hotwords: true,
+            supports_translation: Some(false),
+            qualification: ModelQualification::Candidate,
+            memory_measurements: vec![ModelMemoryMeasurement {
+                adapter: ModelAdapter::TranscribeCpp,
+                device_name: "AMD Radeon RX 5700 XT".to_owned(),
+                compute_api: "vulkan".to_owned(),
+                baseline_vram_bytes: Some(831_586_432),
+                measured_peak_vram_bytes: 1_470_115_968,
+                fixture_id: "user-provided-fa-opus-47.94s-20ms-dxgi-adapter-usage".to_owned(),
+            }],
+        },
+        ModelVariant {
             id: "transcribe-parakeet-tdt-0.6b-v3-q8_0".to_owned(),
             family: "parakeet-tdt".to_owned(),
             maker: "NVIDIA / handy-computer".to_owned(),
+            license: None,
             adapter: ModelAdapter::TranscribeCpp,
             artifact_format: ModelArtifactFormat::Gguf,
             file_name: "parakeet-tdt-0.6b-v3-Q8_0.gguf".to_owned(),
@@ -726,6 +762,7 @@ mod tests {
             id: id.to_owned(),
             family: "whisper".to_owned(),
             maker: "community".to_owned(),
+            license: None,
             adapter,
             artifact_format: format,
             file_name: format!("{id}.bin"),
@@ -1104,6 +1141,10 @@ mod tests {
             .iter()
             .find(|variant| variant.id == "transcribe-qwen3-asr-1.7b-q8_0")
             .expect("large Qwen candidate");
+        let persian_whisper = variants
+            .iter()
+            .find(|variant| variant.id == "transcribe-whisper-large-v3-turbo-persian-q4_k_m")
+            .expect("Persian Whisper Q4 candidate");
         let parakeet = variants
             .iter()
             .find(|variant| variant.family == "parakeet-tdt")
@@ -1141,6 +1182,33 @@ mod tests {
         );
         assert_eq!(
             qwen_large.memory_measurements[0].fixture_id,
+            "user-provided-fa-opus-47.94s-20ms-dxgi-adapter-usage"
+        );
+        assert_eq!(
+            persian_whisper.repository,
+            "givia/whisper-large-v3-turbo-persian-gguf"
+        );
+        assert_eq!(persian_whisper.artifact_bytes, 536_069_888);
+        assert_eq!(
+            persian_whisper.source_revision.as_deref(),
+            Some("2016bfae1540e1bcd3bc97aab53bbf02a91b1760")
+        );
+        assert_eq!(
+            persian_whisper.source_sha256.as_deref(),
+            Some("43f7fe2f3b3eb9b1f24274f6c9d720ec54f708143650c1871d547f1b09ddbbb6")
+        );
+        assert_eq!(persian_whisper.license.as_deref(), Some("CC-BY-4.0"));
+        assert_eq!(persian_whisper.language_tags, ["fa"]);
+        assert!(!persian_whisper.word_timing);
+        assert!(persian_whisper.hotwords);
+        assert_eq!(persian_whisper.supports_translation, Some(false));
+        assert_eq!(persian_whisper.memory_measurements.len(), 1);
+        assert_eq!(
+            persian_whisper.memory_measurements[0].measured_incremental_vram_bytes(),
+            638_529_536
+        );
+        assert_eq!(
+            persian_whisper.memory_measurements[0].fixture_id,
             "user-provided-fa-opus-47.94s-20ms-dxgi-adapter-usage"
         );
         assert!(parakeet.word_timing);

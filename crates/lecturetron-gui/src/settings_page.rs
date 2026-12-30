@@ -1052,6 +1052,10 @@ impl Workspace {
                                 None if translate_to_english => "translation checked at load",
                                 None => "task checked at load",
                             };
+                            let license_state = variant
+                                .license
+                                .as_deref()
+                                .map_or_else(String::new, |license| format!(" · license {license}"));
                             let language_tags = variant.language_tags.join("/");
                             div()
                                 .flex()
@@ -1064,7 +1068,7 @@ impl Workspace {
                                 .border_1()
                                 .border_color(rgb(c.line))
                                 .child(format!(
-                                    "{} · {:?} · {:?} · {:?} · {} MB · {} ({}) · {} · {} · {} · {}",
+                                    "{} · {:?} · {:?} · {:?} · {} MB · {} ({}) · {} · {} · {} · {}{}",
                                     variant.id,
                                     variant.adapter,
                                     variant.qualification,
@@ -1076,6 +1080,7 @@ impl Workspace {
                                     language_state,
                                     language_tags,
                                     task_state,
+                                    license_state,
                                 ))
                                 .child(
                                     div()
