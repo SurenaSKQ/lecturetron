@@ -38,6 +38,10 @@ impl Workspace {
             .model_catalog
             .as_ref()
             .map_or_else(Vec::new, |catalog| catalog.runtimes.clone());
+        let audio_sources = self
+            .snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |snapshot| snapshot.sources.clone());
         let filtered_runs: Vec<_> = self
             .runs
             .iter()
@@ -91,7 +95,45 @@ impl Workspace {
             .child(
                 div()
                     .text_color(rgb(c.muted))
-                    .child("Persisted run history · select a run to inspect its chunk diagnostics"),
+                    .child("Select project audio files, then run them with the selected model. Each file keeps its own resumable run history."),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Project audio · {} selected of {}", self.run_source_selection.len(), audio_sources.len())))
+                    .children(audio_sources.iter().map(|source| {
+                        let id = source.id.as_str().to_owned();
+                        let keyboard_id = id.clone();
+                        let selected = self.run_source_selection.contains(&id);
+                        let status = self.run_file_status.iter().find(|(source_id, _, _)| source_id == &id).map(|(_, _, status)| status.clone());
+                        let duration = source.duration_ms.map_or_else(|| "duration unknown".to_owned(), |ms| format!("{}:{:02}", ms / 60_000, (ms / 1_000) % 60));
+                        div()
+                            .id(format!("run-source-{}", source.id.as_str()))
+                            .mt(px(6.))
+                            .p(px(9.))
+                            .border_1()
+                            .border_color(rgb(if selected { c.blue } else { c.line }))
+                            .bg(rgb(if selected { c.selected } else { c.white }))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .when(!self.run_active, |this| this.cursor_pointer().focusable()
+                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                .aria_label(format!("{} audio file {}", if selected { "Deselect" } else { "Select" }, source.original_name))
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_run_source(&id, cx)))
+                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                    if is_activation_key(&event.keystroke.key) { this.toggle_run_source(&keyboard_id, cx); }
+                                })))
+                            .child(div().flex().flex_col().gap(px(2.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(source.original_name.clone()))
+                            .child(div().text_size(px(TYPE_META)).text_color(rgb(c.muted)).child(format!("{duration} · {:.1} MB", source.size_bytes as f64 / 1_000_000.0))))
+                            .child(status.map_or_else(|| if selected { "Selected".to_owned() } else { "Not selected".to_owned() }, |status| status))
+                    }))
             )
             .when(!self.run_active, |this| {
                 this.child(
@@ -438,9 +480,23 @@ impl Workspace {
                     ),
             )
             .when_some(self.selected_run.as_ref(), |this, detail| {
+                let source_label = self.snapshot.as_ref()
+                    .and_then(|snapshot| source_for_run(&snapshot.sources, &detail.run.source_digest))
+                    .map(|source| source.original_name.clone())
+                    .unwrap_or_else(|| "Source file is no longer in this project".to_owned());
                 let run_id = detail.run.id.as_str().to_owned();
                 let keyboard_run_id = run_id.clone();
                 this.child(
+                    div()
+                        .id("run-inspector-source")
+                        .p(px(12.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.blue))
+                        .child(div().text_size(px(TYPE_META)).text_color(rgb(c.muted)).child("Audio processed by this run"))
+                        .child(div().mt(px(4.)).font_weight(FontWeight::SEMIBOLD).child(source_label)),
+                )
+                .child(
                     div()
                         .flex()
                         .flex_row()
@@ -701,6 +757,10 @@ impl Workspace {
                     .is_some_and(|detail| detail.run.id == run.id);
                 let model = run.model_id.as_deref().unwrap_or("model not recorded");
                 let profile = run.profile.as_deref().unwrap_or("custom profile");
+                let source_name = self.snapshot.as_ref()
+                    .and_then(|snapshot| source_for_run(&snapshot.sources, &run.source_digest))
+                    .map(|source| source.original_name.as_str())
+                    .unwrap_or("Source file missing");
                 let elapsed = run
                     .elapsed_ms
                     .map_or_else(|| "in progress".to_owned(), format_millis);
@@ -744,6 +804,7 @@ impl Workspace {
                         run.cache_reused,
                         elapsed
                     )))
+                    .child(div().mt(px(4.)).font_weight(FontWeight::MEDIUM).child(format!("Audio file · {source_name}")))
                     .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(range))
                     .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(
                         artifact_digest_summary(run.model_artifact_digest.as_deref()),

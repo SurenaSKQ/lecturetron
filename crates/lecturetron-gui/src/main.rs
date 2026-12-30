@@ -19,7 +19,7 @@ use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, Focusable, FontWeight, IntoElement, KeyDownEvent,
     PathPromptOptions, Render, SharedString, Window, WindowAppearance, WindowBounds, WindowOptions,
-    div, px, rgb, size,
+    div, px, rgb, size, svg,
 };
 use gpui_base::Input;
 use gpui_base::input::{InputAccessibility, InputState};
@@ -348,6 +348,9 @@ struct Workspace {
     selected: Option<PathBuf>,
     snapshot: Option<WorkspaceSnapshot>,
     selected_source_id: Option<String>,
+    run_source_selection: HashSet<String>,
+    run_source_selection_initialized: bool,
+    run_file_status: Vec<(String, String, String)>,
     speech_ratio: Option<f64>,
     speech_ratio_loading: bool,
     speech_ratio_error: Option<String>,
@@ -457,6 +460,9 @@ impl Workspace {
             selected: None,
             snapshot: None,
             selected_source_id: None,
+            run_source_selection: HashSet::new(),
+            run_source_selection_initialized: false,
+            run_file_status: Vec::new(),
             speech_ratio: None,
             speech_ratio_loading: false,
             speech_ratio_error: None,
@@ -948,6 +954,9 @@ impl Workspace {
         self.reset_speech_ratio();
         self.selected = Some(path);
         self.selected_source_id = None;
+        self.run_source_selection.clear();
+        self.run_source_selection_initialized = false;
+        self.run_file_status.clear();
         self.remote_model_discovery_status = None;
         self.remote_models.clear();
         self.export_status = None;
@@ -957,6 +966,16 @@ impl Workspace {
         self.notice = None;
         self.load_snapshot();
         self.analyze_speech_ratio(cx);
+        cx.notify();
+    }
+
+    fn toggle_run_source(&mut self, source_id: &str, cx: &mut Context<Self>) {
+        if self.run_active {
+            return;
+        }
+        if !self.run_source_selection.remove(source_id) {
+            self.run_source_selection.insert(source_id.to_owned());
+        }
         cx.notify();
     }
 
@@ -1797,15 +1816,30 @@ impl Workspace {
         } else {
             self.current_source()
         };
-        let Some(source_id) = source.map(|source| source.id.as_str().to_owned()) else {
+        let source_ids: Vec<String> = if previous_run.is_some() {
+            source
+                .map(|source| vec![source.id.as_str().to_owned()])
+                .unwrap_or_default()
+        } else if range_ms.is_some() {
+            self.selected_source_id.iter().cloned().collect()
+        } else {
+            self.snapshot
+                .as_ref()
+                .into_iter()
+                .flat_map(|snapshot| snapshot.sources.iter())
+                .filter(|source| self.run_source_selection.contains(source.id.as_str()))
+                .map(|source| source.id.as_str().to_owned())
+                .collect()
+        };
+        if source_ids.is_empty() {
             self.error = if previous_run.is_some() {
                 Some("The source for this saved run is no longer in the project.".to_owned())
             } else {
-                Some("Add an audio source before starting a run.".to_owned())
+                Some("Select at least one project audio file before starting a run.".to_owned())
             };
             cx.notify();
             return;
-        };
+        }
         let Some(config) = self.effective_config.as_ref() else {
             self.error =
                 Some("Resolve the effective configuration before starting a run.".to_owned());
@@ -1865,35 +1899,117 @@ impl Workspace {
         let control = RunControl::default();
         self.run_control = Some(control.clone());
         self.run_active = true;
+        self.run_file_status = source_ids
+            .iter()
+            .map(|source_id| {
+                let name = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| {
+                        snapshot
+                            .sources
+                            .iter()
+                            .find(|source| source.id.as_str() == source_id)
+                    })
+                    .map(|source| source.original_name.clone())
+                    .unwrap_or_else(|| source_id.clone());
+                (source_id.clone(), name, "Queued".to_owned())
+            })
+            .collect();
         self.error = None;
         self.notice = None;
         cx.notify();
         let refresh_project_path = project_path.clone();
         self.poll_run_history(project_path.clone(), cx);
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let request = RunRequest {
-                        project_path: &project_path,
-                        source_id: Some(&source_id),
-                        model_path: &model_path,
-                        model_id: &model_id,
-                        backend,
-                        profile: profile.as_deref(),
-                        language_override: None,
-                        device,
-                        resume_run_id: resume_run_id.as_deref(),
-                    };
-                    match range_ms {
-                        Some(range_ms) => {
-                            transcribe_range_with_control(request, range_ms, &control)
-                        }
-                        None => transcribe_source_with_control(request, &control),
+            let mut failures = Vec::new();
+            for (index, source_id) in source_ids.iter().enumerate() {
+                if control.is_stopped() {
+                    break;
+                }
+                this.update(cx, |workspace, cx| {
+                    if let Some((_, _, status)) = workspace.run_file_status.get_mut(index) {
+                        *status = "Processing".to_owned();
                     }
-                    .map(|summary| summary.run)
-                    .map_err(|error| error.to_string())
-                })
-                .await;
+                    cx.notify();
+                })?;
+                let run_project_path = project_path.clone();
+                let source_id = source_id.clone();
+                let run_model_path = model_path.clone();
+                let run_model_id = model_id.clone();
+                let run_profile = profile.clone();
+                let run_device = device.clone();
+                let run_control = control.clone();
+                let run_id = if index == 0 {
+                    resume_run_id.clone()
+                } else {
+                    None
+                };
+                let result = cx
+                    .background_spawn(async move {
+                        let request = RunRequest {
+                            project_path: &run_project_path,
+                            source_id: Some(&source_id),
+                            model_path: &run_model_path,
+                            model_id: &run_model_id,
+                            backend,
+                            profile: run_profile.as_deref(),
+                            language_override: None,
+                            device: run_device,
+                            resume_run_id: run_id.as_deref(),
+                        };
+                        match range_ms {
+                            Some(range) => {
+                                transcribe_range_with_control(request, range, &run_control)
+                            }
+                            None => transcribe_source_with_control(request, &run_control),
+                        }
+                        .map(|summary| summary.run)
+                        .map_err(|error| error.to_string())
+                    })
+                    .await;
+                let status = match result {
+                    Ok(run) => format!(
+                        "{} · run {}",
+                        match run.state.as_str() {
+                            "completed" => "Completed",
+                            "failed" => "Failed",
+                            "paused" => "Paused",
+                            "cancelled" => "Cancelled",
+                            _ => "Finished",
+                        },
+                        &run.id.as_str()[..8.min(run.id.as_str().len())]
+                    ),
+                    Err(error) => {
+                        if control.is_cancelled() {
+                            format!("Cancelled · {error}")
+                        } else if control.is_stopped() {
+                            format!("Paused · {error}")
+                        } else {
+                            failures.push(error.clone());
+                            format!("Failed · {error}")
+                        }
+                    }
+                };
+                this.update(cx, |workspace, cx| {
+                    if let Some((_, _, file_status)) = workspace.run_file_status.get_mut(index) {
+                        *file_status = status;
+                    }
+                    cx.notify();
+                })?;
+            }
+            if control.is_cancelled() {
+                this.update(cx, |workspace, cx| {
+                    for (_, _, status) in workspace
+                        .run_file_status
+                        .iter_mut()
+                        .filter(|(_, _, status)| status == "Queued")
+                    {
+                        *status = "Cancelled".to_owned();
+                    }
+                    cx.notify();
+                })?;
+            }
             let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
                 workspace.run_active = false;
                 workspace.run_control = None;
@@ -1901,17 +2017,19 @@ impl Workspace {
                     cx.notify();
                     return;
                 }
-                match result {
-                    Ok(run) => {
-                        workspace.notice =
-                            Some(run_completion_notice(run.id.as_str(), run.state.as_str()));
-                        workspace.error = None;
-                    }
-                    Err(error) => {
-                        workspace.notice = None;
-                        workspace.error = Some(format!("Transcription run failed: {error}"));
-                    }
-                }
+                let completed = workspace.run_file_status.iter().filter(|(_, _, status)| status.starts_with("Completed")).count();
+                let failed = workspace.run_file_status.iter().filter(|(_, _, status)| status.starts_with("Failed")).count();
+                let cancelled = workspace.run_file_status.iter().filter(|(_, _, status)| status.starts_with("Cancelled")).count();
+                let queued = workspace.run_file_status.iter().filter(|(_, _, status)| status == "Queued").count();
+                let outcome = if control.is_cancelled() {
+                    "File batch cancelled"
+                } else if control.is_stopped() {
+                    "File batch paused"
+                } else {
+                    "File batch finished"
+                };
+                workspace.notice = Some(format!("{outcome} · {completed} completed · {failed} failed · {cancelled} cancelled · {queued} queued"));
+                workspace.error = (!failures.is_empty()).then(|| failures.join("; "));
                 cx.notify();
             });
             update_result?;
@@ -2039,6 +2157,23 @@ impl Workspace {
                     None
                 }
             });
+        if !self.run_source_selection_initialized {
+            self.run_source_selection = self
+                .snapshot
+                .as_ref()
+                .into_iter()
+                .flat_map(|snapshot| snapshot.sources.iter())
+                .map(|source| source.id.as_str().to_owned())
+                .collect();
+            self.run_source_selection_initialized = true;
+        } else if let Some(snapshot) = &self.snapshot {
+            self.run_source_selection.retain(|id| {
+                snapshot
+                    .sources
+                    .iter()
+                    .any(|source| source.id.as_str() == id)
+            });
+        }
         self.selected_source_id = self
             .selected_source_id
             .as_deref()
@@ -3442,26 +3577,26 @@ impl Workspace {
             .bg(rgb(c.rail))
             .border_r_1()
             .border_color(rgb(c.line))
-            .child(self.page_nav_button(Page::Projects, "PR", "Projects", c, cx))
+            .child(self.page_nav_button(Page::Projects, "folder", "Projects", c, cx))
             .when(self.selected.is_some(), |this| {
                 this.children([
-                    self.page_nav_button(Page::Overview, "OV", "Overview", c, cx)
+                    self.page_nav_button(Page::Overview, "dashboard", "Overview", c, cx)
                         .into_any_element(),
-                    self.page_nav_button(Page::Transcript, "TX", "Transcript", c, cx)
+                    self.page_nav_button(Page::Transcript, "file", "Transcript", c, cx)
                         .into_any_element(),
-                    self.page_nav_button(Page::Audio, "AU", "Audio", c, cx)
+                    self.page_nav_button(Page::Audio, "waveform", "Audio", c, cx)
                         .into_any_element(),
-                    self.page_nav_button(Page::Runs, "RN", "Runs", c, cx)
+                    self.page_nav_button(Page::Runs, "agent-run", "Runs", c, cx)
                         .into_any_element(),
-                    self.page_nav_button(Page::Exports, "EX", "Exports", c, cx)
+                    self.page_nav_button(Page::Exports, "download", "Exports", c, cx)
                         .into_any_element(),
                 ])
             })
             .child(div().flex_1())
-            .child(self.page_nav_button(Page::Settings, "ST", "Settings", c, cx))
+            .child(self.page_nav_button(Page::Settings, "settings", "Settings", c, cx))
             .child(self.downloads_nav_button(c, cx))
-            .child(self.page_nav_button(Page::Models, "ML", "Models Hub", c, cx))
-            .child(self.page_nav_button(Page::Doctor, "DX", "Doctor", c, cx))
+            .child(self.page_nav_button(Page::Models, "model", "Models Hub", c, cx))
+            .child(self.page_nav_button(Page::Doctor, "diagnostics", "Doctor", c, cx))
     }
 
     fn page_nav_button(
@@ -3500,9 +3635,9 @@ impl Workspace {
             }))
             .child(
                 div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(TYPE_MICRO))
-                    .child(icon),
+                    .w(px(20.))
+                    .h(px(20.))
+                    .child(partow_icon(icon, if active { c.blue } else { c.muted })),
             )
             .child(div().text_size(px(8.)).child(label))
     }
@@ -3546,12 +3681,14 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_size(px(TYPE_MICRO))
-                    .child("DL"),
-            )
+            .child(div().w(px(20.)).h(px(20.)).child(partow_icon(
+                "download",
+                if self.downloads_open || self.model_fetch_active {
+                    c.blue
+                } else {
+                    c.muted
+                },
+            )))
             .child(div().text_size(px(8.)).child("Downloads"))
     }
 
@@ -4987,6 +5124,7 @@ impl Workspace {
     }
 }
 
+#[cfg(test)]
 fn run_completion_notice(run_id: &str, state: &str) -> String {
     format!("Run {run_id} {state}. Press Ctrl/⌘+5 to review.")
 }
@@ -5453,6 +5591,22 @@ fn is_dark_appearance(appearance: WindowAppearance) -> bool {
 
 fn can_start_export(is_active: bool, has_revision: bool, has_formats: bool) -> bool {
     !is_active && has_revision && has_formats
+}
+
+fn partow_icon(name: &str, color: u32) -> impl IntoElement {
+    let source: &[u8] = match name {
+        "folder" => include_bytes!("../assets/partow/folder.svg"),
+        "dashboard" => include_bytes!("../assets/partow/dashboard.svg"),
+        "file" => include_bytes!("../assets/partow/file.svg"),
+        "stream" => include_bytes!("../assets/partow/stream.svg"),
+        "agent-run" => include_bytes!("../assets/partow/agent-run.svg"),
+        "download" => include_bytes!("../assets/partow/download.svg"),
+        "settings" => include_bytes!("../assets/partow/settings.svg"),
+        "model" => include_bytes!("../assets/partow/model.svg"),
+        _ => include_bytes!("../assets/partow/diagnostics.svg"),
+    };
+    let markup = String::from_utf8_lossy(source).replace("currentColor", &format!("#{color:06X}"));
+    svg().data(markup.as_bytes()).size_full()
 }
 
 fn export_action_path(files: &[String], output_dir: &str) -> PathBuf {
