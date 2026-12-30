@@ -41,6 +41,13 @@ impl Workspace {
         cx.notify();
     }
 
+    fn toggle_model_languages(&mut self, variant_id: String, cx: &mut Context<Self>) {
+        if !self.expanded_model_languages.remove(&variant_id) {
+            self.expanded_model_languages.insert(variant_id);
+        }
+        cx.notify();
+    }
+
     fn model_matches_hub_filters(
         &self,
         variant: &ModelVariant,
@@ -151,7 +158,9 @@ impl Workspace {
         };
         div()
             .id("models-hub-scroll")
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(12.))
@@ -197,7 +206,15 @@ impl Workspace {
                     || "VRAM fit unknown".to_owned(),
                     |diagnostics| model_memory_status(variant, &diagnostics.devices, None),
                 );
-                let languages = language_labels(variant);
+                let all_languages = all_language_labels(variant);
+                let languages_expanded = self.expanded_model_languages.contains(&variant.id);
+                let languages = if languages_expanded {
+                    all_languages.clone()
+                } else {
+                    compact_language_labels(&all_languages)
+                };
+                let language_toggle_id = variant.id.clone();
+                let language_toggle_key = variant.id.clone();
                 let details = format!(
                     "{} · {} · {} MB · {} · {:?} qualification · {} timing",
                     variant.adapter.as_str(),
@@ -262,10 +279,27 @@ impl Workspace {
                     .child(
                         div()
                             .mt(px(4.))
+                            .id(format!("hub-languages-{}", variant.id))
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .gap(px(5.))
+                            .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_1().border_color(rgb(c.blue)))
+                            .aria_label(if languages_expanded {
+                                format!("Collapse languages for {}", variant.id)
+                            } else {
+                                format!("Show all languages for {}", variant.id)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_model_languages(language_toggle_id.clone(), cx);
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.toggle_model_languages(language_toggle_key.clone(), cx);
+                                }
+                            }))
                             .children(languages.iter().map(|language| {
                                 div()
                                     .px(px(7.))
@@ -273,7 +307,21 @@ impl Workspace {
                                     .bg(rgb(c.selected))
                                     .text_size(px(TYPE_MICRO))
                                     .child(language.clone())
-                            })),
+                            }))
+                            .child(
+                                div()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .text_size(px(TYPE_MICRO))
+                                    .text_color(rgb(c.blue))
+                                    .child(if languages_expanded {
+                                        "Show fewer"
+                                    } else if all_languages.len() > languages.len() {
+                                        "Show all"
+                                    } else {
+                                        ""
+                                    }),
+                            ),
                     )
                     .child(
                         div()
@@ -392,6 +440,10 @@ fn model_toggle_button(
 }
 
 pub(super) fn language_labels(variant: &ModelVariant) -> Vec<String> {
+    compact_language_labels(&all_language_labels(variant))
+}
+
+fn all_language_labels(variant: &ModelVariant) -> Vec<String> {
     if variant.language_tags.is_empty() {
         return vec!["Runtime detected".to_owned()];
     }
@@ -408,17 +460,19 @@ pub(super) fn language_labels(variant: &ModelVariant) -> Vec<String> {
         _ => 3,
     });
     tags.dedup();
-    let labels: Vec<_> = tags.iter().take(8).map(|tag| language_label(tag)).collect();
-    if tags.len() <= 8 {
-        return if labels.is_empty() {
-            vec!["Multilingual".to_owned()]
-        } else {
-            labels
-        };
+    if tags.is_empty() {
+        return vec!["Multilingual".to_owned()];
     }
-    let mut labels = labels;
-    labels.push(format!("+{} more", tags.len() - 8));
-    labels
+    tags.iter().map(|tag| language_label(tag)).collect()
+}
+
+fn compact_language_labels(labels: &[String]) -> Vec<String> {
+    if labels.len() <= 8 {
+        return labels.to_vec();
+    }
+    let mut compact = labels[..8].to_vec();
+    compact.push(format!("+{} more", labels.len() - 8));
+    compact
 }
 
 fn language_summary(variant: &ModelVariant) -> String {
@@ -446,9 +500,31 @@ fn language_summary(variant: &ModelVariant) -> String {
 
 fn language_label(tag: &str) -> String {
     match tag {
+        "af" => "Afrikaans".to_owned(),
+        "am" => "Amharic".to_owned(),
+        "as" => "Assamese".to_owned(),
+        "az" => "Azerbaijani".to_owned(),
+        "ba" => "Bashkir".to_owned(),
+        "be" => "Belarusian".to_owned(),
+        "bg" => "Bulgarian".to_owned(),
+        "bn" => "Bengali".to_owned(),
+        "bo" => "Tibetan".to_owned(),
+        "br" => "Breton".to_owned(),
+        "bs" => "Bosnian".to_owned(),
+        "ca" => "Catalan".to_owned(),
+        "cs" => "Czech".to_owned(),
+        "cy" => "Welsh".to_owned(),
+        "da" => "Danish".to_owned(),
+        "el" => "Greek".to_owned(),
         "fa" => "Persian".to_owned(),
         "en" => "English".to_owned(),
         "ar" => "Arabic".to_owned(),
+        "et" => "Estonian".to_owned(),
+        "eu" => "Basque".to_owned(),
+        "fi" => "Finnish".to_owned(),
+        "fil" => "Filipino".to_owned(),
+        "fo" => "Faroese".to_owned(),
+        "fy" => "Frisian".to_owned(),
         "zh" => "Chinese".to_owned(),
         "yue" => "Cantonese".to_owned(),
         "hi" => "Hindi".to_owned(),
@@ -456,6 +532,19 @@ fn language_label(tag: &str) -> String {
         "es" => "Spanish".to_owned(),
         "fr" => "French".to_owned(),
         "de" => "German".to_owned(),
+        "gl" => "Galician".to_owned(),
+        "ga" => "Irish".to_owned(),
+        "gd" => "Scottish Gaelic".to_owned(),
+        "gn" => "Guarani".to_owned(),
+        "gu" => "Gujarati".to_owned(),
+        "ha" => "Hausa".to_owned(),
+        "haw" => "Hawaiian".to_owned(),
+        "he" => "Hebrew".to_owned(),
+        "hr" => "Croatian".to_owned(),
+        "ht" => "Haitian Creole".to_owned(),
+        "hu" => "Hungarian".to_owned(),
+        "hy" => "Armenian".to_owned(),
+        "is" => "Icelandic".to_owned(),
         "ru" => "Russian".to_owned(),
         "ja" => "Japanese".to_owned(),
         "ko" => "Korean".to_owned(),
@@ -468,7 +557,57 @@ fn language_label(tag: &str) -> String {
         "uk" => "Ukrainian".to_owned(),
         "vi" => "Vietnamese".to_owned(),
         "th" => "Thai".to_owned(),
-        code => code.to_uppercase(),
+        "jv" => "Javanese".to_owned(),
+        "jw" => "Javanese".to_owned(),
+        "ka" => "Georgian".to_owned(),
+        "kk" => "Kazakh".to_owned(),
+        "km" => "Khmer".to_owned(),
+        "kn" => "Kannada".to_owned(),
+        "la" => "Latin".to_owned(),
+        "lb" => "Luxembourgish".to_owned(),
+        "ln" => "Lingala".to_owned(),
+        "lo" => "Lao".to_owned(),
+        "lt" => "Lithuanian".to_owned(),
+        "lv" => "Latvian".to_owned(),
+        "mg" => "Malagasy".to_owned(),
+        "mi" => "Maori".to_owned(),
+        "mk" => "Macedonian".to_owned(),
+        "ml" => "Malayalam".to_owned(),
+        "mn" => "Mongolian".to_owned(),
+        "mr" => "Marathi".to_owned(),
+        "ms" => "Malay".to_owned(),
+        "mt" => "Maltese".to_owned(),
+        "my" => "Myanmar".to_owned(),
+        "ne" => "Nepali".to_owned(),
+        "nn" => "Nynorsk".to_owned(),
+        "no" => "Norwegian".to_owned(),
+        "oc" => "Occitan".to_owned(),
+        "pa" => "Punjabi".to_owned(),
+        "ps" => "Pashto".to_owned(),
+        "ro" => "Romanian".to_owned(),
+        "sa" => "Sanskrit".to_owned(),
+        "sd" => "Sindhi".to_owned(),
+        "si" => "Sinhala".to_owned(),
+        "sk" => "Slovak".to_owned(),
+        "sl" => "Slovenian".to_owned(),
+        "sn" => "Shona".to_owned(),
+        "so" => "Somali".to_owned(),
+        "sq" => "Albanian".to_owned(),
+        "sr" => "Serbian".to_owned(),
+        "su" => "Sundanese".to_owned(),
+        "sv" => "Swedish".to_owned(),
+        "sw" => "Swahili".to_owned(),
+        "ta" => "Tamil".to_owned(),
+        "te" => "Telugu".to_owned(),
+        "tg" => "Tajik".to_owned(),
+        "tk" => "Turkmen".to_owned(),
+        "tl" => "Tagalog".to_owned(),
+        "tt" => "Tatar".to_owned(),
+        "ug" => "Uyghur".to_owned(),
+        "uz" => "Uzbek".to_owned(),
+        "yi" => "Yiddish".to_owned(),
+        "yo" => "Yoruba".to_owned(),
+        code => format!("Unknown language ({})", code.to_uppercase()),
     }
 }
 
