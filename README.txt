@@ -199,12 +199,20 @@ The AMD Radeon RX 5700 XT Vulkan path has run real model smoke and benchmark
 inference. A Qwen3-ASR 1.7B Q8_0 sample over eight clean Persian FLEURS clips
 measured about 2.62 GB peak device use at 20 ms sampling. This is not a quality
 qualification, an allocation limit, a noisy or multi-hour result, or a 4 GB
-device test. CUDA needs a real NVIDIA device for runtime qualification.
-Acoustic boundary refinement, Silero VAD, and the model quality matrix remain
+device test. CUDA needs a real NVIDIA device for runtime qualification. The
+current AMD clean/noisy model matrix is recorded as diagnostic evidence; it is
+not a release qualification until the same matrix is repeated on the target
+NVIDIA and 4 GB hardware. Acoustic boundary refinement and Silero VAD remain
 open release gates. The prioritized Rust rewrite assessment, acceptance
 criteria, and one-directional compatibility policy are maintained in
 `docs/rust-rewrite-status.txt`; the detailed dated evidence ledger remains in
 the ignored working file `tmp/rust-rewrite-plan.md`.
+
+The current release-qualification harness is
+`scripts/qualify_rust.ps1`. It combines planner, cancellation/resume, CPU,
+Vulkan, and pinned Persian evaluation checks into a versioned report under
+ignored `tmp/rust-qualification`; use the same harness for NVIDIA CUDA and 4 GB
+qualification when those devices are available.
 
   cargo run -p lecturetron-cli -- doctor
   cargo run -p lecturetron-cli -- models

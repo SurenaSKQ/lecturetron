@@ -235,28 +235,30 @@ Acceptance criteria:
 BEST NEXT TASK
 ==============
 
-Create one reproducible release-qualification harness that combines the
-existing CPU, Vulkan, model-fetch, and evaluation scripts into a versioned
-machine-readable report. Run it against the pinned Persian and multilingual
-fixtures on the current AMD Vulkan machine, then use the same report format for
-the first NVIDIA CUDA and 4 GB runs.
+Use `scripts/qualify_rust.ps1` on a physical NVIDIA CUDA machine and a physical
+4 GB GPU, using the same pinned artifacts and report format as the current AMD
+run. The harness is now implemented and passed on the current machine; the
+remaining value is closing the external M1 qualification cells rather than
+adding another unmeasured model family.
 
-This is the best next task because it converts the current scattered smoke
-evidence into the M1/M2 gates, keeps model recommendations honest, and exposes
-any missing diagnostics before more UI or model-family work is added. It must
-preserve the existing Rust improvements, especially dynamic model-window
-chunking and bounded/resumable execution.
+The harness converts the scattered smoke evidence into M1/M2 inputs, keeps
+model recommendations honest, and checks the Rust-only planner improvements:
+short sources fitting the model window stay one chunk, long continuous sources
+split into bounded ordered chunks, and cancellation/resume remains covered.
 
 CURRENT GATE SUMMARY
 ====================
 
 Implemented: shared Rust workflow core, persistence and migrations, Python
 import, revisions and exports, bounded audio/chunk planning, model catalog and
-verified downloads, CPU and AMD Vulkan execution evidence, CLI, GPUI workspace,
-event-driven snapshots, and extensive unit/integration coverage.
+verified downloads, CPU and AMD Vulkan execution evidence, the reproducible
+qualification harness, CLI, GPUI workspace, event-driven snapshots, and
+extensive unit/integration coverage.
 
 Still open: physical NVIDIA CUDA qualification, physical 4 GB qualification,
-controlled quality matrix, complete desktop runtime/accessibility QA, crash
-injection and native in-flight cancellation coverage, deliberate expansion of
-unqualified model families, and final packaging/transition release work.
+repeating the quality matrix on those target devices, complete desktop
+runtime/accessibility QA, crash injection and native in-flight cancellation
+coverage, deliberate expansion of unqualified model families, and final
+packaging/transition release work. The current AMD clean/noisy matrix is
+recorded as diagnostic evidence and does not close the cross-device gate.
 
