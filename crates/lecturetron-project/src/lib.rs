@@ -2679,6 +2679,54 @@ mod tests {
     }
 
     #[test]
+    fn failed_schema_migration_leaves_the_previous_version_intact() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let path = root.path().join("migration-failure-project");
+        fs::create_dir_all(&path).expect("project directory");
+        let db_path = path.join(DATABASE_NAME);
+        let connection = Connection::open(&db_path).expect("database opens");
+        connection
+            .execute_batch(SCHEMA_V1)
+            .expect("schema-one schema is created");
+        connection
+            .execute(
+                "INSERT INTO projects(id, name, title, language, state, created_at, updated_at) \
+                 VALUES('project-failure', 'Migration fixture', 'Migration fixture', 'fa', 'ready', 10, 10)",
+                [],
+            )
+            .expect("project row is inserted");
+        connection
+            .execute(
+                "ALTER TABLE projects ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'",
+                [],
+            )
+            .expect("duplicate migration column is pre-created");
+        connection
+            .pragma_update(None, "user_version", 1)
+            .expect("schema-one version is recorded");
+        drop(connection);
+
+        assert!(matches!(
+            ProjectStore::open(&path),
+            Err(ProjectError::Database(_))
+        ));
+
+        let connection = Connection::open(&db_path).expect("database remains readable");
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version remains readable");
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM projects WHERE id='project-failure'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("project row remains readable");
+        assert_eq!(version, 1);
+        assert_eq!(name, "Migration fixture");
+    }
+
+    #[test]
     fn run_artifact_digest_is_persisted_and_checked_when_resuming() {
         let root = tempfile::tempdir().expect("temporary root");
         let project = ProjectStore::create(root.path(), "Artifact identity").expect("project");
