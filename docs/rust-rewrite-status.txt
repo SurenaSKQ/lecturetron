@@ -288,10 +288,14 @@ extensive unit/integration coverage.
 
 Still open: physical NVIDIA CUDA qualification, physical 4 GB qualification,
 repeating the quality matrix on those target devices, complete desktop
-runtime/accessibility QA, crash injection and native in-flight cancellation
-coverage, deliberate expansion of unqualified model families, and final
-packaging/transition release work. The current AMD clean/noisy matrix is
-recorded as diagnostic evidence and does not close the cross-device gate.
+runtime/accessibility QA, broader crash injection and live native-adapter
+restart coverage, deliberate expansion of unqualified model families, and
+final packaging/transition release work. Deterministic in-flight cancellation
+now proves that an interrupted chunk is persisted as retryable and that the
+cancelled run survives reopen; this does not substitute for a live
+model-backed abort on every qualified adapter. The current AMD clean/noisy
+matrix is recorded as diagnostic evidence and does not close the cross-device
+gate.
 
 MILESTONE SCORECARD
 ===================
@@ -317,11 +321,12 @@ focus/accessibility names, and non-blocking worker behavior pass on the
 supported desktop builds.
 
 M4 recovery/cancellation: durable-boundary behavior, export failure cleanup,
-journal-based export restart recovery, and run reopen/cache reuse are
-implemented and covered; broader crash injection and native in-flight
-cancellation remain open. M4 is complete only when interruption leaves an old
-valid state or a new complete state, never a partial publication, and restart
-reuses matching completed chunks.
+journal-based export restart recovery, run reopen/cache reuse, and
+deterministic in-flight cancellation persistence are implemented and covered;
+broader crash injection and live native-adapter restart coverage remain open.
+M4 is complete only when interruption leaves an old valid state or a new
+complete state, never a partial publication, and restart reuses matching
+completed chunks.
 
 M5 model/backend expansion: intentionally deferred. New families must pass
 language, timing, quality, artifact, and device evidence before entering the
