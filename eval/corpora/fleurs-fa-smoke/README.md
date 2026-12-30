@@ -140,6 +140,17 @@ eight items, returned one segment per item, and skipped none. The default
 project configuration enabled VAD and denoising. The corpus contains 129.92
 seconds of audio, 799 reference characters, and 198 reference words.
 
+Reproduce the four adapter/condition runs with a release CLI built with
+`transcribe-vulkan` and the pinned artifact in ignored `tmp/`:
+
+```powershell
+.\scripts\eval_qwen_fleurs.ps1 -LectureTronExe target\release\lecturetron.exe
+```
+
+The script verifies the model digest and prints aggregate scores and timing
+metadata only; full hypotheses, logs, and project databases remain under
+ignored `tmp/qwen-fleurs-eval/`.
+
 | Adapter | Clean CER | Clean WER | Clean inference | Synthetic 10 dB CER | Synthetic 10 dB WER | Noisy inference |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Wavo Vulkan | 43.30% | 70.71% | 4,996 ms | 47.18% | 73.74% | 5,049 ms |
