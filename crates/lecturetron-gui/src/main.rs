@@ -1977,7 +1977,7 @@ impl Workspace {
                     Ok(run) => format!(
                         "{} · run {}",
                         match run.state.as_str() {
-                            "completed" => "Completed",
+                            "complete" | "completed" => "Completed",
                             "failed" => "Failed",
                             "paused" => "Paused",
                             "cancelled" => "Cancelled",

@@ -71,6 +71,18 @@ impl Workspace {
                     run.chunks_failed,
                 )
             });
+        let batch_progress = self
+            .run_file_status
+            .iter()
+            .position(|(_, _, status)| status == "Processing")
+            .map(|index| {
+                format!(
+                    "Processing file {} of {} · {}",
+                    index + 1,
+                    self.run_file_status.len(),
+                    self.run_file_status[index].1
+                )
+            });
         let run_comparison = self
             .run_compare_id
             .as_ref()
@@ -373,15 +385,15 @@ impl Workspace {
                                     ))
                             })
                             .child(if self.run_active {
-                                "Run active"
+                                "Run active".to_owned()
                             } else if self
                                 .effective_config
                                 .as_ref()
                                 .is_some_and(|config| config.model.runtime == Runtime::Http)
                             {
-                                "Start remote run"
+                                format!("Start remote run · {} files", self.run_source_selection.len())
                             } else {
-                                "Start run"
+                                format!("Start run · {} files", self.run_source_selection.len())
                             }),
                     )
                     .when(self.run_active, |this| {
@@ -571,7 +583,8 @@ impl Workspace {
                         .border_1()
                         .border_color(rgb(c.line))
                         .child(status_badge(&state, c))
-                        .child(format!("{done} / {total} chunks · {failed} failed")),
+                        .child(format!("{done} / {total} chunks · {failed} failed"))
+                        .when_some(batch_progress, |this, progress| this.child(progress)),
                 )
             })
             .when_some(resumable_run, |this, (run_id, state, failed, engine_id)| {
@@ -579,13 +592,13 @@ impl Workspace {
                 let keyboard_run_id = run_id.clone();
                 let remote = run_uses_http_asr(Runtime::Auto, engine_id.as_deref());
                 let action_label = if remote && failed > 0 {
-                    "Retry failed chunks · remote"
+                    "Retry failed chunks for this file · remote"
                 } else if remote {
-                    "Resume remote run"
+                    "Resume this file run · remote"
                 } else if failed > 0 {
-                    "Retry failed chunks · choose model"
+                    "Retry failed chunks for this file · choose model"
                 } else {
-                    "Resume · choose model"
+                    "Resume this file run · choose model"
                 };
                 this.child(
                     div()
