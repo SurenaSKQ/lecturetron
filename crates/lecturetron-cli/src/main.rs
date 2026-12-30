@@ -241,6 +241,10 @@ enum ProjectCommand {
     },
     Transcribe {
         project: std::path::PathBuf,
+        #[arg(
+            value_name = "MODEL_PATH",
+            help = "Path to a local model artifact; not required for the HTTP backend"
+        )]
         model: Option<std::path::PathBuf>,
         #[arg(long, value_enum, default_value_t = BackendArg::Wavo)]
         backend: BackendArg,
@@ -2021,6 +2025,25 @@ fn print_compatible_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_transcribe_help_identifies_model_as_an_artifact_path() {
+        use clap::CommandFactory;
+
+        let mut command = Cli::command();
+        let project = command
+            .get_subcommands_mut()
+            .find(|subcommand| subcommand.get_name() == "project")
+            .expect("project command exists");
+        let transcribe = project
+            .get_subcommands_mut()
+            .find(|subcommand| subcommand.get_name() == "transcribe")
+            .expect("transcribe command exists");
+        let help = transcribe.render_help().to_string();
+
+        assert!(help.contains("[MODEL_PATH]"));
+        assert!(help.contains("Path to a local model artifact"));
+    }
 
     #[test]
     fn http_eval_skips_local_artifact_validation() {
