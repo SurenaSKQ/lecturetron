@@ -487,6 +487,25 @@ mod tests {
     }
 
     #[test]
+    fn pinned_wavo_qwen_uses_the_verified_model_revision() {
+        let variant = super::super::model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "qwen3-asr-0.6b")
+            .expect("Wavo Qwen3-ASR 0.6B variant");
+        let revision = variant.source_revision.as_deref().expect("pinned revision");
+
+        assert_eq!(
+            artifact_url(&variant, revision),
+            "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q8_0.gguf"
+        );
+        assert_eq!(
+            variant.source_sha256.as_deref(),
+            Some("f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8")
+        );
+    }
+
+    #[test]
     fn publishes_a_download_only_after_checksum_verification() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let partial = directory.path().join("download.partial");

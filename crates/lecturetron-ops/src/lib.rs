@@ -495,7 +495,7 @@ fn wavo_artifact_provenance(model_id: &str) -> (Option<&'static str>, Option<&'s
             Some("325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834"),
         ),
         "qwen3-asr-0.6b" => (
-            None,
+            Some("7e7c69a577fa2725dfedbe34b5e999336e30a19b"),
             Some("f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8"),
         ),
         "qwen3-asr-1.7b" => (
@@ -1793,6 +1793,10 @@ mod tests {
         assert!(report.variants.iter().any(|variant| {
             variant.id == "qwen3-asr-0.6b"
                 && variant.adapter == ModelAdapter::Wavo
+                && variant.source_revision.as_deref()
+                    == Some("7e7c69a577fa2725dfedbe34b5e999336e30a19b")
+                && variant.source_sha256.as_deref()
+                    == Some("f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8")
                 && variant.memory_measurements.iter().any(|measurement| {
                     measurement.adapter == ModelAdapter::Wavo
                         && measurement.device_name == "AMD Radeon RX 5700 XT"
