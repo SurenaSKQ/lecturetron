@@ -56,11 +56,11 @@ use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary,
     RunSummary, SourceSummary,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -382,6 +382,9 @@ struct Workspace {
     segment_offset: usize,
     edit_buffer: Option<Entity<InputState>>,
     waveform: Option<WaveformSnapshot>,
+    waveforms_by_source: HashMap<String, WaveformSnapshot>,
+    waveform_errors: HashMap<String, String>,
+    waveform_generation: u64,
     waveform_path: Option<String>,
     waveform_loading: bool,
     playhead_seconds: f64,
@@ -494,6 +497,9 @@ impl Workspace {
             segment_offset: 0,
             edit_buffer: None,
             waveform: None,
+            waveforms_by_source: HashMap::new(),
+            waveform_errors: HashMap::new(),
+            waveform_generation: 0,
             waveform_path: None,
             waveform_loading: false,
             playhead_seconds: 0.0,
@@ -1162,7 +1168,6 @@ impl Workspace {
         self.playback = None;
         self.waveform = None;
         self.waveform_path = None;
-        self.waveform_loading = false;
         self.playhead_seconds = 0.0;
         self.range_start_seconds = None;
         self.range_end_seconds = None;
@@ -2140,6 +2145,9 @@ impl Workspace {
             can_redo: false,
         };
         self.waveform = None;
+        self.waveforms_by_source.clear();
+        self.waveform_errors.clear();
+        self.waveform_generation = self.waveform_generation.wrapping_add(1);
         self.waveform_path = None;
         self.waveform_loading = false;
         self.playhead_seconds = 0.0;
@@ -2856,7 +2864,10 @@ impl Workspace {
     }
 
     fn load_waveform(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.current_source() else {
+        let Some((current_source_id, current_source_path)) = self
+            .current_source()
+            .map(|source| (source.id.as_str().to_owned(), source.path.clone()))
+        else {
             self.waveform = None;
             self.waveform_path = None;
             self.waveform_loading = false;
@@ -2864,42 +2875,112 @@ impl Workspace {
             cx.notify();
             return;
         };
-        if self.waveform_path.as_deref() == Some(source.path.as_str()) && self.waveform.is_some() {
-            return;
-        }
         let Some(project_path) = self.selected.clone() else {
             self.error = Some("Select a project before loading its audio.".to_owned());
             cx.notify();
             return;
         };
-        let source_id = source.id.as_str().to_owned();
-        let update_source_id = source_id.clone();
-        let source_path = source.path.clone();
-        self.waveform = None;
-        self.waveform_path = Some(source_path);
+        self.waveform_path = Some(current_source_path);
+        self.waveform = self.waveforms_by_source.get(&current_source_id).cloned();
+        self.error = self
+            .waveform_errors
+            .get(&current_source_id)
+            .map(|error| format!("Could not analyze audio waveform: {error}"));
+        if self.waveform_loading {
+            cx.notify();
+            return;
+        }
+        let pending_sources: Vec<String> = self
+            .snapshot
+            .as_ref()
+            .into_iter()
+            .flat_map(|snapshot| snapshot.sources.iter())
+            .filter(|source| !self.waveforms_by_source.contains_key(source.id.as_str()))
+            .map(|source| source.id.as_str().to_owned())
+            .collect();
+        if pending_sources.is_empty() {
+            cx.notify();
+            return;
+        }
+        let generation = self.waveform_generation;
         self.waveform_loading = true;
-        self.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    project_waveform_snapshot(project_path, Some(&source_id), 250)
-                })
-                .await;
-            let update_result: gpui::Result<()> = this.update(cx, |workspace, cx| {
-                if workspace.selected_source_id.as_deref() == Some(update_source_id.as_str()) {
-                    workspace.waveform_loading = false;
-                    match result {
-                        Ok(waveform) => workspace.waveform = Some(waveform),
-                        Err(error) => {
-                            workspace.error =
-                                Some(format!("Could not analyze audio waveform: {error}"))
+            let (sender, receiver) = mpsc::channel();
+            let worker = cx.background_spawn(async move {
+                for source_id in pending_sources {
+                    let result =
+                        project_waveform_snapshot(project_path.clone(), Some(&source_id), 250)
+                            .map_err(|error| error.to_string());
+                    if sender.send((source_id, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(35))
+                    .await;
+                let mut received = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match receiver.try_recv() {
+                        Ok(item) => received.push(item),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                let keep_loading = this.update(cx, |workspace, cx| {
+                    if workspace.waveform_generation != generation {
+                        return false;
+                    }
+                    for (source_id, result) in received {
+                        match result {
+                            Ok(waveform) => {
+                                workspace.waveform_errors.remove(&source_id);
+                                workspace
+                                    .waveforms_by_source
+                                    .insert(source_id.clone(), waveform.clone());
+                                if workspace.selected_source_id.as_deref() == Some(&source_id) {
+                                    workspace.waveform = Some(waveform);
+                                    workspace.error = None;
+                                }
+                            }
+                            Err(error) => {
+                                workspace
+                                    .waveform_errors
+                                    .insert(source_id.clone(), error.clone());
+                                if workspace.selected_source_id.as_deref() == Some(&source_id) {
+                                    workspace.error =
+                                        Some(format!("Could not analyze audio waveform: {error}"));
+                                }
+                            }
+                        }
+                    }
+                    if disconnected {
+                        workspace.waveform_loading = false;
+                        if let Some(source_id) = workspace.selected_source_id.as_deref() {
+                            workspace.waveform =
+                                workspace.waveforms_by_source.get(source_id).cloned();
+                            if workspace.waveform.is_none() {
+                                workspace.error =
+                                    workspace.waveform_errors.get(source_id).map(|error| {
+                                        format!("Could not analyze audio waveform: {error}")
+                                    });
+                            }
                         }
                     }
                     cx.notify();
+                    !disconnected
+                })?;
+                if !keep_loading {
+                    break;
                 }
-            });
-            update_result?;
+            }
+            worker.await;
             Ok::<(), gpui::private::anyhow::Error>(())
         })
         .detach_and_log_err(cx);
@@ -5606,7 +5687,10 @@ fn partow_icon(name: &str, color: u32) -> impl IntoElement {
         _ => include_bytes!("../assets/partow/diagnostics.svg"),
     };
     let markup = String::from_utf8_lossy(source).replace("currentColor", &format!("#{color:06X}"));
-    svg().data(markup.as_bytes()).size_full()
+    svg()
+        .data(markup.as_bytes())
+        .size_full()
+        .text_color(rgb(color))
 }
 
 fn export_action_path(files: &[String], output_dir: &str) -> PathBuf {

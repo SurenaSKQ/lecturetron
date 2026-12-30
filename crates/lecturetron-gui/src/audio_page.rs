@@ -1,6 +1,78 @@
 use super::*;
 
 impl Workspace {
+    fn audio_source_selector(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        selected_source_id: &str,
+        c: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .min_w_0()
+            .px(px(16.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(rgb(c.line))
+            .child(div().text_color(rgb(c.muted)).child("Audio source"))
+            .child(
+                div()
+                    .id("audio-source-list")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.))
+                            .children(snapshot.sources.iter().map(|item| {
+                                let source_id = item.id.as_str().to_owned();
+                                let keyboard_source_id = source_id.clone();
+                                let selected = item.id.as_str() == selected_source_id;
+                                div()
+                                    .id(format!("select-audio-source-{}", item.id.as_str()))
+                                    .flex_shrink_0()
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(if selected { c.blue } else { c.line }))
+                                    .bg(rgb(if selected { c.selected } else { c.paper }))
+                                    .when(!selected, |this| {
+                                        this.hover(|style| style.bg(rgb(c.hover)))
+                                    })
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| {
+                                        style.border_2().border_color(rgb(c.blue))
+                                    })
+                                    .aria_label(format!(
+                                        "Select audio source {}{}",
+                                        item.original_name,
+                                        if selected { ", selected" } else { "" }
+                                    ))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_audio_source(&source_id, cx);
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key) {
+                                                this.select_audio_source(&keyboard_source_id, cx);
+                                            }
+                                        },
+                                    ))
+                                    .child(item.original_name.clone())
+                            })),
+                    ),
+            )
+    }
+
     pub(super) fn audio_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(snapshot) = self.snapshot.as_ref() else {
             return self
@@ -22,10 +94,11 @@ impl Workspace {
         };
         let Some(waveform) = self.waveform.as_ref() else {
             let message = if self.waveform_loading {
-                "Analyzing waveform in the background…"
+                "Analyzing project audio files one by one in the background…"
             } else {
                 "Waveform is not available. Retry the analysis from this page."
             };
+            let selected_source_id = source.id.as_str().to_owned();
             return div()
                 .size_full()
                 .flex()
@@ -39,6 +112,9 @@ impl Workspace {
                         .child("Audio workspace"),
                 )
                 .child(div().text_color(rgb(c.muted)).child(message))
+                .when(snapshot.sources.len() > 1, |this| {
+                    this.child(self.audio_source_selector(snapshot, &selected_source_id, c, cx))
+                })
                 .when(!self.waveform_loading, |this| {
                     this.child(
                         div()
@@ -115,53 +191,16 @@ impl Workspace {
                     ))),
             )
             .when(snapshot.sources.len() > 1, |this| {
+                this.child(self.audio_source_selector(snapshot, &selected_source_id, c, cx))
+            })
+            .when(self.waveform_loading, |this| {
                 this.child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.))
                         .px(px(16.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(rgb(c.line))
-                        .child(div().text_color(rgb(c.muted)).child("Audio source"))
-                        .children(snapshot.sources.iter().map(|item| {
-                            let source_id = item.id.as_str().to_owned();
-                            let keyboard_source_id = source_id.clone();
-                            let selected = item.id.as_str() == selected_source_id;
-                            div()
-                                .id(format!("select-audio-source-{}", item.id.as_str()))
-                                .px(px(9.))
-                                .py(px(5.))
-                                .border_1()
-                                .border_color(rgb(if selected { c.blue } else { c.line }))
-                                .bg(rgb(if selected { c.selected } else { c.paper }))
-                                .when(!selected, |this| {
-                                    this.hover(|style| style.bg(rgb(c.hover)))
-                                })
-                                .cursor_pointer()
-                                .focusable()
-                                .focus_visible(|style| {
-                                    style.border_2().border_color(rgb(c.blue))
-                                })
-                                .aria_label(format!(
-                                    "Select audio source {}{}",
-                                    item.original_name,
-                                    if selected { ", selected" } else { "" }
-                                ))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_audio_source(&source_id, cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &KeyDownEvent, _, cx| {
-                                        if is_activation_key(&event.keystroke.key) {
-                                            this.select_audio_source(&keyboard_source_id, cx);
-                                        }
-                                    },
-                                ))
-                                .child(item.original_name.clone())
-                        })),
+                        .py(px(5.))
+                        .text_size(px(TYPE_META))
+                        .text_color(rgb(c.muted))
+                        .child("Preparing waveforms for the remaining project audio in the background…"),
                 )
             })
             .child(
