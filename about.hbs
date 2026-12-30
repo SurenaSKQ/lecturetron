@@ -1,0 +1,16 @@
+# Third-party Rust dependency licenses
+
+This file is generated from the Rust dependency graph. Model weights are downloaded separately and their model-card terms are not covered by this report.
+
+{{#each licenses}}
+## {{name}} ({{id}})
+
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+---
+
+{{/each}}

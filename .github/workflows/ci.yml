@@ -91,10 +91,17 @@ jobs:
         run: cargo test -p lecturetron-cli -p lecturetron-gui --features "whisper-cpp transcribe-cpp"
       - name: Lint both native adapters
         run: cargo clippy -p lecturetron-cli -p lecturetron-gui --features "whisper-cpp transcribe-cpp" --all-targets -- -D warnings
+      - name: Install pinned license report generator
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
       - name: Build and smoke-test the release runtime bundle
         shell: pwsh
         run: |
           cargo build --release -p lecturetron-cli -p lecturetron-gui --features "whisper-cpp transcribe-cpp"
+          cargo about generate --workspace --all-features --locked --fail about.hbs --output-file target/release/THIRD-PARTY-LICENSES.md
+          $notices = Get-Item -LiteralPath 'target/release/THIRD-PARTY-LICENSES.md'
+          if ($notices.Length -le 0) {
+            throw 'Generated third-party license report is empty.'
+          }
           foreach ($runtimeFile in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path 'target/release' $runtimeFile))) {
               throw "Native runtime dependency was not bundled: $runtimeFile"
@@ -155,11 +162,19 @@ jobs:
         run: cargo test -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.features }}
       - name: Lint feature-gated Vulkan adapter
         run: cargo clippy -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.features }} --all-targets -- -D warnings
+      - name: Install pinned license report generator
+        if: matrix.features == 'whisper-vulkan,transcribe-vulkan'
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli
       - name: Build and smoke-test the combined Vulkan release runtime bundle
         if: matrix.features == 'whisper-vulkan,transcribe-vulkan'
         shell: pwsh
         run: |
           cargo build --release -p lecturetron-cli -p lecturetron-gui --features "whisper-vulkan,transcribe-vulkan"
+          cargo about generate --workspace --all-features --locked --fail about.hbs --output-file target/release/THIRD-PARTY-LICENSES.md
+          $notices = Get-Item -LiteralPath 'target/release/THIRD-PARTY-LICENSES.md'
+          if ($notices.Length -le 0) {
+            throw 'Generated third-party license report is empty.'
+          }
           foreach ($runtimeFile in @('transcribe.dll', 'ggml.dll', 'ggml-base.dll', 'ggml-cpu.dll', 'ggml-vulkan.dll')) {
             if (-not (Test-Path -LiteralPath (Join-Path 'target/release' $runtimeFile))) {
               throw "Vulkan native runtime dependency was not bundled: $runtimeFile"
