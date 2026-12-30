@@ -1,0 +1,45 @@
+Rust long-form source-planning smoke
+===================================
+
+Date: 30 December 2026
+
+Purpose
+-------
+
+Exercise the optimized CLI's source analysis and chunk-planning path on a
+two-hour compressed input without loading an ASR model. This is a memory and
+workflow smoke check, not a transcription-quality measurement.
+
+Reproduction
+------------
+
+Build the CLI in release mode at `target/release/lecturetron.exe`, install
+FFmpeg with the Opus encoder and ffprobe, then run both modes from the
+repository root:
+
+  .\scripts\bench_longform.ps1 -SpeechMode sparse
+  .\scripts\bench_longform.ps1 -SpeechMode continuous
+
+The script creates synthetic 16 kHz mono Opus fixtures and all project data and
+JSON reports beneath ignored `tmp/longform-smoke/<mode>/`. The sparse fixture
+contains an eight-second, 440 Hz tone burst every ten minutes; the continuous
+fixture contains the same tone throughout. Neither is human speech. The CLI
+uses its normal project plan operation, which runs audio analysis and the
+configured VAD/chunk planning without invoking an inference backend. Process
+working set is sampled every 20 ms and can miss brief peaks.
+
+Local result
+------------
+
+Windows release CLI run on 30 December 2026:
+
+| Fixture | Input size | Analyzed duration | VAD speech ratio | Chunks | Plan time | Peak working set |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse tone bursts | 2,175,595 bytes | 7,200.02 s | 1.399% | 12 | 30,238 ms | 31,719,424 bytes |
+| Continuous tone | 37,055,945 bytes | 7,200.02 s | 100.000% | 277 | 38,216 ms | 31,555,584 bytes |
+
+These results show bounded source analysis and planning for a two-hour fixture
+in this environment. They do not verify human speech VAD accuracy, real lecture
+noise, transcript quality, cached resume cost, or GPU memory. The continuous
+tone being split into 277 chunks also exercises hundreds of planned intervals;
+it does not exercise a run with hundreds of persisted chunk outputs.

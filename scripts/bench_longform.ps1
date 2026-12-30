@@ -1,13 +1,15 @@
 <#
-Manual performance check for sparse, multi-hour source planning. It creates
-synthetic Opus audio and CLI reports under ignored tmp; it does not run ASR or
-store transcript text. Build an optimized LectureTron CLI before invoking it.
+Manual performance check for sparse or continuous, multi-hour source planning.
+It creates synthetic Opus audio and CLI reports under ignored tmp; it does not
+run ASR or store transcript text. Build an optimized CLI before invoking it.
 #>
 param(
     [string]$LectureTronExe = (Join-Path $PSScriptRoot '..\target\release\lecturetron.exe'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\tmp\longform-smoke'),
     [ValidateRange(60, 172800)]
     [int]$DurationSeconds = 7200,
+    [ValidateSet('sparse', 'continuous')]
+    [string]$SpeechMode = 'sparse',
     [ValidateRange(1, 300)]
     [int]$SpeechBurstSeconds = 8,
     [ValidateRange(30, 3600)]
@@ -27,14 +29,19 @@ $ffmpeg = (Get-Command ffmpeg -ErrorAction Stop).Source
 $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 
 $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory)
-$projectsDirectory = Join-Path $OutputDirectory 'projects'
-New-Item -ItemType Directory -Force -Path $OutputDirectory, $projectsDirectory | Out-Null
+$runDirectory = Join-Path $OutputDirectory $SpeechMode
+$projectsDirectory = Join-Path $runDirectory 'projects'
+New-Item -ItemType Directory -Force -Path $runDirectory, $projectsDirectory | Out-Null
 
-$audioPath = Join-Path $OutputDirectory 'two-hour-sparse.opus'
-$filter = "aevalsrc=if(lt(mod(t\,$SpeechIntervalSeconds)\,$SpeechBurstSeconds)\,0.08*sin(2*PI*440*t)\,0):s=16000:d=$DurationSeconds"
+$audioPath = Join-Path $runDirectory "two-hour-$SpeechMode.opus"
+if ($SpeechMode -eq 'continuous') {
+    $filter = "aevalsrc=0.08*sin(2*PI*440*t):s=16000:d=$DurationSeconds"
+} else {
+    $filter = "aevalsrc=if(lt(mod(t\,$SpeechIntervalSeconds)\,$SpeechBurstSeconds)\,0.08*sin(2*PI*440*t)\,0):s=16000:d=$DurationSeconds"
+}
 & $ffmpeg -hide_banner -loglevel error -y -f lavfi -i $filter -c:a libopus -b:a "${BitrateKbps}k" -ac 1 $audioPath
 if ($LASTEXITCODE -ne 0) {
-    throw "ffmpeg failed to generate the sparse long-form fixture (exit $LASTEXITCODE)"
+    throw "ffmpeg failed to generate the $SpeechMode long-form fixture (exit $LASTEXITCODE)"
 }
 
 $durationText = & $ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $audioPath
@@ -43,23 +50,23 @@ if ($LASTEXITCODE -ne 0) {
 }
 $fixtureDurationSeconds = [double]::Parse($durationText, [Globalization.CultureInfo]::InvariantCulture)
 
-$createdJson = Join-Path $OutputDirectory 'created.json'
-$createdLog = Join-Path $OutputDirectory 'created.log'
-& $LectureTronExe project new longform-smoke --json --projects-dir $projectsDirectory 1> $createdJson 2> $createdLog
+$createdJson = Join-Path $runDirectory 'created.json'
+$createdLog = Join-Path $runDirectory 'created.log'
+& $LectureTronExe project new "longform-$SpeechMode" --json --projects-dir $projectsDirectory 1> $createdJson 2> $createdLog
 if ($LASTEXITCODE -ne 0) {
     throw "LectureTron project creation failed (exit $LASTEXITCODE): $createdLog"
 }
 $projectPath = (Get-Content -LiteralPath $createdJson -Raw | ConvertFrom-Json).result.data.path
 
-$sourceJson = Join-Path $OutputDirectory 'source.json'
-$sourceLog = Join-Path $OutputDirectory 'source.log'
+$sourceJson = Join-Path $runDirectory 'source.json'
+$sourceLog = Join-Path $runDirectory 'source.log'
 & $LectureTronExe project add-audio --json --reference $projectPath $audioPath 1> $sourceJson 2> $sourceLog
 if ($LASTEXITCODE -ne 0) {
     throw "LectureTron source import failed (exit $LASTEXITCODE): $sourceLog"
 }
 
-$planJson = Join-Path $OutputDirectory 'plan.json'
-$planLog = Join-Path $OutputDirectory 'plan.log'
+$planJson = Join-Path $runDirectory 'plan.json'
+$planLog = Join-Path $runDirectory 'plan.log'
 $planArguments = 'project plan --json "{0}"' -f $projectPath
 $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 $process = Start-Process -FilePath $LectureTronExe -ArgumentList $planArguments -PassThru `
@@ -85,7 +92,7 @@ if ($process.ExitCode -ne 0) {
 $plan = (Get-Content -LiteralPath $planJson -Raw | ConvertFrom-Json).result.data
 [pscustomobject]@{
     schema_version = 1
-    fixture_kind = 'synthetic_sparse_audio'
+    fixture_kind = 'synthetic_' + $SpeechMode + '_audio'
     fixture_duration_seconds = $fixtureDurationSeconds
     fixture_bytes = (Get-Item -LiteralPath $audioPath).Length
     analyzed_duration_seconds = $plan.duration_seconds
