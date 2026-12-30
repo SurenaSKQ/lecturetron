@@ -3137,6 +3137,7 @@ impl Workspace {
             .child(
                 div()
                     .id("new-project-action")
+                    .debug_selector(|| "new-project-action".to_owned())
                     .px(px(9.))
                     .h(px(CONTROL_HEIGHT))
                     .items_center()
@@ -3606,7 +3607,12 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Project name"),
                     )
-                    .child(Input::new(&self.project_name_input))
+                    .child(
+                        div()
+                            .id("project-name-input")
+                            .debug_selector(|| "project-name-input".to_owned())
+                            .child(Input::new(&self.project_name_input)),
+                    )
                     .child(
                         div()
                             .mt(px(16.))
@@ -5241,6 +5247,7 @@ fn reveal_path(path: &std::path::Path) -> Result<(), String> {
 
 fn main() {
     application().run(|cx: &mut App| {
+        initialize_app_globals(cx);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
@@ -5259,6 +5266,10 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+fn initialize_app_globals(cx: &mut App) {
+    gpui_base::init(cx);
 }
 
 #[cfg(test)]
@@ -5433,6 +5444,39 @@ mod tests {
             workspace.read_with(visual, |workspace, _cx| workspace.page),
             Page::Runs
         );
+    }
+
+    #[gpui::test]
+    async fn project_creation_name_input_can_be_clicked(cx: &mut TestAppContext) {
+        cx.update(initialize_app_globals);
+        let (workspace, visual) = cx.add_window_view(Workspace::new);
+        visual.run_until_parked();
+        let new_project = visual
+            .debug_bounds("new-project-action")
+            .expect("new project action is visible in the workspace header");
+        visual.simulate_click(
+            point(
+                new_project.origin.x + new_project.size.width / 2.0,
+                new_project.origin.y + new_project.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+
+        assert!(workspace.read_with(visual, |workspace, _cx| workspace.project_creation_open));
+        let input_bounds = visual
+            .debug_bounds("project-name-input")
+            .expect("project name input is rendered");
+        visual.simulate_click(
+            point(
+                input_bounds.origin.x + input_bounds.size.width / 2.0,
+                input_bounds.origin.y + input_bounds.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+
+        assert!(cx.update(|cx| cx.has_global::<gpui_base::GlobalState>()));
     }
 
     #[gpui::test]
