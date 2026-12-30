@@ -1,0 +1,24 @@
+LECTURETRON CPU PERSIAN SMOKE
+============================
+
+Date: 2026-12-30
+Runtime: transcribe.cpp 0.6.0, VkCompute build with explicit CPU selection
+Model: Qwen3-ASR-0.6B Q8_0
+Model revision: 7e7c69a577fa2725dfedbe34b5e999336e30a19b
+Model SHA-256: f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8
+Audio: one 47.94-second user-provided Persian Opus message; source stays in
+ignored tmp/real-test-data
+Observed device API: cpu
+Chunks: 1 complete, 0 failed
+Elapsed: 1,207 ms on the first run and 1,139 ms on the repeat
+Segments: 1
+
+Reproduce on Windows with a release CLI built with the transcribe-cpp feature
+and the pinned artifact under ignored tmp/:
+
+  .\scripts\smoke_cpu_persian.ps1 -LectureTronExe target\release\lecturetron.exe
+
+The script verifies the model digest and actual device API. Full CLI JSON,
+transcript text, project database, and logs stay under ignored tmp/. This is a
+single-clip execution smoke, not a Persian quality, general CPU performance,
+or 4 GB/8 GB GPU qualification.
