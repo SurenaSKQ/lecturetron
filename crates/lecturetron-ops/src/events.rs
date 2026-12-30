@@ -83,8 +83,18 @@ mod tests {
         );
         publish_workspace_event(&path, WorkspaceEventKind::Export, Some("export-1".into()));
 
-        let first = events.recv().expect("revision event");
-        let second = events.recv().expect("export event");
+        let first = loop {
+            let event = events.recv().expect("revision event");
+            if event.project_path == path {
+                break event;
+            }
+        };
+        let second = loop {
+            let event = events.recv().expect("export event");
+            if event.project_path == path {
+                break event;
+            }
+        };
         assert_eq!(first.kind, WorkspaceEventKind::Revision);
         assert_eq!(first.entity_id.as_deref(), Some("revision-1"));
         assert_eq!(second.kind, WorkspaceEventKind::Export);
