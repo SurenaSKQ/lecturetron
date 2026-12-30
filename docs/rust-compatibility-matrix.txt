@@ -1,0 +1,56 @@
+LECTURETRON RUST COMPATIBILITY MATRIX
+=====================================
+
+Assessment date: 2026-12-31
+Purpose: keep the Python application as a compatibility baseline while making
+intentional Rust improvements explicit and protected by tests.
+
+Status vocabulary
+-----------------
+
+Preserved means the Rust workflow keeps the user-visible Python behavior.
+Migrated means the behavior is available through the Rust shared workflow
+services and the CLI/GPUI surfaces use those services.
+Added means Rust deliberately provides a stronger guarantee than the Python
+baseline. Added behavior is part of the product contract and must not be
+removed to make an implementation look more like Python.
+Open means the behavior still needs implementation or release evidence.
+
+| Area | Python baseline | Rust status and behavior | Intentional Rust addition | Evidence |
+|------|-----------------|--------------------------|---------------------------|----------|
+| Project creation | Create a named local project and project folders. | Preserved and migrated through `lecturetron-ops::create_project`; writes publish a complete project directory. | Staging-directory publication prevents a partially created project from becoming visible. | `crates/lecturetron-project/src/lib.rs`; project creation tests. |
+| Project discovery | List local projects and open the selected project. | Preserved through the shared project and workspace read models. | Immutable workspace snapshots and typed events refresh dependent views without manual panel reloads. | `crates/lecturetron-ops/src/workspace.rs`, `events.rs`; GUI workspace tests. |
+| Python project import | Read a legacy project without modifying its source files. | Migrated through the importer into a new Rust project with an archive and compatibility report. | Import is read-only with rollback on partial transcript or review metadata failure. | `crates/lecturetron-ops/src/legacy_import.rs`; project and ops import tests. |
+| Audio import | Add one or more recordings to a project and retain source metadata. | Preserved through `add_audio_source` and source records used by CLI and GPUI. | Stable source identity, byte digest, relink support, and unavailable-source reporting survive reload. | `crates/lecturetron-project/src/lib.rs`; source copy/reference/relink tests. |
+| Audio decoding | Decode supported WAV/FLAC/MP3/AAC/Opus recordings for transcription. | Preserved through bounded streaming decode and canonical mono audio blocks. | Decoding remains bounded and worker-safe instead of loading an entire long recording into memory. | `crates/lecturetron-audio/src/decode.rs`; decode and bounded-stream tests. |
+| VAD and denoise | Optional speech filtering and configured audio preparation. | Migrated through the Rust audio analysis pipeline and profile settings. | Streaming analysis and denoise priming remain deterministic across analysis and transcription passes. | `crates/lecturetron-audio/src/vad.rs`, `denoise.rs`; audio tests. |
+| Chunking | Python long-form chunk settings and silence-aware packing. | Preserved where compatible and exposed through `project plan`. | Chunks respect the effective model/configuration window, prefer silence boundaries, keep bounded context, and keep short sources to one chunk while preserving VAD bounds. | `crates/lecturetron-audio/src/plan.rs`; planner tests and `scripts/qualify_rust.ps1`. |
+| Range transcription | Python workflows can target a selected audio range. | Migrated through `transcribe_range_with_control` and shared run persistence. | Range plans retain absolute source timing and can be retried or exported without rewriting the source transcript. | `crates/lecturetron-ops/src/jobs.rs`, CLI range tests, GUI range actions. |
+| Run execution | Start a transcription run with a selected model/profile/device. | Migrated through one ops service used by CLI and GPUI. | Actual engine/device/API and artifact digest are persisted and shown; unsupported combinations fail before useful work begins. | `crates/lecturetron-ops/src/jobs.rs`; model selection and run tests. |
+| Multi-file runs | Python project workflows can process project recordings. | Migrated through per-source run selection and source-linked run history. | Each file has independent chunk diagnostics and can be inspected, retried, or exported without duplicate engine rows. | `crates/lecturetron-gui/src/run_center.rs`, project run records, GUI smoke tests. |
+| Pause/cancel/resume | Python progress and restart behavior. | Migrated through durable run controls and checkpointed chunks. | Cancellation is checked at durable boundaries; matching completed chunks are reused and only incomplete chunks resume. | `crates/lecturetron-ops/src/jobs.rs`; cancellation/resume regression test and qualification harness. |
+| Engine transcript | Engine output is materialized into project transcript data. | Preserved as an immutable engine revision. | Stable segment IDs, raw chunk output, and engine revision recovery remain available after edits and publishes. | `crates/lecturetron-project/src/lib.rs`, `revisions.rs`; raw-output recovery tests. |
+| Transcript editing | Python correction and post-processing workflows. | Migrated through revision commands and the unified Audio & transcript page. | User edits are named revisions with undo/redo, diffing, review notes, flags, stale-alignment markers, publish, cancel, and revert-to-engine. | `crates/lecturetron-ops/src/revisions.rs`; GUI edit workflow test. |
+| Persian normalization | Configured Persian cleanup and post-processing. | Migrated as an explicit revision-producing command. | Normalization never overwrites engine output and remains idempotent with timing reflow. | `crates/lecturetron-language/src/lib.rs`; language and ops tests. |
+| Export | Text, captions, JSON, Markdown, and DOCX export implementations. | Preserved through `ops/exports` and shared format implementations. | Exports select a revision and one, many, or all source files; files publish through temporary paths and export history records the job. | `crates/lecturetron-ops/src/exports.rs`; export tests and GUI workflow test. |
+| Model selection | Python configuration selects a model/backend with profile defaults. | Migrated through catalog-backed CLI, settings, Models Hub, and Run Center selection. | Catalog entries expose language, timing, artifact, adapter, device-fit, and evidence state instead of guessing compatibility. | `crates/lecturetron-models/src/lib.rs`, GUI model/run pages; catalog tests. |
+| Model downloads | Python-managed local model files. | Migrated through verified catalog downloads and local discovery. | Downloads stream to partial files, verify SHA-256 before publication, support cancellation, cleanup, and queued GUI operations. | `crates/lecturetron-ops/src/model_fetch.rs`; model-fetch tests and Models Hub. |
+| Backends | Python runtime-specific model paths. | Preserved behind shared Wavo, whisper.cpp, transcribe.cpp, and HTTP adapter contracts. | CPU, Vulkan/VkCompute, and CUDA are explicit capabilities; the persisted run reports the actual resolved backend/device. | `crates/lecturetron-infer-*`, `lecturetron-ops`; adapter tests and qualification reports. |
+| Profiles | Python profiles tune quality, speed, memory, and long-form behavior. | Migrated through `EffectiveConfig` and profile overlays. | Project overrides and global defaults are shown separately, with an effective configuration preview before a run. | `crates/lecturetron-config/src/lib.rs`, settings GUI, config tests. |
+| CLI/TUI/GUI behavior | Three Python surfaces share project behavior. | CLI and GPUI call the same Rust ops layer; the legacy Python surface remains available during transition. | Immutable snapshots/events keep views consistent and make behavior testable without UI-specific storage access. | CLI parser tests, GUI tests, ops event tests, `docs/rust-rewrite-status.txt`. |
+
+Release gaps tracked outside this matrix
+-----------------------------------------
+
+The matrix describes behavior and local evidence; it does not claim release
+qualification. Physical NVIDIA CUDA execution, physical 4 GB measurements,
+cross-device quality replication, complete desktop accessibility QA, crash
+injection around native operations, and final packaging remain open gates in
+`docs/rust-rewrite-status.txt`.
+
+Change rule
+-----------
+
+When a Rust change removes an item in the “Intentional Rust addition” column,
+the change must include an explicit product decision, a replacement guarantee,
+and updated tests before it can be merged.

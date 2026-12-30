@@ -4,6 +4,7 @@ REMAINING WORK AND MILESTONE PLAN
 
 Assessment date: 2026-12-31
 Source of truth: tmp/rust-rewrite-plan.md (working plan and dated evidence)
+Compatibility matrix: docs/rust-compatibility-matrix.txt
 
 The Rust rewrite is past the architecture and core workflow stages. The
 repository has a shared domain/audio/language/model/project/ops core, a CLI,

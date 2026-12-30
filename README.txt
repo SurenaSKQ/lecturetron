@@ -203,10 +203,11 @@ device test. CUDA needs a real NVIDIA device for runtime qualification. The
 current AMD clean/noisy model matrix is recorded as diagnostic evidence; it is
 not a release qualification until the same matrix is repeated on the target
 NVIDIA and 4 GB hardware. Acoustic boundary refinement and Silero VAD remain
-open release gates. The prioritized Rust rewrite assessment, acceptance
-criteria, and one-directional compatibility policy are maintained in
-`docs/rust-rewrite-status.txt`; the detailed dated evidence ledger remains in
-the ignored working file `tmp/rust-rewrite-plan.md`.
+open release gates. The prioritized Rust rewrite assessment and acceptance
+criteria are maintained in `docs/rust-rewrite-status.txt`; the explicit
+Python-to-Rust compatibility matrix is in
+`docs/rust-compatibility-matrix.txt`; the detailed dated evidence ledger
+remains in the ignored working file `tmp/rust-rewrite-plan.md`.
 
 The current release-qualification harness is
 `scripts/qualify_rust.ps1`. It combines planner, cancellation/resume, CPU,
