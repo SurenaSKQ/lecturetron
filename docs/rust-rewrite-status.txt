@@ -168,6 +168,8 @@ Work:
 * Verify that a project reopened after an interrupted running job retains the
   run identity and completed chunks, then resumes by reusing matching cache
   entries.
+* Verify a failed schema migration leaves the last committed schema version
+  and project records readable.
 * Verify restart behavior after cancellation or failure during native inference
   for every qualified adapter.
 * Keep incomplete chunks retryable and completed chunks reusable when the
