@@ -5436,6 +5436,41 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn workspace_events_refresh_the_selected_project_snapshot(cx: &mut TestAppContext) {
+        let temporary_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp");
+        let project_root = tempfile::tempdir_in(temporary_root).expect("temporary project root");
+        let project = create_project(project_root.path(), "Event refresh smoke")
+            .expect("project creation succeeds");
+        let audio_path = project_root.path().join("lecture.wav");
+        std::fs::write(&audio_path, b"event source fixture").expect("source fixture exists");
+        let (workspace, visual) = cx.add_window_view(Workspace::new);
+
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.select_project(project.path.clone(), cx);
+            workspace.page = Page::Runs;
+        });
+        visual.run_until_parked();
+
+        let source = add_audio_source(&project.path, &audio_path, false)
+            .expect("source is added through shared ops");
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.consume_workspace_events(cx);
+        });
+
+        let refreshed = workspace.read_with(visual, |workspace, _cx| {
+            (
+                workspace
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.sources.len()),
+                workspace.selected_source_id.clone(),
+            )
+        });
+        assert_eq!(refreshed.0, Some(1));
+        assert_eq!(refreshed.1.as_deref(), Some(source.id.as_str()));
+    }
+
+    #[gpui::test]
     async fn clicking_transcript_segment_moves_the_shared_audio_playhead(cx: &mut TestAppContext) {
         let (workspace, visual) = cx.add_window_view(Workspace::new);
         let segment_id =
