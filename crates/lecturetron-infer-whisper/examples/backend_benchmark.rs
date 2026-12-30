@@ -6,7 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lecturetron_audio::stream_audio;
+use lecturetron_audio::{
+    AudioDenoiser, EnergyVad, EnergyVadConfig, PlannedChunk, SpeechRegion, plan_chunks,
+    stream_audio,
+};
+use lecturetron_config::EffectiveConfig;
 use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference, ModelId};
 use lecturetron_infer_whisper::{WhisperCppEngine, available_devices};
 use lecturetron_inference::{AsrEngine, AudioBlock, DecodeOptions};
@@ -24,12 +28,14 @@ struct BenchmarkResult {
     audio_range_ms: Option<AudioRange>,
     actual_device: ComputeApi,
     load_ms: u128,
+    source_audio_seconds: f64,
     audio_seconds: f64,
     inference_ms: u128,
     realtime_factor: f64,
     device_memory_baseline_bytes: Option<u64>,
     device_memory_peak_bytes: Option<u64>,
     device_memory_peak_delta_bytes: Option<u64>,
+    audio_chunks: usize,
     segment_count: usize,
     transcript: String,
 }
@@ -38,6 +44,16 @@ struct BenchmarkResult {
 struct AudioRange {
     start_ms: u64,
     end_ms: u64,
+}
+
+#[derive(Default)]
+struct InferenceStats {
+    source_samples: u64,
+    audio_samples: u64,
+    inference_ms: u128,
+    audio_chunks: usize,
+    segment_count: usize,
+    transcript: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -192,6 +208,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .and_then(|name| name.to_str())
         .and_then(ModelId::new)
         .ok_or("model filename must contain a valid UTF-8 model identifier")?;
+    let (source_sample_count, planned_chunks) = if audio_range_ms.is_none() {
+        let (sample_count, chunks) = analyze_source(audio_path)?;
+        (Some(sample_count), Some(chunks))
+    } else {
+        (None, None)
+    };
 
     let mut engine = WhisperCppEngine::new(model_id.clone(), preference);
     let memory_sampler = MemorySampler::start();
@@ -204,33 +226,54 @@ fn main() -> Result<(), Box<dyn Error>> {
     let actual_device = descriptor.actual_compute_api.clone();
     ensure_requested_device(&requested_device, &actual_device)?;
 
-    let mut audio_samples = 0_u64;
-    let mut inference_ms = 0_u128;
-    let mut segment_count = 0_usize;
-    let mut transcript = Vec::new();
-    stream_audio(audio_path, 30, |audio| {
-        let Some(audio) = select_audio_range(audio, audio_range_ms) else {
-            return Ok(());
-        };
-        audio_samples += audio.samples.len() as u64;
-        let inference_started = Instant::now();
-        let segments = engine
-            .transcribe(&audio, &decode_options)
-            .map_err(|error| error.to_string())?;
-        inference_ms += inference_started.elapsed().as_millis();
-        segment_count += segments.len();
-        transcript.extend(segments.into_iter().map(|segment| segment.text));
-        Ok(())
-    })?;
-    if audio_samples == 0 {
+    let mut stats = InferenceStats {
+        source_samples: source_sample_count.unwrap_or_default(),
+        ..InferenceStats::default()
+    };
+    if let Some(chunks) = planned_chunks {
+        transcribe_planned_audio(
+            &mut engine,
+            audio_path,
+            &chunks,
+            &decode_options,
+            &mut stats,
+        )?;
+    } else {
+        let config = EffectiveConfig::default();
+        let mut denoiser = AudioDenoiser::new(config.denoise, 16_000)?;
+        stream_audio(audio_path, 30, |audio| {
+            stats.source_samples += audio.samples.len() as u64;
+            if denoiser.is_active() && !denoiser.is_primed() {
+                denoiser
+                    .prime(&audio.samples)
+                    .map_err(|error| error.to_string())?;
+            }
+            let Some(audio) = select_audio_range(audio, audio_range_ms) else {
+                return Ok(());
+            };
+            let audio = if denoiser.is_active() {
+                AudioBlock {
+                    samples: denoiser
+                        .process(&audio.samples)
+                        .map_err(|error| error.to_string())?,
+                    ..audio
+                }
+            } else {
+                audio
+            };
+            transcribe_block(&mut engine, audio, &decode_options, &mut stats)
+        })?;
+    }
+    if stats.audio_samples == 0 {
         return Err("selected audio range does not overlap the source audio".into());
     }
     let (device_memory_baseline_bytes, device_memory_peak_delta_bytes) =
         memory_sampler.finish(&actual_device);
     engine.unload()?;
 
-    let audio_seconds = audio_samples as f64 / 16_000.0;
-    let inference_seconds = inference_ms as f64 / 1000.0;
+    let source_audio_seconds = stats.source_samples as f64 / 16_000.0;
+    let audio_seconds = stats.audio_samples as f64 / 16_000.0;
+    let inference_seconds = stats.inference_ms as f64 / 1000.0;
     let result = BenchmarkResult {
         schema_version: 1,
         adapter: "whisper_cpp",
@@ -242,16 +285,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         audio_range_ms,
         actual_device,
         load_ms,
+        source_audio_seconds,
         audio_seconds,
-        inference_ms,
+        inference_ms: stats.inference_ms,
         realtime_factor: inference_seconds / audio_seconds.max(f64::EPSILON),
         device_memory_baseline_bytes,
         device_memory_peak_bytes: device_memory_baseline_bytes
             .zip(device_memory_peak_delta_bytes)
             .map(|(baseline, delta)| baseline.saturating_add(delta)),
         device_memory_peak_delta_bytes,
-        segment_count,
-        transcript: transcript.join(" "),
+        audio_chunks: stats.audio_chunks,
+        segment_count: stats.segment_count,
+        transcript: stats.transcript.join(" "),
     };
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
@@ -309,6 +354,141 @@ fn select_audio_range(audio: AudioBlock, range: Option<AudioRange>) -> Option<Au
         sample_rate_hz: audio.sample_rate_hz,
         samples: audio.samples[from..to].to_vec(),
     })
+}
+
+fn analyze_source(path: &Path) -> Result<(u64, Vec<PlannedChunk>), Box<dyn Error>> {
+    let config = EffectiveConfig::default();
+    let chunking = &config.chunking;
+    let mut vad = EnergyVad::new(EnergyVadConfig {
+        window_ms: 30,
+        energy_floor_db: chunking.vad_energy_floor_db,
+        energy_relative_db: chunking.vad_energy_relative_db,
+        min_speech_ms: chunking.vad_min_speech_ms,
+        min_silence_ms: chunking.vad_min_silence_ms,
+        speech_pad_ms: chunking.vad_speech_pad_ms,
+        max_speech_seconds: 29.6,
+    })?;
+    let mut denoiser = AudioDenoiser::new(config.denoise, 16_000)?;
+    let sample_count = stream_audio(path, 30, |mut block| {
+        if denoiser.is_active() && !denoiser.is_primed() {
+            denoiser
+                .prime(&block.samples)
+                .map_err(|error| error.to_string())?;
+        }
+        if denoiser.is_active() {
+            block.samples = denoiser
+                .process(&block.samples)
+                .map_err(|error| error.to_string())?;
+        }
+        vad.push(&block).map_err(|error| error.to_string())?;
+        Ok(())
+    })?;
+    if sample_count == 0 {
+        return Err("audio source contains no samples".into());
+    }
+    let regions = vad.finish()?;
+    let chunks = plan_speech_chunks(sample_count, &regions)?;
+    Ok((sample_count, chunks))
+}
+
+fn plan_speech_chunks(
+    sample_count: u64,
+    regions: &[SpeechRegion],
+) -> Result<Vec<PlannedChunk>, Box<dyn Error>> {
+    if regions.is_empty() {
+        return Err("no speech detected; pass an explicit range to benchmark this audio".into());
+    }
+    let duration = sample_count as f64 / 16_000.0;
+    let config = EffectiveConfig::default();
+    Ok(plan_chunks(regions, duration, &config.chunking, 30.0)?.chunks)
+}
+
+fn transcribe_block(
+    engine: &mut WhisperCppEngine,
+    audio: AudioBlock,
+    options: &DecodeOptions,
+    stats: &mut InferenceStats,
+) -> Result<(), String> {
+    stats.audio_samples += audio.samples.len() as u64;
+    let inference_started = Instant::now();
+    let segments = engine
+        .transcribe(&audio, options)
+        .map_err(|error| error.to_string())?;
+    stats.inference_ms += inference_started.elapsed().as_millis();
+    stats.audio_chunks += 1;
+    stats.segment_count += segments.len();
+    stats
+        .transcript
+        .extend(segments.into_iter().map(|segment| segment.text));
+    Ok(())
+}
+
+fn transcribe_planned_audio(
+    engine: &mut WhisperCppEngine,
+    path: &Path,
+    chunks: &[PlannedChunk],
+    options: &DecodeOptions,
+    stats: &mut InferenceStats,
+) -> Result<(), Box<dyn Error>> {
+    let mut next_chunk = 0;
+    let mut chunk_samples = Vec::new();
+    let config = EffectiveConfig::default();
+    let mut denoiser = AudioDenoiser::new(config.denoise, 16_000)?;
+    stream_audio(path, 30, |block| {
+        if denoiser.is_active() && !denoiser.is_primed() {
+            denoiser
+                .prime(&block.samples)
+                .map_err(|error| error.to_string())?;
+        }
+        let block_start = block.start_seconds;
+        let block_end = block_start + block.duration_seconds();
+        while let Some(chunk) = chunks.get(next_chunk).copied() {
+            if chunk.audio_start_seconds >= block_end - 1e-9 {
+                break;
+            }
+            if chunk.audio_end_seconds <= block_start + 1e-9 {
+                next_chunk += 1;
+                continue;
+            }
+            let rate = f64::from(block.sample_rate_hz);
+            let from = ((chunk.audio_start_seconds - block_start).max(0.0) * rate).round() as usize;
+            let to = ((chunk.audio_end_seconds - block_start).min(block.duration_seconds()) * rate)
+                .round()
+                .clamp(0.0, block.samples.len() as f64) as usize;
+            if from < to {
+                chunk_samples.extend_from_slice(&block.samples[from.min(to)..to]);
+            }
+            if chunk.audio_end_seconds <= block_end + 1e-9 {
+                let samples = std::mem::take(&mut chunk_samples);
+                let samples = if denoiser.is_active() {
+                    denoiser
+                        .process(&samples)
+                        .map_err(|error| error.to_string())?
+                } else {
+                    samples
+                };
+                transcribe_block(
+                    engine,
+                    AudioBlock {
+                        block_id: format!("benchmark-{:08}", chunk.ordinal),
+                        start_seconds: chunk.audio_start_seconds,
+                        sample_rate_hz: block.sample_rate_hz,
+                        samples,
+                    },
+                    options,
+                    stats,
+                )?;
+                next_chunk += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    if next_chunk != chunks.len() || !chunk_samples.is_empty() {
+        return Err("audio stream ended before all planned chunks were read".into());
+    }
+    Ok(())
 }
 
 fn parse_device(value: &str) -> Result<DevicePreference, Box<dyn Error>> {
@@ -415,6 +595,27 @@ mod tests {
                 })
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn speech_planning_rejects_silence_and_keeps_chunks_within_model_window() {
+        assert!(plan_speech_chunks(90 * 16_000, &[]).is_err());
+
+        let chunks = plan_speech_chunks(
+            90 * 16_000,
+            &[SpeechRegion {
+                start_seconds: 2.0,
+                end_seconds: 75.0,
+            }],
+        )
+        .expect("speech gets a bounded chunk plan");
+
+        assert!(chunks.len() >= 3);
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.audio_end_seconds - chunk.audio_start_seconds <= 30.0)
         );
     }
 

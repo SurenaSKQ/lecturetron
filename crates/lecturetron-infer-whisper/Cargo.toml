@@ -24,6 +24,7 @@ name = "backend_benchmark"
 required-features = ["whisper-cpp"]
 
 [dev-dependencies]
+lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-audio = { path = "../lecturetron-audio" }
 serde.workspace = true
 serde_json = "1.0"
