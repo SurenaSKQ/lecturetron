@@ -771,6 +771,99 @@ mod tests {
     }
 
     #[test]
+    fn failed_multi_format_write_removes_outputs_written_before_failure() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let output_dir = root.path().join("exports");
+        fs::create_dir_all(&output_dir).expect("output directory");
+        let occupied_staging = output_dir.join(".deadbeef.srt.tmp");
+        fs::write(&occupied_staging, b"pre-existing staging file").expect("staging file");
+        let snapshot = snapshot();
+        let formats = [ExportFormat::Text, ExportFormat::Srt];
+
+        let result = write_formats(
+            &snapshot,
+            &snapshot.segments,
+            &formats,
+            &output_dir,
+            "deadbeef-export",
+            &ExportSettings::default(),
+        );
+
+        assert!(matches!(result, Err(ExportError::Io(_))));
+        assert!(!output_dir.join("lecturetron-deadbeef.txt").exists());
+        assert!(occupied_staging.exists());
+    }
+
+    #[test]
+    fn failed_export_is_recorded_without_publishing_files() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project_summary = ProjectStore::create(root.path().join("projects"), "Export failure")
+            .expect("project creation");
+        let mut project = ProjectStore::open(&project_summary.path).expect("project opens");
+        let run_id = project
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("fixture"),
+                model_artifact_path: None,
+                engine_id: Some("fake"),
+                actual_device_json: None,
+                effective_config_json: "{}",
+                source_digest: "source",
+                plan_fingerprint: "plan",
+            })
+            .expect("run starts");
+        let segments = [segment("failed-export", 0.0, 1.0, "سلام")];
+        project
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 1.0,
+                    segments: &segments,
+                    elapsed_ms: 10,
+                    error: None,
+                    cache_key: "key-0",
+                },
+            )
+            .expect("chunk persists");
+        project
+            .finish_run(&run_id, "complete", 10, None)
+            .expect("run completes");
+        let revision_id = project
+            .runs()
+            .expect("runs load")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .and_then(|run| run.output_revision_id)
+            .expect("engine revision exists");
+        let output_blocker = root.path().join("output-blocker");
+        fs::write(&output_blocker, b"a file, not a directory").expect("blocker file");
+
+        let result = export_revision(ExportRequest {
+            project_path: &project_summary.path,
+            revision_id: revision_id.as_str(),
+            output_dir: &output_blocker,
+            formats: &[ExportFormat::Text],
+            range_ms: None,
+            captions: ExportSettings::default(),
+        });
+
+        assert!(matches!(result, Err(ExportError::Io(_))));
+        let history = export_history(&project_summary.path).expect("export history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].state, "failed");
+        assert!(
+            history[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| !error.is_empty())
+        );
+        assert!(history[0].files.is_empty());
+        assert!(output_blocker.is_file());
+    }
+
+    #[test]
     fn export_writes_a_selected_revision_range_and_records_history() {
         let root = tempfile::tempdir().expect("temporary root");
         let project_summary = ProjectStore::create(root.path().join("projects"), "Export test")
