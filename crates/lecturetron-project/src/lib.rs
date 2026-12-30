@@ -1983,6 +1983,21 @@ impl ProjectStore {
         Ok(())
     }
 
+    /// Cancels an unpublished draft while keeping its snapshot for history.
+    pub fn cancel_revision(&mut self, revision_id: &RevisionId) -> Result<(), ProjectError> {
+        let changed = self.connection.execute(
+            "UPDATE revisions SET status='cancelled' WHERE id=?1 AND \
+             project_id=(SELECT id FROM projects LIMIT 1) AND status='draft'",
+            [revision_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(ProjectError::InvalidRunData(
+                "only a draft revision from this project can be cancelled".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Lists review notes and flags for one revision in creation order.
     pub fn review_items(
         &self,

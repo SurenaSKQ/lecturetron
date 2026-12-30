@@ -451,3 +451,17 @@ pub fn publish_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Re
     );
     Ok(())
 }
+
+/// Cancels one editable transcript draft and preserves it in revision history.
+pub fn cancel_revision(project_path: impl AsRef<Path>, revision_id: &str) -> Result<(), OpsError> {
+    let project_path = project_path.as_ref();
+    let revision_id = RevisionId::new(revision_id).ok_or(OpsError::EmptyIdentifier)?;
+    let mut project = ProjectStore::open(project_path)?;
+    project.cancel_revision(&revision_id)?;
+    publish_workspace_event(
+        project_path,
+        WorkspaceEventKind::Revision,
+        Some(revision_id.as_str().to_owned()),
+    );
+    Ok(())
+}

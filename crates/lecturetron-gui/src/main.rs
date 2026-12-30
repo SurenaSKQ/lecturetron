@@ -38,15 +38,15 @@ use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
     ModelFetchProgress, ProfileSummary, RevisionDiff, RevisionEditHistoryState, RunControl,
     RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceEvent, WorkspaceEventKind,
-    WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
-    configure_http_asr, create_draft_revision, create_project, delete_revision_segment,
-    discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revisions, fetch_model_variant_with_control, find_local_model_artifact,
-    import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
-    model_id_for_artifact_path, model_variants_for_device, model_variants_for_request,
-    preview_source_plan, profile_catalog, project_effective_config, project_source_path,
-    project_waveform_snapshot, publish_revision, redo_revision_edit, reexport, relink_audio_source,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    WorkspaceSnapshot, add_audio_source, add_revision_review_item, cancel_revision,
+    compare_revisions, configure_http_asr, create_draft_revision, create_project,
+    delete_revision_segment, discover_http_asr_models, doctor_report, edit_revision_segment,
+    effective_config, export_history, export_revisions, fetch_model_variant_with_control,
+    find_local_model_artifact, import_python_project, list_projects, list_runs,
+    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_device,
+    model_variants_for_request, preview_source_plan, profile_catalog, project_effective_config,
+    project_source_path, project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
+    relink_audio_source, resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
     set_project_config, split_revision_segment, subscribe_workspace_events,
     transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
@@ -443,6 +443,7 @@ struct Workspace {
     run_active: bool,
     run_control: Option<RunControl>,
     run_model_picker_open: bool,
+    revision_picker_open: bool,
     revisions: Vec<RevisionSummary>,
     transcript: Option<RevisionSnapshot>,
     selected_segment_id: Option<String>,
@@ -562,6 +563,7 @@ impl Workspace {
             run_active: false,
             run_control: None,
             run_model_picker_open: false,
+            revision_picker_open: false,
             revisions: Vec::new(),
             transcript: None,
             selected_segment_id: None,
@@ -899,13 +901,18 @@ impl Workspace {
             .sources
             .iter()
             .find(|source| source.id.as_str() == source_id)?;
-        self.revisions.iter().find_map(|revision| {
-            let run_id = revision.source_run_id.as_ref()?;
-            self.runs
-                .iter()
-                .any(|run| run.id == *run_id && run.source_digest == source.digest)
-                .then(|| revision.id.as_str().to_owned())
-        })
+        self.revisions
+            .iter()
+            .filter(|revision| revision.status == "engine")
+            .filter(|revision| {
+                revision.source_run_id.as_ref().is_some_and(|run_id| {
+                    self.runs
+                        .iter()
+                        .any(|run| run.id == *run_id && run.source_digest == source.digest)
+                })
+            })
+            .max_by_key(|revision| revision.created_at)
+            .map(|revision| revision.id.as_str().to_owned())
     }
 
     fn sync_transcript_to_audio_source(&mut self, cx: &mut Context<Self>) {
@@ -1248,6 +1255,7 @@ impl Workspace {
         self.range_start_seconds = None;
         self.range_end_seconds = None;
         self.loop_range_enabled = false;
+        self.revision_picker_open = false;
         self.selected_segment_id = None;
         self.segment_offset = 0;
         self.sync_transcript_to_audio_source(cx);

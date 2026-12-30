@@ -1,6 +1,30 @@
 use super::*;
 
 impl Workspace {
+    pub(super) fn cancel_transcript_draft(
+        &mut self,
+        path: &std::path::Path,
+        id: &str,
+        parent_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        match cancel_revision(path, id) {
+            Ok(()) => {
+                self.error = None;
+                match revision_catalog(path) {
+                    Ok(revisions) => self.revisions = revisions,
+                    Err(error) => {
+                        self.error = Some(format!("Could not refresh revisions: {error}"));
+                    }
+                }
+                self.select_transcript_revision(path, parent_id, cx);
+            }
+            Err(error) => self.error = Some(format!("Could not cancel draft: {error}")),
+        }
+        self.revision_picker_open = false;
+        cx.notify();
+    }
+
     pub(super) fn publish_transcript_revision(
         &mut self,
         path: &std::path::Path,

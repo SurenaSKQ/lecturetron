@@ -27,9 +27,9 @@ pub use model_fetch::{
 };
 pub use revisions::{
     RevisionChangeKind, RevisionDiff, SegmentRevisionChange, add_revision_review_item,
-    compare_revisions, create_draft_revision, create_normalized_revision, delete_revision_segment,
-    edit_revision_segment, merge_revision_segments, publish_revision, redo_revision_edit,
-    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    cancel_revision, compare_revisions, create_draft_revision, create_normalized_revision,
+    delete_revision_segment, edit_revision_segment, merge_revision_segments, publish_revision,
+    redo_revision_edit, resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, split_revision_segment,
     undo_revision_edit,
 };

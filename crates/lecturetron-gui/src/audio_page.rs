@@ -71,80 +71,8 @@ impl Workspace {
             .child(label)
     }
 
-    fn audio_source_selector(
-        &self,
-        snapshot: &WorkspaceSnapshot,
-        selected_source_id: &str,
-        c: Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(7.))
-            .min_w_0()
-            .px(px(16.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(rgb(c.line))
-            .child(div().text_color(rgb(c.muted)).child("Audio source"))
-            .child(
-                div()
-                    .id("audio-source-list")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.))
-                            .children(snapshot.sources.iter().map(|item| {
-                                let source_id = item.id.as_str().to_owned();
-                                let keyboard_source_id = source_id.clone();
-                                let selected = item.id.as_str() == selected_source_id;
-                                div()
-                                    .id(format!("select-audio-source-{}", item.id.as_str()))
-                                    .flex_shrink_0()
-                                    .px(px(9.))
-                                    .py(px(5.))
-                                    .border_1()
-                                    .border_color(rgb(if selected { c.blue } else { c.line }))
-                                    .bg(rgb(if selected { c.selected } else { c.paper }))
-                                    .when(!selected, |this| {
-                                        this.hover(|style| style.bg(rgb(c.hover)))
-                                    })
-                                    .cursor_pointer()
-                                    .focusable()
-                                    .focus_visible(|style| {
-                                        style.border_2().border_color(rgb(c.blue))
-                                    })
-                                    .aria_label(format!(
-                                        "Select audio source {}{}",
-                                        item.original_name,
-                                        if selected { ", selected" } else { "" }
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_audio_source(&source_id, cx);
-                                    }))
-                                    .on_key_down(cx.listener(
-                                        move |this, event: &KeyDownEvent, _, cx| {
-                                            if is_activation_key(&event.keystroke.key) {
-                                                this.select_audio_source(&keyboard_source_id, cx);
-                                            }
-                                        },
-                                    ))
-                                    .child(item.original_name.clone())
-                            })),
-                    ),
-            )
-    }
-
     pub(super) fn audio_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let Some(snapshot) = self.snapshot.as_ref() else {
+        let Some(_snapshot) = self.snapshot.as_ref() else {
             return self
                 .placeholder_page(
                     c,
@@ -168,7 +96,6 @@ impl Workspace {
             } else {
                 "Waveform is not available. Retry the analysis from this page."
             };
-            let selected_source_id = source.id.as_str().to_owned();
             return div()
                 .id("audio-waveform-loading-workspace")
                 .size_full()
@@ -195,9 +122,6 @@ impl Workspace {
                                 .child(format!("{} · waveform loading", source.original_name)),
                         ),
                 )
-                .when(snapshot.sources.len() > 1, |this| {
-                    this.child(self.audio_source_selector(snapshot, &selected_source_id, c, cx))
-                })
                 .child(
                     div()
                         .px(px(16.))
@@ -328,14 +252,39 @@ impl Workspace {
             .playback
             .as_ref()
             .is_some_and(AudioPlayback::is_playing);
-        let selected_source_id = source.id.as_str().to_owned();
         let current_revision_id = transcript.map(|item| item.revision.id.as_str().to_owned());
         let current_is_draft = transcript.is_some_and(|item| item.revision.status == "draft");
-        let engine_revision_id = self
+        let current_parent_revision_id = transcript.and_then(|item| {
+            item.revision
+                .parent_revision_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+        });
+        let engine_revision_id = self.revision_id_for_source(source.id.as_str());
+        let source_revisions: Vec<_> = self
             .revisions
             .iter()
-            .find(|revision| revision.status == "engine")
-            .map(|revision| revision.id.as_str().to_owned());
+            .filter(|revision| {
+                engine_revision_id.as_ref().is_some_and(|engine_id| {
+                    revision.id.as_str() == engine_id
+                        || revision
+                            .source_revision_id
+                            .as_ref()
+                            .is_some_and(|source_id| source_id.as_str() == engine_id)
+                })
+            })
+            .collect();
+        let current_revision_label = source_revisions
+            .iter()
+            .find(|revision| current_revision_id.as_deref() == Some(revision.id.as_str()))
+            .map(|revision| {
+                if revision.status == "engine" {
+                    format!("Engine output · {}", revision.name)
+                } else {
+                    format!("{} · {}", revision.name, revision.status)
+                }
+            })
+            .unwrap_or_else(|| "No transcript revision selected".to_owned());
         div()
             .id("audio-workspace")
             .size_full()
@@ -374,9 +323,6 @@ impl Workspace {
                         format_timestamp(duration)
                     ))),
             )
-            .when(snapshot.sources.len() > 1, |this| {
-                this.child(self.audio_source_selector(snapshot, &selected_source_id, c, cx))
-            })
             .when(self.waveform_loading, |this| {
                 this.child(
                     div()
@@ -787,44 +733,91 @@ impl Workspace {
                     .border_color(rgb(c.line))
                     .child(
                         div()
-                            .id("audio-transcript-revisions")
+                            .id("audio-revision-picker")
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.))
-                            .overflow_x_scroll()
-                            .children(self.revisions.iter().map(|revision| {
-                                let path = self.selected.clone();
-                                let id = revision.id.as_str().to_owned();
-                                let key_path = path.clone();
-                                let key_id = id.clone();
-                                let active = current_revision_id.as_deref() == Some(id.as_str());
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
                                 div()
-                                    .id(format!("audio-revision-{}", revision.id.as_str()))
-                                    .flex_shrink_0()
-                                    .px(px(9.))
-                                    .py(px(5.))
-                                    .bg(rgb(if active { c.selected } else { c.paper }))
+                                    .id("audio-revision-picker-trigger")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .px(px(10.))
+                                    .py(px(7.))
                                     .border_1()
-                                    .border_color(rgb(if active { c.blue } else { c.line }))
+                                    .border_color(rgb(c.line))
+                                    .bg(rgb(c.paper))
                                     .cursor_pointer()
                                     .focusable()
                                     .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                                    .aria_label(format!("Open transcript revision {}, {}", revision.name, revision.status))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(path) = &path {
-                                            this.select_transcript_revision(path, &id, cx);
+                                    .aria_label(format!("Choose transcript revision for {}", source.original_name))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.revision_picker_open = !this.revision_picker_open;
+                                        cx.notify();
+                                    }))
+                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.revision_picker_open = !this.revision_picker_open;
+                                            cx.notify();
                                         }
                                     }))
-                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                        if is_activation_key(&event.keystroke.key)
-                                            && let Some(path) = &key_path
-                                        {
-                                            this.select_transcript_revision(path, &key_id, cx);
-                                        }
-                                    }))
-                                    .child(format!("{} · {}", revision.name, revision.status))
-                            })),
+                                    .child(current_revision_label)
+                                    .child(if self.revision_picker_open { "▴" } else { "▾" }),
+                            )
+                            .when(self.revision_picker_open, |this| {
+                                this.child(
+                                    div()
+                                        .id("audio-revision-picker-options")
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .p(px(4.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .bg(rgb(c.paper))
+                                        .children(source_revisions.iter().map(|revision| {
+                                            let path = self.selected.clone();
+                                            let id = revision.id.as_str().to_owned();
+                                            let key_path = path.clone();
+                                            let key_id = id.clone();
+                                            let active = current_revision_id.as_deref() == Some(id.as_str());
+                                            let label = if revision.status == "engine" {
+                                                format!("Engine output · {}", revision.name)
+                                            } else {
+                                                format!("{} · {}", revision.name, revision.status)
+                                            };
+                                            div()
+                                                .id(format!("audio-revision-option-{}", revision.id.as_str()))
+                                                .px(px(9.))
+                                                .py(px(6.))
+                                                .bg(rgb(if active { c.selected } else { c.paper }))
+                                                .cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                                .aria_label(format!("Open transcript revision {label}"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(path) = &path {
+                                                        this.select_transcript_revision(path, &id, cx);
+                                                    }
+                                                    this.revision_picker_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        if let Some(path) = &key_path {
+                                                            this.select_transcript_revision(path, &key_id, cx);
+                                                        }
+                                                        this.revision_picker_open = false;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(label)
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -888,6 +881,52 @@ impl Workspace {
                                             .child("Create draft"),
                                     )
                                 }
+                            })
+                            .when(current_is_draft, |this| {
+                                this.when_some(current_revision_id.as_ref(), |this, id| {
+                                    this.when_some(current_parent_revision_id.as_ref(), |this, parent_id| {
+                                        let path = self.selected.clone();
+                                        let revision_id = id.clone();
+                                        let parent_revision_id = parent_id.clone();
+                                        let key_path = path.clone();
+                                        let key_revision_id = revision_id.clone();
+                                        let key_parent_revision_id = parent_revision_id.clone();
+                                        this.child(
+                                            div()
+                                                .id("audio-cancel-draft")
+                                                .px(px(9.))
+                                                .py(px(5.))
+                                                .border_1()
+                                                .border_color(rgb(c.line))
+                                                .cursor_pointer()
+                                                .focusable()
+                                                .aria_label("Cancel this transcript draft and return to its parent revision")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(path) = &path {
+                                                        this.cancel_transcript_draft(
+                                                            path,
+                                                            &revision_id,
+                                                            &parent_revision_id,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                    if is_activation_key(&event.keystroke.key)
+                                                        && let Some(path) = &key_path
+                                                    {
+                                                        this.cancel_transcript_draft(
+                                                            path,
+                                                            &key_revision_id,
+                                                            &key_parent_revision_id,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child("Cancel draft"),
+                                        )
+                                    })
+                                })
                             })
                             .when_some(engine_revision_id.as_ref().filter(|id| {
                                 current_revision_id.as_deref().is_some_and(|current| current != id.as_str())
