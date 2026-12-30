@@ -2,6 +2,7 @@ mod audio_page;
 mod audio_playback;
 mod design;
 mod exports_page;
+mod models_page;
 mod overview_page;
 mod run_center;
 mod settings_page;
@@ -40,7 +41,7 @@ use lecturetron_ops::{
     WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
     configure_http_asr, create_draft_revision, create_project, delete_revision_segment,
     discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revision, fetch_model_variant_with_progress, import_python_project,
+    export_history, export_revision, fetch_model_variant_with_control, import_python_project,
     list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
     model_variants_for_device, model_variants_for_request, preview_source_plan, profile_catalog,
     project_effective_config, project_source_path, project_waveform_snapshot, publish_revision,
@@ -57,6 +58,7 @@ use lecturetron_project::{
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -70,6 +72,14 @@ enum Page {
     Runs,
     Exports,
     Settings,
+    Models,
+}
+
+#[derive(Clone)]
+struct PendingModelRun {
+    project_path: PathBuf,
+    resume_run_id: Option<String>,
+    range_ms: Option<(i64, i64)>,
 }
 
 const AUDIO_SEGMENT_PAGE_SIZE: usize = 200;
@@ -137,6 +147,15 @@ fn workspace_shortcut_allowed(text_input_focused: bool, command: bool, key: &str
     !text_input_focused || (command && key == "s")
 }
 
+fn catalog_contains_model(catalog: Option<&ModelCatalogReport>, model_id: &str) -> bool {
+    catalog.is_some_and(|catalog| {
+        catalog
+            .variants
+            .iter()
+            .any(|variant| variant.id == model_id)
+    })
+}
+
 fn failed_chunk_range(state: &str, start_ms: i64, end_ms: i64) -> Option<(i64, i64)> {
     (state == "failed" && start_ms >= 0 && end_ms > start_ms).then_some((start_ms, end_ms))
 }
@@ -153,7 +172,7 @@ enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, &'static str); 13] = [
+    const ALL: [(Self, &'static str); 14] = [
         (Self::NewProject, "Create project"),
         (Self::ImportPython, "Import Python project"),
         (Self::AddAudio, "Add or import audio"),
@@ -167,6 +186,7 @@ impl PaletteCommand {
         (Self::Page(Page::Runs), "Go to Runs"),
         (Self::Page(Page::Exports), "Go to Exports"),
         (Self::Page(Page::Settings), "Go to Settings"),
+        (Self::Page(Page::Models), "Open Models Hub"),
     ];
 
     fn matching(query: &str) -> Vec<(Self, &'static str)> {
@@ -179,7 +199,7 @@ impl PaletteCommand {
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 7] = [
+    const ALL: [(Self, &'static str, &'static str); 8] = [
         (Self::Projects, "PR", "Projects"),
         (Self::Overview, "OV", "Overview"),
         (Self::Transcript, "TX", "Transcript"),
@@ -187,6 +207,7 @@ impl Page {
         (Self::Runs, "RN", "Runs"),
         (Self::Exports, "EX", "Exports"),
         (Self::Settings, "ST", "Settings"),
+        (Self::Models, "ML", "Models Hub"),
     ];
 
     fn title(self) -> &'static str {
@@ -205,6 +226,7 @@ impl Page {
             "5" => Some(Self::Runs),
             "6" => Some(Self::Exports),
             "7" => Some(Self::Settings),
+            "8" => Some(Self::Models),
             _ => None,
         }
     }
@@ -367,6 +389,8 @@ struct Workspace {
     model_fetch_progress: Option<ModelFetchProgress>,
     model_fetch_status: Option<String>,
     model_fetch_active: bool,
+    model_fetch_cancel: Option<Arc<AtomicBool>>,
+    model_fetch_run: Option<PendingModelRun>,
     downloaded_model: Option<(String, PathBuf)>,
     project_creation_open: bool,
     project_name_input: Entity<InputState>,
@@ -425,7 +449,7 @@ impl Workspace {
             export_formats: [true, true, false, false, false, false],
             selected_export_revision: None,
             diagnostics: None,
-            model_catalog: None,
+            model_catalog: Some(model_catalog()),
             profiles: Vec::new(),
             effective_config: None,
             project_config: None,
@@ -474,6 +498,8 @@ impl Workspace {
             model_fetch_progress: None,
             model_fetch_status: None,
             model_fetch_active: false,
+            model_fetch_cancel: None,
+            model_fetch_run: None,
             downloaded_model: None,
             project_creation_open: false,
             project_name_input,
@@ -932,6 +958,15 @@ impl Workspace {
     }
 
     fn fetch_model(&mut self, variant_id: String, cx: &mut Context<Self>) {
+        self.fetch_model_for_run(variant_id, None, cx);
+    }
+
+    fn fetch_model_for_run(
+        &mut self,
+        variant_id: String,
+        pending_run: Option<PendingModelRun>,
+        cx: &mut Context<Self>,
+    ) {
         if self.model_fetch_active {
             self.error = Some("A model download is already in progress.".to_owned());
             cx.notify();
@@ -940,19 +975,24 @@ impl Workspace {
         let progress = Arc::new(Mutex::new(None::<ModelFetchProgress>));
         let result = Arc::new(Mutex::new(None::<Result<PathBuf, String>>));
         self.model_fetch_active = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.model_fetch_cancel = Some(Arc::clone(&cancel));
+        self.model_fetch_run = pending_run.clone();
         self.model_fetch_status = Some(format!("Preparing download for {variant_id}…"));
         self.model_fetch_progress = None;
         self.downloaded_model = None;
         self.error = None;
         let worker_progress = Arc::clone(&progress);
         let worker_result = Arc::clone(&result);
+        let worker_cancel = Arc::clone(&cancel);
         cx.spawn(async move |this, cx| {
             let worker_id = variant_id.clone();
             let worker = cx.background_spawn(async move {
-                let outcome = fetch_model_variant_with_progress(&worker_id, "models", |snapshot| {
+                let outcome = fetch_model_variant_with_control(&worker_id, "models", |snapshot| {
                     if let Ok(mut latest) = worker_progress.lock() {
                         *latest = Some(snapshot);
                     }
+                    !worker_cancel.load(Ordering::Relaxed)
                 })
                 .map(|summary| summary.path)
                 .map_err(|error| error.to_string());
@@ -997,18 +1037,46 @@ impl Workspace {
             let final_result = result.lock().ok().and_then(|mut value| value.take());
             this.update(cx, |workspace, cx| {
                 workspace.model_fetch_active = false;
+                workspace.model_fetch_cancel = None;
                 match final_result {
                     Some(Ok(path)) => {
                         workspace.model_fetch_status =
                             Some(format!("Downloaded {} to {}", variant_id, path.display()));
                         workspace.downloaded_model = Some((variant_id, path));
                         workspace.error = None;
+                        if let Some(pending_run) = workspace.model_fetch_run.take()
+                        {
+                            if workspace.selected.as_ref() == Some(&pending_run.project_path) {
+                                let path = workspace
+                                    .downloaded_model
+                                    .as_ref()
+                                    .map(|(_, path)| path.clone());
+                                if let Some(path) = path {
+                                    workspace.start_run(
+                                        path,
+                                        pending_run.resume_run_id,
+                                        pending_run.range_ms,
+                                        cx,
+                                    );
+                                }
+                            } else {
+                                workspace.notice = Some(
+                                    "Model is ready. Select the original project to start its queued run.".to_owned(),
+                                );
+                            }
+                        }
                     }
                     Some(Err(error)) => {
+                        workspace.model_fetch_run = None;
                         workspace.model_fetch_status = None;
-                        workspace.error = Some(format!("Could not download model: {error}"));
+                        workspace.error = if error.contains("cancelled") {
+                            Some("Model download cancelled. No run was started.".to_owned())
+                        } else {
+                            Some(format!("Could not download or verify model: {error}"))
+                        };
                     }
                     None => {
+                        workspace.model_fetch_run = None;
                         workspace.model_fetch_status = None;
                         workspace.error = Some("Model download ended without a result.".to_owned());
                     }
@@ -1019,6 +1087,14 @@ impl Workspace {
         })
         .detach_and_log_err(cx);
         cx.notify();
+    }
+
+    fn cancel_model_fetch(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.model_fetch_cancel {
+            cancel.store(true, Ordering::Relaxed);
+            self.model_fetch_status = Some("Cancelling model download…".to_owned());
+            cx.notify();
+        }
     }
 
     fn select_audio_source(&mut self, source_id: &str, cx: &mut Context<Self>) {
@@ -1515,6 +1591,42 @@ impl Workspace {
             .map_or(Runtime::Auto, |config| config.model.runtime);
         if run_uses_http_asr(runtime, saved_engine_id) {
             self.start_run(PathBuf::new(), resume_run_id, range_ms, cx);
+            return;
+        }
+        let configured_model_id = resume_run_id
+            .as_deref()
+            .and_then(|run_id| self.runs.iter().find(|run| run.id.as_str() == run_id))
+            .and_then(|run| run.model_id.as_deref())
+            .or_else(|| {
+                self.effective_config
+                    .as_ref()
+                    .and_then(|config| config.model.model_id.as_deref())
+            });
+        if let Some(variant_id) = configured_model_id
+            && catalog_contains_model(self.model_catalog.as_ref(), variant_id)
+        {
+            let Some(project_path) = self.selected.clone() else {
+                self.error = Some("Select a project before starting a run.".to_owned());
+                cx.notify();
+                return;
+            };
+            self.fetch_model_for_run(
+                variant_id.to_owned(),
+                Some(PendingModelRun {
+                    project_path,
+                    resume_run_id,
+                    range_ms,
+                }),
+                cx,
+            );
+            return;
+        }
+        if configured_model_id.is_none() {
+            self.navigate_to(Page::Models, cx);
+            self.notice = Some(
+                "Choose a catalog model in Models Hub, then start the run again. You can also select a local artifact from Settings.".to_owned(),
+            );
+            cx.notify();
             return;
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -3134,6 +3246,36 @@ impl Workspace {
             .child(div().text_color(rgb(c.muted)).child(title))
             .child(div().w(px(1.)).h(px(20.)).bg(rgb(c.line)))
             .child(div().child(self.page.title()))
+            .when(self.model_fetch_active, |this| {
+                let status = self
+                    .model_fetch_status
+                    .clone()
+                    .unwrap_or_else(|| "Downloading model…".to_owned());
+                this.child(
+                    div()
+                        .text_size(px(TYPE_MICRO))
+                        .text_color(rgb(c.blue))
+                        .child(status),
+                )
+                .child(
+                    div()
+                        .id("topbar-cancel-model-download")
+                        .px(px(8.))
+                        .py(px(4.))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .cursor_pointer()
+                        .focusable()
+                        .aria_label("Cancel model download")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_model_fetch(cx)))
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                            if is_activation_key(&event.keystroke.key) {
+                                this.cancel_model_fetch(cx);
+                            }
+                        }))
+                        .child("Cancel"),
+                )
+            })
             .child(
                 div()
                     .id("new-project-action")
@@ -3442,6 +3584,7 @@ impl Workspace {
             Page::Runs => self.runs_page(c, cx),
             Page::Exports => self.exports_page(c, cx),
             Page::Settings => self.settings_page(c, window, cx),
+            Page::Models => self.models_page(c, cx),
         };
         div()
             .id("workspace-page")
@@ -3843,7 +3986,7 @@ impl Workspace {
                     .text_size(px(TYPE_MICRO))
                     .text_color(rgb(c.muted))
                     .child(format!(
-                        "COMMAND PALETTE · {} · Ctrl/⌘ P to close · Ctrl/⌘+1–7 switch pages",
+                        "COMMAND PALETTE · {} · Ctrl/⌘ P to close · Ctrl/⌘+1–8 switch pages",
                         if self.command_palette_query.is_empty() {
                             "Type to search".to_owned()
                         } else {
@@ -6126,7 +6269,7 @@ mod tests {
         assert_eq!(Page::from_shortcut_key("5"), Some(Page::Runs));
         assert_eq!(Page::from_shortcut_key("6"), Some(Page::Exports));
         assert_eq!(Page::from_shortcut_key("7"), Some(Page::Settings));
-        assert_eq!(Page::from_shortcut_key("8"), None);
+        assert_eq!(Page::from_shortcut_key("8"), Some(Page::Models));
     }
 
     #[test]
@@ -6475,6 +6618,20 @@ mod tests {
         assert!(!run_uses_http_asr(Runtime::Auto, Some("wavo")));
         assert!(!run_uses_http_asr(Runtime::Http, Some("wavo")));
         assert!(!run_uses_http_asr(Runtime::Auto, None));
+    }
+
+    #[test]
+    fn configured_catalog_models_route_through_verified_downloads() {
+        let catalog = model_catalog();
+        assert!(catalog_contains_model(
+            Some(&catalog),
+            "whisper-cpp-tiny-q8_0"
+        ));
+        assert!(!catalog_contains_model(
+            Some(&catalog),
+            "custom-local-model"
+        ));
+        assert!(!catalog_contains_model(None, "whisper-cpp-tiny-q8_0"));
     }
 
     #[test]
