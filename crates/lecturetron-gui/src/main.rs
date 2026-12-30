@@ -3578,11 +3578,13 @@ impl Workspace {
     fn project_creation_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()
             .id("project-creation")
+            .debug_selector(|| "project-creation-scroll".to_owned())
             .size_full()
             .flex()
             .flex_col()
             .p(px(SPACE_PAGE))
             .gap(px(14.))
+            .overflow_y_scroll()
             .child(
                 div()
                     .text_size(px(TYPE_SECTION))
@@ -3650,6 +3652,7 @@ impl Workspace {
                                     .child("Browse files…"),
                             ),
                     )
+                    .child(self.project_creation_actions(c, cx))
                     .child(
                         div()
                             .mt(px(8.))
@@ -3672,6 +3675,7 @@ impl Workspace {
                                         .unwrap_or_else(|| path.display().to_string());
                                     div()
                                         .id(format!("project-audio-{index}"))
+                                        .debug_selector(move || format!("project-audio-{index}"))
                                         .flex()
                                         .flex_row()
                                         .justify_between()
@@ -3716,81 +3720,71 @@ impl Workspace {
                                         )
                                 },
                             )),
-                    )
-                    .child(
-                        div()
-                            .mt(px(18.))
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .id("cancel-project-creation")
-                                    .px(px(11.))
-                                    .py(px(7.))
-                                    .border_1()
-                                    .border_color(rgb(c.line))
-                                    .cursor_pointer()
-                                    .focusable()
-                                    .focus_visible(|style| {
-                                        style.border_2().border_color(rgb(c.blue))
-                                    })
-                                    .aria_label("Cancel project creation")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.project_creation_open = false;
-                                        this.project_audio_files.clear();
-                                        this.error = None;
-                                        cx.notify();
-                                    }))
-                                    .on_key_down(cx.listener(
-                                        |this, event: &KeyDownEvent, _, cx| {
-                                            if matches!(
-                                                event.keystroke.key.as_str(),
-                                                "enter" | "space"
-                                            ) {
-                                                this.project_creation_open = false;
-                                                this.project_audio_files.clear();
-                                                this.error = None;
-                                                cx.notify();
-                                            }
-                                        },
-                                    ))
-                                    .child("Cancel"),
-                            )
-                            .child(
-                                div()
-                                    .id("create-project-submit")
-                                    .px(px(12.))
-                                    .py(px(7.))
-                                    .bg(rgb(c.blue))
-                                    .hover(|style| style.bg(rgb(c.blue_hover)))
-                                    .active(|style| style.bg(rgb(c.blue_active)))
-                                    .text_color(rgb(c.on_accent))
-                                    .cursor_pointer()
-                                    .focusable()
-                                    .focus_visible(|style| {
-                                        style.border_2().border_color(rgb(c.blue))
-                                    })
-                                    .aria_label("Create project")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_project_from_form(cx);
-                                    }))
-                                    .on_key_down(cx.listener(
-                                        |this, event: &KeyDownEvent, _, cx| {
-                                            if matches!(
-                                                event.keystroke.key.as_str(),
-                                                "enter" | "space"
-                                            ) {
-                                                this.create_project_from_form(cx);
-                                            }
-                                        },
-                                    ))
-                                    .child("Create project"),
-                            ),
                     ),
             )
             .into_any_element()
+    }
+
+    fn project_creation_actions(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("project-creation-actions")
+            .debug_selector(|| "project-creation-actions".to_owned())
+            .mt(px(18.))
+            .flex()
+            .flex_row()
+            .justify_end()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("cancel-project-creation")
+                    .px(px(11.))
+                    .py(px(7.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .cursor_pointer()
+                    .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                    .aria_label("Cancel project creation")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.project_creation_open = false;
+                        this.project_audio_files.clear();
+                        this.error = None;
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.project_creation_open = false;
+                            this.project_audio_files.clear();
+                            this.error = None;
+                            cx.notify();
+                        }
+                    }))
+                    .child("Cancel"),
+            )
+            .child(
+                div()
+                    .id("create-project-submit")
+                    .debug_selector(|| "create-project-submit".to_owned())
+                    .px(px(12.))
+                    .py(px(7.))
+                    .bg(rgb(c.blue))
+                    .hover(|style| style.bg(rgb(c.blue_hover)))
+                    .active(|style| style.bg(rgb(c.blue_active)))
+                    .text_color(rgb(c.on_accent))
+                    .cursor_pointer()
+                    .focusable()
+                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                    .aria_label("Create project")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.create_project_from_form(cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.create_project_from_form(cx);
+                        }
+                    }))
+                    .child("Create project"),
+            )
     }
 
     fn run_palette_command(&mut self, command: PaletteCommand, cx: &mut Context<Self>) {
@@ -5447,7 +5441,9 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn project_creation_name_input_can_be_clicked(cx: &mut TestAppContext) {
+    async fn project_creation_keeps_actions_visible_and_scrolls_audio_list(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(initialize_app_globals);
         let (workspace, visual) = cx.add_window_view(Workspace::new);
         visual.run_until_parked();
@@ -5475,6 +5471,63 @@ mod tests {
             Modifiers::none(),
         );
         visual.run_until_parked();
+
+        workspace.update_in(visual, |workspace, _window, cx| {
+            workspace.project_audio_files = (0..30)
+                .map(|index| PathBuf::from(format!("lecture-{index}.opus")))
+                .collect();
+            cx.notify();
+        });
+        visual.run_until_parked();
+
+        let actions = visual
+            .debug_bounds("project-creation-actions")
+            .expect("create and cancel controls are rendered above the audio list");
+        let first_audio = visual
+            .debug_bounds("project-audio-0")
+            .expect("first audio entry is rendered");
+        assert!(actions.origin.y < first_audio.origin.y);
+
+        let scroll_area = visual
+            .debug_bounds("project-creation-scroll")
+            .expect("project creation page has a scroll viewport");
+        assert!(
+            actions.origin.y + actions.size.height
+                <= scroll_area.origin.y + scroll_area.size.height,
+            "create and cancel controls are visible before scrolling"
+        );
+        let last_audio_before_scroll = visual
+            .debug_bounds("project-audio-29")
+            .expect("last audio entry is present before scrolling");
+        assert!(
+            last_audio_before_scroll.origin.y > scroll_area.origin.y + scroll_area.size.height,
+            "the final audio entry starts below the visible viewport"
+        );
+        visual.simulate_event(gpui::ScrollEvent {
+            position: point(
+                scroll_area.origin.x + scroll_area.size.width / 2.0,
+                scroll_area.origin.y + scroll_area.size.height / 2.0,
+            ),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-800.))),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        visual.run_until_parked();
+        let last_audio_after_scroll = visual
+            .debug_bounds("project-audio-29")
+            .expect("the bottom audio entry remains rendered after scrolling");
+        assert!(
+            last_audio_after_scroll.origin.y < last_audio_before_scroll.origin.y,
+            "scrolling moves the bottom of the audio list into view"
+        );
+        assert!(
+            last_audio_after_scroll.origin.y + last_audio_after_scroll.size.height
+                > scroll_area.origin.y
+                && last_audio_after_scroll.origin.y
+                    < scroll_area.origin.y + scroll_area.size.height,
+            "scrolling brings the final audio entry into the viewport"
+        );
 
         assert!(cx.update(|cx| cx.has_global::<gpui_base::GlobalState>()));
     }
