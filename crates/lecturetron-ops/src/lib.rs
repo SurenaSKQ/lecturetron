@@ -2843,7 +2843,8 @@ mod tests {
             sample_format: hound::SampleFormat::Float,
         };
         let mut writer = hound::WavWriter::create(&audio_path, spec).expect("WAV writer");
-        for index in 0..48_000 {
+        const FIXTURE_SECONDS: usize = 128;
+        for index in 0..(FIXTURE_SECONDS * 16_000) {
             let angle = std::f32::consts::TAU * 180.0 * index as f32 / 16_000.0;
             writer
                 .write_sample(0.3 * angle.sin())
@@ -2937,6 +2938,7 @@ mod tests {
             &RunControl::default(),
         )
         .expect("remaining chunks finish on resume");
+        assert_eq!(resumed_engine.blocks.len(), FIXTURE_SECONDS - 1);
         store
             .finish_run(&run_id, "complete", 40, None)
             .expect("resumed job completes");
@@ -2949,6 +2951,7 @@ mod tests {
             .expect("run exists");
         assert_eq!(run.state, "complete");
         assert_eq!(run.cache_reused, 1);
+        assert_eq!(run.chunks_total, FIXTURE_SECONDS as i64);
         assert_eq!(run.chunks_done, run.chunks_total);
 
         let paused_fingerprint = "pause-resume-plan";
