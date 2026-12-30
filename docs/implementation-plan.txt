@@ -5,6 +5,21 @@
 Status: active. Written after reviewing the upstream model cards in
 docs/research/models_and_usage_guides/ and the Hugging Face Hub.
 
+Rust rewrite status
+-------------------
+
+This document preserves the historical Python implementation plan and model
+research. The active Rust milestone assessment, concrete acceptance criteria,
+and current release gates are in `docs/rust-rewrite-status.txt`, with dated
+implementation evidence in `tmp/rust-rewrite-plan.md`.
+
+The Rust port is one-directional and additive. Python behavior is a
+compatibility baseline, not a ceiling: Rust improvements such as
+model-window-aware chunking, silence-aware boundaries, bounded decoding,
+range planning, and durable resume must remain even when the Python version did
+not provide them. Compatibility work adds migration and fallback paths instead
+of removing those improvements.
+
 1. WHAT THE RESEARCH ESTABLISHED
 ================================
 

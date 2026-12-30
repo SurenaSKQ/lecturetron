@@ -1,0 +1,262 @@
+LECTURETRON RUST REWRITE
+REMAINING WORK AND MILESTONE PLAN
+=================================
+
+Assessment date: 2026-12-31
+Source of truth: tmp/rust-rewrite-plan.md (working plan and dated evidence)
+
+The Rust rewrite is past the architecture and core workflow stages. The
+repository has a shared domain/audio/language/model/project/ops core, a CLI,
+and a GPUI workspace. The main local vertical slice works through the shared
+services: create or import a project, configure a model and device, download a
+model, run on CPU or AMD Vulkan, pause/cancel/resume, review and edit a
+revision, and export it.
+
+The implementation is approximately 75-80% complete. Release acceptance is
+approximately 55-65% complete because physical-device qualification, quality
+evidence, desktop interaction QA, and packaging remain. These percentages are
+planning estimates, not quality scores.
+
+ONE-DIRECTIONAL COMPATIBILITY RULE
+==================================
+
+The Rust rewrite is an additive successor to the Python application. Python
+behavior is a compatibility baseline, not a ceiling. A Rust improvement must
+not be removed merely because the Python implementation did not have it.
+
+In particular, the Rust chunk planner's model-window limits, silence-aware
+boundaries, context overlap, bounded decoding, durable per-chunk resume, and
+range planning are improvements to preserve. Porting work may add compatibility
+fallbacks or migration paths, but it must not regress those guarantees to make
+the Rust behavior look identical to an older Python implementation.
+
+Every milestone must therefore prove both of these properties:
+
+* Existing Python projects and supported workflows remain importable and
+  usable.
+* Rust-only improvements remain covered by Rust tests and documented as
+  intentional additions.
+
+PRIORITIZED MILESTONES
+======================
+
+M0. Freeze the compatibility baseline and evidence ledger
+----------------------------------------------------------
+
+Priority: immediate; prerequisite for every later gate.
+
+Work:
+
+* Keep this document and the dated implementation checkpoints in
+  tmp/rust-rewrite-plan.md synchronized.
+* Mark each behavior as preserved, migrated, or intentionally improved.
+* Add a short regression entry whenever a Rust behavior is more capable than
+  Python, especially for chunking, range runs, model negotiation, and resume.
+* Keep Python import read-only and separate from the source project.
+
+Acceptance criteria:
+
+* A compatibility matrix names the Python behavior, the Rust behavior, and any
+  intentional Rust addition for projects, chunking, revisions, exports, and
+  backends.
+* No migration or cleanup removes a Rust-only feature without an explicit
+  product decision and replacement test.
+* The full workspace suite, strict Clippy, formatting, and diff checks pass.
+
+M1. Close the required backend and device qualification gate
+--------------------------------------------------------------
+
+Priority: highest release blocker.
+
+Work:
+
+* Qualify at least one multilingual Whisper path on CPU, AMD Vulkan/VkCompute,
+  and NVIDIA CUDA.
+* Qualify the selected Persian-capable model/backend tuples on CPU and AMD
+  Vulkan; run the same matrix on NVIDIA where the model is supported.
+* Measure peak memory and realtime factor on physical 4 GB and 8 GB devices.
+* Record the exact model revision, artifact digest, adapter, API, device,
+  driver, configuration, and corpus item for every result.
+* Keep CUDA and Vulkan feature builds separate from physical inference claims.
+
+Acceptance criteria:
+
+* The support matrix has a passing or explicitly unsupported result for every
+  required CPU, AMD Vulkan, NVIDIA CUDA, 4 GB, and 8 GB cell.
+* A real NVIDIA CUDA run is recorded; compile-only CUDA CI is not sufficient.
+* At least one multilingual Whisper model passes a smoke run on each required
+  device path.
+* 4 GB recommendations are based on physical measurements, not extrapolated
+  from the current 8 GB AMD card.
+* The CLI and GUI report the actual resolved API/device and never claim a
+  backend that was not used.
+
+M2. Establish the quality and model recommendation matrix
+-----------------------------------------------------------
+
+Priority: highest product-quality blocker; follows M1 for comparable hardware
+results.
+
+Work:
+
+* Run a fixed, versioned corpus covering Persian, Persian/Latin mixed text,
+  English, noisy classroom audio, accents, clipping/reverb, and long-form
+  recordings.
+* Report CER, normalized WER, timing quality, realtime factor, failures, and
+  peak memory by language, noise condition, model, adapter, and device.
+* Include negative results, such as a model that executes but is not a Persian
+  recommendation.
+* Use the results to label Models Hub recommendations for 4 GB, 8 GB, CPU,
+  AMD Vulkan, and NVIDIA CUDA.
+
+Acceptance criteria:
+
+* The corpus and evaluation scripts reproduce the same aggregate scores from a
+  clean checkout with the pinned artifacts.
+* No model is advertised as Persian-capable, word-timestamp-capable, or
+  hardware-fit without matching evidence.
+* The model catalog records evidence level, artifact digest, backend, device,
+  and measured memory where available.
+* The GUI and CLI show the same recommendation and qualification state.
+
+M3. Complete desktop workflow and accessibility acceptance
+-----------------------------------------------------------
+
+Priority: next user-facing milestone; can proceed in parallel with M1/M2.
+
+Work:
+
+* Manually exercise the complete GPUI flow: create/import, add audio, model
+  download and cancellation, multi-file run, pause/cancel/resume, waveform
+  review, transcript edit/undo/redo/publish, and revision-aware export.
+* Check Models Hub scrolling, language expansion, queued downloads, model
+  filters, Run Center file selection, and inspector details at compact and wide
+  window sizes.
+* Verify Persian-first, Latin-first, and mixed-script rows, caret movement,
+  selection, focus rings, keyboard shortcuts, and screen-reader names.
+* Capture the responsive layout at the Partow breakpoints and confirm that no
+  worker operation blocks the UI.
+
+Acceptance criteria:
+
+* A user can complete import -> run -> review -> edit -> export without leaving
+  the workspace or encountering a modal dead end.
+* The same run state, selected files, revision, and export history appear after
+  reopening the project.
+* Keyboard-only navigation covers project creation, model selection/download,
+  run control, audio transport, editing, save, undo/redo, and export.
+* Persian and mixed-script transcript rows render and edit correctly at the
+  supported desktop fonts and window sizes.
+* Long waveform and audio lists remain responsive and scrollable while worker
+  tasks load data in the background.
+
+M4. Harden recovery, cancellation, and failure semantics
+---------------------------------------------------------
+
+Priority: release reliability; run after the core desktop flow is stable.
+
+Work:
+
+* Add crash-injection coverage around project migrations, revision saves,
+  chunk commits, model downloads, and export publication.
+* Verify restart behavior after cancellation or failure during native inference
+  for every qualified adapter.
+* Keep incomplete chunks retryable and completed chunks reusable when the
+  fingerprint matches.
+* Improve Whisper failure classification only when the native API provides a
+  reliable per-run signal; do not infer OOM from global log text.
+* Validate model-download cancellation, partial-file cleanup, checksum failure,
+  and retry behavior.
+
+Acceptance criteria:
+
+* Crash injection leaves either the old valid state or the new complete state,
+  never a partial published revision, export, migration, or model artifact.
+* A cancelled run resumes from the first incomplete chunk and does not rerun
+  matching completed chunks.
+* Every qualified adapter reports cancellation and failure state in the CLI,
+  GUI, and persisted run record.
+* No recovery path silently changes model, quantization, device, or profile.
+
+M5. Expand model and backend coverage deliberately
+---------------------------------------------------
+
+Priority: after the required paths are release-qualified.
+
+Work:
+
+* Keep Wavo, whisper.cpp, transcribe.cpp, and HTTP behind the shared adapter
+  contract.
+* Add Parakeet and other families only when language, timing, quality, and
+  device evidence justify the catalog entry.
+* Treat VibeVoice, OmniASR, and custom Python checkpoints as migration or
+  optional-adapter work until their Rust runtime and artifact behavior are
+  verified.
+* Expose adapter capabilities before a run and keep unsupported controls
+  visible as unsupported rather than silently ignoring them.
+
+Acceptance criteria:
+
+* Each catalog entry names its compatible adapter, artifact format,
+  languages, timing capability, device paths, and evidence level.
+* Unsupported model/backend/device combinations fail before creating a run or
+  downloading an unusable artifact.
+* Adding a model family does not weaken the required CPU, AMD Vulkan, or NVIDIA
+  CUDA paths.
+
+M6. Package the transition release
+----------------------------------
+
+Priority: final release gate.
+
+Work:
+
+* Produce reproducible CPU, Vulkan, and CUDA-capable build artifacts with the
+  required native DLLs/libraries and diagnostics.
+* Complete Rust dependency and model-weight license inventories, attribution,
+  and model-card terms.
+* Support offline model installation and verified local artifacts.
+* Document Python-project import, unsupported legacy options, rollback, and the
+  period during which the Python surface remains available.
+* Keep CLI and GUI on the same workflow services in packaged builds.
+
+Acceptance criteria:
+
+* A clean-machine install can run CPU inference without a developer SDK.
+* Vulkan and CUDA packages either include their required runtime pieces or
+  clearly document the external runtime requirement.
+* The release bundle includes license/attribution output and model-download
+  verification instructions.
+* A Python project imports into a new Rust project with a compatibility report,
+  and the original project is unchanged.
+* Release notes list the validated model/backend/device matrix and all known
+  unsupported combinations.
+
+BEST NEXT TASK
+==============
+
+Create one reproducible release-qualification harness that combines the
+existing CPU, Vulkan, model-fetch, and evaluation scripts into a versioned
+machine-readable report. Run it against the pinned Persian and multilingual
+fixtures on the current AMD Vulkan machine, then use the same report format for
+the first NVIDIA CUDA and 4 GB runs.
+
+This is the best next task because it converts the current scattered smoke
+evidence into the M1/M2 gates, keeps model recommendations honest, and exposes
+any missing diagnostics before more UI or model-family work is added. It must
+preserve the existing Rust improvements, especially dynamic model-window
+chunking and bounded/resumable execution.
+
+CURRENT GATE SUMMARY
+====================
+
+Implemented: shared Rust workflow core, persistence and migrations, Python
+import, revisions and exports, bounded audio/chunk planning, model catalog and
+verified downloads, CPU and AMD Vulkan execution evidence, CLI, GPUI workspace,
+event-driven snapshots, and extensive unit/integration coverage.
+
+Still open: physical NVIDIA CUDA qualification, physical 4 GB qualification,
+controlled quality matrix, complete desktop runtime/accessibility QA, crash
+injection and native in-flight cancellation coverage, deliberate expansion of
+unqualified model families, and final packaging/transition release work.
+

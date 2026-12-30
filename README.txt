@@ -201,7 +201,10 @@ measured about 2.62 GB peak device use at 20 ms sampling. This is not a quality
 qualification, an allocation limit, a noisy or multi-hour result, or a 4 GB
 device test. CUDA needs a real NVIDIA device for runtime qualification.
 Acoustic boundary refinement, Silero VAD, and the model quality matrix remain
-open release gates.
+open release gates. The prioritized Rust rewrite assessment, acceptance
+criteria, and one-directional compatibility policy are maintained in
+`docs/rust-rewrite-status.txt`; the detailed dated evidence ledger remains in
+the ignored working file `tmp/rust-rewrite-plan.md`.
 
   cargo run -p lecturetron-cli -- doctor
   cargo run -p lecturetron-cli -- models
