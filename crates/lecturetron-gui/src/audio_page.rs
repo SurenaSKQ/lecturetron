@@ -1,6 +1,76 @@
 use super::*;
 
+#[derive(Clone, Copy)]
+enum AudioTranscriptFilter {
+    LowConfidence,
+    DoubtfulWords,
+    Flagged,
+    Unresolved,
+}
+
 impl Workspace {
+    fn transcript_filter_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        active: bool,
+        filter: AudioTranscriptFilter,
+        c: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px(px(8.))
+            .py(px(5.))
+            .border_1()
+            .border_color(rgb(if active { c.blue } else { c.line }))
+            .bg(rgb(if active { c.selected } else { c.paper }))
+            .cursor_pointer()
+            .focusable()
+            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+            .aria_label(format!("Toggle {label} transcript filter"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                match filter {
+                    AudioTranscriptFilter::LowConfidence => {
+                        this.transcript_review_filter = !this.transcript_review_filter
+                    }
+                    AudioTranscriptFilter::DoubtfulWords => {
+                        this.transcript_doubtful_word_filter = !this.transcript_doubtful_word_filter
+                    }
+                    AudioTranscriptFilter::Flagged => {
+                        this.transcript_flagged_filter = !this.transcript_flagged_filter
+                    }
+                    AudioTranscriptFilter::Unresolved => {
+                        this.transcript_unresolved_filter = !this.transcript_unresolved_filter
+                    }
+                }
+                this.segment_offset = 0;
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if is_activation_key(&event.keystroke.key) {
+                    match filter {
+                        AudioTranscriptFilter::LowConfidence => {
+                            this.transcript_review_filter = !this.transcript_review_filter
+                        }
+                        AudioTranscriptFilter::DoubtfulWords => {
+                            this.transcript_doubtful_word_filter =
+                                !this.transcript_doubtful_word_filter
+                        }
+                        AudioTranscriptFilter::Flagged => {
+                            this.transcript_flagged_filter = !this.transcript_flagged_filter
+                        }
+                        AudioTranscriptFilter::Unresolved => {
+                            this.transcript_unresolved_filter = !this.transcript_unresolved_filter
+                        }
+                    }
+                    this.segment_offset = 0;
+                    cx.notify();
+                }
+            }))
+            .child(label)
+    }
+
     fn audio_source_selector(
         &self,
         snapshot: &WorkspaceSnapshot,
@@ -188,7 +258,67 @@ impl Workspace {
         let duration = waveform.duration_seconds;
         let stride = (waveform.buckets.len().saturating_add(799) / 800).max(1);
         let transcript = self.transcript.as_ref();
-        let segment_total = transcript.map_or(0, |item| item.segments.len());
+        let stale_alignment_segment_ids: HashSet<String> = self
+            .review_items
+            .iter()
+            .filter(|item| item.kind == "alignment_stale")
+            .map(|item| item.segment_id.as_str().to_owned())
+            .collect();
+        let flagged_segment_ids: HashSet<String> = self
+            .review_items
+            .iter()
+            .filter(|item| item.kind == "flag")
+            .map(|item| item.segment_id.as_str().to_owned())
+            .collect();
+        let unresolved_segment_ids: HashSet<String> = self
+            .review_items
+            .iter()
+            .filter(|item| !item.resolved)
+            .map(|item| item.segment_id.as_str().to_owned())
+            .collect();
+        let mut speakers: Vec<String> = transcript
+            .into_iter()
+            .flat_map(|snapshot| snapshot.segments.iter())
+            .filter_map(|segment| segment.speaker.clone())
+            .collect();
+        speakers.sort_unstable();
+        speakers.dedup();
+        let speaker_filter = self
+            .transcript_speaker_filter
+            .as_deref()
+            .filter(|speaker| speakers.iter().any(|candidate| candidate == speaker));
+        let transcript_filter = TranscriptFilter::new(
+            &self.transcript_search_query,
+            TranscriptFilterOptions {
+                low_confidence: self.transcript_review_filter,
+                doubtful_words: self.transcript_doubtful_word_filter,
+                flagged: self.transcript_flagged_filter,
+                unresolved: self.transcript_unresolved_filter,
+                speaker: speaker_filter,
+            },
+            &flagged_segment_ids,
+            &unresolved_segment_ids,
+        );
+        let filtered_segments: Vec<_> = transcript
+            .into_iter()
+            .flat_map(|snapshot| snapshot.segments.iter())
+            .filter(|segment| {
+                self.transcript_range_filter.is_none_or(|(start, end)| {
+                    segment.end_seconds > start && segment.start_seconds < end
+                }) && transcript_filter.matches(
+                    segment.id.as_str(),
+                    &segment.text,
+                    segment.confidence,
+                    segment.speaker.as_deref(),
+                    !stale_alignment_segment_ids.contains(segment.id.as_str())
+                        && segment
+                            .words
+                            .iter()
+                            .any(|word| word.confidence.is_some_and(|value| value < 0.5)),
+                )
+            })
+            .collect();
+        let segment_total = filtered_segments.len();
         let segment_start = self.segment_offset.min(segment_total);
         let segment_end = segment_start
             .saturating_add(AUDIO_SEGMENT_PAGE_SIZE)
@@ -199,6 +329,13 @@ impl Workspace {
             .as_ref()
             .is_some_and(AudioPlayback::is_playing);
         let selected_source_id = source.id.as_str().to_owned();
+        let current_revision_id = transcript.map(|item| item.revision.id.as_str().to_owned());
+        let current_is_draft = transcript.is_some_and(|item| item.revision.status == "draft");
+        let engine_revision_id = self
+            .revisions
+            .iter()
+            .find(|revision| revision.status == "engine")
+            .map(|revision| revision.id.as_str().to_owned());
         div()
             .id("audio-workspace")
             .size_full()
@@ -497,6 +634,43 @@ impl Workspace {
                         },
                     ),
             )
+            .when_some(self.revision_diff.as_ref(), |this, diff| {
+                this.child(
+                    div()
+                        .id("audio-revision-diff-summary")
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(rgb(c.pane))
+                        .border_b_1()
+                        .border_color(rgb(c.line))
+                        .child(format!(
+                            "Revision changes · {} added · {} removed · {} edited",
+                            diff.added, diff.removed, diff.edited
+                        ))
+                        .children(diff.changes.iter().take(40).map(|change| {
+                            let before = compact_diff_text(change.before_text.as_deref());
+                            let after = compact_diff_text(change.after_text.as_deref());
+                            let content = format!("{before} → {after}");
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(TYPE_MICRO))
+                                .when(is_rtl_text(&content, None), |this| this.text_right())
+                                .child(format!(
+                                    "{} · {:?} · {}{}{}{}",
+                                    change.segment_id,
+                                    change.kind,
+                                    isolate_rtl_text(&content, None),
+                                    if change.timing_changed { " · timing" } else { "" },
+                                    if change.word_alignment_changed {
+                                        " · word alignment"
+                                    } else {
+                                        ""
+                                    },
+                                    if change.metadata_changed { " · metadata" } else { "" }
+                                ))
+                        })),
+                )
+            })
             .child(
                 div()
                     .px(px(16.))
@@ -603,6 +777,256 @@ impl Workspace {
             )
             .child(
                 div()
+                    .id("audio-transcript-controls")
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .id("audio-transcript-revisions")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .overflow_x_scroll()
+                            .children(self.revisions.iter().map(|revision| {
+                                let path = self.selected.clone();
+                                let id = revision.id.as_str().to_owned();
+                                let key_path = path.clone();
+                                let key_id = id.clone();
+                                let active = current_revision_id.as_deref() == Some(id.as_str());
+                                div()
+                                    .id(format!("audio-revision-{}", revision.id.as_str()))
+                                    .flex_shrink_0()
+                                    .px(px(9.))
+                                    .py(px(5.))
+                                    .bg(rgb(if active { c.selected } else { c.paper }))
+                                    .border_1()
+                                    .border_color(rgb(if active { c.blue } else { c.line }))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label(format!("Open transcript revision {}, {}", revision.name, revision.status))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(path) = &path {
+                                            this.select_transcript_revision(path, &id, cx);
+                                        }
+                                    }))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key)
+                                            && let Some(path) = &key_path
+                                        {
+                                            this.select_transcript_revision(path, &key_id, cx);
+                                        }
+                                    }))
+                                    .child(format!("{} · {}", revision.name, revision.status))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .when_some(current_revision_id.as_ref(), |this, revision_id| {
+                                let path = self.selected.clone();
+                                let id = revision_id.clone();
+                                let key_path = path.clone();
+                                let key_id = id.clone();
+                                if current_is_draft {
+                                    this.child(
+                                        div()
+                                            .id("audio-publish-revision")
+                                            .px(px(9.))
+                                            .py(px(5.))
+                                            .bg(rgb(c.teal))
+                                            .text_color(rgb(c.on_accent))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .aria_label("Publish current transcript revision")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(path) = &path {
+                                                    this.publish_transcript_revision(path, &id, cx);
+                                                }
+                                            }))
+                                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key)
+                                                    && let Some(path) = &key_path
+                                                {
+                                                    this.publish_transcript_revision(path, &key_id, cx);
+                                                }
+                                            }))
+                                            .child("Publish"),
+                                    )
+                                } else {
+                                    this.child(
+                                        div()
+                                            .id("audio-create-draft")
+                                            .px(px(9.))
+                                            .py(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(c.line))
+                                            .cursor_pointer()
+                                            .focusable()
+                                            .aria_label("Create an editable transcript draft")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(path) = &path {
+                                                    this.create_transcript_draft(path, &id, "Transcript review", cx);
+                                                }
+                                            }))
+                                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key)
+                                                    && let Some(path) = &key_path
+                                                {
+                                                    this.create_transcript_draft(path, &key_id, "Transcript review", cx);
+                                                }
+                                            }))
+                                            .child("Create draft"),
+                                    )
+                                }
+                            })
+                            .when_some(engine_revision_id.as_ref().filter(|id| {
+                                current_revision_id.as_deref().is_some_and(|current| current != id.as_str())
+                            }), |this, engine_id| {
+                                let path = self.selected.clone();
+                                let base = engine_id.clone();
+                                let target = current_revision_id.clone().unwrap_or_default();
+                                let key_path = path.clone();
+                                let key_base = base.clone();
+                                let key_target = target.clone();
+                                this.child(
+                                    div()
+                                        .id("audio-compare-engine")
+                                        .px(px(9.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .aria_label("Compare current transcript with engine output")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(path) = &path {
+                                                this.compare_transcript_revisions(path, &base, &target, cx);
+                                            }
+                                        }))
+                                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                            if is_activation_key(&event.keystroke.key)
+                                                && let Some(path) = &key_path
+                                            {
+                                                this.compare_transcript_revisions(path, &key_base, &key_target, cx);
+                                            }
+                                        }))
+                                        .child(if self.revision_diff.is_some() { "Compared with engine" } else { "Compare with engine" }),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(format!(
+                                "{} matching segments",
+                                filtered_segments.len()
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .w(px(260.))
+                                    .h(px(CONTROL_HEIGHT))
+                                    .px(px(8.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .bg(rgb(c.paper))
+                                    .child(Input::new(&self.transcript_search_input)),
+                            )
+                            .child(self.transcript_filter_chip(
+                                "audio-filter-low-confidence",
+                                "Low confidence",
+                                self.transcript_review_filter,
+                                AudioTranscriptFilter::LowConfidence,
+                                c,
+                                cx,
+                            ))
+                            .child(self.transcript_filter_chip(
+                                "audio-filter-doubtful-words",
+                                "Doubtful words",
+                                self.transcript_doubtful_word_filter,
+                                AudioTranscriptFilter::DoubtfulWords,
+                                c,
+                                cx,
+                            ))
+                            .child(self.transcript_filter_chip(
+                                "audio-filter-flagged",
+                                "Flagged",
+                                self.transcript_flagged_filter,
+                                AudioTranscriptFilter::Flagged,
+                                c,
+                                cx,
+                            ))
+                            .child(self.transcript_filter_chip(
+                                "audio-filter-unresolved",
+                                "Unresolved",
+                                self.transcript_unresolved_filter,
+                                AudioTranscriptFilter::Unresolved,
+                                c,
+                                cx,
+                            ))
+                            .when(!speakers.is_empty(), |this| {
+                                let label = speaker_filter.map_or_else(|| "All speakers".to_owned(), |speaker| format!("Speaker {speaker}"));
+                                let keyboard_speakers = speakers.clone();
+                                this.child(
+                                    div()
+                                        .id("audio-filter-speaker")
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .aria_label("Cycle transcript speaker filter")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.transcript_speaker_filter = next_speaker_filter(this.transcript_speaker_filter.as_deref(), &keyboard_speakers);
+                                            this.segment_offset = 0;
+                                            cx.notify();
+                                        }))
+                                        .child(label),
+                                )
+                            })
+                            .when(self.transcript_review_filter || self.transcript_doubtful_word_filter || self.transcript_flagged_filter || self.transcript_unresolved_filter || self.transcript_speaker_filter.is_some() || self.transcript_range_filter.is_some() || !self.transcript_search_query.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .id("audio-clear-transcript-filters")
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(c.line))
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .aria_label("Clear transcript search and filters")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.transcript_review_filter = false;
+                                            this.transcript_doubtful_word_filter = false;
+                                            this.transcript_flagged_filter = false;
+                                            this.transcript_unresolved_filter = false;
+                                            this.transcript_speaker_filter = None;
+                                            this.transcript_range_filter = None;
+                                            this.transcript_search_input.update(cx, |input, cx| input.set_value("", window, cx));
+                                            this.segment_offset = 0;
+                                            cx.notify();
+                                        }))
+                                        .child("Clear filters"),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
                     .px(px(16.))
                     .py(px(8.))
                     .border_b_1()
@@ -702,15 +1126,10 @@ impl Workspace {
                     .overflow_y_scroll()
                     .scrollbar_width(px(12.))
                     .children(
-                        transcript
-                            .into_iter()
-                            .flat_map(|snapshot| {
-                                snapshot
-                                    .segments
-                                    .iter()
-                                    .skip(segment_start)
-                                    .take(AUDIO_SEGMENT_PAGE_SIZE)
-                            })
+                        filtered_segments
+                            .iter()
+                            .skip(segment_start)
+                            .take(AUDIO_SEGMENT_PAGE_SIZE)
                             .map(|segment| {
                                 let selected = self.selected_segment_id.as_deref()
                                     == Some(segment.id.as_str());

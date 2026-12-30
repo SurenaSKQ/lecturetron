@@ -253,7 +253,7 @@ enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, &'static str); 15] = [
+    const ALL: [(Self, &'static str); 14] = [
         (Self::NewProject, "Create project"),
         (Self::ImportPython, "Import Python project"),
         (Self::AddAudio, "Add or import audio"),
@@ -262,8 +262,7 @@ impl PaletteCommand {
         (Self::CancelRun, "Cancel active run"),
         (Self::Page(Page::Projects), "Go to Projects"),
         (Self::Page(Page::Overview), "Go to Overview"),
-        (Self::Page(Page::Transcript), "Go to Transcript"),
-        (Self::Page(Page::Audio), "Go to Audio"),
+        (Self::Page(Page::Audio), "Go to Audio & transcript"),
         (Self::Page(Page::Runs), "Go to Runs"),
         (Self::Page(Page::Exports), "Go to Exports"),
         (Self::Page(Page::Settings), "Go to Settings"),
@@ -281,10 +280,9 @@ impl PaletteCommand {
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 9] = [
+    const ALL: [(Self, &'static str, &'static str); 8] = [
         (Self::Projects, "PR", "Projects"),
         (Self::Overview, "OV", "Overview"),
-        (Self::Transcript, "TX", "Transcript"),
         (Self::Audio, "AU", "Audio"),
         (Self::Runs, "RN", "Runs"),
         (Self::Exports, "EX", "Exports"),
@@ -294,6 +292,9 @@ impl Page {
     ];
 
     fn title(self) -> &'static str {
+        if self == Self::Transcript {
+            return "Audio & transcript";
+        }
         Self::ALL
             .iter()
             .find(|(page, _, _)| *page == self)
@@ -304,7 +305,7 @@ impl Page {
         match key {
             "1" => Some(Self::Projects),
             "2" => Some(Self::Overview),
-            "3" => Some(Self::Transcript),
+            "3" => Some(Self::Audio),
             "4" => Some(Self::Audio),
             "5" => Some(Self::Runs),
             "6" => Some(Self::Exports),
@@ -1056,6 +1057,11 @@ impl Workspace {
     }
 
     fn navigate_to(&mut self, page: Page, cx: &mut Context<Self>) {
+        let page = if page == Page::Transcript {
+            Page::Audio
+        } else {
+            page
+        };
         if page_requires_project(page) && self.selected.is_none() {
             self.page = Page::Projects;
             cx.notify();
@@ -3317,7 +3323,7 @@ impl Workspace {
             self.transcript_range_filter = Some(range);
             self.transcript_review_filter = false;
             self.segment_offset = 0;
-            self.page = Page::Transcript;
+            self.page = Page::Audio;
         }
         cx.notify();
     }
@@ -3960,9 +3966,7 @@ impl Workspace {
                 this.children([
                     self.page_nav_button(Page::Overview, "dashboard", "Overview", c, cx)
                         .into_any_element(),
-                    self.page_nav_button(Page::Transcript, "file", "Transcript", c, cx)
-                        .into_any_element(),
-                    self.page_nav_button(Page::Audio, "waveform", "Audio", c, cx)
+                    self.page_nav_button(Page::Audio, "waveform", "Audio & transcript", c, cx)
                         .into_any_element(),
                     self.page_nav_button(Page::Runs, "agent-run", "Runs", c, cx)
                         .into_any_element(),
@@ -4357,8 +4361,7 @@ impl Workspace {
         let (heading, subtitle) = match self.page {
             Page::Projects => ("Projects", "Choose a workspace"),
             Page::Overview => ("Overview", "Project at a glance"),
-            Page::Transcript => ("Transcript", "Review context"),
-            Page::Audio => ("Audio", "Project recordings"),
+            Page::Transcript | Page::Audio => ("Audio & transcript", "Playback and review"),
             Page::Runs => ("Runs", "Batch status"),
             Page::Exports => ("Exports", "Export context"),
             Page::Settings => ("Settings", "Configuration scope"),
@@ -4449,102 +4452,7 @@ impl Workspace {
                         cx,
                     ))
             }
-            Page::Transcript => {
-                let revision = self.transcript.as_ref();
-                let segment_count = revision.map_or(0, |item| item.segments.len());
-                let doubtful_count = revision.map_or(0, |item| {
-                    item.segments
-                        .iter()
-                        .flat_map(|segment| segment.words.iter())
-                        .filter(|word| word.confidence.is_some_and(|confidence| confidence < 0.5))
-                        .count()
-                });
-                let active_filters = [
-                    self.transcript_review_filter,
-                    self.transcript_doubtful_word_filter,
-                    self.transcript_flagged_filter,
-                    self.transcript_unresolved_filter,
-                    self.transcript_speaker_filter.is_some(),
-                    self.transcript_range_filter.is_some(),
-                    !self.transcript_search_query.trim().is_empty(),
-                ]
-                .into_iter()
-                .filter(|active| *active)
-                .count();
-                div()
-                    .p(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(sidebar_stat(
-                        c,
-                        "Revision",
-                        revision.map_or("None".to_owned(), |item| {
-                            format!("{} · {}", item.revision.name, item.revision.status)
-                        }),
-                    ))
-                    .child(sidebar_stat(c, "Segments", segment_count.to_string()))
-                    .child(sidebar_stat(
-                        c,
-                        "Doubtful words",
-                        doubtful_count.to_string(),
-                    ))
-                    .child(sidebar_stat(
-                        c,
-                        "Active filters",
-                        active_filters.to_string(),
-                    ))
-                    .when(active_filters > 0, |this| {
-                        this.child(
-                            div()
-                                .id("sidebar-clear-transcript-filters")
-                                .px(px(9.))
-                                .py(px(6.))
-                                .border_1()
-                                .border_color(rgb(c.line))
-                                .cursor_pointer()
-                                .focusable()
-                                .aria_label("Clear transcript filters and search")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.transcript_review_filter = false;
-                                    this.transcript_doubtful_word_filter = false;
-                                    this.transcript_flagged_filter = false;
-                                    this.transcript_unresolved_filter = false;
-                                    this.transcript_speaker_filter = None;
-                                    this.transcript_range_filter = None;
-                                    this.transcript_search_input
-                                        .update(cx, |input, cx| input.set_value("", window, cx));
-                                    cx.notify();
-                                }))
-                                .on_key_down(cx.listener(
-                                    |this, event: &KeyDownEvent, window, cx| {
-                                        if is_activation_key(&event.keystroke.key) {
-                                            this.transcript_review_filter = false;
-                                            this.transcript_doubtful_word_filter = false;
-                                            this.transcript_flagged_filter = false;
-                                            this.transcript_unresolved_filter = false;
-                                            this.transcript_speaker_filter = None;
-                                            this.transcript_range_filter = None;
-                                            this.transcript_search_query.clear();
-                                            this.transcript_search_input.update(cx, |input, cx| {
-                                                input.set_value("", window, cx)
-                                            });
-                                            this.segment_offset = 0;
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                                .child("Clear filters"),
-                        )
-                    })
-                    .child(sidebar_nav_action(
-                        "Open audio at selection",
-                        Page::Audio,
-                        c,
-                        cx,
-                    ))
-            }
-            Page::Audio => {
+            Page::Transcript | Page::Audio => {
                 let sources = self
                     .snapshot
                     .as_ref()
@@ -4828,8 +4736,7 @@ impl Workspace {
         let body = match self.page {
             Page::Projects => self.projects_page(c, cx),
             Page::Overview => self.overview_page(c, layout, cx),
-            Page::Transcript => self.transcript_page(c, cx),
-            Page::Audio => self.audio_page(c, cx),
+            Page::Transcript | Page::Audio => self.audio_page(c, cx),
             Page::Runs => self.runs_page(c, cx),
             Page::Exports => self.exports_page(c, cx),
             Page::Settings => self.settings_page(c, window, cx),
