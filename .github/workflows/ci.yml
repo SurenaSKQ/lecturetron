@@ -43,6 +43,17 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace
 
+  cargo-policy:
+    name: Cargo license and source policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          rust-version: stable
+          command: check
+          command-arguments: licenses sources
+
   cpp-cpu:
     name: ${{ matrix.adapter }} CPU adapter
     runs-on: ubuntu-latest
