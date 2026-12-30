@@ -3278,6 +3278,48 @@ impl Workspace {
     }
 }
 
+fn sidebar_stat(c: Palette, label: &'static str, value: String) -> gpui::AnyElement {
+    div()
+        .p(px(8.))
+        .bg(rgb(c.white))
+        .border_1()
+        .border_color(rgb(c.line))
+        .child(
+            div()
+                .text_size(px(TYPE_MICRO))
+                .text_color(rgb(c.muted))
+                .child(label),
+        )
+        .child(div().mt(px(3.)).text_size(px(TYPE_META)).child(value))
+        .into_any_element()
+}
+
+fn sidebar_nav_action(
+    label: &'static str,
+    page: Page,
+    c: Palette,
+    cx: &mut Context<Workspace>,
+) -> gpui::AnyElement {
+    div()
+        .id(format!("sidebar-action-{label}"))
+        .px(px(9.))
+        .py(px(6.))
+        .border_1()
+        .border_color(rgb(c.line))
+        .cursor_pointer()
+        .focusable()
+        .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+        .aria_label(label)
+        .on_click(cx.listener(move |this, _, _, cx| this.navigate_to(page, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if is_activation_key(&event.keystroke.key) {
+                this.navigate_to(page, cx);
+            }
+        }))
+        .child(label)
+        .into_any_element()
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.palette();
@@ -3947,7 +3989,10 @@ impl Workspace {
             )
     }
 
-    fn render_explorer(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_explorer(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.page != Page::Projects {
+            return self.render_context_sidebar(c, cx).into_any_element();
+        }
         let mut pane = div()
             .debug_selector(|| "workspace-explorer".to_owned())
             .w(px(EXPLORER_WIDTH))
@@ -4050,7 +4095,462 @@ impl Workspace {
                     )
             }));
         }
-        pane
+        pane.into_any_element()
+    }
+
+    fn render_context_sidebar(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (heading, subtitle) = match self.page {
+            Page::Projects => ("Projects", "Choose a workspace"),
+            Page::Overview => ("Overview", "Project at a glance"),
+            Page::Transcript => ("Transcript", "Review context"),
+            Page::Audio => ("Audio", "Project recordings"),
+            Page::Runs => ("Runs", "Batch status"),
+            Page::Exports => ("Exports", "Export context"),
+            Page::Settings => ("Settings", "Configuration scope"),
+            Page::Models => ("Models Hub", "Model library"),
+            Page::Doctor => ("Doctor", "Machine status"),
+        };
+        let mut pane = div()
+            .debug_selector(|| "workspace-explorer".to_owned())
+            .w(px(EXPLORER_WIDTH))
+            .min_w(px(EXPLORER_WIDTH))
+            .flex()
+            .flex_col()
+            .bg(rgb(c.pane))
+            .border_r_1()
+            .border_color(rgb(c.line))
+            .child(
+                div()
+                    .h(px(BAR_HEIGHT))
+                    .px(px(12.))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .border_b_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(heading))
+                    .child(
+                        div()
+                            .text_size(px(TYPE_MICRO))
+                            .text_color(rgb(c.muted))
+                            .child(subtitle),
+                    ),
+            );
+
+        let project = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.projects.iter().find(|project| &project.path == path));
+        if let Some(project) = project {
+            pane = pane.child(
+                div()
+                    .mx(px(8.))
+                    .mt(px(9.))
+                    .mb(px(5.))
+                    .p(px(9.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(project.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.))
+                            .text_size(px(TYPE_MICRO))
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "{} sources · {}",
+                                project.source_count, project.state
+                            )),
+                    ),
+            );
+        }
+
+        let body = match self.page {
+            Page::Projects => div().child("Choose a project to begin."),
+            Page::Overview => {
+                let source_count = self
+                    .snapshot
+                    .as_ref()
+                    .map_or(0, |snapshot| snapshot.sources.len());
+                let run_count = self.runs.len();
+                let export_count = self.exports.len();
+                div()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(sidebar_stat(c, "Audio sources", source_count.to_string()))
+                    .child(sidebar_stat(c, "Saved runs", run_count.to_string()))
+                    .child(sidebar_stat(c, "Exports", export_count.to_string()))
+                    .child(sidebar_nav_action("Open Run Center", Page::Runs, c, cx))
+                    .child(sidebar_nav_action(
+                        "Review transcript",
+                        Page::Transcript,
+                        c,
+                        cx,
+                    ))
+            }
+            Page::Transcript => {
+                let revision = self.transcript.as_ref();
+                let segment_count = revision.map_or(0, |item| item.segments.len());
+                let doubtful_count = revision.map_or(0, |item| {
+                    item.segments
+                        .iter()
+                        .flat_map(|segment| segment.words.iter())
+                        .filter(|word| word.confidence.is_some_and(|confidence| confidence < 0.5))
+                        .count()
+                });
+                let active_filters = [
+                    self.transcript_review_filter,
+                    self.transcript_doubtful_word_filter,
+                    self.transcript_flagged_filter,
+                    self.transcript_unresolved_filter,
+                    self.transcript_speaker_filter.is_some(),
+                    self.transcript_range_filter.is_some(),
+                    !self.transcript_search_query.trim().is_empty(),
+                ]
+                .into_iter()
+                .filter(|active| *active)
+                .count();
+                div()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(sidebar_stat(
+                        c,
+                        "Revision",
+                        revision.map_or("None".to_owned(), |item| {
+                            format!("{} · {}", item.revision.name, item.revision.status)
+                        }),
+                    ))
+                    .child(sidebar_stat(c, "Segments", segment_count.to_string()))
+                    .child(sidebar_stat(
+                        c,
+                        "Doubtful words",
+                        doubtful_count.to_string(),
+                    ))
+                    .child(sidebar_stat(
+                        c,
+                        "Active filters",
+                        active_filters.to_string(),
+                    ))
+                    .when(active_filters > 0, |this| {
+                        this.child(
+                            div()
+                                .id("sidebar-clear-transcript-filters")
+                                .px(px(9.))
+                                .py(px(6.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .focusable()
+                                .aria_label("Clear transcript filters and search")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.transcript_review_filter = false;
+                                    this.transcript_doubtful_word_filter = false;
+                                    this.transcript_flagged_filter = false;
+                                    this.transcript_unresolved_filter = false;
+                                    this.transcript_speaker_filter = None;
+                                    this.transcript_range_filter = None;
+                                    this.transcript_search_input
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.transcript_review_filter = false;
+                                            this.transcript_doubtful_word_filter = false;
+                                            this.transcript_flagged_filter = false;
+                                            this.transcript_unresolved_filter = false;
+                                            this.transcript_speaker_filter = None;
+                                            this.transcript_range_filter = None;
+                                            this.transcript_search_query.clear();
+                                            this.transcript_search_input.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            this.segment_offset = 0;
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child("Clear filters"),
+                        )
+                    })
+                    .child(sidebar_nav_action(
+                        "Open audio at selection",
+                        Page::Audio,
+                        c,
+                        cx,
+                    ))
+            }
+            Page::Audio => {
+                let sources = self
+                    .snapshot
+                    .as_ref()
+                    .map_or_else(Vec::new, |snapshot| snapshot.sources.clone());
+                let no_sources = sources.is_empty();
+                let selected = self.selected_source_id.clone();
+                div().flex_1().min_h_0().child(
+                    div()
+                        .id("sidebar-audio-sources")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .p(px(7.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .children(sources.into_iter().map(|source| {
+                            let id = source.id.as_str().to_owned();
+                            let keyboard_id = id.clone();
+                            let is_selected = selected.as_deref() == Some(id.as_str());
+                            let duration = source.duration_ms.map_or_else(
+                                || "duration unknown".to_owned(),
+                                |ms| format!("{}:{:02}", ms / 60_000, (ms / 1_000) % 60),
+                            );
+                            div()
+                                .id(format!("sidebar-audio-{}", source.id.as_str()))
+                                .p(px(8.))
+                                .border_1()
+                                .border_color(rgb(if is_selected { c.blue } else { c.line }))
+                                .bg(rgb(if is_selected { c.selected } else { c.pane }))
+                                .cursor_pointer()
+                                .focusable()
+                                .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                .aria_label(format!("Select audio source {}", source.original_name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_audio_source(&id, cx)
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.select_audio_source(&keyboard_id, cx);
+                                        }
+                                    },
+                                ))
+                                .child(div().text_size(px(TYPE_META)).child(source.original_name))
+                                .child(
+                                    div()
+                                        .mt(px(3.))
+                                        .text_size(px(TYPE_MICRO))
+                                        .text_color(rgb(c.muted))
+                                        .child(duration),
+                                )
+                        }))
+                        .when(no_sources, |this| {
+                            this.child(
+                                div()
+                                    .p(px(8.))
+                                    .text_color(rgb(c.muted))
+                                    .child("No audio sources in this project."),
+                            )
+                        }),
+                )
+            }
+            Page::Runs => {
+                let sources = self
+                    .snapshot
+                    .as_ref()
+                    .map_or(0, |snapshot| snapshot.sources.len());
+                let selected = self.run_source_selection.len();
+                let progress = self
+                    .run_file_status
+                    .iter()
+                    .find(|(_, _, status)| status == "Processing")
+                    .map(|(_, name, _)| name.clone());
+                let most_recent = self.runs.first();
+                div()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(sidebar_stat(
+                        c,
+                        "Files selected",
+                        format!("{selected} of {sources}"),
+                    ))
+                    .child(sidebar_stat(
+                        c,
+                        "Run state",
+                        if self.run_active {
+                            "Running".to_owned()
+                        } else {
+                            "Idle".to_owned()
+                        },
+                    ))
+                    .when_some(progress, |this, name| {
+                        this.child(sidebar_stat(c, "Processing", name))
+                    })
+                    .when_some(most_recent, |this, run| {
+                        this.child(sidebar_stat(
+                            c,
+                            "Latest run",
+                            format!(
+                                "{} · {}",
+                                run.model_id.as_deref().unwrap_or("model unknown"),
+                                run.state
+                            ),
+                        ))
+                    })
+            }
+            Page::Exports => {
+                let selected_revision = self
+                    .selected_export_revision
+                    .as_deref()
+                    .and_then(|id| {
+                        self.revisions
+                            .iter()
+                            .find(|revision| revision.id.as_str() == id)
+                    })
+                    .or_else(|| {
+                        self.revisions
+                            .iter()
+                            .find(|revision| revision.status == "published")
+                    })
+                    .or_else(|| self.revisions.first());
+                let format_count = self
+                    .export_formats
+                    .iter()
+                    .filter(|enabled| **enabled)
+                    .count();
+                let output_dir = self.export_output_dir.as_ref().map_or_else(
+                    || "Project exports".to_owned(),
+                    |path| path.display().to_string(),
+                );
+                div()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(sidebar_stat(
+                        c,
+                        "Revision",
+                        selected_revision
+                            .map_or("None".to_owned(), |revision| revision.name.clone()),
+                    ))
+                    .child(sidebar_stat(c, "Formats", format_count.to_string()))
+                    .child(sidebar_stat(c, "Output", output_dir))
+                    .child(sidebar_stat(
+                        c,
+                        "Saved exports",
+                        self.exports.len().to_string(),
+                    ))
+                    .when_some(self.export_status.as_ref(), |this, status| {
+                        this.child(sidebar_stat(c, "Status", status.clone()))
+                    })
+            }
+            Page::Settings => {
+                let profile = self
+                    .selected_profile
+                    .as_deref()
+                    .unwrap_or("Project defaults");
+                let runtime = self
+                    .effective_config
+                    .as_ref()
+                    .map_or("Unknown".to_owned(), |config| {
+                        format!("{:?}", config.model.runtime)
+                    });
+                let device = self
+                    .effective_config
+                    .as_ref()
+                    .map_or("Unknown".to_owned(), |config| {
+                        format!("{:?}", config.model.device)
+                    });
+                div()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(sidebar_stat(c, "Editing", profile.to_owned()))
+                    .child(sidebar_stat(c, "Runtime", runtime))
+                    .child(sidebar_stat(c, "Device", device))
+                    .child(sidebar_nav_action(
+                        "Open machine diagnostics",
+                        Page::Doctor,
+                        c,
+                        cx,
+                    ))
+            }
+            Page::Models => {
+                let variants = self
+                    .model_catalog
+                    .as_ref()
+                    .map_or(0, |catalog| catalog.variants.len());
+                let runtime_count = self.model_catalog.as_ref().map_or(0, |catalog| {
+                    catalog
+                        .runtimes
+                        .iter()
+                        .filter(|runtime| runtime.build_enabled)
+                        .count()
+                });
+                div()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(sidebar_stat(c, "Catalog models", variants.to_string()))
+                    .child(sidebar_stat(
+                        c,
+                        "Available runtimes",
+                        runtime_count.to_string(),
+                    ))
+                    .child(
+                        div()
+                            .id("sidebar-open-downloads")
+                            .px(px(9.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .focusable()
+                            .aria_label("Open the downloads panel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.downloads_open = true;
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.downloads_open = true;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Manage downloads"),
+                    )
+            }
+            Page::Doctor => {
+                let diagnostics = self.diagnostics.as_ref();
+                let device_count = diagnostics.map_or(0, |report| report.devices.len());
+                let cpu_status = diagnostics.map_or("Unknown", |report| {
+                    if report.cpu_available {
+                        "Available"
+                    } else {
+                        "Unavailable"
+                    }
+                });
+                div()
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(sidebar_stat(
+                        c,
+                        "Detected devices",
+                        device_count.to_string(),
+                    ))
+                    .child(sidebar_stat(c, "CPU inference", cpu_status.to_owned()))
+                    .child(sidebar_stat(
+                        c,
+                        "Sort order",
+                        self.diagnostic_sort.label().to_owned(),
+                    ))
+            }
+        };
+        pane.child(body)
     }
 
     fn render_page(
