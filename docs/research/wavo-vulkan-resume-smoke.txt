@@ -1,0 +1,36 @@
+Wavo Vulkan persisted-resume smoke
+==================================
+
+Date: 30 December 2026
+
+Purpose
+-------
+
+Check that a real inference adapter can continue a long run from durable
+chunk outputs after its CLI process is interrupted. This is a workflow and
+persistence check only; the fixture is a synthetic tone and provides no
+speech-recognition quality evidence.
+
+Environment
+-----------
+
+Windows release CLI using Wavo Whisper tiny Q8_0 on the AMD Radeon RX 5700 XT
+through Vulkan. The local model artifact was the pinned `whisper-tiny-Q8_0.gguf`
+with SHA256
+`325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834`.
+The model and synthetic audio stayed under ignored `tmp/`.
+
+Result
+------
+
+The 600.02-second continuous tone fixture produced 401 chunks. The CLI was
+interrupted after 133 chunk outputs had been persisted. Resuming the same run
+reported 133 cached chunks reused and completed all 401 chunks with zero
+failures. The resumed invocation recorded 108,288 ms elapsed. The persisted
+run used Vulkan on the RX 5700 XT and ended in `complete` state.
+
+This confirms that the real Wavo/Vulkan path reopened its chunk journal and
+reused previously committed outputs across process interruption. It does not
+measure end-to-end wall time including the first invocation, GPU memory, or
+recognition quality on speech. The run used silence-free synthetic audio, so
+its chunk behavior should not be generalized to lecture recordings.
