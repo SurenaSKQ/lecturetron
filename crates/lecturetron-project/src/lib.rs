@@ -3555,4 +3555,100 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn interrupted_running_run_survives_reopen_and_reuses_completed_chunks() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Interrupted run").expect("project");
+        let run_id = {
+            let mut store = ProjectStore::open(&project.path).expect("project opens");
+            let run_id = store
+                .start_run(RunStart {
+                    profile: Some("lecture"),
+                    model_id: Some("whisper-tiny"),
+                    model_artifact_path: Some("models/whisper-tiny.gguf"),
+                    engine_id: Some("wavo"),
+                    actual_device_json: Some("{\"api\":\"cpu\"}"),
+                    effective_config_json: "{\"language\":\"fa\"}",
+                    source_digest: "source-digest",
+                    plan_fingerprint: "plan-fingerprint",
+                })
+                .expect("run starts");
+            let segments = [Segment {
+                id: SegmentId::new("interrupted-segment").expect("segment identifier"),
+                start_seconds: 0.0,
+                end_seconds: 1.0,
+                text: "durable output".to_owned(),
+                language_tag: Some("fa".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            }];
+            store
+                .save_chunk(
+                    &run_id,
+                    ChunkSave {
+                        ordinal: 0,
+                        start_seconds: 0.0,
+                        end_seconds: 30.0,
+                        segments: &segments,
+                        elapsed_ms: 900,
+                        error: None,
+                        cache_key: "cache-key-0",
+                    },
+                )
+                .expect("completed chunk persists");
+            run_id
+        };
+
+        let mut reopened = ProjectStore::open(&project.path).expect("reopened project opens");
+        let persisted = reopened
+            .runs()
+            .expect("run history reloads")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("interrupted run remains in history");
+        assert_eq!(persisted.state, "running");
+        assert_eq!(persisted.chunks_done, 1);
+        assert_eq!(
+            reopened
+                .chunk_transcripts(&run_id)
+                .expect("chunk reloads")
+                .len(),
+            1
+        );
+
+        reopened
+            .resume_run(
+                &run_id,
+                RunResume {
+                    model_id: "whisper-tiny",
+                    model_artifact_path: Some("models/whisper-tiny.gguf"),
+                    engine_id: "wavo",
+                    actual_device_json: "{\"api\":\"cpu\"}",
+                    effective_config_json: "{\"language\":\"fa\"}",
+                    source_digest: "source-digest",
+                    plan_fingerprint: "plan-fingerprint",
+                },
+            )
+            .expect("matching interrupted run resumes");
+        assert!(
+            reopened
+                .reuse_chunk_if_match(&run_id, 0, "cache-key-0")
+                .expect("cached chunk lookup")
+        );
+        reopened
+            .finish_run(&run_id, "complete", 300, None)
+            .expect("resumed run completes");
+
+        let completed = reopened
+            .runs()
+            .expect("completed run history")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("completed run remains in history");
+        assert_eq!(completed.state, "complete");
+        assert_eq!(completed.cache_reused, 1);
+        assert_eq!(completed.chunks_done, 1);
+    }
 }
