@@ -320,10 +320,11 @@ export flow, responsive layouts, RTL/mixed-script editing, keyboard coverage,
 focus/accessibility names, and non-blocking worker behavior pass on the
 supported desktop builds.
 
-M4 recovery/cancellation: durable-boundary behavior, export failure cleanup,
-journal-based export restart recovery, run reopen/cache reuse, and
-deterministic in-flight cancellation persistence are implemented and covered;
-broader crash injection and live native-adapter restart coverage remain open.
+M4 recovery/cancellation: durable-boundary behavior, atomic engine-revision
+publication rollback, export failure cleanup, journal-based export restart
+recovery, run reopen/cache reuse, and deterministic in-flight cancellation
+persistence are implemented and covered; broader crash injection and live
+native-adapter restart coverage remain open.
 M4 is complete only when interruption leaves an old valid state or a new
 complete state, never a partial publication, and restart reuses matching
 completed chunks.
