@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use lecturetron_models::{ModelAdapter, ModelError, ModelVariant, verify_variant_artifact};
 use serde::Serialize;
@@ -66,6 +68,78 @@ pub fn default_models_directory() -> PathBuf {
         .join("models")
 }
 
+static ACTIVE_PARTIALS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+struct PartialDownloadGuard {
+    path: PathBuf,
+}
+
+impl PartialDownloadGuard {
+    fn register(path: &Path) -> Self {
+        let active = ACTIVE_PARTIALS.get_or_init(|| Mutex::new(HashSet::new()));
+        active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_path_buf());
+        Self {
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl Drop for PartialDownloadGuard {
+    fn drop(&mut self) {
+        if let Some(active) = ACTIVE_PARTIALS.get() {
+            active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.path);
+        }
+    }
+}
+
+/// Removes partial model files left by a process that terminated during a
+/// download. Published artifacts and partials owned by this process are kept.
+pub fn recover_interrupted_model_downloads(
+    models_dir: impl AsRef<Path>,
+) -> Result<usize, ModelFetchError> {
+    let models_dir = models_dir.as_ref();
+    if !models_dir.is_dir() {
+        return Ok(0);
+    }
+    let active = ACTIVE_PARTIALS.get_or_init(|| Mutex::new(HashSet::new()));
+    let active = active
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let mut pending = vec![models_dir.to_path_buf()];
+    let mut removed = 0usize;
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                if entry.file_name() != ".locks" {
+                    pending.push(path);
+                }
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_file()
+                && name.starts_with('.')
+                && name.ends_with(".partial")
+                && !active.contains(&path)
+            {
+                fs::remove_file(path)?;
+                removed = removed.saturating_add(1);
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Fetches a model variant through its adapter's pinned catalog and verifies
 /// upstream content before returning the resolved local artifact path.
 pub fn fetch_model_variant(
@@ -94,6 +168,7 @@ pub fn fetch_model_variant_with_control(
     models_dir: impl AsRef<Path>,
     mut progress: impl FnMut(ModelFetchProgress) -> bool,
 ) -> Result<ModelFetchSummary, ModelFetchError> {
+    recover_interrupted_model_downloads(models_dir.as_ref())?;
     let variant = super::model_catalog()
         .variants
         .into_iter()
@@ -257,6 +332,7 @@ fn fetch_variant(
     let target = variant_dir.join(&variant.file_name);
 
     let partial = variant_dir.join(format!(".{}.{}.partial", variant.file_name, Uuid::new_v4()));
+    let _partial_guard = PartialDownloadGuard::register(&partial);
     let result = (|| {
         let url = artifact_url(variant, revision);
         let response = ureq::get(&url)
@@ -570,6 +646,48 @@ mod tests {
             find_local_model_artifact(&variant.id, directory.path()).expect("find cached model"),
             Some(cached_path)
         );
+    }
+
+    #[test]
+    fn recovery_removes_stale_partials_without_touching_published_artifacts() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let variant_dir = directory.path().join("fixture");
+        fs::create_dir_all(&variant_dir).expect("create variant directory");
+        let partial = variant_dir.join(".model.gguf.download.partial");
+        let published = variant_dir.join("model.gguf");
+        fs::write(&partial, b"interrupted download").expect("write partial");
+        fs::write(&published, b"published model").expect("write published artifact");
+
+        assert_eq!(
+            recover_interrupted_model_downloads(directory.path()).expect("recover partials"),
+            1
+        );
+        assert!(!partial.exists());
+        assert_eq!(
+            fs::read(&published).expect("read published artifact"),
+            b"published model"
+        );
+    }
+
+    #[test]
+    fn recovery_keeps_a_partial_owned_by_the_current_process() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let partial = directory.path().join(".model.gguf.download.partial");
+        fs::write(&partial, b"active download").expect("write active partial");
+        let guard = PartialDownloadGuard::register(&partial);
+
+        assert_eq!(
+            recover_interrupted_model_downloads(directory.path()).expect("recover partials"),
+            0
+        );
+        assert!(partial.exists());
+        drop(guard);
+
+        assert_eq!(
+            recover_interrupted_model_downloads(directory.path()).expect("recover after exit"),
+            1
+        );
+        assert!(!partial.exists());
     }
 
     #[test]

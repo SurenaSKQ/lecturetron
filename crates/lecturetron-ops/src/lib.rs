@@ -25,6 +25,7 @@ pub use model_fetch::{
     ModelFetchError, ModelFetchPhase, ModelFetchProgress, ModelFetchSummary,
     default_models_directory, fetch_model_variant, fetch_model_variant_with_control,
     fetch_model_variant_with_progress, find_local_model_artifact,
+    recover_interrupted_model_downloads,
 };
 pub use revisions::{
     RevisionChangeKind, RevisionDiff, SegmentRevisionChange, add_revision_review_item,
