@@ -1029,13 +1029,13 @@ fn transcribe_speech_regions_in_range(
     if duration <= 0.0 {
         return Ok(Vec::new());
     }
-    let mut plan = plan_chunks(
-        &regions,
-        duration,
-        chunking,
-        f64::from(DEFAULT_BLOCK_SECONDS),
-    )
-    .map_err(|error| AudioError::Consumer(error.to_string()))?;
+    let model_window_seconds = engine
+        .descriptor()
+        .and_then(|descriptor| descriptor.capabilities.max_window_seconds)
+        .map(f64::from)
+        .unwrap_or(f64::from(DEFAULT_BLOCK_SECONDS));
+    let mut plan = plan_chunks(&regions, duration, chunking, model_window_seconds)
+        .map_err(|error| AudioError::Consumer(error.to_string()))?;
     if let Some((range_start_ms, range_end_ms)) = range_ms {
         let range_start = range_start_ms as f64 / 1000.0;
         let range_end = (range_end_ms as f64 / 1000.0).min(duration);

@@ -34,23 +34,45 @@ pub fn plan_chunks(
     validate_settings(settings, total_duration, window_seconds)?;
     let context = settings.context_before_seconds + settings.context_after_seconds;
     let audio_limit = settings.max_seconds.min(window_seconds);
-    let core_limit = (audio_limit - context).max(1.0);
-    let target = settings.target_seconds.min(core_limit);
     let usable = normalize_regions(regions, total_duration);
     let speech_duration = usable
         .iter()
         .map(|region| region.end_seconds - region.start_seconds)
         .sum::<f64>();
+    if total_duration <= window_seconds {
+        let chunk = PlannedChunk {
+            ordinal: 0,
+            core_start_seconds: 0.0,
+            core_end_seconds: total_duration,
+            audio_start_seconds: 0.0,
+            audio_end_seconds: total_duration,
+        };
+        return Ok(ChunkPlan {
+            chunks: vec![chunk],
+            speech_ratio: (speech_duration / total_duration).clamp(0.0, 1.0),
+        });
+    }
+    let context_budget = (audio_limit * 0.2).min(context);
+    let mut effective_settings = settings.clone();
+    if context > context_budget && context > 0.0 {
+        let scale = context_budget / context;
+        effective_settings.context_before_seconds *= scale;
+        effective_settings.context_after_seconds *= scale;
+    }
+    let effective_context =
+        effective_settings.context_before_seconds + effective_settings.context_after_seconds;
+    let core_limit = (audio_limit - effective_context).max(1.0);
+    let target = settings.target_seconds.min(core_limit);
     let cores = if usable.is_empty() {
         uniform_cores(total_duration, target)
     } else {
-        build_cores(&usable, settings, target, core_limit)
+        build_cores(&usable, &effective_settings, target, core_limit)
     };
     let cores = enforce_max_length(cores, core_limit);
     let cores = pad_cores(
         cores,
         total_duration,
-        f64::from(settings.vad_speech_pad_ms) / 1000.0,
+        f64::from(effective_settings.vad_speech_pad_ms) / 1000.0,
         core_limit,
     );
     if cores.is_empty() {
@@ -65,10 +87,14 @@ pub fn plan_chunks(
             .copied();
         let next_core = cores.get(index + 1).copied();
         let left_pad = previous_core.map_or(0.0, |(start, end)| {
-            settings.context_before_seconds.min((end - start) / 2.0)
+            effective_settings
+                .context_before_seconds
+                .min((end - start) / 2.0)
         });
         let right_pad = next_core.map_or(0.0, |(start, end)| {
-            settings.context_after_seconds.min((end - start) / 2.0)
+            effective_settings
+                .context_after_seconds
+                .min((end - start) / 2.0)
         });
         let mut audio_start = (core_start - left_pad).max(0.0);
         let mut audio_end = (core_end + right_pad).min(total_duration);
@@ -120,8 +146,7 @@ fn validate_settings(
         || settings.context_after_seconds < 0.0
         || settings.min_seconds > settings.target_seconds
         || settings.max_seconds < settings.target_seconds
-        || settings.context_before_seconds + settings.context_after_seconds
-            >= settings.max_seconds.min(window_seconds)
+        || settings.context_before_seconds + settings.context_after_seconds >= settings.max_seconds
     {
         return Err(ChunkPlanError::InvalidSettings);
     }
