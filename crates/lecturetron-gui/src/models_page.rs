@@ -74,10 +74,10 @@ impl Workspace {
                 let language_ok = supports_language(variant, language);
                 let task_ok = supports_requested_task(variant, translate);
                 let usable = runtime_ready && language_ok && task_ok;
-                let local_path = PathBuf::from("models")
-                    .join(&variant.id)
-                    .join(&variant.file_name);
-                let installed = local_path.is_file();
+                let installed = find_local_model_artifact(&variant.id, "models")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|path| path.is_file());
                 let memory_fit = self.diagnostics.as_ref().map_or_else(
                     || "VRAM fit unknown".to_owned(),
                     |diagnostics| {

@@ -107,40 +107,55 @@ pub fn fetch_model_variant_with_control(
             fetch_variant(&variant, models_dir.as_ref(), &mut progress)?
         }
         ModelAdapter::Wavo => {
-            let cache_dir = models_dir.as_ref().join("wavo-hub");
-            let mut cancelled = false;
-            let path = lecturetron_infer_wavo::fetch_model_artifact_with_control(
-                &variant.id,
-                cache_dir,
-                |done, total| {
-                    cancelled = !progress(progress_snapshot(
-                        &variant,
-                        ModelFetchPhase::Downloading,
-                        done,
-                        Some(total),
-                    ));
-                    !cancelled
-                },
-            )
-            .map_err(|error| {
-                if cancelled {
-                    ModelFetchError::Cancelled
-                } else {
-                    ModelFetchError::Runtime(error.to_string())
+            if let Some(path) = find_variant_artifact(&variant, models_dir.as_ref())? {
+                let total = fs::metadata(&path)?.len();
+                if !progress(progress_snapshot(
+                    &variant,
+                    ModelFetchPhase::Verifying,
+                    total,
+                    Some(total),
+                )) {
+                    return Err(ModelFetchError::Cancelled);
                 }
-            })?;
-            let total = fs::metadata(&path)?.len();
-            if !progress(progress_snapshot(
-                &variant,
-                ModelFetchPhase::Verifying,
-                total,
-                Some(total),
-            )) {
-                return Err(ModelFetchError::Cancelled);
+                let sha256 = file_sha256(&path)?;
+                verify_runtime_artifact_digest(&variant, &sha256)?;
+                summary(&variant, path, Some(true), sha256)?
+            } else {
+                let cache_dir = models_dir.as_ref().join("wavo-hub");
+                let mut cancelled = false;
+                let path = lecturetron_infer_wavo::fetch_model_artifact_with_control(
+                    &variant.id,
+                    cache_dir,
+                    |done, total| {
+                        cancelled = !progress(progress_snapshot(
+                            &variant,
+                            ModelFetchPhase::Downloading,
+                            done,
+                            Some(total),
+                        ));
+                        !cancelled
+                    },
+                )
+                .map_err(|error| {
+                    if cancelled {
+                        ModelFetchError::Cancelled
+                    } else {
+                        ModelFetchError::Runtime(error.to_string())
+                    }
+                })?;
+                let total = fs::metadata(&path)?.len();
+                if !progress(progress_snapshot(
+                    &variant,
+                    ModelFetchPhase::Verifying,
+                    total,
+                    Some(total),
+                )) {
+                    return Err(ModelFetchError::Cancelled);
+                }
+                let sha256 = file_sha256(&path)?;
+                verify_runtime_artifact_digest(&variant, &sha256)?;
+                summary(&variant, path, None, sha256)?
             }
-            let sha256 = file_sha256(&path)?;
-            verify_runtime_artifact_digest(&variant, &sha256)?;
-            summary(&variant, path, None, sha256)?
         }
     };
     let _ = progress(progress_snapshot(
@@ -150,6 +165,52 @@ pub fn fetch_model_variant_with_control(
         Some(artifact.artifact_bytes),
     ));
     Ok(artifact)
+}
+
+/// Finds an already downloaded artifact by catalog filename, including the
+/// Hugging Face snapshot layout used by Wavo and older manually organized
+/// model directories. The returned file is verified by `fetch_model_variant`
+/// before it is reused for a run.
+pub fn find_local_model_artifact(
+    variant_id: &str,
+    models_dir: impl AsRef<Path>,
+) -> Result<Option<PathBuf>, ModelFetchError> {
+    let variant = super::model_catalog()
+        .variants
+        .into_iter()
+        .find(|variant| variant.id == variant_id)
+        .ok_or_else(|| ModelFetchError::UnknownVariant(variant_id.to_owned()))?;
+    find_variant_artifact(&variant, models_dir.as_ref())
+}
+
+fn find_variant_artifact(
+    variant: &ModelVariant,
+    models_dir: &Path,
+) -> Result<Option<PathBuf>, ModelFetchError> {
+    let preferred = [
+        models_dir.join(&variant.id).join(&variant.file_name),
+        models_dir.join(&variant.file_name),
+    ];
+    if let Some(path) = preferred.into_iter().find(|path| path.is_file()) {
+        return Ok(Some(path));
+    }
+    if !models_dir.is_dir() {
+        return Ok(None);
+    }
+    let mut pending = vec![models_dir.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            if file_type.is_file() && entry.file_name() == variant.file_name.as_str() {
+                return Ok(Some(entry.path()));
+            }
+            if file_type.is_dir() && entry.file_name() != ".locks" {
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn fetch_variant(
@@ -164,11 +225,7 @@ fn fetch_variant(
     if variant.source_sha256.is_none() {
         return Err(ModelFetchError::UnknownVariant(variant.id.clone()));
     }
-    let variant_dir = models_dir.join(&variant.id);
-    fs::create_dir_all(&variant_dir)?;
-    let target = variant_dir.join(&variant.file_name);
-
-    if target.exists() {
+    if let Some(path) = find_variant_artifact(variant, models_dir)? {
         if !progress(progress_snapshot(
             variant,
             ModelFetchPhase::Verifying,
@@ -177,13 +234,17 @@ fn fetch_variant(
         )) {
             return Err(ModelFetchError::Cancelled);
         }
-        verify_variant_artifact(&target, variant)?;
+        verify_variant_artifact(&path, variant)?;
         let sha256 = variant
             .source_sha256
             .clone()
             .ok_or_else(|| ModelFetchError::UnknownVariant(variant.id.clone()))?;
-        return summary(variant, target, Some(true), sha256);
+        return summary(variant, path, Some(true), sha256);
     }
+
+    let variant_dir = models_dir.join(&variant.id);
+    fs::create_dir_all(&variant_dir)?;
+    let target = variant_dir.join(&variant.file_name);
 
     let partial = variant_dir.join(format!(".{}.{}.partial", variant.file_name, Uuid::new_v4()));
     let result = (|| {
@@ -410,6 +471,79 @@ mod tests {
 
         assert_eq!(fetched.reused_existing, Some(true));
         assert_eq!(phases, vec![ModelFetchPhase::Verifying]);
+    }
+
+    #[test]
+    fn discovers_and_reuses_artifact_in_hub_snapshot_layout() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let bytes = b"cached catalog model";
+        let mut variant = whisper_cpp_variants()
+            .into_iter()
+            .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
+            .expect("tiny variant");
+        variant.id = "fixture".to_owned();
+        variant.file_name = "model.ggml".to_owned();
+        variant.source_sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
+        let cached_path = directory
+            .path()
+            .join("wavo-hub/models--fixture/snapshots/revision")
+            .join(&variant.file_name);
+        fs::create_dir_all(cached_path.parent().expect("snapshot directory"))
+            .expect("create snapshot");
+        fs::write(&cached_path, bytes).expect("write cached model");
+
+        assert_eq!(
+            find_variant_artifact(&variant, directory.path()).expect("search cache"),
+            Some(cached_path.clone())
+        );
+        let fetched = fetch_variant(&variant, directory.path(), &mut |_| true)
+            .expect("reuse downloaded snapshot");
+        assert_eq!(fetched.path, cached_path);
+        assert_eq!(fetched.reused_existing, Some(true));
+    }
+
+    #[test]
+    fn discovery_finds_legacy_model_folder_names() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut variant = whisper_cpp_variants()
+            .into_iter()
+            .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
+            .expect("tiny variant");
+        variant.file_name = "model.ggml".to_owned();
+        let legacy_path = directory
+            .path()
+            .join("whisper-tiny")
+            .join(&variant.file_name);
+        fs::create_dir_all(legacy_path.parent().expect("legacy directory"))
+            .expect("create legacy directory");
+        fs::write(&legacy_path, b"cached artifact").expect("write legacy artifact");
+
+        assert_eq!(
+            find_variant_artifact(&variant, directory.path()).expect("search legacy cache"),
+            Some(legacy_path)
+        );
+    }
+
+    #[test]
+    fn public_discovery_resolves_catalog_artifacts_from_snapshot_cache() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let variant = super::super::model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "transcribe-qwen3-asr-0.6b-q8_0")
+            .expect("catalog variant");
+        let cached_path = directory
+            .path()
+            .join("wavo-hub/models--handy-computer--Qwen3-ASR-0.6B-gguf/snapshots/revision")
+            .join(&variant.file_name);
+        fs::create_dir_all(cached_path.parent().expect("snapshot directory"))
+            .expect("create snapshot");
+        fs::write(&cached_path, b"catalog artifact").expect("write cached model");
+
+        assert_eq!(
+            find_local_model_artifact(&variant.id, directory.path()).expect("find cached model"),
+            Some(cached_path)
+        );
     }
 
     #[test]
