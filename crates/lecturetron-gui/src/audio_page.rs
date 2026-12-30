@@ -100,20 +100,67 @@ impl Workspace {
             };
             let selected_source_id = source.id.as_str().to_owned();
             return div()
+                .id("audio-waveform-loading-workspace")
                 .size_full()
                 .flex()
                 .flex_col()
-                .p(px(SPACE_PAGE))
-                .gap(px(12.))
+                .min_h_0()
                 .child(
                     div()
-                        .text_size(px(TYPE_SECTION))
-                        .font_weight(FontWeight::BOLD)
-                        .child("Audio workspace"),
+                        .p(px(20.))
+                        .border_b_1()
+                        .border_color(rgb(c.line))
+                        .flex()
+                        .flex_col()
+                        .gap(px(SPACE_TIGHT))
+                        .child(
+                            div()
+                                .text_size(px(TYPE_SECTION))
+                                .font_weight(FontWeight::BOLD)
+                                .child("Audio workspace"),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(c.muted))
+                                .child(format!("{} · waveform loading", source.original_name)),
+                        ),
                 )
-                .child(div().text_color(rgb(c.muted)).child(message))
                 .when(snapshot.sources.len() > 1, |this| {
                     this.child(self.audio_source_selector(snapshot, &selected_source_id, c, cx))
+                })
+                .child(
+                    div()
+                        .px(px(16.))
+                        .py(px(10.))
+                        .text_size(px(TYPE_META))
+                        .text_color(rgb(c.muted))
+                        .child(message),
+                )
+                .when(self.waveform_loading, |this| {
+                    this.child(
+                        div()
+                            .id("waveform-loading-skeleton")
+                            .mx(px(16.))
+                            .mt(px(4.))
+                            .h(px(92.))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(2.))
+                            .p(px(10.))
+                            .bg(rgb(c.white))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .children((0..96).map(|index| {
+                                let height = 10. + ((index * 37 % 53) as f32);
+                                div().flex_1().h(px(height)).bg(rgb(if index % 4 == 0 {
+                                    c.hover
+                                } else {
+                                    c.line
+                                }))
+                            })),
+                    )
                 })
                 .when(!self.waveform_loading, |this| {
                     this.child(
@@ -653,6 +700,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .scrollbar_width(px(12.))
                     .children(
                         transcript
                             .into_iter()
@@ -673,6 +721,7 @@ impl Workspace {
                                     .id(format!("audio-segment-{}", segment.id.as_str()))
                                     .flex()
                                     .flex_row()
+                                    .items_start()
                                     .gap(px(10.))
                                     .px(px(14.))
                                     .py(px(7.))
@@ -701,6 +750,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .w(px(88.))
+                                            .flex_shrink_0()
                                             .text_size(px(TYPE_MICRO))
                                             .text_color(rgb(c.muted))
                                             .child(format_timestamp(segment.start_seconds)),
@@ -708,6 +758,8 @@ impl Workspace {
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(TYPE_READING))
                                             .when(
                                                 is_rtl_text(
                                                     &segment.text,
