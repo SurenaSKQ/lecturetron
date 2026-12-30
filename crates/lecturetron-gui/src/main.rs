@@ -32,7 +32,7 @@ use lecturetron_domain::{
 };
 use lecturetron_models::{
     MemoryFit, ModelAdapter, ModelVariant, supports_language, supports_requested_task,
-    supports_translation, variant_memory_fit,
+    variant_memory_fit,
 };
 use lecturetron_ops::{
     AsrBackend, DoctorReport, ExportFormat, ExportRequest, LegacyImportSummary, ModelCatalogReport,
@@ -372,6 +372,7 @@ struct Workspace {
     selected_profile: Option<String>,
     run_active: bool,
     run_control: Option<RunControl>,
+    run_model_picker_open: bool,
     revisions: Vec<RevisionSummary>,
     transcript: Option<RevisionSnapshot>,
     selected_segment_id: Option<String>,
@@ -480,6 +481,7 @@ impl Workspace {
             selected_profile: None,
             run_active: false,
             run_control: None,
+            run_model_picker_open: false,
             revisions: Vec::new(),
             transcript: None,
             selected_segment_id: None,
@@ -1154,10 +1156,23 @@ impl Workspace {
     }
 
     fn select_project_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
+        let active_profile = self.selected_profile.take();
         self.update_project_config(cx, |config| {
             config.model.model_id = Some(model_id.to_owned());
             config.model.runtime = Runtime::Auto;
         });
+        self.run_model_picker_open = false;
+        if let Some(profile) = active_profile {
+            self.notice = Some(format!(
+                "Selected {model_id} for this project and returned from the {profile} profile to Project defaults."
+            ));
+        }
+        cx.notify();
+    }
+
+    fn toggle_run_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.run_model_picker_open = !self.run_model_picker_open;
+        cx.notify();
     }
 
     fn save_remote_asr_settings(&mut self, start_run: bool, cx: &mut Context<Self>) {
@@ -1655,14 +1670,6 @@ impl Workspace {
                 }),
                 cx,
             );
-            return;
-        }
-        if configured_model_id.is_none() {
-            self.navigate_to(Page::Models, cx);
-            self.notice = Some(
-                "Choose a catalog model in Models Hub, then start the run again. You can also select a local artifact from Settings.".to_owned(),
-            );
-            cx.notify();
             return;
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {

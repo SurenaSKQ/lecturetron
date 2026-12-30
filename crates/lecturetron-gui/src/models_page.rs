@@ -2,18 +2,13 @@ use super::*;
 
 impl Workspace {
     pub(super) fn models_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let config = self.effective_config.as_ref();
-        let selected_id = config.and_then(|config| config.model.model_id.as_deref());
-        let language = config.and_then(|config| config.model.language.as_deref());
-        let translate = config.is_some_and(|config| {
-            config.model.task == lecturetron_config::Task::TranslateToEnglish
-        });
         let Some(catalog) = self.model_catalog.as_ref() else {
             return self
                 .placeholder_page(c, "Models Hub", "The model catalog is loading.")
                 .into_any_element();
         };
         let variants = catalog.variants.clone();
+        let runtimes = catalog.runtimes.clone();
         div()
             .id("models-hub-scroll")
             .size_full()
@@ -29,93 +24,49 @@ impl Workspace {
                     .child("Models Hub"),
             )
             .child(div().text_color(rgb(c.muted)).child(
-                "Choose the model this project will use. Pinned catalog checksums are verified before a run starts; when a source has no published checksum, LectureTron records the downloaded file digest instead.",
+                "Discover models and manage local downloads. Choose which model a project uses from its Run Center.",
             ))
-            .when(self.selected.is_some() && selected_id.is_some() && !self.run_active, |this| {
-                this.child(
-                    div()
-                        .id("models-hub-start-run")
-                        .w(px(240.))
-                        .px(px(12.))
-                        .py(px(9.))
-                        .bg(rgb(c.blue))
-                        .text_color(rgb(c.on_accent))
-                        .cursor_pointer()
-                        .focusable()
-                        .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                        .aria_label("Start a run with the selected project model")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_model_and_start_run(None, None, cx);
-                        }))
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if is_activation_key(&event.keystroke.key) {
-                                this.pick_model_and_start_run(None, None, cx);
-                            }
-                        }))
-                        .child("Start run with selected model"),
-                )
-            })
-            .when(self.selected.is_none(), |this| {
-                this.child(section_card(
-                    "Select a project",
-                    "You can browse and download models now. Select a project to save a model choice and start a run.",
-                    c,
-                ))
-            })
             .children(variants.iter().map(|variant| {
                 let variant_id = variant.id.clone();
                 let keyboard_variant_id = variant.id.clone();
-                let is_selected = selected_id == Some(variant.id.as_str());
-                let runtime = catalog
-                    .runtimes
-                    .iter()
-                    .find(|runtime| runtime.adapter == variant.adapter);
-                let runtime_ready = runtime.is_some_and(|runtime| runtime.build_enabled);
-                let language_ok = supports_language(variant, language);
-                let task_ok = supports_requested_task(variant, translate);
-                let usable = runtime_ready && language_ok && task_ok;
                 let installed = find_local_model_artifact(&variant.id, "models")
                     .ok()
                     .flatten()
                     .is_some_and(|path| path.is_file());
+                let runtime_ready = runtimes
+                    .iter()
+                    .find(|runtime| runtime.adapter == variant.adapter)
+                    .is_some_and(|runtime| runtime.build_enabled);
                 let memory_fit = self.diagnostics.as_ref().map_or_else(
                     || "VRAM fit unknown".to_owned(),
-                    |diagnostics| {
-                        model_memory_status(
-                            variant,
-                            &diagnostics.devices,
-                            config.and_then(|config| config.model.max_vram_gb),
-                        )
-                    },
+                    |diagnostics| model_memory_status(variant, &diagnostics.devices, None),
                 );
+                let languages = language_labels(variant);
                 let details = format!(
-                    "{} · {} · {} MB · {} · {} · {} · {} · {}",
+                    "{} · {} · {} MB · {} · {:?} qualification · {} timing",
                     variant.adapter.as_str(),
                     variant.quantization.as_deref().unwrap_or("default precision"),
                     variant.artifact_bytes.div_ceil(1_000_000),
-                    if runtime_ready { "runtime available" } else { "runtime unavailable in this build" },
-                    if language_ok { "language ready" } else { "language mismatch" },
-                    memory_fit,
-                    variant.license.as_deref().unwrap_or("license not listed"),
-                    if variant.source_sha256.is_some() {
-                        "pinned SHA-256"
+                    if runtime_ready {
+                        "runtime available"
                     } else {
-                        "no pinned SHA-256"
+                        "runtime unavailable in this build"
                     },
+                    variant.qualification,
+                    if variant.word_timing { "word" } else { "segment" },
                 );
-                let select_id = variant.id.clone();
-                let select_key_id = variant.id.clone();
                 div()
                     .p(px(14.))
-                    .bg(rgb(if is_selected { c.selected } else { c.white }))
+                    .bg(rgb(c.white))
                     .border_1()
-                    .border_color(rgb(if is_selected { c.blue } else { c.line }))
+                    .border_color(rgb(c.line))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.))
                             .child(
                                 div()
                                     .text_size(px(TYPE_BODY))
@@ -127,79 +78,167 @@ impl Workspace {
                                     .px(px(8.))
                                     .py(px(3.))
                                     .border_1()
-                                    .border_color(rgb(if is_selected || installed { c.teal } else { c.blue }))
-                                    .text_color(rgb(if is_selected || installed { c.teal } else { c.blue }))
+                                    .border_color(rgb(if installed { c.teal } else { c.blue }))
+                                    .text_color(rgb(if installed { c.teal } else { c.blue }))
                                     .text_size(px(TYPE_MICRO))
-                                    .child(if is_selected { "Selected for project" } else if installed { "Local artifact found" } else { "Available to download" }),
+                                    .child(if installed {
+                                        "Downloaded"
+                                    } else {
+                                        "Available to download"
+                                    }),
                             ),
                     )
                     .child(div().mt(px(6.)).text_color(rgb(c.muted)).child(details))
                     .child(
                         div()
-                            .mt(px(5.))
+                            .mt(px(4.))
                             .text_size(px(TYPE_META))
                             .text_color(rgb(c.muted))
-                            .child(format!(
-                                "{} · {:?} qualification · {:?} · {} timing · languages {}",
-                                variant.maker,
-                                variant.qualification,
-                                variant.artifact_format,
-                                if variant.word_timing { "word" } else { "segment" },
-                                if variant.language_tags.is_empty() { "runtime detected".to_owned() } else { variant.language_tags.join(", ") },
-                            )),
+                            .child(memory_fit),
                     )
                     .child(
                         div()
-                            .mt(px(10.))
+                            .mt(px(9.))
+                            .text_size(px(TYPE_META))
+                            .text_color(rgb(c.muted))
+                            .child("Supported languages"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.))
                             .flex()
                             .flex_row()
-                            .gap(px(8.))
-                            .when(self.selected.is_some() && usable, |this| {
-                                this.child(
-                                    div()
-                                        .id(format!("hub-select-{}", variant.id))
-                                        .px(px(11.))
-                                        .py(px(7.))
-                                        .border_1()
-                                        .border_color(rgb(c.blue))
-                                        .cursor_pointer()
-                                        .focusable()
-                                        .aria_label(format!("Use {} for this project", variant.id))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_project_model(&select_id, cx);
-                                        }))
-                                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                            if is_activation_key(&event.keystroke.key) {
-                                                this.select_project_model(&select_key_id, cx);
-                                            }
-                                        }))
-                                        .child(if is_selected { "Selected" } else { "Use for project" }),
-                                )
-                            })
-                            .when(runtime_ready && usable && !self.model_fetch_active, |this| {
-                                this.child(
-                                    div()
-                                        .id(format!("hub-download-{}", variant.id))
-                                        .px(px(11.))
-                                        .py(px(7.))
-                                        .bg(rgb(c.blue))
-                                        .text_color(rgb(c.on_accent))
-                                        .cursor_pointer()
-                                        .focusable()
-                                        .aria_label(format!("Verify or download {}", variant.id))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.fetch_model(variant_id.clone(), cx);
-                                        }))
-                                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                            if is_activation_key(&event.keystroke.key) {
-                                                this.fetch_model(keyboard_variant_id.clone(), cx);
-                                            }
-                                        }))
-                                        .child(if installed { "Verify model" } else { "Download model" }),
-                                )
-                            })
+                            .flex_wrap()
+                            .gap(px(5.))
+                            .children(languages.iter().map(|language| {
+                                div()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .bg(rgb(c.selected))
+                                    .text_size(px(TYPE_MICRO))
+                                    .child(language.clone())
+                            })),
                     )
+                    .child(
+                        div()
+                            .mt(px(8.))
+                            .text_size(px(TYPE_META))
+                            .text_color(rgb(c.muted))
+                            .child(format!(
+                                "{} · {:?} · {} · {}",
+                                variant.maker,
+                                variant.artifact_format,
+                                variant.license.as_deref().unwrap_or("license not listed"),
+                                if variant.source_sha256.is_some() {
+                                    "pinned SHA-256"
+                                } else {
+                                    "download digest recorded locally"
+                                },
+                            )),
+                    )
+                    .when(!self.model_fetch_active, |this| {
+                        this.child(
+                            div()
+                                .mt(px(10.))
+                                .id(format!("hub-download-{}", variant.id))
+                                .px(px(11.))
+                                .py(px(7.))
+                                .bg(rgb(c.blue))
+                                .text_color(rgb(c.on_accent))
+                                .cursor_pointer()
+                                .focusable()
+                                .aria_label(if installed {
+                                    format!("Verify downloaded model {}", variant.id)
+                                } else {
+                                    format!("Download model {}", variant.id)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.fetch_model(variant_id.clone(), cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.fetch_model(keyboard_variant_id.clone(), cx);
+                                        }
+                                    },
+                                ))
+                                .child(if installed {
+                                    "Verify download"
+                                } else {
+                                    "Download model"
+                                }),
+                        )
+                    })
             }))
             .into_any_element()
+    }
+}
+
+pub(super) fn language_labels(variant: &ModelVariant) -> Vec<String> {
+    if variant.language_tags.is_empty() {
+        return vec!["Runtime detected".to_owned()];
+    }
+    let mut tags: Vec<_> = variant
+        .language_tags
+        .iter()
+        .filter(|tag| tag.as_str() != "multilingual")
+        .cloned()
+        .collect();
+    tags.sort_by_key(|tag| match tag.as_str() {
+        "fa" => 0,
+        "en" => 1,
+        "ar" => 2,
+        _ => 3,
+    });
+    tags.dedup();
+    let labels: Vec<_> = tags.iter().take(6).map(|tag| language_label(tag)).collect();
+    if tags.len() <= 6 {
+        return if labels.is_empty() {
+            vec!["Multilingual".to_owned()]
+        } else {
+            labels
+        };
+    }
+    let mut labels = labels;
+    labels.push(format!("+{} more", tags.len() - 6));
+    labels
+}
+
+fn language_label(tag: &str) -> String {
+    match tag {
+        "fa" => "Persian".to_owned(),
+        "en" => "English".to_owned(),
+        "ar" => "Arabic".to_owned(),
+        "zh" => "Chinese".to_owned(),
+        "yue" => "Cantonese".to_owned(),
+        "hi" => "Hindi".to_owned(),
+        "ur" => "Urdu".to_owned(),
+        "es" => "Spanish".to_owned(),
+        "fr" => "French".to_owned(),
+        "de" => "German".to_owned(),
+        "ru" => "Russian".to_owned(),
+        "ja" => "Japanese".to_owned(),
+        "ko" => "Korean".to_owned(),
+        code => code.to_uppercase(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_labels_put_persian_first_and_collapse_large_catalogs() {
+        let variant = model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "transcribe-qwen3-asr-0.6b-q8_0")
+            .expect("Qwen catalog variant");
+        let labels = language_labels(&variant);
+
+        assert_eq!(labels.first().map(String::as_str), Some("Persian"));
+        assert!(labels.contains(&"English".to_owned()));
+        assert!(labels.last().is_some_and(|label| label.ends_with("more")));
+        assert_eq!(labels.len(), 7);
     }
 }

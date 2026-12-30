@@ -1,3 +1,4 @@
+use super::models_page::language_labels;
 use super::*;
 
 impl Workspace {
@@ -8,6 +9,35 @@ impl Workspace {
                 .into_any_element();
         };
         let project_path = project_path.clone();
+        let selected_model_id = self
+            .effective_config
+            .as_ref()
+            .and_then(|config| config.model.model_id.clone());
+        let show_model_picker = self.run_model_picker_open || selected_model_id.is_none();
+        let model_language = self
+            .effective_config
+            .as_ref()
+            .and_then(|config| config.model.language.clone());
+        let translate = self.effective_config.as_ref().is_some_and(|config| {
+            config.model.task == lecturetron_config::Task::TranslateToEnglish
+        });
+        let device_compatible_model_ids: HashSet<_> = self
+            .effective_config
+            .as_ref()
+            .map_or_else(Vec::new, |config| {
+                model_variants_for_device(&config.model.device)
+            })
+            .into_iter()
+            .map(|variant| variant.id)
+            .collect();
+        let catalog_variants = self
+            .model_catalog
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| catalog.variants.clone());
+        let catalog_runtimes = self
+            .model_catalog
+            .as_ref()
+            .map_or_else(Vec::new, |catalog| catalog.runtimes.clone());
         let filtered_runs: Vec<_> = self
             .runs
             .iter()
@@ -63,6 +93,202 @@ impl Workspace {
                     .text_color(rgb(c.muted))
                     .child("Persisted run history · select a run to inspect its chunk diagnostics"),
             )
+            .when(!self.run_active, |this| {
+                this.child(
+                    div()
+                        .p(px(14.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_BODY))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Project model"),
+                                )
+                                .child(
+                                    div()
+                                        .id("run-model-picker-toggle")
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(c.blue))
+                                        .cursor_pointer()
+                                        .focusable()
+                                        .focus_visible(|style| {
+                                            style.border_2().border_color(rgb(c.blue))
+                                        })
+                                        .aria_label(if show_model_picker {
+                                            "Hide model choices"
+                                        } else {
+                                            "Change the model for this project"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_run_model_picker(cx);
+                                        }))
+                                        .on_key_down(cx.listener(
+                                            |this, event: &KeyDownEvent, _, cx| {
+                                                if is_activation_key(&event.keystroke.key) {
+                                                    this.toggle_run_model_picker(cx);
+                                                }
+                                            },
+                                        ))
+                                        .child(if show_model_picker {
+                                            "Hide choices"
+                                        } else {
+                                            "Change model"
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(TYPE_META))
+                                .text_color(rgb(c.muted))
+                                .child(selected_model_id.as_deref().map_or_else(
+                                    || "No model selected. Choose a compatible model below or start with a local model file.".to_owned(),
+                                    |model_id| format!("Selected for this project: {model_id}"),
+                                )),
+                        )
+                        .when(show_model_picker, |this| {
+                            this.children(catalog_variants.iter().map(|variant| {
+                                let model_id = variant.id.clone();
+                                let keyboard_model_id = model_id.clone();
+                                let selected = selected_model_id.as_deref() == Some(variant.id.as_str());
+                                let runtime_ready = catalog_runtimes
+                                    .iter()
+                                    .find(|runtime| runtime.adapter == variant.adapter)
+                                    .is_some_and(|runtime| runtime.build_enabled);
+                                let device_ok = device_compatible_model_ids.contains(&variant.id);
+                                let language_ok = supports_language(variant, model_language.as_deref());
+                                let task_ok = supports_requested_task(variant, translate);
+                                let selectable = runtime_ready && device_ok && language_ok && task_ok;
+                                let languages = language_labels(variant);
+                                let downloaded = find_local_model_artifact(&variant.id, "models")
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|path| path.is_file());
+                                div()
+                                    .mt(px(8.))
+                                    .p(px(10.))
+                                    .border_1()
+                                    .border_color(rgb(if selected { c.blue } else { c.line }))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(variant.id.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(TYPE_META))
+                                                    .text_color(rgb(c.muted))
+                                                    .child(format!(
+                                                        "{} · {} · {} MB",
+                                                        variant.adapter.as_str(),
+                                                        variant.quantization.as_deref().unwrap_or("default precision"),
+                                                        variant.artifact_bytes.div_ceil(1_000_000),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(TYPE_META))
+                                                            .text_color(rgb(c.muted))
+                                                            .child("Languages:"),
+                                                    )
+                                                    .children(languages.iter().map(|language| {
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(2.))
+                                                            .bg(rgb(c.selected))
+                                                            .text_size(px(TYPE_MICRO))
+                                                            .child(language.clone())
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .ml(px(5.))
+                                                            .text_size(px(TYPE_MICRO))
+                                                            .text_color(rgb(c.muted))
+                                                            .child(if downloaded {
+                                                                "Downloaded"
+                                                            } else {
+                                                                "Downloads on first run"
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(selectable, |this| {
+                                        this.child(
+                                            div()
+                                                .id(format!("run-model-select-{}", variant.id))
+                                                .px(px(10.))
+                                                .py(px(6.))
+                                                .bg(rgb(if selected { c.selected } else { c.blue }))
+                                                .text_color(rgb(if selected { c.ink } else { c.on_accent }))
+                                                .cursor_pointer()
+                                                .focusable()
+                                                .focus_visible(|style| {
+                                                    style.border_2().border_color(rgb(c.blue))
+                                                })
+                                                .aria_label(if selected {
+                                                    format!("{} is selected for this project", variant.id)
+                                                } else {
+                                                    format!("Select {} for this project", variant.id)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_project_model(&model_id, cx);
+                                                }))
+                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                                    if is_activation_key(&event.keystroke.key) {
+                                                        this.select_project_model(&keyboard_model_id, cx);
+                                                    }
+                                                }))
+                                                .child(if selected { "Selected" } else { "Use model" }),
+                                        )
+                                    })
+                                    .when(!selectable, |this| {
+                                        this.child(
+                                            div()
+                                                .text_size(px(TYPE_META))
+                                                .text_color(rgb(c.muted))
+                                                .child(if !runtime_ready {
+                                                    "Runtime unavailable"
+                                                } else if !device_ok {
+                                                    "Backend unavailable"
+                                                } else if !language_ok {
+                                                    "Language unsupported"
+                                                } else {
+                                                    "Translation unsupported"
+                                                }),
+                                        )
+                                    })
+                            }))
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -85,7 +311,7 @@ impl Workspace {
                             {
                                 "Start a remote transcription run with the configured server model"
                             } else {
-                                "Start a transcription run and choose a model"
+                                "Start a run with the selected project model or choose a local model file"
                             })
                             .when(!self.run_active, |this| {
                                 this.cursor_pointer()
@@ -113,7 +339,7 @@ impl Workspace {
                             {
                                 "Start remote run"
                             } else {
-                                "Start run · choose model"
+                                "Start run"
                             }),
                     )
                     .when(self.run_active, |this| {
