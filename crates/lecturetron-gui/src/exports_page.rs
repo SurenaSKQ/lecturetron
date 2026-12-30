@@ -22,7 +22,13 @@ impl Workspace {
                 revision.id == engine_revision.id
                     || revision.source_revision_id.as_ref() == Some(&engine_revision.id)
             })
-            .max_by_key(|revision| revision.created_at)
+            .max_by_key(|revision| {
+                (
+                    revision.created_at,
+                    revision.status != "engine",
+                    revision.id.as_str(),
+                )
+            })
             .map(|revision| revision.id.as_str().to_owned())
     }
 
