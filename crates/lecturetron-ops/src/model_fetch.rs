@@ -101,6 +101,11 @@ pub fn fetch_model_variant_with_control(
         ModelAdapter::WhisperCpp | ModelAdapter::TranscribeCpp => {
             fetch_variant(&variant, models_dir.as_ref(), &mut progress)?
         }
+        ModelAdapter::Wavo
+            if variant.source_revision.is_some() && variant.source_sha256.is_some() =>
+        {
+            fetch_variant(&variant, models_dir.as_ref(), &mut progress)?
+        }
         ModelAdapter::Wavo => {
             let cache_dir = models_dir.as_ref().join("wavo-hub");
             let mut cancelled = false;
@@ -182,10 +187,7 @@ fn fetch_variant(
 
     let partial = variant_dir.join(format!(".{}.{}.partial", variant.file_name, Uuid::new_v4()));
     let result = (|| {
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{revision}/{}",
-            variant.repository, variant.file_name
-        );
+        let url = artifact_url(variant, revision);
         let response = ureq::get(&url)
             .call()
             .map_err(|error| ModelFetchError::Network(error.to_string()))?;
@@ -214,6 +216,13 @@ fn fetch_variant(
         let _ = fs::remove_file(partial);
     }
     result
+}
+
+fn artifact_url(variant: &ModelVariant, revision: &str) -> String {
+    format!(
+        "https://huggingface.co/{}/resolve/{revision}/{}",
+        variant.repository, variant.file_name
+    )
 }
 
 fn stream_download(
@@ -455,13 +464,26 @@ mod tests {
             .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
             .expect("tiny variant");
         let revision = variant.source_revision.as_deref().expect("revision");
-        let url = format!(
-            "https://huggingface.co/{}/resolve/{revision}/{}",
-            variant.repository, variant.file_name
-        );
+        let url = artifact_url(&variant, revision);
 
         assert!(url.contains("ggerganov/whisper.cpp/resolve/"));
         assert!(url.ends_with("/ggml-tiny-q8_0.bin"));
+    }
+
+    #[test]
+    fn pinned_wavo_artifacts_use_their_immutable_revision_url() {
+        let variant = super::super::model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "whisper-tiny")
+            .expect("Wavo Whisper tiny variant");
+        let revision = variant.source_revision.as_deref().expect("pinned revision");
+
+        assert_eq!(
+            artifact_url(&variant, revision),
+            "https://huggingface.co/handy-computer/whisper-tiny-gguf/resolve/1bd61cda36bbd22c88fc5a33842498a6e1d30f45/whisper-tiny-Q8_0.gguf"
+        );
+        assert!(variant.source_sha256.is_some());
     }
 
     #[test]

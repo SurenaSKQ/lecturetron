@@ -490,6 +490,10 @@ pub fn model_catalog() -> ModelCatalogReport {
 
 fn wavo_artifact_provenance(model_id: &str) -> (Option<&'static str>, Option<&'static str>) {
     match model_id {
+        "whisper-tiny" => (
+            Some("1bd61cda36bbd22c88fc5a33842498a6e1d30f45"),
+            Some("325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834"),
+        ),
         "qwen3-asr-0.6b" => (
             None,
             Some("f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8"),
@@ -1772,6 +1776,10 @@ mod tests {
                 && model.adapter == ModelAdapter::Wavo
                 && model.artifact_format == lecturetron_models::ModelArtifactFormat::Gguf
                 && model.qualification == ModelQualification::Candidate
+                && model.source_revision.as_deref()
+                    == Some("1bd61cda36bbd22c88fc5a33842498a6e1d30f45")
+                && model.source_sha256.as_deref()
+                    == Some("325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834")
         }));
         assert!(report.runtimes.iter().any(|runtime| {
             runtime.adapter == ModelAdapter::Wavo
