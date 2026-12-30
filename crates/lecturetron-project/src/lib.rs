@@ -3406,6 +3406,88 @@ mod tests {
     }
 
     #[test]
+    fn invalid_engine_output_rolls_back_run_completion_and_revision_materialization() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project =
+            ProjectStore::create(root.path(), "Atomic engine output").expect("project creation");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fixture-model"),
+                model_artifact_path: None,
+                engine_id: Some("fixture-engine"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "atomic-engine-output-plan",
+            })
+            .expect("run starts");
+        let invalid = [Segment {
+            id: SegmentId::new("invalid-engine-segment").expect("segment ID"),
+            start_seconds: 4.0,
+            end_seconds: 2.0,
+            text: "invalid timing".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }];
+
+        assert!(matches!(
+            store.finish_run_with_segments(&run_id, "complete", 12, None, Some(&invalid)),
+            Err(ProjectError::InvalidRunData(_))
+        ));
+        let run_after_failure = store
+            .runs()
+            .expect("run history after rollback")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("run remains after rollback");
+        assert_eq!(run_after_failure.state, "running");
+        assert_eq!(run_after_failure.elapsed_ms, None);
+        assert!(run_after_failure.output_revision_id.is_none());
+        assert!(
+            store
+                .revisions()
+                .expect("revisions after rollback")
+                .is_empty()
+        );
+
+        let valid = [Segment {
+            id: SegmentId::new("valid-engine-segment").expect("segment ID"),
+            start_seconds: 2.0,
+            end_seconds: 4.0,
+            text: "valid timing".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }];
+        store
+            .finish_run_with_segments(&run_id, "complete", 12, None, Some(&valid))
+            .expect("valid completion retries after rollback");
+        let completed = store
+            .runs()
+            .expect("completed run history")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("completed run remains");
+        assert_eq!(completed.state, "complete");
+        assert_eq!(completed.elapsed_ms, Some(12));
+        let revision_id = completed
+            .output_revision_id
+            .expect("valid output revision materializes");
+        assert_eq!(
+            store
+                .revision_snapshot(&revision_id)
+                .expect("valid revision loads")
+                .segments,
+            valid
+        );
+    }
+
+    #[test]
     fn rejects_non_json_effective_run_configuration() {
         let root = tempfile::tempdir().expect("temporary root");
         let project = ProjectStore::create(root.path(), "Invalid run").expect("project creation");
