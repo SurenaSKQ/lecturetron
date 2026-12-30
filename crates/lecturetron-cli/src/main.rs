@@ -9,16 +9,17 @@ use lecturetron_ops::{
     OpsError, ProfileSummary, ReviewItemSummary, RevisionDiff, RunControl, RunDetailSnapshot,
     RunExecutionSummary, RunRequest, SourcePlanSummary, WorkspaceSnapshot, add_audio_source,
     add_revision_review_item, compare_revisions, configure_http_asr, create_draft_revision,
-    create_normalized_revision, create_project, delete_revision_segment, discover_http_asr_models,
-    doctor_report, edit_revision_segment, effective_config, export_history, export_revision,
-    fetch_model_variant_with_control, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_request,
-    preview_source_plan, profile_catalog, project_effective_config, publish_revision,
-    redo_revision_edit, reexport, relink_audio_source, resolve_revision_review_item,
-    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
-    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
-    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
-    validate_http_asr_settings, validate_model_selection, workspace_snapshot,
+    create_normalized_revision, create_project, default_models_directory, delete_revision_segment,
+    discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
+    export_history, export_revision, fetch_model_variant_with_control, import_python_project,
+    list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
+    model_variants_for_request, preview_source_plan, profile_catalog, project_effective_config,
+    publish_revision, redo_revision_edit, reexport, relink_audio_source,
+    resolve_revision_review_item, restore_engine_segment, revision_catalog,
+    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
+    set_project_config, split_revision_segment, transcribe_range_with_control,
+    transcribe_source_with_control, undo_revision_edit, validate_http_asr_settings,
+    validate_model_selection, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, RevisionSnapshot, RevisionSummary, SourceSummary,
@@ -129,8 +130,8 @@ enum ModelsCommand {
     },
     Fetch {
         variant_id: String,
-        #[arg(long, default_value = "models")]
-        models_dir: std::path::PathBuf,
+        #[arg(long)]
+        models_dir: Option<std::path::PathBuf>,
     },
 }
 
@@ -762,6 +763,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     models_dir,
                 }),
         } => {
+            let models_dir = models_dir.unwrap_or_else(default_models_directory);
             let cancel = Arc::new(AtomicBool::new(false));
             let handler_cancel = Arc::clone(&cancel);
             ctrlc::set_handler(move || handler_cancel.store(true, Ordering::Relaxed))?;
@@ -3187,7 +3189,7 @@ mod tests {
             Command::Models {
                 command: Some(ModelsCommand::Fetch { variant_id, models_dir })
             } if variant_id == "whisper-cpp-small-q5_1"
-                && models_dir == std::path::Path::new("local-models")
+                && models_dir.as_deref() == Some(std::path::Path::new("local-models"))
         ));
     }
 

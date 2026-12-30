@@ -16,6 +16,7 @@ transcribe-vulkan = ["transcribe-cpp", "lecturetron-infer-transcribe/vulkan"]
 
 [dependencies]
 docx-rs.workspace = true
+dirs.workspace = true
 lecturetron-audio = { path = "../lecturetron-audio" }
 lecturetron-config = { path = "../lecturetron-config" }
 lecturetron-domain = { path = "../lecturetron-domain" }

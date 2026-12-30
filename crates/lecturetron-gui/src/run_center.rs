@@ -1,4 +1,4 @@
-use super::models_page::language_labels;
+use super::models_page::{language_labels, local_model_artifact};
 use super::*;
 
 impl Workspace {
@@ -248,9 +248,7 @@ impl Workspace {
                                 let task_ok = supports_requested_task(variant, translate);
                                 let selectable = runtime_ready && device_ok && language_ok && task_ok;
                                 let languages = language_labels(variant);
-                                let downloaded = find_local_model_artifact(&variant.id, "models")
-                                    .ok()
-                                    .flatten()
+                                let downloaded = local_model_artifact(&variant.id)
                                     .is_some_and(|path| path.is_file());
                                 div()
                                     .mt(px(8.))

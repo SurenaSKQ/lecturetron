@@ -56,6 +56,16 @@ pub enum ModelFetchError {
     Model(#[from] ModelError),
 }
 
+/// Returns the platform user-data model directory shared by the Rust surfaces.
+/// This matches Python's `platformdirs.user_data_dir("lecturetron") / "models"`
+/// contract while keeping path resolution in one workflow layer.
+pub fn default_models_directory() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("lecturetron")
+        .join("models")
+}
+
 /// Fetches a model variant through its adapter's pinned catalog and verifies
 /// upstream content before returning the resolved local artifact path.
 pub fn fetch_model_variant(
@@ -407,6 +417,22 @@ mod tests {
     use super::*;
     use lecturetron_models::whisper_cpp_variants;
     use sha2::Digest;
+
+    #[test]
+    fn default_models_directory_matches_the_python_data_contract() {
+        let directory = default_models_directory();
+        assert_eq!(
+            directory.file_name().and_then(|name| name.to_str()),
+            Some("models")
+        );
+        assert_eq!(
+            directory
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some("lecturetron")
+        );
+    }
 
     #[test]
     fn rejects_unknown_variant_without_creating_model_directories() {

@@ -1,4 +1,18 @@
 use super::*;
+use std::path::{Path, PathBuf};
+
+pub(super) fn local_model_artifact(variant_id: &str) -> Option<PathBuf> {
+    let default_directory = default_models_directory();
+    [default_directory, PathBuf::from("models")]
+        .into_iter()
+        .filter(|directory| directory != Path::new("models"))
+        .chain(std::iter::once(PathBuf::from("models")))
+        .find_map(|directory| {
+            find_local_model_artifact(variant_id, directory)
+                .ok()
+                .flatten()
+        })
+}
 
 impl Workspace {
     fn cycle_model_adapter_filter(&mut self, cx: &mut Context<Self>) {
@@ -93,10 +107,8 @@ impl Workspace {
             .variants
             .iter()
             .filter_map(|variant| {
-                let installed = find_local_model_artifact(&variant.id, "models")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|path| path.is_file());
+                let installed =
+                    local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
                 let runtime_ready = catalog
                     .runtimes
                     .iter()
@@ -126,10 +138,8 @@ impl Workspace {
         let visible_variants: Vec<_> = variants
             .iter()
             .filter(|variant| {
-                let installed = find_local_model_artifact(&variant.id, "models")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|path| path.is_file());
+                let installed =
+                    local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
                 let runtime_ready = runtimes
                     .iter()
                     .find(|runtime| runtime.adapter == variant.adapter)
@@ -194,10 +204,7 @@ impl Workspace {
             .children(visible_variants.iter().map(|variant| {
                 let variant_id = variant.id.clone();
                 let keyboard_variant_id = variant.id.clone();
-                let installed = find_local_model_artifact(&variant.id, "models")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|path| path.is_file());
+                let installed = local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
                 let runtime_ready = runtimes
                     .iter()
                     .find(|runtime| runtime.adapter == variant.adapter)

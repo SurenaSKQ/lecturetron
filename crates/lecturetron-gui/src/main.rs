@@ -40,17 +40,17 @@ use lecturetron_ops::{
     RunDetailSnapshot, RunRequest, WaveformSnapshot, WorkspaceEvent, WorkspaceEventKind,
     WorkspaceSnapshot, add_audio_source, add_revision_review_item, cancel_revision,
     compare_revisions, configure_http_asr, create_draft_revision, create_project,
-    delete_revision_segment, discover_http_asr_models, doctor_report, edit_revision_segment,
-    effective_config, export_history, export_revisions, fetch_model_variant_with_control,
-    find_local_model_artifact, import_python_project, list_projects, list_runs,
-    merge_revision_segments, model_catalog, model_id_for_artifact_path, model_variants_for_device,
-    model_variants_for_request, preview_source_plan, profile_catalog, project_effective_config,
-    project_source_path, project_waveform_snapshot, publish_revision, redo_revision_edit, reexport,
-    relink_audio_source, resolve_revision_review_item, restore_engine_segment, revision_catalog,
-    revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
-    set_project_config, split_revision_segment, subscribe_workspace_events,
-    transcribe_range_with_control, transcribe_source_with_control, undo_revision_edit,
-    workspace_snapshot,
+    default_models_directory, delete_revision_segment, discover_http_asr_models, doctor_report,
+    edit_revision_segment, effective_config, export_history, export_revisions,
+    fetch_model_variant_with_control, find_local_model_artifact, import_python_project,
+    list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
+    model_variants_for_device, model_variants_for_request, preview_source_plan, profile_catalog,
+    project_effective_config, project_source_path, project_waveform_snapshot, publish_revision,
+    redo_revision_edit, reexport, relink_audio_source, resolve_revision_review_item,
+    restore_engine_segment, revision_catalog, revision_edit_history_state, revision_review_items,
+    revision_snapshot, run_detail_snapshot, set_project_config, split_revision_segment,
+    subscribe_workspace_events, transcribe_range_with_control, transcribe_source_with_control,
+    undo_revision_edit, workspace_snapshot,
 };
 use lecturetron_project::{
     ExportSummary, ProjectSummary, ReviewItemSummary, RevisionSnapshot, RevisionSummary,
@@ -1233,12 +1233,16 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let worker_id = variant_id.clone();
             let worker = cx.background_spawn(async move {
-                let outcome = fetch_model_variant_with_control(&worker_id, "models", |snapshot| {
-                    if let Ok(mut latest) = worker_progress.lock() {
-                        *latest = Some(snapshot);
-                    }
-                    !worker_cancel.load(Ordering::Relaxed)
-                })
+                let outcome = fetch_model_variant_with_control(
+                    &worker_id,
+                    default_models_directory(),
+                    |snapshot| {
+                        if let Ok(mut latest) = worker_progress.lock() {
+                            *latest = Some(snapshot);
+                        }
+                        !worker_cancel.load(Ordering::Relaxed)
+                    },
+                )
                 .map(|summary| summary.path)
                 .map_err(|error| error.to_string());
                 if let Ok(mut final_result) = worker_result.lock() {

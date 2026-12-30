@@ -22,8 +22,9 @@ pub use lecturetron_models::ModelVariant;
 pub use lecturetron_project::{ReviewItemSummary, RevisionEditHistoryState};
 pub use legacy_import::{LegacyImportSummary, import_python_project};
 pub use model_fetch::{
-    ModelFetchError, ModelFetchPhase, ModelFetchProgress, ModelFetchSummary, fetch_model_variant,
-    fetch_model_variant_with_control, fetch_model_variant_with_progress, find_local_model_artifact,
+    ModelFetchError, ModelFetchPhase, ModelFetchProgress, ModelFetchSummary,
+    default_models_directory, fetch_model_variant, fetch_model_variant_with_control,
+    fetch_model_variant_with_progress, find_local_model_artifact,
 };
 pub use revisions::{
     RevisionChangeKind, RevisionDiff, SegmentRevisionChange, add_revision_review_item,
