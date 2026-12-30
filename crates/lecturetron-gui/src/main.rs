@@ -4825,16 +4825,13 @@ fn model_memory_status(
     devices: &[ComputeDevice],
     budget_gb: Option<f32>,
 ) -> String {
-    let measurement = variant
-        .memory_measurements
-        .iter()
-        .find(|measurement| {
-            devices.iter().any(|device| {
-                device.name.eq_ignore_ascii_case(&measurement.device_name)
-                    && compute_api_key(&device.api).eq_ignore_ascii_case(&measurement.compute_api)
-            })
+    let current_device_measurement = variant.memory_measurements.iter().find(|measurement| {
+        devices.iter().any(|device| {
+            device.name.eq_ignore_ascii_case(&measurement.device_name)
+                && compute_api_key(&device.api).eq_ignore_ascii_case(&measurement.compute_api)
         })
-        .or_else(|| variant.memory_measurements.first());
+    });
+    let measurement = current_device_measurement.or_else(|| variant.memory_measurements.first());
     let Some(measurement) = measurement else {
         return budget_gb.map_or_else(
             || "VRAM fit unmeasured".to_owned(),
@@ -4849,6 +4846,9 @@ fn model_memory_status(
         |baseline| format!("{:.2} GB baseline", baseline as f64 / 1_000_000_000.0),
     );
     let budget_status = budget_gb.map(|budget| {
+        if current_device_measurement.is_none() {
+            return format!("{:.1} GB target not validated on this device", budget);
+        }
         let required_gb = incremental_gb + MODEL_MEMORY_RESERVE_BYTES as f64 / 1_000_000_000.0;
         if required_gb <= f64::from(budget) {
             format!("within {:.1} GB budget incl. 1.0 GB reserve", budget)
@@ -5815,12 +5815,12 @@ mod tests {
         );
         assert!(
             model_memory_status(&variant, &[other_device], Some(2.0))
-                .contains("current device fit unknown")
+                .contains("2.0 GB target not validated on this device")
         );
-        assert!(
-            model_memory_status(&variant, &[], Some(3.0))
-                .contains("over 3.0 GB budget incl. 1.0 GB reserve")
-        );
+        let no_device_status = model_memory_status(&variant, &[], Some(3.0));
+        assert!(no_device_status.contains("current device fit unknown"));
+        assert!(no_device_status.contains("3.0 GB target not validated on this device"));
+        assert!(!no_device_status.contains("over 3.0 GB budget"));
     }
 
     #[test]
