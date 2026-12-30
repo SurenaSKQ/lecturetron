@@ -281,7 +281,14 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
             hotwords: false,
             supports_translation: None,
             qualification: ModelQualification::Candidate,
-            memory_measurements: Vec::new(),
+            memory_measurements: vec![ModelMemoryMeasurement {
+                adapter: ModelAdapter::TranscribeCpp,
+                device_name: "AMD Radeon RX 5700 XT".to_owned(),
+                compute_api: "vulkan".to_owned(),
+                baseline_vram_bytes: Some(831_586_432),
+                measured_peak_vram_bytes: 3_559_592_064,
+                fixture_id: "user-provided-fa-opus-47.94s-20ms-dxgi-adapter-usage".to_owned(),
+            }],
         },
         ModelVariant {
             id: "transcribe-parakeet-tdt-0.6b-v3-q8_0".to_owned(),
@@ -1127,7 +1134,15 @@ mod tests {
                 .any(|language| language == "fa")
         );
         assert!(!qwen_large.word_timing);
-        assert!(qwen_large.memory_measurements.is_empty());
+        assert_eq!(qwen_large.memory_measurements.len(), 1);
+        assert_eq!(
+            qwen_large.memory_measurements[0].measured_incremental_vram_bytes(),
+            2_728_005_632
+        );
+        assert_eq!(
+            qwen_large.memory_measurements[0].fixture_id,
+            "user-provided-fa-opus-47.94s-20ms-dxgi-adapter-usage"
+        );
         assert!(parakeet.word_timing);
         assert_eq!(parakeet.supports_translation, None);
         assert!(

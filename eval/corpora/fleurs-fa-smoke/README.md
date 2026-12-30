@@ -187,9 +187,16 @@ Reproduce the 1.7B matrix with:
 
 The larger model improved the aggregate scores over the pinned 0.6B rerun,
 but its Persian error rates remain too high for a quality recommendation.
-Successful execution on this 8 GB card does not establish 4 GB fit; no
-transcribe.cpp 1.7B peak-memory sample was collected. The earlier Wavo 1.7B
-memory observation is adapter-wide and is not an exact process allocation.
+Successful execution on this 8 GB card does not establish 4 GB fit. A separate
+single-file diagnostic run used a 47.94-second user-provided Persian Opus
+message (kept under ignored `tmp/`) with transcribe.cpp VkCompute. DXGI usage
+was sampled every 20 ms from before model loading through inference: baseline
+was 831,586,432 bytes, peak was 3,559,592,064 bytes, and peak increase was
+2,728,005,632 bytes. The output and transcript remain under ignored `tmp/`.
+This is adapter-wide usage on one long message, can include other processes,
+and interval sampling can miss short peaks. It is useful 8 GB execution
+evidence, but it does not qualify a 4 GB card or represent an isolated model
+allocation.
 
 After preparing the audio and generating hypotheses with `lecturetron eval
 transcribe`, score an output directory with:
