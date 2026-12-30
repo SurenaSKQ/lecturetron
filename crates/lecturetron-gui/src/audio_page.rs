@@ -287,6 +287,7 @@ impl Workspace {
             .unwrap_or_else(|| "No transcript revision selected".to_owned());
         div()
             .id("audio-workspace")
+            .debug_selector(|| "audio-workspace".to_owned())
             .size_full()
             .flex()
             .flex_col()
@@ -1160,6 +1161,7 @@ impl Workspace {
             .child(
                 div()
                     .id("audio-segment-list")
+                    .debug_selector(|| "audio-segment-list".to_owned())
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1177,6 +1179,10 @@ impl Workspace {
                                 let key_segment_id = segment_id.clone();
                                 div()
                                     .id(format!("audio-segment-{}", segment.id.as_str()))
+                                    .debug_selector({
+                                        let selector = format!("audio-segment-{}", segment.id.as_str());
+                                        move || selector.clone()
+                                    })
                                     .flex()
                                     .flex_row()
                                     .items_start()

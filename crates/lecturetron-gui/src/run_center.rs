@@ -159,7 +159,7 @@ impl Workspace {
                             .child(div().flex().flex_col().gap(px(2.))
                                 .child(div().font_weight(FontWeight::SEMIBOLD).child(source.original_name.clone()))
                             .child(div().text_size(px(TYPE_META)).text_color(rgb(c.muted)).child(format!("{duration} · {:.1} MB", source.size_bytes as f64 / 1_000_000.0))))
-                            .child(status.map_or_else(|| if selected { "Selected".to_owned() } else { "Not selected".to_owned() }, |status| status))
+                            .child(status.unwrap_or_else(|| if selected { "Selected".to_owned() } else { "Not selected".to_owned() }))
                     }))
             )
             .when(!self.run_active, |this| {

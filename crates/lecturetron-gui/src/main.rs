@@ -6868,6 +6868,51 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
     use lecturetron_domain::DeviceKind;
 
+    fn test_audio_snapshot(path: PathBuf) -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
+            schema_version: 3,
+            project: ProjectSummary {
+                id: lecturetron_domain::ProjectId::new("test-project")
+                    .expect("project ID is valid"),
+                name: "test-project".to_owned(),
+                title: "Audio test project".to_owned(),
+                language: "fa".to_owned(),
+                state: "ready".to_owned(),
+                source_count: 1,
+                created_at: 1,
+                path,
+            },
+            sources: vec![SourceSummary {
+                id: lecturetron_domain::SourceId::new("test-source").expect("source ID is valid"),
+                path: "fixture.wav".to_owned(),
+                original_name: "fixture.wav".to_owned(),
+                digest: "fixture-source".to_owned(),
+                size_bytes: 1,
+                duration_ms: Some(20_000),
+                copied: false,
+                added_at: 1,
+            }],
+            unavailable_source_ids: Vec::new(),
+            latest_run: None,
+            latest_revision: None,
+            recent_exports: Vec::new(),
+            recent_activity: Vec::new(),
+            unresolved_review_items: Vec::new(),
+            doubtful_segments: 0,
+            low_confidence_words: 0,
+            next_action: lecturetron_ops::WorkspaceNextAction::ReviewTranscript,
+        }
+    }
+
+    fn test_waveform() -> WaveformSnapshot {
+        WaveformSnapshot {
+            schema_version: 1,
+            bucket_ms: 100,
+            duration_seconds: 20.0,
+            buckets: Vec::new(),
+        }
+    }
+
     fn imported_project_summary() -> LegacyImportSummary {
         LegacyImportSummary {
             project: ProjectSummary {
@@ -7220,16 +7265,49 @@ mod tests {
             }],
         };
         workspace.update_in(visual, |workspace, _window, cx| {
-            workspace.page = Page::Transcript;
+            workspace.page = Page::Audio;
             workspace.selected = Some(PathBuf::from("test-project"));
+            workspace.selected_source_id = Some("test-source".to_owned());
+            workspace.snapshot = Some(test_audio_snapshot(PathBuf::from("test-project")));
+            workspace.waveform = Some(test_waveform());
             workspace.transcript = Some(revision);
             cx.notify();
         });
         visual.run_until_parked();
 
+        assert_eq!(
+            workspace.read_with(visual, |workspace, _cx| {
+                (
+                    workspace.page,
+                    workspace.snapshot.is_some(),
+                    workspace.waveform.is_some(),
+                    workspace
+                        .transcript
+                        .as_ref()
+                        .map(|item| item.segments.len()),
+                    workspace
+                        .current_source()
+                        .map(|source| source.id.as_str().to_owned()),
+                )
+            }),
+            (
+                Page::Audio,
+                true,
+                true,
+                Some(1),
+                Some("test-source".to_owned())
+            )
+        );
+
+        let _audio_workspace = visual
+            .debug_bounds("audio-workspace")
+            .expect("audio workspace is rendered");
+        let _segment_list = visual
+            .debug_bounds("audio-segment-list")
+            .expect("audio segment list is rendered");
         let segment = visual
-            .debug_bounds("transcript-segment-segment-second")
-            .expect("transcript segment is rendered as an interactive row");
+            .debug_bounds("audio-segment-segment-second")
+            .expect("audio transcript segment is rendered as an interactive row");
         visual.simulate_click(
             point(
                 segment.origin.x + segment.size.width / 2.0,
@@ -7325,16 +7403,19 @@ mod tests {
 
         let (workspace, visual) = cx.add_window_view(Workspace::new);
         workspace.update_in(visual, |workspace, _window, cx| {
-            workspace.page = Page::Transcript;
+            workspace.page = Page::Audio;
             workspace.selected = Some(project.path.clone());
+            workspace.selected_source_id = Some("test-source".to_owned());
+            workspace.snapshot = Some(test_audio_snapshot(project.path.clone()));
+            workspace.waveform = Some(test_waveform());
             workspace.transcript = Some(draft);
             cx.notify();
         });
         visual.run_until_parked();
 
         let row = visual
-            .debug_bounds("transcript-segment-segment-review")
-            .expect("draft segment row is visible");
+            .debug_bounds("audio-segment-segment-review")
+            .expect("draft audio transcript segment row is visible");
         visual.simulate_click(
             point(
                 row.origin.x + row.size.width / 2.0,
@@ -7401,9 +7482,11 @@ mod tests {
         );
 
         let revisions = revision_catalog(&project.path).expect("published revisions load");
+        let runs = list_runs(&project.path).expect("fixture run history loads");
         workspace.update_in(visual, |workspace, _window, cx| {
             workspace.page = Page::Exports;
             workspace.revisions = revisions;
+            workspace.runs = runs;
             workspace.selected_export_revision = Some(draft_id.as_str().to_owned());
             cx.notify();
         });
@@ -7744,7 +7827,7 @@ mod tests {
     fn workspace_page_shortcuts_cover_the_navigation_rail() {
         assert_eq!(Page::from_shortcut_key("1"), Some(Page::Projects));
         assert_eq!(Page::from_shortcut_key("2"), Some(Page::Overview));
-        assert_eq!(Page::from_shortcut_key("3"), Some(Page::Transcript));
+        assert_eq!(Page::from_shortcut_key("3"), Some(Page::Audio));
         assert_eq!(Page::from_shortcut_key("4"), Some(Page::Audio));
         assert_eq!(Page::from_shortcut_key("5"), Some(Page::Runs));
         assert_eq!(Page::from_shortcut_key("6"), Some(Page::Exports));
