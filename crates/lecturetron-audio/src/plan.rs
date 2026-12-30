@@ -39,13 +39,25 @@ pub fn plan_chunks(
         .iter()
         .map(|region| region.end_seconds - region.start_seconds)
         .sum::<f64>();
-    if total_duration <= window_seconds {
+    if total_duration <= audio_limit {
+        let (core_start, core_end, audio_start, audio_end) =
+            if let (Some(first), Some(last)) = (usable.first(), usable.last()) {
+                let pad = f64::from(settings.vad_speech_pad_ms) / 1000.0;
+                (
+                    first.start_seconds,
+                    last.end_seconds,
+                    (first.start_seconds - pad).max(0.0),
+                    (last.end_seconds + pad).min(total_duration),
+                )
+            } else {
+                (0.0, total_duration, 0.0, total_duration)
+            };
         let chunk = PlannedChunk {
             ordinal: 0,
-            core_start_seconds: 0.0,
-            core_end_seconds: total_duration,
-            audio_start_seconds: 0.0,
-            audio_end_seconds: total_duration,
+            core_start_seconds: core_start,
+            core_end_seconds: core_end,
+            audio_start_seconds: audio_start,
+            audio_end_seconds: audio_end,
         };
         return Ok(ChunkPlan {
             chunks: vec![chunk],
@@ -408,15 +420,22 @@ mod tests {
     }
 
     #[test]
-    fn minimum_length_merges_short_cores_when_the_window_allows_it() {
+    fn short_source_uses_one_chunk_and_preserves_vad_padding() {
         let mut config = settings();
         config.align_to_silence = false;
         config.min_seconds = 5.0;
         let plan = plan_chunks(&[region(1.0, 3.0), region(5.0, 7.0)], 10.0, &config, 20.0)
             .expect("plan builds");
         assert_eq!(plan.chunks.len(), 1);
-        assert!((plan.chunks[0].core_start_seconds - 0.8).abs() < 1e-9);
-        assert!((plan.chunks[0].core_end_seconds - 7.2).abs() < 1e-9);
+        assert_eq!(
+            (
+                plan.chunks[0].core_start_seconds,
+                plan.chunks[0].core_end_seconds,
+                plan.chunks[0].audio_start_seconds,
+                plan.chunks[0].audio_end_seconds,
+            ),
+            (1.0, 7.0, 0.8, 7.2)
+        );
     }
 
     #[test]
