@@ -156,9 +156,11 @@ jobs:
       matrix:
         include:
           - adapter: whisper.cpp
-            feature: whisper-cuda
+            features: whisper-cuda
           - adapter: transcribe.cpp
-            feature: transcribe-cuda
+            features: transcribe-cuda
+          - adapter: whisper.cpp + transcribe.cpp
+            features: whisper-cuda,transcribe-cuda
     container:
       image: nvidia/cuda:12.9.1-devel-ubuntu24.04
     steps:
@@ -178,9 +180,9 @@ jobs:
       - name: Verify CUDA compiler
         run: nvcc --version
       - name: Test feature-gated CUDA adapter
-        run: cargo test -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.feature }}
+        run: cargo test -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.features }}
       - name: Lint feature-gated CUDA adapter
-        run: cargo clippy -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.feature }} --all-targets -- -D warnings
+        run: cargo clippy -p lecturetron-cli -p lecturetron-gui --features ${{ matrix.features }} --all-targets -- -D warnings
 
   fast:
     name: lint + fast tests (no weights)
