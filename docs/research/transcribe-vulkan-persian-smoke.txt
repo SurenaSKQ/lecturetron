@@ -13,9 +13,19 @@ ignored `tmp/real-test-data`; transcript text is not included here.
 Build and run
 -------------
 
-Built the release CLI with the installed Vulkan SDK and
-`--features transcribe-vulkan`, then ran the same 73.32-second recording and
-Qwen3-ASR-0.6B Q8_0 artifact used for the Wavo smoke. The artifact SHA-256 was
+Build the release CLI with the installed Vulkan SDK and
+`--features transcribe-vulkan`, then run the redacted local smoke against
+fixtures in ignored `tmp/`:
+
+```powershell
+.\scripts\smoke_vulkan_persian.ps1 -LectureTronExe target\release\lecturetron.exe
+```
+
+The script selects the shortest local Opus recording in its configured 60–120
+second window and runs both Wavo Vulkan and transcribe.cpp VkCompute. Full CLI
+JSON, including transcript text, remains under ignored `tmp/`; the script
+prints run metadata only. The result below used a 73.32-second recording and
+the Qwen3-ASR-0.6B Q8_0 artifact whose SHA-256 was
 `f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`.
 
 Result
@@ -23,10 +33,20 @@ Result
 
 The run completed with transcribe.cpp 0.6.0 on the AMD Radeon RX 5700 XT over
 Vulkan: two chunks, zero failed chunks, two output segments, a saved revision,
-and 3,978 ms persisted elapsed time. The native runtime identified the AMD
-Vulkan device and reported copying 805.3 MiB of model weights plus a 270.3 MB
-Vulkan scheduler buffer. These adapter log values are not a complete peak
-VRAM measurement.
+and 3,978 ms persisted elapsed time. A later run through the smoke script
+completed the same two chunks on both Wavo and transcribe.cpp, with no failures;
+recorded elapsed times were 1,842 ms and 1,588 ms respectively. The native
+runtime identified the AMD Vulkan device and reported copying 805.3 MiB of
+model weights plus a 270.3 MB Vulkan scheduler buffer. These adapter log values
+are not a complete peak VRAM measurement.
+
+Validation
+----------
+
+The SDK-enabled release CLI build passed. The Vulkan-feature transcribe adapter
+suite passed all 10 tests, and strict adapter Clippy passed. The default full
+workspace suite passed 262 tests with zero failures; strict workspace Clippy,
+formatting, and `git diff --check` passed as well.
 
 This verifies a real VkCompute inference run on AMD hardware and closes the
 local Windows SDK/build/runtime smoke for this model tuple. There is no
