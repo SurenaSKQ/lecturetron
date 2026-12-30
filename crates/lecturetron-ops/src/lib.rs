@@ -1839,6 +1839,18 @@ mod tests {
                         && measurement.measured_incremental_vram_bytes() == 1_332_482_048
                 })
         }));
+        assert!(report.variants.iter().any(|variant| {
+            variant.id == "transcribe-qwen3-asr-1.7b-q8_0"
+                && variant.adapter == ModelAdapter::TranscribeCpp
+                && variant.source_revision.as_deref()
+                    == Some("0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f")
+                && variant.source_sha256.as_deref()
+                    == Some("9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7")
+                && variant
+                    .language_tags
+                    .iter()
+                    .any(|language| language == "fa")
+        }));
         let transcribe_runtime = report
             .runtimes
             .iter()
@@ -1918,6 +1930,14 @@ mod tests {
             )
             .as_deref(),
             Some("transcribe-qwen3-asr-0.6b-q8_0")
+        );
+        assert_eq!(
+            model_id_for_artifact_path(
+                "models/Qwen3-ASR-1.7B-Q8_0.gguf",
+                AsrBackend::TranscribeCpp
+            )
+            .as_deref(),
+            Some("transcribe-qwen3-asr-1.7b-q8_0")
         );
         assert_eq!(
             saved_run_backend(Some("transcribe.cpp")),

@@ -506,6 +506,25 @@ mod tests {
     }
 
     #[test]
+    fn pinned_transcribe_qwen_large_uses_the_verified_model_revision() {
+        let variant = super::super::model_catalog()
+            .variants
+            .into_iter()
+            .find(|variant| variant.id == "transcribe-qwen3-asr-1.7b-q8_0")
+            .expect("transcribe.cpp Qwen3-ASR 1.7B variant");
+        let revision = variant.source_revision.as_deref().expect("pinned revision");
+
+        assert_eq!(
+            artifact_url(&variant, revision),
+            "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f/Qwen3-ASR-1.7B-Q8_0.gguf"
+        );
+        assert_eq!(
+            variant.source_sha256.as_deref(),
+            Some("9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7")
+        );
+    }
+
+    #[test]
     fn publishes_a_download_only_after_checksum_verification() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let partial = directory.path().join("download.partial");

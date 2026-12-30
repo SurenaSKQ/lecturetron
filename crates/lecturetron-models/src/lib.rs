@@ -217,6 +217,7 @@ pub fn whisper_cpp_variants() -> Vec<ModelVariant> {
 /// token-timing model families through the shared adapter contract.
 pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
     const QWEN_REVISION: &str = "7e7c69a577fa2725dfedbe34b5e999336e30a19b";
+    const QWEN_LARGE_REVISION: &str = "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f";
     const PARAKEET_REVISION: &str = "d8d8c32cb2017c57e5307767343e97870f8a7f53";
     vec![
         ModelVariant {
@@ -253,6 +254,34 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
                 measured_peak_vram_bytes: 2_164_068_480,
                 fixture_id: "fleurs-fa-smoke-1-clip-q8_0-20ms-dxgi-adapter-usage".to_owned(),
             }],
+        },
+        ModelVariant {
+            id: "transcribe-qwen3-asr-1.7b-q8_0".to_owned(),
+            family: "qwen3-asr".to_owned(),
+            maker: "Qwen / handy-computer".to_owned(),
+            adapter: ModelAdapter::TranscribeCpp,
+            artifact_format: ModelArtifactFormat::Gguf,
+            file_name: "Qwen3-ASR-1.7B-Q8_0.gguf".to_owned(),
+            repository: "handy-computer/Qwen3-ASR-1.7B-gguf".to_owned(),
+            quantization: Some("q8_0".to_owned()),
+            source_revision: Some(QWEN_LARGE_REVISION.to_owned()),
+            source_sha256: Some(
+                "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7".to_owned(),
+            ),
+            language_tags: [
+                "zh", "en", "yue", "ar", "de", "fr", "es", "pt", "id", "it", "ko", "ru", "th",
+                "vi", "ja", "tr", "hi", "ms", "nl", "sv", "da", "fi", "pl", "cs", "fil", "fa",
+                "el", "ro", "hu", "mk",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            artifact_bytes: 2_185_030_624,
+            word_timing: false,
+            hotwords: false,
+            supports_translation: None,
+            qualification: ModelQualification::Candidate,
+            memory_measurements: Vec::new(),
         },
         ModelVariant {
             id: "transcribe-parakeet-tdt-0.6b-v3-q8_0".to_owned(),
@@ -1062,8 +1091,12 @@ mod tests {
         let variants = transcribe_cpp_variants();
         let qwen = variants
             .iter()
-            .find(|variant| variant.family == "qwen3-asr")
+            .find(|variant| variant.id == "transcribe-qwen3-asr-0.6b-q8_0")
             .expect("Qwen candidate");
+        let qwen_large = variants
+            .iter()
+            .find(|variant| variant.id == "transcribe-qwen3-asr-1.7b-q8_0")
+            .expect("large Qwen candidate");
         let parakeet = variants
             .iter()
             .find(|variant| variant.family == "parakeet-tdt")
@@ -1077,6 +1110,24 @@ mod tests {
             qwen.memory_measurements[0].measured_incremental_vram_bytes(),
             1_332_482_048
         );
+        assert_eq!(qwen_large.file_name, "Qwen3-ASR-1.7B-Q8_0.gguf");
+        assert_eq!(qwen_large.artifact_bytes, 2_185_030_624);
+        assert_eq!(
+            qwen_large.source_revision.as_deref(),
+            Some("0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f")
+        );
+        assert_eq!(
+            qwen_large.source_sha256.as_deref(),
+            Some("9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7")
+        );
+        assert!(
+            qwen_large
+                .language_tags
+                .iter()
+                .any(|language| language == "fa")
+        );
+        assert!(!qwen_large.word_timing);
+        assert!(qwen_large.memory_measurements.is_empty());
         assert!(parakeet.word_timing);
         assert_eq!(parakeet.supports_translation, None);
         assert!(
