@@ -40,10 +40,11 @@ The first two rows used Qwen3-ASR Q8_0 through Wavo on a Windows AMD Radeon
 RX 5700 XT with the Vulkan adapter selected explicitly. Scores are
 reference-weighted over these eight utterances only.
 
-The two Wavo Qwen rows above predate immutable artifact pinning, and their
-artifact digests were not recorded. Do not compare them directly with the
-pinned-artifact rerun below or treat their score difference as a runtime
-regression.
+The Wavo Qwen 0.6B row above predates immutable artifact pinning, and its
+artifact digest was not recorded. The 1.7B artifact digest is recorded below,
+but the earlier run's effective preprocessing configuration was not captured.
+Do not attribute score differences in either case to an adapter/runtime
+regression without matched artifacts and settings.
 
 | Model | Runtime/device | Clean CER | Clean WER | Synthetic 10 dB CER | Synthetic 10 dB WER |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -159,9 +160,36 @@ ignored `tmp/qwen-fleurs-eval/`.
 Repeating the Wavo clean run produced the same weighted CER and WER. Both
 adapters were close on this small subset; neither score supports a Persian
 quality recommendation. The difference from the earlier Wavo rows cannot be
-attributed to an adapter change because those earlier artifact digests were
-not captured. Full hypothesis text and project state were written only under
-ignored `tmp/` during this rerun.
+attributed to an adapter change because the 0.6B artifact digest and the
+earlier 1.7B preprocessing settings were not captured. Full hypothesis text
+and project state were written only under ignored `tmp/` during this rerun.
+
+## Pinned Qwen3-ASR 1.7B rerun through the project workflow
+
+The pinned Qwen3-ASR 1.7B Q8_0 artifact at revision
+`0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f` (2,185,030,624 bytes; SHA-256
+`9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7`) was run
+through the same project workflow and 8 GB AMD RX 5700 XT Vulkan adapter. Both
+adapters completed all eight items on the clean and synthetic 10 dB subsets,
+returned one segment per item, and skipped none. Default project VAD and
+denoising were enabled.
+
+| Adapter | Clean CER | Clean WER | Clean inference | Synthetic 10 dB CER | Synthetic 10 dB WER | Noisy inference |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wavo Vulkan | 37.30% | 61.62% | 9,618 ms | 38.17% | 59.60% | 9,801 ms |
+| transcribe.cpp VkCompute | 36.92% | 60.61% | 5,908 ms | 37.92% | 59.09% | 6,070 ms |
+
+Reproduce the 1.7B matrix with:
+
+```powershell
+.\scripts\eval_qwen_fleurs.ps1 -LectureTronExe target\release\lecturetron.exe -ModelSize 1.7b
+```
+
+The larger model improved the aggregate scores over the pinned 0.6B rerun,
+but its Persian error rates remain too high for a quality recommendation.
+Successful execution on this 8 GB card does not establish 4 GB fit; no
+transcribe.cpp 1.7B peak-memory sample was collected. The earlier Wavo 1.7B
+memory observation is adapter-wide and is not an exact process allocation.
 
 After preparing the audio and generating hypotheses with `lecturetron eval
 transcribe`, score an output directory with:

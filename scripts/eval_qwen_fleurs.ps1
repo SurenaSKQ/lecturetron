@@ -1,19 +1,25 @@
 <#
-Score the pinned Qwen3-ASR 0.6B Q8_0 artifact on the local FLEURS-R Persian
-clean and synthetic-noise smoke subsets through Wavo Vulkan and transcribe.cpp
-VkCompute. The corpus references are tracked; model weights, project state,
-full hypotheses and complete CLI JSON stay under ignored tmp. Stdout contains
-scores and run metadata only.
+Score the pinned Qwen3-ASR 0.6B or 1.7B Q8_0 artifact on the local FLEURS-R
+Persian clean and synthetic-noise smoke subsets through Wavo Vulkan and
+transcribe.cpp VkCompute. The corpus references are tracked; model weights,
+project state, full hypotheses and complete CLI JSON stay under ignored tmp.
+Stdout contains scores and run metadata only.
 #>
 param(
     [string]$LectureTronExe = (Join-Path $PSScriptRoot '..\target\release\lecturetron.exe'),
-    [string]$ModelPath = (Join-Path $PSScriptRoot '..\tmp\real-test-data\pinned-qwen-models\qwen3-asr-0.6b\Qwen3-ASR-0.6B-Q8_0.gguf')
+    [ValidateSet('0.6b', '1.7b')]
+    [string]$ModelSize = '0.6b',
+    [string]$ModelPath
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $corpusRoot = Join-Path $repoRoot 'eval\corpora\fleurs-fa-smoke'
 $outputRoot = Join-Path $repoRoot 'tmp\qwen-fleurs-eval'
+$sizeTag = if ($ModelSize -eq '0.6b') { '0.6B' } else { '1.7B' }
+if ([string]::IsNullOrWhiteSpace($ModelPath)) {
+    $ModelPath = Join-Path $repoRoot "tmp\real-test-data\pinned-qwen-models\qwen3-asr-$ModelSize\Qwen3-ASR-$sizeTag-Q8_0.gguf"
+}
 
 if (-not (Test-Path -LiteralPath $LectureTronExe -PathType Leaf)) {
     throw "LectureTron CLI executable not found: $LectureTronExe"
@@ -21,7 +27,11 @@ if (-not (Test-Path -LiteralPath $LectureTronExe -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $ModelPath -PathType Leaf)) {
     throw "Pinned Qwen3-ASR artifact not found: $ModelPath"
 }
-$expectedModelHash = 'f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8'
+$expectedModelHash = if ($ModelSize -eq '0.6b') {
+    'f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8'
+} else {
+    '9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7'
+}
 $modelHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ModelPath).Hash.ToLowerInvariant()
 if ($modelHash -ne $expectedModelHash) {
     throw "Pinned Qwen3-ASR artifact digest mismatch: $modelHash"
@@ -52,7 +62,11 @@ $results = foreach ($dataset in @(
         $label = "$($dataset.name)-$backend"
         $hypothesisDirectory = Join-Path $runRoot "$label-hypotheses"
         $stateDirectory = Join-Path $runRoot "$label-state"
-        $modelId = if ($backend -eq 'wavo') { 'qwen3-asr-0.6b' } else { 'transcribe-qwen3-asr-0.6b-q8_0' }
+        $modelId = if ($backend -eq 'wavo') {
+            "qwen3-asr-$ModelSize"
+        } else {
+            "transcribe-qwen3-asr-$ModelSize-q8_0"
+        }
 
         $evaluation = Invoke-LectureTronJson -Arguments @(
             'eval', 'transcribe', '--json', '--manifest', $dataset.manifest,
@@ -100,6 +114,7 @@ $results = foreach ($dataset in @(
 
 [pscustomobject]@{
     schema_version = 1
+    model_size = $ModelSize
     model_sha256 = $modelHash
     output_directory = $runRoot
     results = @($results)
