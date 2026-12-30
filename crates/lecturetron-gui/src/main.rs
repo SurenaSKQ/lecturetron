@@ -73,6 +73,7 @@ enum Page {
     Exports,
     Settings,
     Models,
+    Doctor,
 }
 
 #[derive(Clone)]
@@ -160,6 +161,22 @@ fn failed_chunk_range(state: &str, start_ms: i64, end_ms: i64) -> Option<(i64, i
     (state == "failed" && start_ms >= 0 && end_ms > start_ms).then_some((start_ms, end_ms))
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const MB: f64 = 1_000_000.0;
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
+    }
+}
+
+fn page_requires_project(page: Page) -> bool {
+    matches!(
+        page,
+        Page::Overview | Page::Transcript | Page::Audio | Page::Runs | Page::Exports
+    )
+}
+
 #[derive(Clone, Copy)]
 enum PaletteCommand {
     NewProject,
@@ -172,7 +189,7 @@ enum PaletteCommand {
 }
 
 impl PaletteCommand {
-    const ALL: [(Self, &'static str); 14] = [
+    const ALL: [(Self, &'static str); 15] = [
         (Self::NewProject, "Create project"),
         (Self::ImportPython, "Import Python project"),
         (Self::AddAudio, "Add or import audio"),
@@ -187,6 +204,7 @@ impl PaletteCommand {
         (Self::Page(Page::Exports), "Go to Exports"),
         (Self::Page(Page::Settings), "Go to Settings"),
         (Self::Page(Page::Models), "Open Models Hub"),
+        (Self::Page(Page::Doctor), "Open Doctor diagnostics"),
     ];
 
     fn matching(query: &str) -> Vec<(Self, &'static str)> {
@@ -199,7 +217,7 @@ impl PaletteCommand {
 }
 
 impl Page {
-    const ALL: [(Self, &'static str, &'static str); 8] = [
+    const ALL: [(Self, &'static str, &'static str); 9] = [
         (Self::Projects, "PR", "Projects"),
         (Self::Overview, "OV", "Overview"),
         (Self::Transcript, "TX", "Transcript"),
@@ -208,6 +226,7 @@ impl Page {
         (Self::Exports, "EX", "Exports"),
         (Self::Settings, "ST", "Settings"),
         (Self::Models, "ML", "Models Hub"),
+        (Self::Doctor, "DX", "Doctor"),
     ];
 
     fn title(self) -> &'static str {
@@ -227,6 +246,7 @@ impl Page {
             "6" => Some(Self::Exports),
             "7" => Some(Self::Settings),
             "8" => Some(Self::Models),
+            "9" => Some(Self::Doctor),
             _ => None,
         }
     }
@@ -388,10 +408,12 @@ struct Workspace {
     review_note_input: Entity<InputState>,
     model_fetch_progress: Option<ModelFetchProgress>,
     model_fetch_status: Option<String>,
+    model_fetch_error: Option<String>,
     model_fetch_active: bool,
     model_fetch_cancel: Option<Arc<AtomicBool>>,
     model_fetch_run: Option<PendingModelRun>,
     downloaded_model: Option<(String, PathBuf)>,
+    downloads_open: bool,
     project_creation_open: bool,
     project_name_input: Entity<InputState>,
     http_base_url_input: Entity<InputState>,
@@ -497,10 +519,12 @@ impl Workspace {
             review_note_input: cx.new(|cx| InputState::new(window, cx)),
             model_fetch_progress: None,
             model_fetch_status: None,
+            model_fetch_error: None,
             model_fetch_active: false,
             model_fetch_cancel: None,
             model_fetch_run: None,
             downloaded_model: None,
+            downloads_open: false,
             project_creation_open: false,
             project_name_input,
             http_base_url_input: cx
@@ -934,6 +958,11 @@ impl Workspace {
     }
 
     fn navigate_to(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page_requires_project(page) && self.selected.is_none() {
+            self.page = Page::Projects;
+            cx.notify();
+            return;
+        }
         self.page = page;
         match page {
             Page::Audio => {
@@ -975,10 +1004,12 @@ impl Workspace {
         let progress = Arc::new(Mutex::new(None::<ModelFetchProgress>));
         let result = Arc::new(Mutex::new(None::<Result<PathBuf, String>>));
         self.model_fetch_active = true;
+        self.downloads_open = true;
         let cancel = Arc::new(AtomicBool::new(false));
         self.model_fetch_cancel = Some(Arc::clone(&cancel));
         self.model_fetch_run = pending_run.clone();
         self.model_fetch_status = Some(format!("Preparing download for {variant_id}…"));
+        self.model_fetch_error = None;
         self.model_fetch_progress = None;
         self.downloaded_model = None;
         self.error = None;
@@ -1040,6 +1071,7 @@ impl Workspace {
                 workspace.model_fetch_cancel = None;
                 match final_result {
                     Some(Ok(path)) => {
+                        workspace.model_fetch_error = None;
                         workspace.model_fetch_status =
                             Some(format!("Downloaded {} to {}", variant_id, path.display()));
                         workspace.downloaded_model = Some((variant_id, path));
@@ -1069,16 +1101,19 @@ impl Workspace {
                     Some(Err(error)) => {
                         workspace.model_fetch_run = None;
                         workspace.model_fetch_status = None;
-                        workspace.error = if error.contains("cancelled") {
-                            Some("Model download cancelled. No run was started.".to_owned())
+                        workspace.model_fetch_error = if error.contains("cancelled") {
+                            Some("Download cancelled. No run was started.".to_owned())
                         } else {
                             Some(format!("Could not download or verify model: {error}"))
                         };
+                        workspace.error = workspace.model_fetch_error.clone();
                     }
                     None => {
                         workspace.model_fetch_run = None;
                         workspace.model_fetch_status = None;
-                        workspace.error = Some("Model download ended without a result.".to_owned());
+                        workspace.model_fetch_error =
+                            Some("Download ended without a result.".to_owned());
+                        workspace.error = workspace.model_fetch_error.clone();
                     }
                 }
                 cx.notify();
@@ -3044,6 +3079,12 @@ impl Render for Workspace {
                     cx.notify();
                     return;
                 }
+                if event.keystroke.key == "escape" && this.downloads_open {
+                    cx.stop_propagation();
+                    this.downloads_open = false;
+                    cx.notify();
+                    return;
+                }
                 if this.command_palette_open {
                     match event.keystroke.key.as_str() {
                         "arrowdown" => {
@@ -3218,6 +3259,9 @@ impl Render for Workspace {
             .when(self.command_palette_open, |this| {
                 this.child(self.render_command_palette(colors, cx))
             })
+            .when(self.downloads_open, |this| {
+                this.child(self.render_downloads_panel(colors, cx))
+            })
     }
 }
 
@@ -3246,78 +3290,42 @@ impl Workspace {
             .child(div().text_color(rgb(c.muted)).child(title))
             .child(div().w(px(1.)).h(px(20.)).bg(rgb(c.line)))
             .child(div().child(self.page.title()))
-            .when(self.model_fetch_active, |this| {
-                let status = self
-                    .model_fetch_status
-                    .clone()
-                    .unwrap_or_else(|| "Downloading model…".to_owned());
-                this.child(
-                    div()
-                        .text_size(px(TYPE_MICRO))
-                        .text_color(rgb(c.blue))
-                        .child(status),
-                )
-                .child(
-                    div()
-                        .id("topbar-cancel-model-download")
-                        .px(px(8.))
-                        .py(px(4.))
-                        .border_1()
-                        .border_color(rgb(c.line))
-                        .cursor_pointer()
-                        .focusable()
-                        .aria_label("Cancel model download")
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_model_fetch(cx)))
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if is_activation_key(&event.keystroke.key) {
-                                this.cancel_model_fetch(cx);
-                            }
-                        }))
-                        .child("Cancel"),
-                )
-            })
             .child(
                 div()
-                    .id("new-project-action")
-                    .debug_selector(|| "new-project-action".to_owned())
-                    .px(px(9.))
-                    .h(px(CONTROL_HEIGHT))
-                    .items_center()
+                    .id("toggle-downloads-panel")
+                    .debug_selector(|| "toggle-downloads-panel".to_owned())
+                    .px(px(10.))
+                    .py(px(6.))
                     .border_1()
-                    .border_color(rgb(c.line))
+                    .border_color(rgb(if self.downloads_open { c.blue } else { c.line }))
+                    .bg(rgb(if self.model_fetch_active {
+                        c.selected
+                    } else {
+                        c.chrome
+                    }))
                     .cursor_pointer()
                     .focusable()
                     .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                    .aria_label("Create project")
-                    .text_size(px(TYPE_MICRO))
-                    .on_click(cx.listener(|this, _, _, cx| this.create_empty_project(cx)))
+                    .aria_label(if self.model_fetch_active {
+                        "Open downloads panel; a model download is active"
+                    } else {
+                        "Open downloads panel"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.downloads_open = !this.downloads_open;
+                        cx.notify();
+                    }))
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.create_empty_project(cx);
+                        if is_activation_key(&event.keystroke.key) {
+                            this.downloads_open = !this.downloads_open;
+                            cx.notify();
                         }
                     }))
-                    .child("New project"),
-            )
-            .child(
-                div()
-                    .id("add-audio-action")
-                    .px(px(9.))
-                    .h(px(CONTROL_HEIGHT))
-                    .items_center()
-                    .border_1()
-                    .border_color(rgb(c.line))
-                    .cursor_pointer()
-                    .focusable()
-                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                    .aria_label("Add audio")
-                    .text_size(px(TYPE_MICRO))
-                    .on_click(cx.listener(|this, _, _, cx| this.pick_audio_files(cx)))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.pick_audio_files(cx);
-                        }
-                    }))
-                    .child("Add audio"),
+                    .child(if self.model_fetch_active {
+                        "Downloads · 1 active"
+                    } else {
+                        "Downloads"
+                    }),
             )
             .child(div().flex_1())
             .child(
@@ -3421,46 +3429,296 @@ impl Workspace {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(SPACE_TIGHT))
+            .gap(px(4.))
             .py(px(8.))
             .bg(rgb(c.rail))
             .border_r_1()
             .border_color(rgb(c.line))
-            .children(Page::ALL.into_iter().map(|(page, icon, label)| {
-                let active = self.page == page;
+            .child(self.page_nav_button(Page::Projects, "PR", "Projects", c, cx))
+            .when(self.selected.is_some(), |this| {
+                this.children([
+                    self.page_nav_button(Page::Overview, "OV", "Overview", c, cx)
+                        .into_any_element(),
+                    self.page_nav_button(Page::Transcript, "TX", "Transcript", c, cx)
+                        .into_any_element(),
+                    self.page_nav_button(Page::Audio, "AU", "Audio", c, cx)
+                        .into_any_element(),
+                    self.page_nav_button(Page::Runs, "RN", "Runs", c, cx)
+                        .into_any_element(),
+                    self.page_nav_button(Page::Exports, "EX", "Exports", c, cx)
+                        .into_any_element(),
+                ])
+            })
+            .child(div().flex_1())
+            .child(self.page_nav_button(Page::Settings, "ST", "Settings", c, cx))
+            .child(self.downloads_nav_button(c, cx))
+            .child(self.page_nav_button(Page::Models, "ML", "Models Hub", c, cx))
+            .child(self.page_nav_button(Page::Doctor, "DX", "Doctor", c, cx))
+    }
+
+    fn page_nav_button(
+        &self,
+        page: Page,
+        icon: &'static str,
+        label: &'static str,
+        c: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.page == page;
+        div()
+            .id(format!("nav-{label}"))
+            .debug_selector(move || format!("workspace-nav-{label}"))
+            .w(px(CONTROL_LARGE_HEIGHT))
+            .h(px(CONTROL_LARGE_HEIGHT))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(1.))
+            .cursor_pointer()
+            .focusable()
+            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+            .aria_label(label)
+            .bg(rgb(if active { c.selected } else { c.rail }))
+            .when(!active, |this| this.hover(|style| style.bg(rgb(c.hover))))
+            .text_color(rgb(if active { c.blue } else { c.muted }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.navigate_to(page, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                if is_activation_key(&event.keystroke.key) {
+                    this.navigate_to(page, cx);
+                }
+            }))
+            .child(
                 div()
-                    .id(format!("nav-{label}"))
-                    .debug_selector(move || format!("workspace-nav-{label}"))
-                    .w(px(CONTROL_LARGE_HEIGHT))
-                    .h(px(CONTROL_LARGE_HEIGHT))
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(TYPE_MICRO))
+                    .child(icon),
+            )
+            .child(div().text_size(px(8.)).child(label))
+    }
+
+    fn downloads_nav_button(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("nav-downloads")
+            .debug_selector(|| "workspace-nav-Downloads".to_owned())
+            .w(px(CONTROL_LARGE_HEIGHT))
+            .h(px(CONTROL_LARGE_HEIGHT))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(1.))
+            .cursor_pointer()
+            .focusable()
+            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+            .aria_label(if self.model_fetch_active {
+                "Downloads, one active transfer"
+            } else {
+                "Downloads"
+            })
+            .bg(rgb(if self.downloads_open {
+                c.selected
+            } else {
+                c.rail
+            }))
+            .text_color(rgb(if self.downloads_open || self.model_fetch_active {
+                c.blue
+            } else {
+                c.muted
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.downloads_open = !this.downloads_open;
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if is_activation_key(&event.keystroke.key) {
+                    this.downloads_open = !this.downloads_open;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(TYPE_MICRO))
+                    .child("DL"),
+            )
+            .child(div().text_size(px(8.)).child("Downloads"))
+    }
+
+    fn render_downloads_panel(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let progress = self.model_fetch_progress.as_ref();
+        let percent = progress
+            .and_then(|progress| {
+                progress
+                    .total_bytes
+                    .map(|total| progress.received_bytes as f32 / total.max(1) as f32)
+            })
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0);
+        let downloaded = self.downloaded_model.as_ref();
+        div()
+            .id("downloads-floating-panel")
+            .debug_selector(|| "downloads-floating-panel".to_owned())
+            .absolute()
+            .top(px(BAR_HEIGHT + 8.))
+            .right(px(12.))
+            .w(px(390.))
+            .p(px(14.))
+            .bg(rgb(c.pane))
+            .border_1()
+            .border_color(rgb(c.line))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .justify_between()
                     .items_center()
-                    .justify_center()
-                    .gap(px(1.))
-                    .cursor_pointer()
-                    .focusable()
-                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                    .aria_label(label)
-                    .bg(rgb(if active { c.selected } else { c.rail }))
-                    .when(!active, |this| this.hover(|style| style.bg(rgb(c.hover))))
-                    .text_color(rgb(if active { c.blue } else { c.muted }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.navigate_to(page, cx);
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            this.navigate_to(page, cx);
-                        }
-                    }))
                     .child(
                         div()
+                            .text_size(px(TYPE_SECTION))
                             .font_weight(FontWeight::BOLD)
-                            .text_size(px(TYPE_MICRO))
-                            .child(icon),
+                            .child("Downloads"),
                     )
-                    .child(div().text_size(px(8.)).child(label))
-            }))
+                    .child(
+                        div()
+                            .id("downloads-panel-close")
+                            .px(px(8.))
+                            .py(px(4.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .focusable()
+                            .aria_label("Close downloads panel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.downloads_open = false;
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.downloads_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Close"),
+                    ),
+            )
+            .when(self.model_fetch_active, |this| {
+                this.child(
+                    div()
+                        .p(px(10.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                            self.model_fetch_progress.as_ref().map_or_else(
+                                || "Preparing model download…".to_owned(),
+                                |progress| progress.variant_id.clone(),
+                            ),
+                        ))
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .text_color(rgb(c.muted))
+                                .child(self.model_fetch_status.clone().unwrap_or_default()),
+                        )
+                        .child(
+                            div()
+                                .mt(px(8.))
+                                .h(px(7.))
+                                .w(px(360.))
+                                .bg(rgb(c.line))
+                                .child(div().h(px(7.)).w(px(360. * percent)).bg(rgb(c.blue))),
+                        )
+                        .child(
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(TYPE_MICRO))
+                                .text_color(rgb(c.muted))
+                                .child(progress.map_or_else(
+                                    || "Waiting for the download service".to_owned(),
+                                    |progress| {
+                                        let total = progress.total_bytes.map_or_else(
+                                            || "unknown size".to_owned(),
+                                            format_bytes,
+                                        );
+                                        format!(
+                                            "{} of {total} · {}% · {:?}",
+                                            format_bytes(progress.received_bytes),
+                                            (percent * 100.0).round() as u32,
+                                            progress.phase,
+                                        )
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("downloads-panel-cancel")
+                                .mt(px(8.))
+                                .self_start()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .border_1()
+                                .border_color(rgb(c.line))
+                                .cursor_pointer()
+                                .focusable()
+                                .aria_label("Cancel the active model download")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_model_fetch(cx)))
+                                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                    if is_activation_key(&event.keystroke.key) {
+                                        this.cancel_model_fetch(cx);
+                                    }
+                                }))
+                                .child("Cancel download"),
+                        ),
+                )
+            })
+            .when_some(self.model_fetch_error.as_ref(), |this, error| {
+                this.child(
+                    div()
+                        .p(px(10.))
+                        .bg(rgb(c.error_bg))
+                        .text_color(rgb(c.red))
+                        .child(error.clone()),
+                )
+            })
+            .when_some(downloaded, |this, (model_id, path)| {
+                this.child(
+                    div()
+                        .p(px(10.))
+                        .bg(rgb(c.white))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Ready to use"),
+                        )
+                        .child(div().mt(px(3.)).child(model_id.clone()))
+                        .child(
+                            div()
+                                .mt(px(3.))
+                                .text_size(px(TYPE_MICRO))
+                                .text_color(rgb(c.muted))
+                                .child(path.display().to_string()),
+                        ),
+                )
+            })
+            .when(
+                !self.model_fetch_active
+                    && downloaded.is_none()
+                    && self.model_fetch_error.is_none(),
+                |this| {
+                    this.child(div().p(px(10.)).text_color(rgb(c.muted)).child(
+                        "No model downloads yet. Browse the Models Hub to install a catalog model.",
+                    ))
+                },
+            )
     }
 
     fn render_explorer(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3585,6 +3843,7 @@ impl Workspace {
             Page::Exports => self.exports_page(c, cx),
             Page::Settings => self.settings_page(c, window, cx),
             Page::Models => self.models_page(c, cx),
+            Page::Doctor => self.doctor_page(c, cx),
         };
         div()
             .id("workspace-page")
@@ -3594,6 +3853,87 @@ impl Workspace {
             .flex_col()
             .bg(rgb(c.paper))
             .child(body)
+    }
+
+    fn doctor_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let diagnostics = self.diagnostics.clone().unwrap_or_else(doctor_report);
+        let mut devices = diagnostics.devices.clone();
+        sort_diagnostic_devices(&mut devices, self.diagnostic_sort);
+        div()
+            .id("doctor-scroll")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .p(px(SPACE_PAGE))
+            .overflow_y_scroll()
+            .child(div().text_size(px(TYPE_SECTION)).font_weight(FontWeight::BOLD).child("Doctor"))
+            .child(div().text_color(rgb(c.muted)).child("Machine and inference diagnostics · available even when no project is open"))
+            .child(
+                div()
+                    .p(px(14.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("System"))
+                    .child(div().mt(px(6.)).child(format!(
+                        "{} · {} · CPU inference {}",
+                        diagnostics.operating_system,
+                        diagnostics.architecture,
+                        if diagnostics.cpu_available { "available" } else { "unavailable" }
+                    )))
+                    .when_some(diagnostics.device_probe_error.as_ref(), |this, error| {
+                        this.child(div().mt(px(6.)).text_color(rgb(c.red)).child(format!("Device probe: {error}")))
+                    }),
+            )
+            .child(
+                div()
+                    .p(px(14.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Compute devices"))
+                            .child(
+                                div()
+                                    .id("doctor-sort")
+                                    .px(px(9.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(c.line))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .aria_label(format!("Sort devices by {}", self.diagnostic_sort.next().label()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.diagnostic_sort = this.diagnostic_sort.next();
+                                        cx.notify();
+                                    }))
+                                    .child(format!("Sort: {}", self.diagnostic_sort.label())),
+                            ),
+                    )
+                    .when(devices.is_empty(), |this| {
+                        this.child(div().mt(px(8.)).text_color(rgb(c.muted)).child("No GPU runtime reported a usable device. CPU inference remains available."))
+                    })
+                    .children(devices.iter().map(|device| {
+                        let memory = device.total_memory_bytes.map(|bytes| format!("{:.1} GB total", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "total memory unknown".to_owned());
+                        let free = device.free_memory_bytes.map(|bytes| format!("{:.1} GB free", bytes as f64 / 1_000_000_000.0)).unwrap_or_else(|| "free memory unknown".to_owned());
+                        let remediation = device_remediation(device, self.model_catalog.as_ref());
+                        div()
+                            .mt(px(7.))
+                            .px(px(10.))
+                            .py(px(9.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .child(format!("{} · {:?} · {:?} · {} · {} · {}", device.name, device.kind, device.api, memory, free, device.driver))
+                            .child(div().mt(px(4.)).text_color(rgb(c.muted)).child(remediation))
+                    })),
+            )
+            .into_any_element()
     }
 
     fn projects_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -3626,6 +3966,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("projects-create-project")
+                            .debug_selector(|| "projects-create-project".to_owned())
                             .px(px(10.))
                             .py(px(6.))
                             .bg(rgb(c.blue))
@@ -3986,7 +4327,7 @@ impl Workspace {
                     .text_size(px(TYPE_MICRO))
                     .text_color(rgb(c.muted))
                     .child(format!(
-                        "COMMAND PALETTE · {} · Ctrl/⌘ P to close · Ctrl/⌘+1–8 switch pages",
+                        "COMMAND PALETTE · {} · Ctrl/⌘ P to close · Ctrl/⌘+1–9 switch pages",
                         if self.command_palette_query.is_empty() {
                             "Type to search".to_owned()
                         } else {
@@ -5590,9 +5931,15 @@ mod tests {
         cx.update(initialize_app_globals);
         let (workspace, visual) = cx.add_window_view(Workspace::new);
         visual.run_until_parked();
+        assert!(visual.debug_bounds("workspace-nav-Overview").is_none());
+        assert!(visual.debug_bounds("workspace-nav-Settings").is_some());
+        assert!(visual.debug_bounds("workspace-nav-Models Hub").is_some());
+        assert!(visual.debug_bounds("workspace-nav-Doctor").is_some());
+        assert!(visual.debug_bounds("new-project-action").is_none());
+        assert!(visual.debug_bounds("add-audio-action").is_none());
         let new_project = visual
-            .debug_bounds("new-project-action")
-            .expect("new project action is visible in the workspace header");
+            .debug_bounds("projects-create-project")
+            .expect("project creation stays on the Projects screen");
         visual.simulate_click(
             point(
                 new_project.origin.x + new_project.size.width / 2.0,
@@ -5673,6 +6020,27 @@ mod tests {
         );
 
         assert!(cx.update(|cx| cx.has_global::<gpui_base::GlobalState>()));
+    }
+
+    #[gpui::test]
+    async fn downloads_sidebar_action_opens_the_floating_manager_without_a_project(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(initialize_app_globals);
+        let (_workspace, visual) = cx.add_window_view(Workspace::new);
+        visual.run_until_parked();
+        let downloads = visual
+            .debug_bounds("workspace-nav-Downloads")
+            .expect("global downloads action is visible without a project");
+        visual.simulate_click(
+            point(
+                downloads.origin.x + downloads.size.width / 2.0,
+                downloads.origin.y + downloads.size.height / 2.0,
+            ),
+            Modifiers::none(),
+        );
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("downloads-floating-panel").is_some());
     }
 
     #[gpui::test]
@@ -6270,6 +6638,29 @@ mod tests {
         assert_eq!(Page::from_shortcut_key("6"), Some(Page::Exports));
         assert_eq!(Page::from_shortcut_key("7"), Some(Page::Settings));
         assert_eq!(Page::from_shortcut_key("8"), Some(Page::Models));
+        assert_eq!(Page::from_shortcut_key("9"), Some(Page::Doctor));
+    }
+
+    #[test]
+    fn only_workflow_pages_require_an_active_project() {
+        for page in [
+            Page::Overview,
+            Page::Transcript,
+            Page::Audio,
+            Page::Runs,
+            Page::Exports,
+        ] {
+            assert!(page_requires_project(page));
+        }
+        for page in [Page::Projects, Page::Settings, Page::Models, Page::Doctor] {
+            assert!(!page_requires_project(page));
+        }
+    }
+
+    #[test]
+    fn download_progress_uses_readable_decimal_units() {
+        assert_eq!(format_bytes(500_000), "0.5 MB");
+        assert_eq!(format_bytes(1_500_000_000), "1.50 GB");
     }
 
     #[test]

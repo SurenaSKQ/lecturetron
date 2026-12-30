@@ -62,43 +62,6 @@ impl Workspace {
                     c,
                 ))
             })
-            .when_some(self.model_fetch_status.as_ref(), |this, status| {
-                this.child(
-                    div()
-                        .p(px(12.))
-                        .bg(rgb(c.selected))
-                        .border_1()
-                        .border_color(rgb(c.blue))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(status.clone())
-                        .when(self.model_fetch_active, |this| {
-                            this.child(
-                                div()
-                                    .id("cancel-model-download")
-                                    .ml(px(12.))
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .border_1()
-                                    .border_color(rgb(c.line))
-                                    .cursor_pointer()
-                                    .focusable()
-                                    .aria_label("Cancel model download")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_model_fetch(cx);
-                                    }))
-                                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                                        if is_activation_key(&event.keystroke.key) {
-                                            this.cancel_model_fetch(cx);
-                                        }
-                                    }))
-                                    .child("Cancel download"),
-                            )
-                        }),
-                )
-            })
             .children(variants.iter().map(|variant| {
                 let variant_id = variant.id.clone();
                 let keyboard_variant_id = variant.id.clone();
