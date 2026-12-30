@@ -48,6 +48,19 @@ reference-weighted over these eight utterances only.
 | Qwen3-ASR 0.6B Q8_0 | transcribe.cpp / RX 5700 XT Vulkan | 42.43% | 69.70% | not run | not run |
 | Whisper tiny Q8_0 | whisper.cpp / CPU | 49.56% | 95.96% | 66.71% | 99.49% |
 | Whisper tiny Q8_0 | whisper.cpp / RX 5700 XT Vulkan | 56.45% | 98.99% | 84.36% | 140.91% |
+| Whisper tiny Q8_0 | Wavo / CPU | 79.60% | 147.98% | not run | not run |
+| Whisper tiny Q8_0 | Wavo / RX 5700 XT Vulkan | 79.60% | 147.98% | not run | not run |
+
+The Wavo Whisper tiny rows use the `handy-computer/whisper-tiny-gguf` artifact
+at revision `1bd61cda36bbd22c88fc5a33842498a6e1d30f45` (45,981,088 bytes;
+SHA-256 `325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834`).
+All eight items completed and each returned one segment. Summed persisted
+inference time was 15,185 ms on CPU and 1,871 ms on Vulkan for 129.92 seconds
+of audio (0.117 and 0.014 RTF). The same poor aggregate score on both devices
+points to this Wavo/model tuple's Persian output rather than a Vulkan-only
+quality regression. One item had a large insertion spike, which raises WER
+above 100%. These results are negative evidence for recommending this tuple
+for Persian; they do not qualify other Wavo models or the Whisper family.
 
 The transcribe.cpp CPU row uses the same eight clean clips and the pinned
 Q8_0 artifact at revision `7e7c69a577fa2725dfedbe34b5e999336e30a19b`
