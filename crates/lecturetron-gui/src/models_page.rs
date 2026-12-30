@@ -1,6 +1,113 @@
 use super::*;
 
 impl Workspace {
+    fn cycle_model_adapter_filter(&mut self, cx: &mut Context<Self>) {
+        self.model_filter_adapter = match self.model_filter_adapter {
+            None => Some(ModelAdapter::Wavo),
+            Some(ModelAdapter::Wavo) => Some(ModelAdapter::WhisperCpp),
+            Some(ModelAdapter::WhisperCpp) => Some(ModelAdapter::TranscribeCpp),
+            Some(ModelAdapter::TranscribeCpp) => None,
+        };
+        cx.notify();
+    }
+
+    fn cycle_model_language_filter(&mut self, cx: &mut Context<Self>) {
+        self.model_filter_language = match self.model_filter_language.as_deref() {
+            None => Some("fa".to_owned()),
+            Some("fa") => Some("en".to_owned()),
+            Some("en") => Some("multilingual".to_owned()),
+            _ => None,
+        };
+        cx.notify();
+    }
+
+    fn cycle_model_fit_filter(&mut self, cx: &mut Context<Self>) {
+        self.model_filter_fit = match self.model_filter_fit {
+            ModelFitFilter::Any => ModelFitFilter::Fits,
+            ModelFitFilter::Fits => ModelFitFilter::Tight,
+            ModelFitFilter::Tight => ModelFitFilter::DoesNotFit,
+            ModelFitFilter::DoesNotFit => ModelFitFilter::Unknown,
+            ModelFitFilter::Unknown => ModelFitFilter::Any,
+        };
+        cx.notify();
+    }
+
+    fn clear_model_filters(&mut self, cx: &mut Context<Self>) {
+        self.model_filter_adapter = None;
+        self.model_filter_language = None;
+        self.model_filter_downloaded = false;
+        self.model_filter_word_timing = false;
+        self.model_filter_fit = ModelFitFilter::Any;
+        cx.notify();
+    }
+
+    fn model_matches_hub_filters(
+        &self,
+        variant: &ModelVariant,
+        installed: bool,
+        runtime_ready: bool,
+        memory_fit: &str,
+    ) -> bool {
+        self.model_filter_adapter
+            .is_none_or(|adapter| variant.adapter == adapter)
+            && self
+                .model_filter_language
+                .as_deref()
+                .is_none_or(|language| {
+                    if language == "multilingual" {
+                        variant
+                            .language_tags
+                            .iter()
+                            .any(|tag| tag == "multilingual")
+                            || variant.language_tags.len() > 8
+                    } else {
+                        variant.language_tags.iter().any(|tag| tag == language)
+                    }
+                })
+            && (!self.model_filter_downloaded || installed)
+            && (!self.model_filter_word_timing || variant.word_timing)
+            && match self.model_filter_fit {
+                ModelFitFilter::Any => true,
+                ModelFitFilter::Fits => memory_fit.contains("fits current free memory"),
+                ModelFitFilter::Tight => memory_fit.contains("tight against"),
+                ModelFitFilter::DoesNotFit => memory_fit.contains("exceeds current free memory"),
+                ModelFitFilter::Unknown => {
+                    memory_fit.contains("unknown") || memory_fit.contains("unmeasured")
+                }
+            }
+            && (runtime_ready || self.model_filter_fit == ModelFitFilter::Any)
+    }
+
+    fn queue_visible_models(&mut self, cx: &mut Context<Self>) {
+        let Some(catalog) = self.model_catalog.as_ref() else {
+            return;
+        };
+        let ids: Vec<_> = catalog
+            .variants
+            .iter()
+            .filter_map(|variant| {
+                let installed = find_local_model_artifact(&variant.id, "models")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|path| path.is_file());
+                let runtime_ready = catalog
+                    .runtimes
+                    .iter()
+                    .find(|runtime| runtime.adapter == variant.adapter)
+                    .is_some_and(|runtime| runtime.build_enabled);
+                let memory_fit = self.diagnostics.as_ref().map_or_else(
+                    || "VRAM fit unknown".to_owned(),
+                    |diagnostics| model_memory_status(variant, &diagnostics.devices, None),
+                );
+                self.model_matches_hub_filters(variant, installed, runtime_ready, &memory_fit)
+                    .then(|| variant.id.clone())
+            })
+            .collect();
+        for id in ids {
+            self.enqueue_model_download(id, None, cx);
+        }
+    }
+
     pub(super) fn models_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(catalog) = self.model_catalog.as_ref() else {
             return self
@@ -9,6 +116,39 @@ impl Workspace {
         };
         let variants = catalog.variants.clone();
         let runtimes = catalog.runtimes.clone();
+        let visible_variants: Vec<_> = variants
+            .iter()
+            .filter(|variant| {
+                let installed = find_local_model_artifact(&variant.id, "models")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|path| path.is_file());
+                let runtime_ready = runtimes
+                    .iter()
+                    .find(|runtime| runtime.adapter == variant.adapter)
+                    .is_some_and(|runtime| runtime.build_enabled);
+                let memory_fit = self.diagnostics.as_ref().map_or_else(
+                    || "VRAM fit unknown".to_owned(),
+                    |diagnostics| model_memory_status(variant, &diagnostics.devices, None),
+                );
+                self.model_matches_hub_filters(variant, installed, runtime_ready, &memory_fit)
+            })
+            .collect();
+        let adapter_label = self
+            .model_filter_adapter
+            .map_or("All adapters", ModelAdapter::as_str);
+        let language_label = self
+            .model_filter_language
+            .as_deref()
+            .map(language_label)
+            .unwrap_or_else(|| "All languages".to_owned());
+        let fit_label = match self.model_filter_fit {
+            ModelFitFilter::Any => "Any VRAM fit",
+            ModelFitFilter::Fits => "Fits current VRAM",
+            ModelFitFilter::Tight => "Tight VRAM fit",
+            ModelFitFilter::DoesNotFit => "Over VRAM",
+            ModelFitFilter::Unknown => "VRAM unknown",
+        };
         div()
             .id("models-hub-scroll")
             .size_full()
@@ -26,7 +166,23 @@ impl Workspace {
             .child(div().text_color(rgb(c.muted)).child(
                 "Discover models and manage local downloads. Choose which model a project uses from its Run Center.",
             ))
-            .children(variants.iter().map(|variant| {
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(model_filter_button("hub-filter-adapter", adapter_label, c, cx, |this, cx| this.cycle_model_adapter_filter(cx)))
+                    .child(model_filter_button("hub-filter-language", language_label, c, cx, |this, cx| this.cycle_model_language_filter(cx)))
+                    .child(model_filter_button("hub-filter-fit", fit_label, c, cx, |this, cx| this.cycle_model_fit_filter(cx)))
+                    .child(model_toggle_button("hub-filter-downloaded", "Downloaded only", self.model_filter_downloaded, c, cx, |this, cx| { this.model_filter_downloaded = !this.model_filter_downloaded; cx.notify(); }))
+                    .child(model_toggle_button("hub-filter-timing", "Word timing", self.model_filter_word_timing, c, cx, |this, cx| { this.model_filter_word_timing = !this.model_filter_word_timing; cx.notify(); }))
+                    .child(model_filter_button("hub-filter-clear", "Clear filters", c, cx, |this, cx| this.clear_model_filters(cx)))
+                    .child(model_filter_button("hub-queue-visible", "Queue visible models", c, cx, |this, cx| this.queue_visible_models(cx)))
+                    .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(format!("{} of {} models", visible_variants.len(), variants.len()))),
+            )
+            .children(visible_variants.iter().map(|variant| {
                 let variant_id = variant.id.clone();
                 let keyboard_variant_id = variant.id.clone();
                 let installed = find_local_model_artifact(&variant.id, "models")
@@ -101,7 +257,7 @@ impl Workspace {
                             .mt(px(9.))
                             .text_size(px(TYPE_META))
                             .text_color(rgb(c.muted))
-                            .child("Supported languages"),
+                            .child(format!("Supported languages · {}", language_summary(variant))),
                     )
                     .child(
                         div()
@@ -136,8 +292,7 @@ impl Workspace {
                                 },
                             )),
                     )
-                    .when(!self.model_fetch_active, |this| {
-                        this.child(
+                    .child(
                             div()
                                 .mt(px(10.))
                                 .id(format!("hub-download-{}", variant.id))
@@ -147,7 +302,11 @@ impl Workspace {
                                 .text_color(rgb(c.on_accent))
                                 .cursor_pointer()
                                 .focusable()
-                                .aria_label(if installed {
+                                .aria_label(if self.model_download_queue.iter().any(|item| item.variant_id == variant.id && item.state == ModelQueueState::Active) {
+                                    format!("Downloading model {}", variant.id)
+                                } else if self.model_download_queue.iter().any(|item| item.variant_id == variant.id && item.state == ModelQueueState::Queued) {
+                                    format!("Model {} is queued for download", variant.id)
+                                } else if installed {
                                     format!("Verify downloaded model {}", variant.id)
                                 } else {
                                     format!("Download model {}", variant.id)
@@ -162,16 +321,74 @@ impl Workspace {
                                         }
                                     },
                                 ))
-                                .child(if installed {
+                                .child(if self.model_download_queue.iter().any(|item| item.variant_id == variant.id && item.state == ModelQueueState::Active) {
+                                    "Downloading…"
+                                } else if self.model_download_queue.iter().any(|item| item.variant_id == variant.id && item.state == ModelQueueState::Queued) {
+                                    "Queued"
+                                } else if installed {
                                     "Verify download"
                                 } else {
                                     "Download model"
                                 }),
                         )
-                    })
             }))
             .into_any_element()
     }
+}
+
+fn model_filter_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    c: Palette,
+    cx: &mut Context<Workspace>,
+    action: impl Fn(&mut Workspace, &mut Context<Workspace>) + Clone + 'static,
+) -> impl IntoElement {
+    let keyboard_action = action.clone();
+    div()
+        .id(id)
+        .px(px(9.))
+        .py(px(6.))
+        .border_1()
+        .border_color(rgb(c.line))
+        .bg(rgb(c.paper))
+        .cursor_pointer()
+        .focusable()
+        .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+        .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if is_activation_key(&event.keystroke.key) {
+                keyboard_action(this, cx);
+            }
+        }))
+        .child(label.into())
+}
+
+fn model_toggle_button(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    c: Palette,
+    cx: &mut Context<Workspace>,
+    action: impl Fn(&mut Workspace, &mut Context<Workspace>) + Clone + 'static,
+) -> impl IntoElement {
+    let keyboard_action = action.clone();
+    div()
+        .id(id)
+        .px(px(9.))
+        .py(px(6.))
+        .border_1()
+        .border_color(rgb(if active { c.blue } else { c.line }))
+        .bg(rgb(if active { c.selected } else { c.paper }))
+        .cursor_pointer()
+        .focusable()
+        .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+        .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+            if is_activation_key(&event.keystroke.key) {
+                keyboard_action(this, cx);
+            }
+        }))
+        .child(label)
 }
 
 pub(super) fn language_labels(variant: &ModelVariant) -> Vec<String> {
@@ -191,8 +408,8 @@ pub(super) fn language_labels(variant: &ModelVariant) -> Vec<String> {
         _ => 3,
     });
     tags.dedup();
-    let labels: Vec<_> = tags.iter().take(6).map(|tag| language_label(tag)).collect();
-    if tags.len() <= 6 {
+    let labels: Vec<_> = tags.iter().take(8).map(|tag| language_label(tag)).collect();
+    if tags.len() <= 8 {
         return if labels.is_empty() {
             vec!["Multilingual".to_owned()]
         } else {
@@ -200,8 +417,31 @@ pub(super) fn language_labels(variant: &ModelVariant) -> Vec<String> {
         };
     }
     let mut labels = labels;
-    labels.push(format!("+{} more", tags.len() - 6));
+    labels.push(format!("+{} more", tags.len() - 8));
     labels
+}
+
+fn language_summary(variant: &ModelVariant) -> String {
+    if variant.language_tags.is_empty() {
+        return "runtime detected".to_owned();
+    }
+    if variant
+        .language_tags
+        .iter()
+        .any(|tag| tag == "multilingual")
+    {
+        let count = variant
+            .language_tags
+            .iter()
+            .filter(|tag| tag.as_str() != "multilingual")
+            .count();
+        return if count == 0 {
+            "multilingual".to_owned()
+        } else {
+            format!("{count} languages")
+        };
+    }
+    format!("{} languages", variant.language_tags.len())
 }
 
 fn language_label(tag: &str) -> String {
@@ -219,6 +459,15 @@ fn language_label(tag: &str) -> String {
         "ru" => "Russian".to_owned(),
         "ja" => "Japanese".to_owned(),
         "ko" => "Korean".to_owned(),
+        "pt" => "Portuguese".to_owned(),
+        "id" => "Indonesian".to_owned(),
+        "it" => "Italian".to_owned(),
+        "tr" => "Turkish".to_owned(),
+        "nl" => "Dutch".to_owned(),
+        "pl" => "Polish".to_owned(),
+        "uk" => "Ukrainian".to_owned(),
+        "vi" => "Vietnamese".to_owned(),
+        "th" => "Thai".to_owned(),
         code => code.to_uppercase(),
     }
 }
@@ -239,6 +488,6 @@ mod tests {
         assert_eq!(labels.first().map(String::as_str), Some("Persian"));
         assert!(labels.contains(&"English".to_owned()));
         assert!(labels.last().is_some_and(|label| label.ends_with("more")));
-        assert_eq!(labels.len(), 7);
+        assert_eq!(labels.len(), 9);
     }
 }

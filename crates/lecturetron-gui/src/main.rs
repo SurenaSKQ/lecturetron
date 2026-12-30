@@ -147,6 +147,34 @@ struct PendingModelRun {
     range_ms: Option<(i64, i64)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelFitFilter {
+    Any,
+    Fits,
+    Tight,
+    DoesNotFit,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelQueueState {
+    Queued,
+    Active,
+    Complete,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone)]
+struct QueuedModelDownload {
+    variant_id: String,
+    state: ModelQueueState,
+    progress: Option<ModelFetchProgress>,
+    error: Option<String>,
+    path: Option<PathBuf>,
+    pending_run: Option<PendingModelRun>,
+}
+
 const AUDIO_SEGMENT_PAGE_SIZE: usize = 200;
 const CANCEL_REQUESTED_STATUS: &str = "Cancellation requested; it will stop at the adapter's next checkpoint. An interrupted chunk can be retried.";
 
@@ -488,6 +516,12 @@ struct Workspace {
     model_fetch_active: bool,
     model_fetch_cancel: Option<Arc<AtomicBool>>,
     model_fetch_run: Option<PendingModelRun>,
+    model_download_queue: Vec<QueuedModelDownload>,
+    model_filter_adapter: Option<ModelAdapter>,
+    model_filter_language: Option<String>,
+    model_filter_downloaded: bool,
+    model_filter_word_timing: bool,
+    model_filter_fit: ModelFitFilter,
     downloaded_model: Option<(String, PathBuf)>,
     downloads_open: bool,
     project_creation_open: bool,
@@ -611,6 +645,12 @@ impl Workspace {
             model_fetch_active: false,
             model_fetch_cancel: None,
             model_fetch_run: None,
+            model_download_queue: Vec::new(),
+            model_filter_adapter: None,
+            model_filter_language: None,
+            model_filter_downloaded: false,
+            model_filter_word_timing: false,
+            model_filter_fit: ModelFitFilter::Any,
             downloaded_model: None,
             downloads_open: false,
             project_creation_open: false,
@@ -1098,7 +1138,7 @@ impl Workspace {
     }
 
     fn fetch_model(&mut self, variant_id: String, cx: &mut Context<Self>) {
-        self.fetch_model_for_run(variant_id, None, cx);
+        self.enqueue_model_download(variant_id, None, cx);
     }
 
     fn fetch_model_for_run(
@@ -1107,11 +1147,72 @@ impl Workspace {
         pending_run: Option<PendingModelRun>,
         cx: &mut Context<Self>,
     ) {
-        if self.model_fetch_active {
-            self.error = Some("A model download is already in progress.".to_owned());
+        self.enqueue_model_download(variant_id, pending_run, cx);
+    }
+
+    fn enqueue_model_download(
+        &mut self,
+        variant_id: String,
+        pending_run: Option<PendingModelRun>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(item) = self.model_download_queue.iter_mut().find(|item| {
+            item.variant_id == variant_id
+                && matches!(
+                    item.state,
+                    ModelQueueState::Queued | ModelQueueState::Active
+                )
+        }) {
+            if item.pending_run.is_none() {
+                item.pending_run = pending_run;
+            }
+            self.downloads_open = true;
+            self.notice = Some(format!(
+                "{} is already in the download queue.",
+                item.variant_id
+            ));
             cx.notify();
             return;
         }
+        self.model_download_queue.push(QueuedModelDownload {
+            variant_id,
+            state: ModelQueueState::Queued,
+            progress: None,
+            error: None,
+            path: None,
+            pending_run,
+        });
+        self.downloads_open = true;
+        self.error = None;
+        if !self.model_fetch_active {
+            self.start_next_model_download(cx);
+        }
+        cx.notify();
+    }
+
+    fn start_next_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.model_fetch_active {
+            return;
+        }
+        let Some(item) = self
+            .model_download_queue
+            .iter_mut()
+            .find(|item| item.state == ModelQueueState::Queued)
+        else {
+            return;
+        };
+        let variant_id = item.variant_id.clone();
+        let pending_run = item.pending_run.clone();
+        item.state = ModelQueueState::Active;
+        self.start_model_fetch(variant_id, pending_run, cx);
+    }
+
+    fn start_model_fetch(
+        &mut self,
+        variant_id: String,
+        pending_run: Option<PendingModelRun>,
+        cx: &mut Context<Self>,
+    ) {
         let progress = Arc::new(Mutex::new(None::<ModelFetchProgress>));
         let result = Arc::new(Mutex::new(None::<Result<PathBuf, String>>));
         self.model_fetch_active = true;
@@ -1151,6 +1252,13 @@ impl Workspace {
                 this.update(cx, |workspace, cx| {
                     if let Some(latest) = latest {
                         workspace.model_fetch_progress = Some(latest);
+                        if let Some(item) = workspace
+                            .model_download_queue
+                            .iter_mut()
+                            .find(|item| item.variant_id == variant_id && item.state == ModelQueueState::Active)
+                        {
+                            item.progress = workspace.model_fetch_progress.clone();
+                        }
                     }
                     if let Some(snapshot) = workspace.model_fetch_progress.as_ref() {
                         let total = snapshot.total_bytes.map_or_else(
@@ -1182,6 +1290,15 @@ impl Workspace {
                 workspace.model_fetch_cancel = None;
                 match final_result {
                     Some(Ok(path)) => {
+                        if let Some(item) = workspace
+                            .model_download_queue
+                            .iter_mut()
+                            .find(|item| item.variant_id == variant_id && item.state == ModelQueueState::Active)
+                        {
+                            item.state = ModelQueueState::Complete;
+                            item.path = Some(path.clone());
+                            item.error = None;
+                        }
                         workspace.model_fetch_error = None;
                         workspace.model_fetch_status =
                             Some(format!("Downloaded {} to {}", variant_id, path.display()));
@@ -1210,9 +1327,22 @@ impl Workspace {
                         }
                     }
                     Some(Err(error)) => {
+                        let cancelled = error.contains("cancelled");
+                        if let Some(item) = workspace
+                            .model_download_queue
+                            .iter_mut()
+                            .find(|item| item.variant_id == variant_id && item.state == ModelQueueState::Active)
+                        {
+                            item.state = if cancelled {
+                                ModelQueueState::Cancelled
+                            } else {
+                                ModelQueueState::Failed
+                            };
+                            item.error = Some(error.clone());
+                        }
                         workspace.model_fetch_run = None;
                         workspace.model_fetch_status = None;
-                        workspace.model_fetch_error = if error.contains("cancelled") {
+                        workspace.model_fetch_error = if cancelled {
                             Some("Download cancelled. No run was started.".to_owned())
                         } else {
                             Some(format!("Could not download or verify model: {error}"))
@@ -1220,6 +1350,14 @@ impl Workspace {
                         workspace.error = workspace.model_fetch_error.clone();
                     }
                     None => {
+                        if let Some(item) = workspace
+                            .model_download_queue
+                            .iter_mut()
+                            .find(|item| item.variant_id == variant_id && item.state == ModelQueueState::Active)
+                        {
+                            item.state = ModelQueueState::Failed;
+                            item.error = Some("download ended without a result".to_owned());
+                        }
                         workspace.model_fetch_run = None;
                         workspace.model_fetch_status = None;
                         workspace.model_fetch_error =
@@ -1227,6 +1365,7 @@ impl Workspace {
                         workspace.error = workspace.model_fetch_error.clone();
                     }
                 }
+                workspace.start_next_model_download(cx);
                 cx.notify();
             })?;
             Ok::<(), gpui::private::anyhow::Error>(())
@@ -3857,9 +3996,31 @@ impl Workspace {
                         }
                     }))
                     .child(if self.model_fetch_active {
-                        "Downloads · 1 active"
+                        format!(
+                            "Downloads · {} active · {} queued",
+                            self.model_download_queue
+                                .iter()
+                                .filter(|item| item.state == ModelQueueState::Active)
+                                .count(),
+                            self.model_download_queue
+                                .iter()
+                                .filter(|item| item.state == ModelQueueState::Queued)
+                                .count(),
+                        )
+                    } else if self
+                        .model_download_queue
+                        .iter()
+                        .any(|item| item.state == ModelQueueState::Queued)
+                    {
+                        format!(
+                            "Downloads · {} queued",
+                            self.model_download_queue
+                                .iter()
+                                .filter(|item| item.state == ModelQueueState::Queued)
+                                .count(),
+                        )
                     } else {
-                        "Downloads"
+                        "Downloads".to_owned()
                     }),
             )
             .child(div().flex_1())
@@ -4083,16 +4244,6 @@ impl Workspace {
     }
 
     fn render_downloads_panel(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let progress = self.model_fetch_progress.as_ref();
-        let percent = progress
-            .and_then(|progress| {
-                progress
-                    .total_bytes
-                    .map(|total| progress.received_bytes as f32 / total.max(1) as f32)
-            })
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-        let downloaded = self.downloaded_model.as_ref();
         div()
             .id("downloads-floating-panel")
             .debug_selector(|| "downloads-floating-panel".to_owned())
@@ -4143,28 +4294,80 @@ impl Workspace {
                             .child("Close"),
                     ),
             )
-            .when(self.model_fetch_active, |this| {
-                this.child(
-                    div()
-                        .p(px(10.))
-                        .bg(rgb(c.white))
-                        .border_1()
-                        .border_color(rgb(c.line))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                            self.model_fetch_progress.as_ref().map_or_else(
-                                || "Preparing model download…".to_owned(),
-                                |progress| progress.variant_id.clone(),
+            .child(
+                div()
+                    .text_size(px(TYPE_META))
+                    .text_color(rgb(c.muted))
+                    .child(format!(
+                        "{} queued · {} active",
+                        self.model_download_queue
+                            .iter()
+                            .filter(|item| item.state == ModelQueueState::Queued)
+                            .count(),
+                        self.model_download_queue
+                            .iter()
+                            .filter(|item| item.state == ModelQueueState::Active)
+                            .count(),
+                    )),
+            )
+            .children(self.model_download_queue.iter().map(|item| {
+                let progress = item.progress.as_ref();
+                let percent = progress
+                    .and_then(|progress| {
+                        progress
+                            .total_bytes
+                            .map(|total| progress.received_bytes as f32 / total.max(1) as f32)
+                    })
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                let state = match item.state {
+                    ModelQueueState::Queued => "Queued",
+                    ModelQueueState::Active => "Downloading",
+                    ModelQueueState::Complete => "Complete",
+                    ModelQueueState::Failed => "Failed",
+                    ModelQueueState::Cancelled => "Cancelled",
+                };
+                div()
+                    .p(px(10.))
+                    .bg(rgb(if item.state == ModelQueueState::Failed {
+                        c.error_bg
+                    } else {
+                        c.white
+                    }))
+                    .border_1()
+                    .border_color(rgb(if item.state == ModelQueueState::Active {
+                        c.blue
+                    } else {
+                        c.line
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(item.variant_id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_MICRO))
+                                    .text_color(rgb(c.muted))
+                                    .child(state),
                             ),
-                        ))
-                        .child(
+                    )
+                    .when(item.state == ModelQueueState::Active, |this| {
+                        this.child(
                             div()
                                 .mt(px(4.))
+                                .text_size(px(TYPE_MICRO))
                                 .text_color(rgb(c.muted))
                                 .child(self.model_fetch_status.clone().unwrap_or_default()),
                         )
                         .child(
                             div()
-                                .mt(px(8.))
+                                .mt(px(7.))
                                 .h(px(7.))
                                 .w(px(360.))
                                 .bg(rgb(c.line))
@@ -4210,9 +4413,21 @@ impl Workspace {
                                     }
                                 }))
                                 .child("Cancel download"),
-                        ),
-                )
-            })
+                        )
+                    })
+                    .when_some(item.error.as_ref(), |this, error| {
+                        this.child(div().mt(px(5.)).text_color(rgb(c.red)).child(error.clone()))
+                    })
+                    .when_some(item.path.as_ref(), |this, path| {
+                        this.child(
+                            div()
+                                .mt(px(4.))
+                                .text_size(px(TYPE_MICRO))
+                                .text_color(rgb(c.muted))
+                                .child(path.display().to_string()),
+                        )
+                    })
+            }))
             .when_some(self.model_fetch_error.as_ref(), |this, error| {
                 this.child(
                     div()
@@ -4222,38 +4437,7 @@ impl Workspace {
                         .child(error.clone()),
                 )
             })
-            .when_some(downloaded, |this, (model_id, path)| {
-                this.child(
-                    div()
-                        .p(px(10.))
-                        .bg(rgb(c.white))
-                        .border_1()
-                        .border_color(rgb(c.line))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Ready to use"),
-                        )
-                        .child(div().mt(px(3.)).child(model_id.clone()))
-                        .child(
-                            div()
-                                .mt(px(3.))
-                                .text_size(px(TYPE_MICRO))
-                                .text_color(rgb(c.muted))
-                                .child(path.display().to_string()),
-                        ),
-                )
-            })
-            .when(
-                !self.model_fetch_active
-                    && downloaded.is_none()
-                    && self.model_fetch_error.is_none(),
-                |this| {
-                    this.child(div().p(px(10.)).text_color(rgb(c.muted)).child(
-                        "No model downloads yet. Browse the Models Hub to install a catalog model.",
-                    ))
-                },
-            )
+            .into_any_element()
     }
 
     fn render_explorer(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
