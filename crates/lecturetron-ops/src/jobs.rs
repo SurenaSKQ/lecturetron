@@ -64,7 +64,7 @@ fn transcribe_source_in_range_with_control(
     } else {
         None
     };
-    let config = resolve_run_config(
+    let mut config = resolve_run_config(
         request.project_path,
         request.profile,
         request.model_id,
@@ -74,6 +74,9 @@ fn transcribe_source_in_range_with_control(
             .as_ref()
             .map(|run| run.effective_config_json.as_str()),
     )?;
+    if let Some(runtime_override) = request.runtime_override {
+        config.model.runtime = runtime_override;
+    }
     validate(&config)?;
     validate_vad_backend(&config)?;
     let effective_config_json =
@@ -83,10 +86,11 @@ fn transcribe_source_in_range_with_control(
         .as_ref()
         .and_then(|run| run.model_id.as_deref())
         .unwrap_or(request.model_id);
-    let configured_backend = if config.model.runtime == Runtime::Http {
-        AsrBackend::Http
-    } else {
-        request.backend
+    let configured_backend = match request.runtime_override {
+        Some(Runtime::Http) => AsrBackend::Http,
+        Some(Runtime::Auto) => request.backend,
+        None if config.model.runtime == Runtime::Http => AsrBackend::Http,
+        None => request.backend,
     };
     let backend = resume_run
         .as_ref()

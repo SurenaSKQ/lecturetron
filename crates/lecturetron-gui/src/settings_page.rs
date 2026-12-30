@@ -8,13 +8,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let Some(project_path) = self.selected.clone() else {
-            return self
-                .placeholder_page(
-                    c,
-                    "Settings and diagnostics",
-                    "Choose a project to inspect its settings.",
-                )
-                .into_any_element();
+            return self.global_inference_page(c, cx);
         };
         let Some(diagnostics) = self.diagnostics.as_ref() else {
             return self
@@ -82,36 +76,13 @@ impl Workspace {
             &diagnostics.devices,
             config.model.max_vram_gb,
         );
-        let device_name = format!("{:?}", config.model.device);
+        let device_name = device_preference_label(&self.global_device);
         let profile_name = self
             .selected_profile
             .as_deref()
             .unwrap_or("Project defaults");
         let global_defaults = self.global_defaults.as_ref();
         let editing_enabled = self.selected_profile.is_none();
-        let mut device_choices = vec![DevicePreference::Auto, DevicePreference::Cpu];
-        if self.model_catalog.as_ref().is_some_and(|catalog| {
-            catalog.runtimes.iter().any(|runtime| {
-                runtime.build_enabled
-                    && runtime
-                        .compute_apis
-                        .iter()
-                        .any(|api| api.to_ascii_lowercase().contains("vulkan"))
-            })
-        }) {
-            device_choices.push(DevicePreference::Vulkan { adapter_id: None });
-        }
-        if self.model_catalog.as_ref().is_some_and(|catalog| {
-            catalog.runtimes.iter().any(|runtime| {
-                runtime.build_enabled
-                    && runtime
-                        .compute_apis
-                        .iter()
-                        .any(|api| api.to_ascii_lowercase().contains("cuda"))
-            })
-        }) {
-            device_choices.push(DevicePreference::Cuda { device_index: 0 });
-        }
         div()
             .id("settings-workspace")
             .size_full()
@@ -131,6 +102,7 @@ impl Workspace {
                     .text_color(rgb(c.muted))
                     .child("Project overrides are loaded from this project. Select a profile to preview the configuration for the next run."),
             )
+            .child(self.global_inference_card(c, cx))
             .child(
                 div()
                     .p(px(14.))
@@ -200,17 +172,17 @@ impl Workspace {
                     .child(div().mt(px(6.)).child(format!("Profile: {profile_name}")))
                     .when_some(global_defaults, |this, global| {
                         this.child(div().mt(px(3.)).text_color(rgb(c.muted)).child(format!(
-                            "Global defaults: model {} · device {:?} · chunk target {:.0}s · parallel {}",
+                            "Global defaults: model {} · device {} · chunk target {:.0}s · parallel {}",
                             global.model.model_id.as_deref().unwrap_or("automatic"),
-                            global.model.device,
+                            device_preference_label(&self.global_device),
                             global.chunking.target_seconds,
                             global.chunking.parallel_chunks
                         )))
                     })
-                    .child(div().mt(px(3.)).child(format!("Model: {model_name} · Runtime: {:?} · Device: {device_name}", config.model.runtime)))
+                    .child(div().mt(px(3.)).child(format!("Model: {model_name} · Engine: {} · Device: {device_name}", self.global_engine.label())))
                     .child(div().mt(px(3.)).child(format!("Quantization: {} · Precision: {:?} · VRAM budget: {}", config.model.quantization.as_deref().unwrap_or("automatic"), config.model.dtype, config.model.max_vram_gb.map(|budget| format!("{budget:.1} GB")).unwrap_or_else(|| "automatic".to_owned()))))
                     .child(div().mt(px(3.)).child(format!("Batch {} · Beam {} · Word timestamps {} · VAD filter {}", config.model.batch_size, config.model.beam_size, config.model.word_timestamps, config.model.vad_filter)))
-                    .child(div().mt(px(6.)).text_color(rgb(c.muted)).child(settings_support_preview(config.model.runtime, selected_adapter, word_timing_support)))
+                    .child(div().mt(px(6.)).text_color(rgb(c.muted)).child(settings_support_preview(if self.global_engine == InferenceEngineChoice::Http { Runtime::Http } else { Runtime::Auto }, selected_adapter, word_timing_support)))
                     .when(!unsupported_settings.is_empty(), |this| {
                         this.child(
                             div()
@@ -231,11 +203,8 @@ impl Workspace {
                         let word_timestamps = project_config.model.word_timestamps;
                         let chunk_target = project_config.chunking.target_seconds;
                         let parallel = project_config.chunking.parallel_chunks;
-                        let selected_device = format!("{:?}", project_config.model.device);
-                        let device_choices = device_choices.clone();
                         this.child(div().mt(px(12.)).font_weight(FontWeight::SEMIBOLD).child("Project overrides · saved immediately"))
                             .when(editing_enabled, |this| {
-                                let key_device_choices = device_choices.clone();
                                 this.child(
                                     div()
                                         .flex()
@@ -315,24 +284,6 @@ impl Workspace {
                                             }))
                                             .child(format!("Parallel chunks: {parallel}")),
                                         )
-                                        .child(
-                                            div()
-                                                .id("setting-device-cycle")
-                                                .px(px(9.))
-                                                .py(px(6.))
-                                                .border_1()
-                                                .border_color(rgb(c.line))
-                                                .cursor_pointer()
-                                                .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                                                .aria_label("Device preference")
-                                                .on_click(cx.listener(move |this, _, _, cx| this.activate_device_setting(&device_choices, cx)))
-                                                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                                    if is_activation_key(&event.keystroke.key) {
-                                                        this.activate_device_setting(&key_device_choices, cx);
-                                                    }
-                                                }))
-                                                .child(format!("Device: {selected_device}")),
-                                        ),
                                 )
                             })
                             .when(!editing_enabled, |this| {
@@ -948,5 +899,87 @@ impl Workspace {
                     })),
             )
             .into_any_element()
+    }
+
+    fn global_inference_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div()
+            .id("global-inference-settings")
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .p(px(SPACE_PAGE))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_size(px(TYPE_SECTION))
+                    .font_weight(FontWeight::BOLD)
+                    .child("Global inference settings"),
+            )
+            .child(div().text_color(rgb(c.muted)).child("Choose the inference engine and compute device used by new project runs. These preferences are saved on this computer and apply across projects."))
+            .child(self.global_inference_card(c, cx))
+            .into_any_element()
+    }
+
+    fn global_inference_card(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let engine_choices = self.available_global_engines();
+        let device_choices = self.available_global_devices();
+        div()
+            .p(px(14.))
+            .bg(rgb(c.white))
+            .border_1()
+            .border_color(rgb(c.line))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Global inference defaults"))
+            .child(div().mt(px(4.)).text_color(rgb(c.muted)).child("These selections override project engine and device defaults for new runs. Resuming a saved run keeps its recorded backend and device."))
+            .child(
+                div()
+                    .mt(px(10.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Inference engine"))
+                    .child(div().mt(px(5.)).flex().flex_row().flex_wrap().gap(px(6.)).children(engine_choices.into_iter().map(|choice| {
+                        let selected = choice == self.global_engine;
+                        div()
+                            .id(format!("global-engine-{}", choice.key()))
+                            .px(px(9.))
+                            .py(px(6.))
+                            .border_1()
+                            .border_color(rgb(if selected { c.blue } else { c.line }))
+                            .bg(rgb(if selected { c.selected } else { c.white }))
+                            .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label(format!("Select {} as the global inference engine{}", choice.label(), if selected { ", selected" } else { "" }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_global_engine(choice, cx)))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) { this.select_global_engine(choice, cx); }
+                            }))
+                            .child(choice.label())
+                    })))
+                    .child(
+                        div()
+                            .mt(px(10.))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Compute device"))
+                            .child(div().mt(px(5.)).flex().flex_row().flex_wrap().gap(px(6.)).children(device_choices.into_iter().map(|choice| {
+                                let selected = choice == self.global_device;
+                                let label = device_preference_label(&choice);
+                                let keyboard_choice = choice.clone();
+                                div()
+                                    .id(format!("global-device-{}", label.to_ascii_lowercase().replace([' ', '.', '·'], "-")))
+                                    .px(px(9.))
+                                    .py(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(if selected { c.blue } else { c.line }))
+                                    .bg(rgb(if selected { c.selected } else { c.white }))
+                                    .cursor_pointer()
+                                    .focusable()
+                                    .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                                    .aria_label(format!("Select {label} as the global compute device{}", if selected { ", selected" } else { "" }))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.select_global_device(choice.clone(), cx)))
+                                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) { this.select_global_device(keyboard_choice.clone(), cx); }
+                                    }))
+                                    .child(label)
+                            }))),
+                    ),
+            )
     }
 }

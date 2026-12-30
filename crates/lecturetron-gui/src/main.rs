@@ -57,6 +57,7 @@ use lecturetron_project::{
     RunSummary, SourceSummary,
 };
 use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,6 +76,68 @@ enum Page {
     Settings,
     Models,
     Doctor,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum InferenceEngineChoice {
+    #[default]
+    Automatic,
+    Wavo,
+    WhisperCpp,
+    TranscribeCpp,
+    Http,
+}
+
+impl InferenceEngineChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatic (model decides)",
+            Self::Wavo => "WAVO",
+            Self::WhisperCpp => "whisper.cpp",
+            Self::TranscribeCpp => "transcribe.cpp",
+            Self::Http => "HTTP ASR",
+        }
+    }
+
+    fn backend(self) -> Option<AsrBackend> {
+        match self {
+            Self::Automatic => None,
+            Self::Wavo => Some(AsrBackend::Wavo),
+            Self::WhisperCpp => Some(AsrBackend::WhisperCpp),
+            Self::TranscribeCpp => Some(AsrBackend::TranscribeCpp),
+            Self::Http => Some(AsrBackend::Http),
+        }
+    }
+
+    fn matches_adapter(self, adapter: ModelAdapter) -> bool {
+        match self {
+            Self::Automatic => true,
+            Self::Wavo => adapter == ModelAdapter::Wavo,
+            Self::WhisperCpp => adapter == ModelAdapter::WhisperCpp,
+            Self::TranscribeCpp => adapter == ModelAdapter::TranscribeCpp,
+            Self::Http => false,
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "wavo" => Self::Wavo,
+            "whisper_cpp" => Self::WhisperCpp,
+            "transcribe_cpp" => Self::TranscribeCpp,
+            "http" => Self::Http,
+            _ => Self::Automatic,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Wavo => "wavo",
+            Self::WhisperCpp => "whisper_cpp",
+            Self::TranscribeCpp => "transcribe_cpp",
+            Self::Http => "http",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -372,6 +435,8 @@ struct Workspace {
     effective_config: Option<EffectiveConfig>,
     project_config: Option<EffectiveConfig>,
     global_defaults: Option<EffectiveConfig>,
+    global_engine: InferenceEngineChoice,
+    global_device: DevicePreference,
     selected_profile: Option<String>,
     run_active: bool,
     run_control: Option<RunControl>,
@@ -438,6 +503,7 @@ struct Workspace {
 
 impl Workspace {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (global_engine, global_device) = load_global_inference_preferences();
         let project_name_input =
             cx.new(|cx| InputState::new(window, cx).default_value("New Lecture"));
         let transcript_search_input = cx.new(|cx| {
@@ -487,6 +553,8 @@ impl Workspace {
             effective_config: None,
             project_config: None,
             global_defaults: None,
+            global_engine,
+            global_device,
             selected_profile: None,
             run_active: false,
             run_control: None,
@@ -1664,7 +1732,16 @@ impl Workspace {
             .effective_config
             .as_ref()
             .map_or(Runtime::Auto, |config| config.model.runtime);
-        if run_uses_http_asr(runtime, saved_engine_id) {
+        let use_http = if saved_engine_id.is_some() {
+            run_uses_http_asr(runtime, saved_engine_id)
+        } else {
+            match self.global_engine {
+                InferenceEngineChoice::Http => true,
+                InferenceEngineChoice::Automatic => runtime == Runtime::Http,
+                _ => false,
+            }
+        };
+        if use_http {
             self.start_run(PathBuf::new(), resume_run_id, range_ms, cx);
             return;
         }
@@ -1678,6 +1755,27 @@ impl Workspace {
                     .and_then(|config| config.model.model_id.as_deref())
             });
         if let Some(variant_id) = configured_model_id
+            && let Some(variant) = self.model_catalog.as_ref().and_then(|catalog| {
+                catalog
+                    .variants
+                    .iter()
+                    .find(|variant| variant.id == variant_id)
+            })
+            && (!self.global_engine.matches_adapter(variant.adapter)
+                || !model_variants_for_device(&self.global_device)
+                    .iter()
+                    .any(|candidate| candidate.id == variant_id))
+        {
+            self.run_model_picker_open = true;
+            self.page = Page::Runs;
+            self.error = Some(format!(
+                "{variant_id} is incompatible with the global engine or device. Choose a compatible model in Run Center."
+            ));
+            cx.notify();
+            return;
+        }
+        if let Some(variant_id) = configured_model_id
+            && self.global_engine != InferenceEngineChoice::Http
             && catalog_contains_model(self.model_catalog.as_ref(), variant_id)
         {
             let Some(project_path) = self.selected.clone() else {
@@ -1880,11 +1978,11 @@ impl Workspace {
                         })
                 })
                 .unwrap_or(AsrBackend::Wavo);
-        let backend = if previous_run.is_some() {
-            discovered_backend
-        } else {
-            backend_for_runtime(config.model.runtime, discovered_backend)
-        };
+        let backend = previous_run.map(|_| discovered_backend).unwrap_or_else(|| {
+            self.global_engine
+                .backend()
+                .unwrap_or_else(|| backend_for_runtime(config.model.runtime, discovered_backend))
+        });
         let model_id = previous_run
             .and_then(|run| run.model_id.clone())
             .or_else(|| model_id_for_artifact_path(&model_path, backend))
@@ -1897,10 +1995,11 @@ impl Workspace {
             .unwrap_or_else(|| "local-model".to_owned());
         let device = previous_run
             .and_then(|run| saved_run_device_preference(run.actual_device_json.as_deref()))
-            .unwrap_or_else(|| config.model.device.clone());
+            .unwrap_or_else(|| self.global_device.clone());
         let profile = previous_run
             .and_then(|run| run.profile.clone())
             .or_else(|| self.selected_profile.clone());
+        let global_engine = self.global_engine;
         let control = RunControl::default();
         self.run_control = Some(control.clone());
         self.run_active = true;
@@ -1950,6 +2049,15 @@ impl Workspace {
                 } else {
                     None
                 };
+                let runtime_override = if run_id.is_some() {
+                    None
+                } else {
+                    match global_engine {
+                        InferenceEngineChoice::Automatic => None,
+                        InferenceEngineChoice::Http => Some(Runtime::Http),
+                        _ => Some(Runtime::Auto),
+                    }
+                };
                 let result = cx
                     .background_spawn(async move {
                         let request = RunRequest {
@@ -1958,6 +2066,7 @@ impl Workspace {
                             model_path: &run_model_path,
                             model_id: &run_model_id,
                             backend,
+                            runtime_override,
                             profile: run_profile.as_deref(),
                             language_override: None,
                             device: run_device,
@@ -2298,6 +2407,85 @@ impl Workspace {
         cx.notify();
     }
 
+    fn available_global_engines(&self) -> Vec<InferenceEngineChoice> {
+        let mut choices = vec![InferenceEngineChoice::Automatic];
+        if let Some(catalog) = &self.model_catalog {
+            for (adapter, choice) in [
+                (ModelAdapter::Wavo, InferenceEngineChoice::Wavo),
+                (ModelAdapter::WhisperCpp, InferenceEngineChoice::WhisperCpp),
+                (
+                    ModelAdapter::TranscribeCpp,
+                    InferenceEngineChoice::TranscribeCpp,
+                ),
+            ] {
+                if catalog
+                    .runtimes
+                    .iter()
+                    .any(|runtime| runtime.adapter == adapter && runtime.build_enabled)
+                {
+                    choices.push(choice);
+                }
+            }
+        }
+        choices.push(InferenceEngineChoice::Http);
+        choices
+    }
+
+    fn available_global_devices(&self) -> Vec<DevicePreference> {
+        let mut choices = vec![DevicePreference::Auto, DevicePreference::Cpu];
+        let Some(catalog) = &self.model_catalog else {
+            return choices;
+        };
+        if catalog.runtimes.iter().any(|runtime| {
+            runtime.build_enabled
+                && runtime
+                    .compute_apis
+                    .iter()
+                    .any(|api| api.eq_ignore_ascii_case("vulkan"))
+        }) {
+            choices.push(DevicePreference::Vulkan { adapter_id: None });
+        }
+        if catalog.runtimes.iter().any(|runtime| {
+            runtime.build_enabled
+                && runtime
+                    .compute_apis
+                    .iter()
+                    .any(|api| api.eq_ignore_ascii_case("cuda"))
+        }) {
+            choices.push(DevicePreference::Cuda { device_index: 0 });
+        }
+        choices
+    }
+
+    fn select_global_engine(&mut self, choice: InferenceEngineChoice, cx: &mut Context<Self>) {
+        self.global_engine = choice;
+        self.save_global_preferences(cx);
+    }
+
+    fn select_global_device(&mut self, choice: DevicePreference, cx: &mut Context<Self>) {
+        self.global_device = choice;
+        self.save_global_preferences(cx);
+    }
+
+    fn save_global_preferences(&mut self, cx: &mut Context<Self>) {
+        match save_global_inference_preferences(self.global_engine, &self.global_device) {
+            Ok(()) => {
+                self.error = None;
+                self.notice = Some(format!(
+                    "Global inference: {} · {:?}",
+                    self.global_engine.label(),
+                    self.global_device
+                ));
+            }
+            Err(error) => {
+                self.error = Some(format!(
+                    "Could not save global inference preferences: {error}"
+                ));
+            }
+        }
+        cx.notify();
+    }
+
     fn activate_project_setting(&mut self, action: ProjectSettingAction, cx: &mut Context<Self>) {
         self.update_project_config(cx, |config| match action {
             ProjectSettingAction::PersianNormalization => {
@@ -2413,22 +2601,6 @@ impl Workspace {
             }
             ProjectSettingAction::CaptionBothEnds => {
                 config.export.write_both_ends = !config.export.write_both_ends
-            }
-        });
-    }
-
-    fn activate_device_setting(
-        &mut self,
-        device_choices: &[DevicePreference],
-        cx: &mut Context<Self>,
-    ) {
-        self.update_project_config(cx, |config| {
-            if !device_choices.is_empty() {
-                let current = device_choices
-                    .iter()
-                    .position(|device| device == &config.model.device)
-                    .unwrap_or(0);
-                config.model.device = device_choices[(current + 1) % device_choices.len()].clone();
             }
         });
     }
@@ -3276,6 +3448,86 @@ impl Workspace {
             Palette::light()
         }
     }
+}
+
+fn global_preferences_path() -> Option<PathBuf> {
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        return Some(
+            PathBuf::from(app_data)
+                .join("LectureTron")
+                .join("settings.json"),
+        );
+    }
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("LectureTron")
+                .join("settings.json")
+        });
+    }
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|base| base.join("lecturetron").join("settings.json"))
+}
+
+fn device_preference_label(device: &DevicePreference) -> String {
+    match device {
+        DevicePreference::Auto => "Automatic".to_owned(),
+        DevicePreference::Cpu => "CPU".to_owned(),
+        DevicePreference::Vulkan { adapter_id: None } => "Vulkan".to_owned(),
+        DevicePreference::Vulkan {
+            adapter_id: Some(adapter),
+        } => format!("Vulkan · {adapter}"),
+        DevicePreference::Cuda { device_index } => format!("CUDA · device {device_index}"),
+    }
+}
+
+fn load_global_inference_preferences() -> (InferenceEngineChoice, DevicePreference) {
+    let defaults = (InferenceEngineChoice::Automatic, DevicePreference::Auto);
+    let Some(path) = global_preferences_path() else {
+        return defaults;
+    };
+    let Ok(contents) = fs::read_to_string(path) else {
+        return defaults;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return defaults;
+    };
+    let engine = value
+        .get("inference_engine")
+        .and_then(serde_json::Value::as_str)
+        .map(InferenceEngineChoice::parse)
+        .unwrap_or(defaults.0);
+    let device = value
+        .get("device")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<DevicePreference>(value).ok())
+        .unwrap_or(defaults.1);
+    (engine, device)
+}
+
+fn save_global_inference_preferences(
+    engine: InferenceEngineChoice,
+    device: &DevicePreference,
+) -> std::io::Result<()> {
+    let path = global_preferences_path()
+        .ok_or_else(|| std::io::Error::other("no user configuration directory is available"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("settings path has no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let contents = serde_json::to_vec_pretty(&serde_json::json!({
+        "schema_version": 1,
+        "inference_engine": engine.key(),
+        "device": device,
+    }))
+    .map_err(std::io::Error::other)?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&temporary, contents)?;
+    fs::rename(temporary, path)
 }
 
 fn sidebar_stat(c: Palette, label: &'static str, value: String) -> gpui::AnyElement {
@@ -4373,6 +4625,16 @@ impl Workspace {
                         c,
                         "Files selected",
                         format!("{selected} of {sources}"),
+                    ))
+                    .child(sidebar_stat(
+                        c,
+                        "Global engine",
+                        self.global_engine.label().to_owned(),
+                    ))
+                    .child(sidebar_stat(
+                        c,
+                        "Global device",
+                        device_preference_label(&self.global_device),
                     ))
                     .child(sidebar_stat(
                         c,

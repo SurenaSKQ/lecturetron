@@ -141,6 +141,9 @@ pub struct RunRequest<'a> {
     pub model_path: &'a Path,
     pub model_id: &'a str,
     pub backend: AsrBackend,
+    /// Optional runtime override. `Auto` keeps the explicit backend supplied
+    /// by the caller while ignoring a project's saved HTTP preference.
+    pub runtime_override: Option<Runtime>,
     pub profile: Option<&'a str>,
     /// Per-source language hint applied after the selected profile.
     pub language_override: Option<&'a str>,
@@ -2116,6 +2119,7 @@ mod tests {
                 model_path: Path::new("missing-local-model"),
                 model_id: "remote-whisper",
                 backend: AsrBackend::Wavo,
+                runtime_override: None,
                 profile: None,
                 language_override: None,
                 device: DevicePreference::Cpu,
@@ -2152,6 +2156,7 @@ mod tests {
             model_path: Path::new("still-missing-local-model"),
             model_id: "changed-request-model",
             backend: AsrBackend::Wavo,
+            runtime_override: None,
             profile: None,
             language_override: None,
             device: DevicePreference::Auto,
@@ -2247,6 +2252,7 @@ mod tests {
             model_path: &model_path,
             model_id: "whisper-small",
             backend: AsrBackend::WhisperCpp,
+            runtime_override: None,
             profile: None,
             language_override: None,
             device: DevicePreference::Cpu,

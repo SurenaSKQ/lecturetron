@@ -13,7 +13,24 @@ impl Workspace {
             .effective_config
             .as_ref()
             .and_then(|config| config.model.model_id.clone());
-        let show_model_picker = self.run_model_picker_open || selected_model_id.is_none();
+        let device_compatible_model_ids: HashSet<_> = self
+            .effective_config
+            .as_ref()
+            .map_or_else(Vec::new, |_| model_variants_for_device(&self.global_device))
+            .into_iter()
+            .map(|variant| variant.id)
+            .collect();
+        let selected_model_compatible = selected_model_id.as_ref().is_some_and(|model_id| {
+            self.model_catalog.as_ref().is_some_and(|catalog| {
+                catalog.variants.iter().any(|variant| {
+                    variant.id == *model_id
+                        && self.global_engine.matches_adapter(variant.adapter)
+                        && device_compatible_model_ids.contains(model_id)
+                })
+            })
+        });
+        let show_model_picker = self.global_engine != InferenceEngineChoice::Http
+            && (self.run_model_picker_open || !selected_model_compatible);
         let model_language = self
             .effective_config
             .as_ref()
@@ -21,19 +38,17 @@ impl Workspace {
         let translate = self.effective_config.as_ref().is_some_and(|config| {
             config.model.task == lecturetron_config::Task::TranslateToEnglish
         });
-        let device_compatible_model_ids: HashSet<_> = self
-            .effective_config
-            .as_ref()
-            .map_or_else(Vec::new, |config| {
-                model_variants_for_device(&config.model.device)
-            })
-            .into_iter()
-            .map(|variant| variant.id)
-            .collect();
         let catalog_variants = self
             .model_catalog
             .as_ref()
-            .map_or_else(Vec::new, |catalog| catalog.variants.clone());
+            .map_or_else(Vec::new, |catalog| {
+                catalog
+                    .variants
+                    .iter()
+                    .filter(|variant| self.global_engine.matches_adapter(variant.adapter))
+                    .cloned()
+                    .collect()
+            });
         let catalog_runtimes = self
             .model_catalog
             .as_ref()
@@ -107,7 +122,7 @@ impl Workspace {
             .child(
                 div()
                     .text_color(rgb(c.muted))
-                    .child("Select project audio files, then run them with the selected model. Each file keeps its own resumable run history."),
+                    .child(format!("Select project audio files, then run them with the global {} engine on {}. Each file keeps its own resumable run history.", self.global_engine.label(), device_preference_label(&self.global_device))),
             )
             .child(
                 div()
@@ -211,8 +226,16 @@ impl Workspace {
                                     |model_id| format!("Selected for this project: {model_id}"),
                                 )),
                         )
+                        .when(self.global_engine == InferenceEngineChoice::Http, |this| {
+                            this.child(div().mt(px(7.)).text_color(rgb(c.muted)).child(
+                                "HTTP ASR is selected globally. Configure the server endpoint and model in Settings.",
+                            ))
+                        })
                         .when(show_model_picker, |this| {
-                            this.children(catalog_variants.iter().map(|variant| {
+                            this.when(catalog_variants.is_empty(), |this| this.child(
+                                div().mt(px(8.)).text_color(rgb(c.muted)).child("No catalog models match this global engine. Check the engine build in Doctor or change the global engine in Settings."),
+                            ))
+                            .children(catalog_variants.iter().map(|variant| {
                                 let model_id = variant.id.clone();
                                 let keyboard_model_id = model_id.clone();
                                 let selected = selected_model_id.as_deref() == Some(variant.id.as_str());
