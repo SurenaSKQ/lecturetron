@@ -1,0 +1,34 @@
+transcribe.cpp VkCompute Persian audio smoke
+============================================
+
+Date: 30 December 2026
+
+Purpose
+-------
+
+Verify the native transcribe.cpp Vulkan/VkCompute path with a real model and
+short Persian recording. The user-provided Opus file and model remain under
+ignored `tmp/real-test-data`; transcript text is not included here.
+
+Build and run
+-------------
+
+Built the release CLI with the installed Vulkan SDK and
+`--features transcribe-vulkan`, then ran the same 73.32-second recording and
+Qwen3-ASR-0.6B Q8_0 artifact used for the Wavo smoke. The artifact SHA-256 was
+`f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8`.
+
+Result
+------
+
+The run completed with transcribe.cpp 0.6.0 on the AMD Radeon RX 5700 XT over
+Vulkan: two chunks, zero failed chunks, two output segments, a saved revision,
+and 3,978 ms persisted elapsed time. The native runtime identified the AMD
+Vulkan device and reported copying 805.3 MiB of model weights plus a 270.3 MB
+Vulkan scheduler buffer. These adapter log values are not a complete peak
+VRAM measurement.
+
+This verifies a real VkCompute inference run on AMD hardware and closes the
+local Windows SDK/build/runtime smoke for this model tuple. There is no
+reference transcript or quality score. It does not qualify 4 GB model fit,
+other model families, CUDA, or long-form recognition quality.
