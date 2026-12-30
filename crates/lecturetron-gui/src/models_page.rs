@@ -29,7 +29,7 @@ impl Workspace {
                     .child("Models Hub"),
             )
             .child(div().text_color(rgb(c.muted)).child(
-                "Choose the model this project will use. Catalog models download into LectureTron, are checksum verified, and can start a run as soon as they are ready.",
+                "Choose the model this project will use. Pinned catalog checksums are verified before a run starts; when a source has no published checksum, LectureTron records the downloaded file digest instead.",
             ))
             .when(self.selected.is_some() && selected_id.is_some() && !self.run_active, |this| {
                 this.child(
@@ -126,7 +126,7 @@ impl Workspace {
                     },
                 );
                 let details = format!(
-                    "{} · {} · {} MB · {} · {} · {} · {}",
+                    "{} · {} · {} MB · {} · {} · {} · {} · {}",
                     variant.adapter.as_str(),
                     variant.quantization.as_deref().unwrap_or("default precision"),
                     variant.artifact_bytes.div_ceil(1_000_000),
@@ -134,6 +134,11 @@ impl Workspace {
                     if language_ok { "language ready" } else { "language mismatch" },
                     memory_fit,
                     variant.license.as_deref().unwrap_or("license not listed"),
+                    if variant.source_sha256.is_some() {
+                        "pinned SHA-256"
+                    } else {
+                        "no pinned SHA-256"
+                    },
                 );
                 let select_id = variant.id.clone();
                 let select_key_id = variant.id.clone();
