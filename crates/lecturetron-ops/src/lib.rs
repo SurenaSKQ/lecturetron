@@ -12,7 +12,7 @@ pub(crate) use events::publish_workspace_event;
 pub use events::{WorkspaceEvent, WorkspaceEventKind, subscribe_workspace_events};
 pub use exports::{
     ExportError, ExportExecutionSummary, ExportFormat, ExportRequest, export_history,
-    export_revision, reexport,
+    export_revision, export_revisions, reexport,
 };
 pub use jobs::{
     RunChunkSnapshot, RunDetailSnapshot, list_runs, run_detail_snapshot,

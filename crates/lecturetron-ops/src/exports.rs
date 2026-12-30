@@ -96,6 +96,15 @@ pub enum ExportError {
 
 /// Exports selected transcript revisions without modifying their stored records.
 pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSummary, ExportError> {
+    let revision_ids = vec![request.revision_id.to_owned()];
+    export_revisions(request, &revision_ids)
+}
+
+/// Exports several source-specific revisions as one ordered aggregate transcript.
+pub fn export_revisions(
+    request: ExportRequest<'_>,
+    revision_ids: &[String],
+) -> Result<ExportExecutionSummary, ExportError> {
     if request.formats.is_empty() {
         return Err(ExportError::EmptyFormats);
     }
@@ -119,20 +128,46 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
     {
         return Err(ExportError::InvalidCaptionSettings);
     }
-    let revision_id = RevisionId::new(request.revision_id).ok_or(ExportError::EmptyRevisionId)?;
+    if revision_ids.is_empty() {
+        return Err(ExportError::EmptyRevisionId);
+    }
+    let revision_ids = revision_ids
+        .iter()
+        .map(|id| RevisionId::new(id.as_str()).ok_or(ExportError::EmptyRevisionId))
+        .collect::<Result<Vec<_>, _>>()?;
+    let revision_id = revision_ids[0].clone();
     let mut project = ProjectStore::open(request.project_path)?;
     let snapshot = project.revision_snapshot(&revision_id)?;
-    let segments: Vec<_> = snapshot
-        .segments
-        .iter()
-        .filter(|segment| {
-            request.range_ms.is_none_or(|(start, end)| {
-                segment.end_seconds * 1000.0 >= start as f64
-                    && segment.start_seconds * 1000.0 <= end as f64
+    let mut segments = Vec::new();
+    let mut offset_seconds = 0.0;
+    for id in &revision_ids {
+        let source_snapshot = project.revision_snapshot(id)?;
+        let selected: Vec<_> = source_snapshot
+            .segments
+            .iter()
+            .filter(|segment| {
+                request.range_ms.is_none_or(|(start, end)| {
+                    segment.end_seconds * 1000.0 >= start as f64
+                        && segment.start_seconds * 1000.0 <= end as f64
+                })
             })
-        })
-        .cloned()
-        .collect();
+            .cloned()
+            .collect();
+        let source_end = selected
+            .iter()
+            .map(|segment| segment.end_seconds)
+            .fold(0.0_f64, f64::max);
+        for mut segment in selected {
+            segment.start_seconds += offset_seconds;
+            segment.end_seconds += offset_seconds;
+            for word in &mut segment.words {
+                word.start_seconds += offset_seconds;
+                word.end_seconds += offset_seconds;
+            }
+            segments.push(segment);
+        }
+        offset_seconds += source_end;
+    }
     let formats: Vec<String> = request
         .formats
         .iter()
@@ -141,6 +176,7 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
     let settings_json = serde_json::json!({
         "timebase": "absolute",
         "range_ms": request.range_ms,
+        "revision_ids": revision_ids.iter().map(RevisionId::as_str).collect::<Vec<_>>(),
         "captions": &request.captions,
     })
     .to_string();
@@ -151,8 +187,10 @@ pub fn export_revision(request: ExportRequest<'_>) -> Result<ExportExecutionSumm
         request.output_dir,
         &settings_json,
     )?;
+    let mut aggregate_snapshot = snapshot;
+    aggregate_snapshot.segments = segments.clone();
     let write_result = write_formats(
-        &snapshot,
+        &aggregate_snapshot,
         &segments,
         request.formats,
         request.output_dir,
@@ -279,19 +317,23 @@ pub fn reexport(
         (Some(start), Some(end)) => Some((start, end)),
         _ => return Err(ExportError::InvalidRange),
     };
-    let captions = serde_json::from_str::<StoredExportSettings>(&previous.settings_json)
-        .map_err(|failure| ExportError::Serialization(failure.to_string()))?
-        .captions;
+    let stored_settings = serde_json::from_str::<StoredExportSettings>(&previous.settings_json)
+        .map_err(|failure| ExportError::Serialization(failure.to_string()))?;
     let project_path = project.path().to_path_buf();
     let output_dir = PathBuf::from(previous.output_dir);
-    export_revision(ExportRequest {
+    let request = ExportRequest {
         project_path: &project_path,
         revision_id: previous.revision_id.as_str(),
         output_dir: &output_dir,
         formats: &formats,
         range_ms,
-        captions,
-    })
+        captions: stored_settings.captions,
+    };
+    if stored_settings.revision_ids.is_empty() {
+        export_revision(request)
+    } else {
+        export_revisions(request, &stored_settings.revision_ids)
+    }
 }
 
 fn render(
@@ -353,6 +395,8 @@ fn render(
 struct StoredExportSettings {
     #[serde(default)]
     captions: ExportSettings,
+    #[serde(default)]
+    revision_ids: Vec<String>,
 }
 
 struct CaptionCue {

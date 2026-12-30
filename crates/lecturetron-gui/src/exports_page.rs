@@ -1,6 +1,51 @@
 use super::*;
 
 impl Workspace {
+    fn export_revision_for_source(&self, source_id: &str) -> Option<String> {
+        let source = self
+            .snapshot
+            .as_ref()?
+            .sources
+            .iter()
+            .find(|source| source.id.as_str() == source_id)?;
+        let engine_revision = self.revisions.iter().find(|revision| {
+            revision.status == "engine"
+                && revision.source_run_id.as_ref().is_some_and(|run_id| {
+                    self.runs
+                        .iter()
+                        .any(|run| run.id == *run_id && run.source_digest == source.digest)
+                })
+        })?;
+        self.revisions
+            .iter()
+            .filter(|revision| {
+                revision.id == engine_revision.id
+                    || revision.source_revision_id.as_ref() == Some(&engine_revision.id)
+            })
+            .max_by_key(|revision| revision.created_at)
+            .map(|revision| revision.id.as_str().to_owned())
+    }
+
+    fn toggle_export_source(&mut self, source_id: &str, cx: &mut Context<Self>) {
+        let mut selected = self.export_source_selection.clone().unwrap_or_else(|| {
+            self.snapshot
+                .as_ref()
+                .into_iter()
+                .flat_map(|snapshot| snapshot.sources.iter())
+                .filter(|source| {
+                    self.export_revision_for_source(source.id.as_str())
+                        .is_some()
+                })
+                .map(|source| source.id.as_str().to_owned())
+                .collect()
+        });
+        if !selected.remove(source_id) {
+            selected.insert(source_id.to_owned());
+        }
+        self.export_source_selection = Some(selected);
+        cx.notify();
+    }
+
     pub(super) fn exports_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(project_path) = self.selected.clone() else {
             return self
@@ -19,13 +64,28 @@ impl Workspace {
             (ExportFormat::Markdown, "Markdown", 4),
             (ExportFormat::Docx, "DOCX", 5),
         ];
-        let selected_revision_id = self.selected_export_revision.clone().or_else(|| {
-            self.revisions
-                .iter()
-                .find(|revision| revision.status == "published")
-                .or_else(|| self.revisions.first())
-                .map(|revision| revision.id.as_str().to_owned())
-        });
+        let eligible_sources: Vec<_> = self
+            .snapshot
+            .as_ref()
+            .into_iter()
+            .flat_map(|snapshot| snapshot.sources.iter())
+            .filter_map(|source| {
+                self.export_revision_for_source(source.id.as_str())
+                    .map(|revision_id| (source, revision_id))
+            })
+            .collect();
+        let selected_source_ids: HashSet<String> =
+            self.export_source_selection.clone().unwrap_or_else(|| {
+                eligible_sources
+                    .iter()
+                    .map(|(source, _)| source.id.as_str().to_owned())
+                    .collect()
+            });
+        let revision_ids: Vec<String> = eligible_sources
+            .iter()
+            .filter(|(source, _)| selected_source_ids.contains(source.id.as_str()))
+            .map(|(_, revision_id)| revision_id.clone())
+            .collect();
         let export_directory = self
             .export_output_dir
             .clone()
@@ -35,11 +95,11 @@ impl Workspace {
         let export_active = self.export_active;
         let can_export = can_start_export(
             export_active,
-            selected_revision_id.is_some(),
+            !revision_ids.is_empty(),
             self.export_formats.iter().any(|enabled| *enabled),
         );
-        let click_revision_id = selected_revision_id.clone();
-        let key_revision_id = selected_revision_id.clone();
+        let click_revision_ids = revision_ids.clone();
+        let key_revision_ids = revision_ids.clone();
         let click_project_path = export_project_path.clone();
         let key_project_path = export_project_path.clone();
         let click_output_dir = export_directory.clone();
@@ -69,6 +129,62 @@ impl Workspace {
                     .text_color(rgb(c.muted))
                     .child("Export a saved transcript revision and keep each generated job in project history."),
             )
+            .child(
+                div()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .bg(rgb(c.white))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Audio files to include"))
+                    .child(div().text_size(px(TYPE_META)).text_color(rgb(c.muted)).child(
+                        "Selected files are combined in list order. Each uses its latest saved transcript revision.",
+                    ))
+                    .when(eligible_sources.is_empty(), |this| {
+                        this.child(div().text_color(rgb(c.muted)).child("No audio files have a transcript revision yet."))
+                    })
+                    .children(eligible_sources.iter().map(|(source, revision_id)| {
+                        let source_id = source.id.as_str().to_owned();
+                        let key_source_id = source_id.clone();
+                        let selected = selected_source_ids.contains(&source_id);
+                        let revision_name = self.revisions.iter()
+                            .find(|revision| revision.id.as_str() == revision_id)
+                            .map(|revision| revision.name.as_str())
+                            .unwrap_or("Transcript");
+                        div()
+                            .id(format!("export-source-{source_id}"))
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .gap(px(10.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .bg(rgb(if selected { c.selected } else { c.white }))
+                            .border_1()
+                            .border_color(rgb(if selected { c.blue } else { c.line }))
+                            .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label(format!("{} audio file, {}", source.original_name, if selected { "included" } else { "excluded" }))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_export_source(&source_id, cx);
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.toggle_export_source(&key_source_id, cx);
+                                }
+                            }))
+                            .child(format!("{} {}", if selected { "☑" } else { "☐" }, source.original_name))
+                            .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(revision_name.to_owned()))
+                    }))
+                    .child(div().text_size(px(TYPE_META)).text_color(rgb(c.muted)).child(format!(
+                        "{} of {} files selected",
+                        selected_source_ids.len(), eligible_sources.len()
+                    ))),
+            )
             .when_some(self.export_status.as_ref(), |this, status| {
                 this.child(
                     div()
@@ -89,44 +205,6 @@ impl Workspace {
                     .bg(rgb(c.white))
                     .border_1()
                     .border_color(rgb(c.line))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Transcript revision"),
-                    )
-                    .children(self.revisions.iter().map(|revision| {
-                        let revision_id = revision.id.as_str().to_owned();
-                        let key_revision_id = revision_id.clone();
-                        let accessible_name = format!(
-                            "Select transcript revision {}, {}",
-                            revision.name, revision.status
-                        );
-                        let active = selected_revision_id.as_deref() == Some(revision.id.as_str());
-                        div()
-                            .id(format!("export-revision-{}", revision.id.as_str()))
-                            .px(px(10.))
-                            .py(px(7.))
-                            .bg(rgb(if active { c.selected } else { c.white }))
-                            .border_1()
-                            .border_color(rgb(if active { c.blue } else { c.line }))
-                            .cursor_pointer()
-                            .focusable().focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                            .aria_label(accessible_name)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_export_revision = Some(revision_id.clone());
-                                cx.notify();
-                            }))
-                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.selected_export_revision = Some(key_revision_id.clone());
-                                    cx.notify();
-                                }
-                            }))
-                            .child(format!(
-                                "{} · {} · {}",
-                                revision.name, revision.status, revision.author_label
-                            ))
-                    }))
                     .child(
                         div()
                             .mt(px(6.))
@@ -234,7 +312,7 @@ impl Workspace {
                                 this.perform_export(
                                     &click_project_path,
                                     &click_output_dir,
-                                    click_revision_id.as_deref(),
+                                    &click_revision_ids,
                                     range_ms,
                                     click_captions.clone(),
                                     cx,
@@ -245,7 +323,7 @@ impl Workspace {
                                     this.perform_export(
                                         &key_project_path,
                                         &key_output_dir,
-                                        key_revision_id.as_deref(),
+                                        &key_revision_ids,
                                         range_ms,
                                         key_captions.clone(),
                                         cx,
@@ -388,12 +466,12 @@ impl Workspace {
         &mut self,
         project_path: &std::path::Path,
         output_dir: &std::path::Path,
-        revision_id: Option<&str>,
+        revision_ids: &[String],
         range_ms: Option<(i64, i64)>,
         captions: ExportSettings,
         cx: &mut Context<Self>,
     ) {
-        let Some(revision_id) = revision_id else {
+        let Some(revision_id) = revision_ids.first() else {
             self.error =
                 Some("Create or import a transcript revision before exporting.".to_owned());
             cx.notify();
@@ -421,7 +499,8 @@ impl Workspace {
         }
         let project_path = project_path.to_owned();
         let output_dir = output_dir.to_owned();
-        let revision_id = revision_id.to_owned();
+        let revision_id = revision_id.clone();
+        let revision_ids = revision_ids.to_vec();
         self.export_active = true;
         self.export_status = Some("Writing transcript files…".to_owned());
         self.error = None;
@@ -430,14 +509,17 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let execution = export_revision(ExportRequest {
-                        project_path: &project_path,
-                        revision_id: &revision_id,
-                        output_dir: &output_dir,
-                        formats: &formats,
-                        range_ms,
-                        captions,
-                    })
+                    let execution = export_revisions(
+                        ExportRequest {
+                            project_path: &project_path,
+                            revision_id: &revision_id,
+                            output_dir: &output_dir,
+                            formats: &formats,
+                            range_ms,
+                            captions,
+                        },
+                        &revision_ids,
+                    )
                     .map_err(|error| format!("Export failed: {error}"))?;
                     let exports = export_history(&project_path).map_err(|error| {
                         format!("Export completed but history refresh failed: {error}")

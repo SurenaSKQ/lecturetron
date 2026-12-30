@@ -41,7 +41,7 @@ use lecturetron_ops::{
     WorkspaceSnapshot, add_audio_source, add_revision_review_item, compare_revisions,
     configure_http_asr, create_draft_revision, create_project, delete_revision_segment,
     discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
-    export_history, export_revision, fetch_model_variant_with_control, find_local_model_artifact,
+    export_history, export_revisions, fetch_model_variant_with_control, find_local_model_artifact,
     import_python_project, list_projects, list_runs, merge_revision_segments, model_catalog,
     model_id_for_artifact_path, model_variants_for_device, model_variants_for_request,
     preview_source_plan, profile_catalog, project_effective_config, project_source_path,
@@ -429,6 +429,7 @@ struct Workspace {
     export_output_dir: Option<PathBuf>,
     export_formats: [bool; 6],
     selected_export_revision: Option<String>,
+    export_source_selection: Option<HashSet<String>>,
     diagnostics: Option<DoctorReport>,
     model_catalog: Option<ModelCatalogReport>,
     profiles: Vec<ProfileSummary>,
@@ -547,6 +548,7 @@ impl Workspace {
             export_output_dir: None,
             export_formats: [true, true, false, false, false, false],
             selected_export_revision: None,
+            export_source_selection: None,
             diagnostics: None,
             model_catalog: Some(model_catalog()),
             profiles: Vec::new(),
@@ -2233,6 +2235,7 @@ impl Workspace {
         self.selected_run = None;
         self.exports.clear();
         self.selected_export_revision = None;
+        self.export_source_selection = None;
         self.effective_config = None;
         self.project_config = None;
         self.global_defaults = effective_config(None).ok();
