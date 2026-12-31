@@ -342,9 +342,9 @@ supported desktop builds.
 M4 recovery/cancellation: durable-boundary behavior, atomic engine-revision
 publication rollback, model-download partial cleanup, export failure cleanup,
 journal-based export restart recovery, run reopen/cache reuse, deterministic
-in-flight cancellation persistence, and the transcribe.cpp Vulkan feature
-bridge are implemented and covered; broader crash injection and live
-model-backed native-adapter restart coverage remain open.
+in-flight cancellation persistence, atomic chunk publication rollback, and the
+transcribe.cpp Vulkan feature bridge are implemented and covered; broader crash
+injection and live model-backed native-adapter restart coverage remain open.
 
 Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
 that forcibly terminating a real transcribe.cpp process leaves the same run
@@ -361,6 +361,13 @@ decode cancellation and the corresponding NVIDIA/4 GB matrix remain open.
 M4 is complete only when interruption leaves an old valid state or a new
 complete state, never a partial publication, and restart reuses matching
 completed chunks.
+
+2026-12-31 evidence: `lecturetron-project` now forces a persistence failure
+after the first engine segment write by using an out-of-range timestamp in a
+later segment. The transaction leaves no chunk row, engine segment, or updated
+run counters, and a valid retry succeeds with the same run identity. This
+closes the local chunk-publication rollback case; process-level crash
+injection and active native decode cancellation remain separate gates.
 
 M5 model/backend expansion: intentionally deferred. New families must pass
 language, timing, quality, artifact, and device evidence before entering the
