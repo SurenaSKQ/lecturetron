@@ -391,3 +391,10 @@ M6 packaging/transition: open. M6 requires clean-machine CPU install,
 feature-specific Vulkan/CUDA packaging guidance, license/model attribution,
 offline verified artifacts, and documented Python import/rollback behavior.
 
+2026-12-31 evidence: export publication now rejects a pre-existing final
+filename before renaming a staged file. This makes no-overwrite behavior
+consistent on Unix and Windows and keeps an earlier file intact if a later
+format collides. The new regression also proves files written by earlier
+formats in the same export are rolled back. The ops suite passed 69 tests and
+strict ops Clippy plus formatting remained clean.
+

@@ -343,6 +343,16 @@ fn write_formats(
                 export_prefix(export_id),
                 format.extension()
             ));
+            // `rename` replaces an existing target on Unix but fails on
+            // Windows. Check explicitly so export publication has the same
+            // no-overwrite behavior on every platform and recovery never
+            // deletes or replaces an unrelated artifact.
+            if target.exists() {
+                return Err(ExportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("export target already exists: {}", target.display()),
+                )));
+            }
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1015,6 +1025,36 @@ mod tests {
         assert!(matches!(result, Err(ExportError::Io(_))));
         assert!(!output_dir.join("lecturetron-deadbeef.txt").exists());
         assert!(occupied_staging.exists());
+    }
+
+    #[test]
+    fn export_target_collision_does_not_overwrite_existing_file() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let output_dir = root.path().join("exports");
+        fs::create_dir_all(&output_dir).expect("output directory");
+        let occupied_target = output_dir.join("lecturetron-deadbeef.srt");
+        fs::write(&occupied_target, b"keep this export").expect("target file");
+        let snapshot = snapshot();
+        let formats = [ExportFormat::Text, ExportFormat::Srt];
+
+        let result = write_formats(
+            &snapshot,
+            &snapshot.segments,
+            &formats,
+            &output_dir,
+            "deadbeef-export",
+            &ExportSettings::default(),
+        );
+
+        assert!(matches!(
+            result,
+            Err(ExportError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert!(!output_dir.join("lecturetron-deadbeef.txt").exists());
+        assert_eq!(
+            fs::read(&occupied_target).expect("existing target remains"),
+            b"keep this export"
+        );
     }
 
     #[test]
