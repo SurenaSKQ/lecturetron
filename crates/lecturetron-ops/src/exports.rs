@@ -295,6 +295,29 @@ fn write_formats(
     export_id: &str,
     captions: &ExportSettings,
 ) -> Result<Vec<PathBuf>, ExportError> {
+    write_formats_with_hook(
+        snapshot,
+        segments,
+        formats,
+        output_dir,
+        export_id,
+        captions,
+        |_index, _path| Ok(()),
+    )
+}
+
+fn write_formats_with_hook<F>(
+    snapshot: &RevisionSnapshot,
+    segments: &[lecturetron_domain::Segment],
+    formats: &[ExportFormat],
+    output_dir: &Path,
+    export_id: &str,
+    captions: &ExportSettings,
+    mut after_publish: F,
+) -> Result<Vec<PathBuf>, ExportError>
+where
+    F: FnMut(usize, &Path) -> Result<(), ExportError>,
+{
     fs::create_dir_all(output_dir)?;
     let mut files = Vec::with_capacity(formats.len());
     let mut staging_files = Vec::with_capacity(formats.len());
@@ -331,7 +354,7 @@ fn write_formats(
         )?;
         journal_file.sync_all()?;
         journal_created = true;
-        for format in formats {
+        for (index, format) in formats.iter().enumerate() {
             let file_name = format!(
                 "lecturetron-{}.{}",
                 export_prefix(export_id),
@@ -368,6 +391,8 @@ fn write_formats(
             file.sync_all()?;
             fs::rename(&staging, &target)?;
             files.push(target);
+            let published = files.last().expect("published export was just recorded");
+            after_publish(index, published)?;
         }
         fs::remove_file(&journal_path)?;
         journal_created = false;
@@ -1176,6 +1201,69 @@ mod tests {
         assert!(!staging_path.exists());
         assert!(!journal_path.exists());
         assert!(sentinel.exists());
+    }
+
+    #[test]
+    fn export_recovery_handles_interruption_after_first_published_format() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let (project_summary, revision_id) = completed_revision(root.path(), "Export panic");
+        let output_dir = root.path().join("exports");
+        let mut project = ProjectStore::open(&project_summary.path).expect("project opens");
+        let export_id = project
+            .start_export(
+                &revision_id,
+                None,
+                &["txt".to_owned(), "srt".to_owned()],
+                &output_dir,
+                "{}",
+            )
+            .expect("pending export starts");
+        let snap = snapshot();
+        let formats = [ExportFormat::Text, ExportFormat::Srt];
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = write_formats_with_hook(
+                &snap,
+                &snap.segments,
+                &formats,
+                &output_dir,
+                export_id.as_str(),
+                &ExportSettings::default(),
+                |index, _path| {
+                    if index == 0 {
+                        panic!("simulated process interruption after first format");
+                    }
+                    Ok(())
+                },
+            );
+        }));
+
+        assert!(interrupted.is_err(), "the interruption hook should panic");
+        let prefix = export_prefix(export_id.as_str());
+        assert!(
+            output_dir
+                .join(format!("lecturetron-{prefix}.txt"))
+                .is_file()
+        );
+        drop(project);
+
+        let history = export_history(&project_summary.path).expect("history recovers");
+        let recovered = history
+            .into_iter()
+            .find(|export| export.id == export_id)
+            .expect("interrupted export remains in history");
+        assert_eq!(recovered.state, "failed");
+        assert!(recovered.files.is_empty());
+        assert!(
+            !output_dir
+                .join(format!("lecturetron-{prefix}.txt"))
+                .exists()
+        );
+        assert!(
+            !output_dir
+                .join(format!("lecturetron-{prefix}.srt"))
+                .exists()
+        );
+        assert!(!export_journal_path(&output_dir, export_id.as_str()).exists());
     }
 
     #[test]

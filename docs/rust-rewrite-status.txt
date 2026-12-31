@@ -450,6 +450,12 @@ cleanup before validating its source artifact. A regression proves a stale
 `.partial` file is removed even when the replacement artifact fails its pinned
 digest check; the ops suite passes 71 tests and strict ops Clippy is clean.
 
+2026-12-31 evidence: export recovery now exercises the real writer under a
+simulated interruption after the first format is published. Reopening the
+project removes the published partial, removes the journal, and records the
+pending export as failed; the ops suite passes 72 tests and strict ops Clippy
+is clean.
+
 The release transition now has a concrete artifact checklist in
 `docs/release-artifact-checklist.txt`. It covers CPU, Vulkan, and CUDA bundle
 contents, offline model installation, native runtime documentation, and the
