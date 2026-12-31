@@ -648,6 +648,11 @@ the smoke report to prove `clean_environment=true`, absent `VULKAN_SDK` and
 `CUDA_PATH`, and no Vulkan/CUDA toolkit path entries. The combined staged
 runtime check passed all four assertions.
 
+2026-12-31 offline-install gate hardening: the release checker now requires
+the first offline installation to report a fresh publication, a SHA-256 digest,
+and an existing target file before it tests verified reuse on the second
+installation. The transition-bundle audit passes both phases.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence

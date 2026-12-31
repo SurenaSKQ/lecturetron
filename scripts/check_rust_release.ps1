@@ -185,6 +185,11 @@ if (-not [string]::IsNullOrWhiteSpace($OfflineArtifact)) {
         if ($firstInstall.schema_version -ne 1 -or $firstInstall.result.kind -ne 'model_artifact') {
             throw 'The first offline model installation response has an unexpected schema.'
         }
+        if ($firstInstall.result.data.reused_existing -ne $false -or
+            [string]::IsNullOrWhiteSpace([string]$firstInstall.result.data.sha256) -or
+            -not (Test-Path -LiteralPath ([string]$firstInstall.result.data.path) -PathType Leaf)) {
+            throw 'The first offline model installation did not publish a fresh verified artifact.'
+        }
         & $cli '--json' 'models' 'install' $OfflineVariant $artifact '--models-dir' $modelsDirectory *> $secondJsonPath
         if ($LASTEXITCODE -ne 0) {
             throw "The release CLI could not reuse the offline artifact for $OfflineVariant."
