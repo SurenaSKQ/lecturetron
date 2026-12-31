@@ -887,6 +887,7 @@ mod tests {
     use super::*;
     use lecturetron_domain::{Segment, SegmentId};
     use lecturetron_project::{ChunkSave, ProjectStore, RevisionSummary, RunStart};
+    use std::process::Command;
 
     fn snapshot() -> RevisionSnapshot {
         RevisionSnapshot {
@@ -1201,6 +1202,97 @@ mod tests {
         assert!(!staging_path.exists());
         assert!(!journal_path.exists());
         assert!(sentinel.exists());
+    }
+
+    #[test]
+    fn process_crash_helper_export() {
+        let Ok(project_path) = std::env::var("LECTURETRON_EXPORT_CRASH_PROJECT") else {
+            return;
+        };
+        let output_dir = std::env::var("LECTURETRON_EXPORT_CRASH_OUTPUT")
+            .expect("crash helper output directory");
+        let export_id = std::env::var("LECTURETRON_EXPORT_CRASH_ID").expect("crash helper ID");
+        let revision_id =
+            std::env::var("LECTURETRON_EXPORT_CRASH_REVISION").expect("crash helper revision");
+        let project = ProjectStore::open(Path::new(&project_path)).expect("project opens");
+        let snapshot = project
+            .revision_snapshot(&RevisionId::new(revision_id).expect("revision ID"))
+            .expect("revision loads");
+        let formats = [ExportFormat::Text, ExportFormat::Srt];
+
+        // This test is launched in a separate process. Panicking after the
+        // first rename leaves the pending export and journal behind exactly
+        // as a hard process loss would.
+        let _ = write_formats_with_hook(
+            &snapshot,
+            &snapshot.segments,
+            &formats,
+            Path::new(&output_dir),
+            &export_id,
+            &ExportSettings::default(),
+            |index, _path| {
+                if index == 0 {
+                    panic!("simulated process loss after first export publication");
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[test]
+    fn export_recovery_survives_a_child_process_termination() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let (project_summary, revision_id) = completed_revision(root.path(), "Export child crash");
+        let output_dir = root.path().join("exports");
+        let mut project = ProjectStore::open(&project_summary.path).expect("project opens");
+        let export_id = project
+            .start_export(
+                &revision_id,
+                None,
+                &["txt".to_owned(), "srt".to_owned()],
+                &output_dir,
+                "{}",
+            )
+            .expect("pending export starts");
+        drop(project);
+
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "exports::tests::process_crash_helper_export",
+                "--nocapture",
+            ])
+            .env("LECTURETRON_EXPORT_CRASH_PROJECT", &project_summary.path)
+            .env("LECTURETRON_EXPORT_CRASH_OUTPUT", &output_dir)
+            .env("LECTURETRON_EXPORT_CRASH_ID", export_id.as_str())
+            .env("LECTURETRON_EXPORT_CRASH_REVISION", revision_id.as_str())
+            .output()
+            .expect("spawn export crash helper");
+        assert!(
+            !child.status.success(),
+            "the child must terminate at the simulated process loss: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        let history = export_history(&project_summary.path).expect("history recovers");
+        let recovered = history
+            .into_iter()
+            .find(|export| export.id == export_id)
+            .expect("recovered export remains in history");
+        assert_eq!(recovered.state, "failed");
+        assert!(recovered.files.is_empty());
+        let prefix = export_prefix(export_id.as_str());
+        assert!(
+            !output_dir
+                .join(format!("lecturetron-{prefix}.txt"))
+                .exists()
+        );
+        assert!(
+            !output_dir
+                .join(format!("lecturetron-{prefix}.srt"))
+                .exists()
+        );
+        assert!(!export_journal_path(&output_dir, export_id.as_str()).exists());
     }
 
     #[test]

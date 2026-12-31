@@ -342,6 +342,16 @@ suite passes 28 tests; full workspace tests, strict Clippy, formatting, and
 coverage but does not close process-level crash injection or live native
 adapter restart coverage.
 
+2026-12-31 process-boundary evidence: export recovery now launches a child
+test process that panics after publishing the first format. The parent reopens
+the project, removes the published and staged partial files and journal, and
+records the pending export as failed. Model-download recovery has the same
+subprocess coverage: a child dies after the first streamed block, and the
+parent removes the orphaned `.partial` file while preserving a published
+artifact. These tests close the export and model-download process-loss cases;
+migration, revision/chunk process loss, and live native-adapter restart remain
+open.
+
 2026-12-31 migration evidence: schema upgrades now run the entire version
 chain inside one immediate SQLite transaction. A regression pre-creates the
 final migration column so the upgrade fails only after earlier steps would
@@ -471,8 +481,11 @@ journal-based export restart recovery, run reopen/cache reuse, deterministic
 in-flight cancellation persistence, atomic chunk publication rollback, and the
 transcribe.cpp Vulkan feature bridge are implemented and covered. Project
 creation now removes unpublished staging on an interrupted pre-publication
-path and reclaims stale staging after a hard process loss. Broader crash
-injection and live model-backed native-adapter restart coverage remain open.
+path and reclaims stale staging after a hard process loss. Export publication
+and model-download cleanup now also have subprocess regressions that terminate
+the child after partial work and verify recovery from the parent process.
+Process-level crash coverage for migrations, revision/chunk publication, and
+live model-backed native-adapter restart behavior remain open.
 
 Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
 that forcibly terminating a real transcribe.cpp process leaves the same run

@@ -566,6 +566,7 @@ mod tests {
     use super::*;
     use lecturetron_models::whisper_cpp_variants;
     use sha2::Digest;
+    use std::process::Command;
 
     #[test]
     fn default_models_directory_matches_the_python_data_contract() {
@@ -808,6 +809,71 @@ mod tests {
             1
         );
         assert!(!partial.exists());
+    }
+
+    #[test]
+    fn process_crash_helper_model_download() {
+        let Ok(directory) = std::env::var("LECTURETRON_MODEL_CRASH_DIRECTORY") else {
+            return;
+        };
+        let variant = whisper_cpp_variants()
+            .into_iter()
+            .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
+            .expect("tiny variant");
+        let partial = Path::new(&directory).join(".model.ggml.crash.partial");
+
+        // The panic occurs after stream_download has written the first block,
+        // leaving an orphaned partial exactly as a hard process loss would.
+        let _ = stream_download(
+            io::Cursor::new(vec![0_u8; 512 * 1024]),
+            &partial,
+            &variant,
+            Some(512 * 1024),
+            &mut |snapshot| {
+                if snapshot.phase == ModelFetchPhase::Downloading {
+                    panic!("simulated process loss during model download");
+                }
+                true
+            },
+        );
+    }
+
+    #[test]
+    fn model_download_recovery_survives_a_child_process_termination() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "model_fetch::tests::process_crash_helper_model_download",
+                "--nocapture",
+            ])
+            .env("LECTURETRON_MODEL_CRASH_DIRECTORY", directory.path())
+            .output()
+            .expect("spawn model crash helper");
+        assert!(
+            !child.status.success(),
+            "the child must terminate at the simulated process loss: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        let partial = directory.path().join(".model.ggml.crash.partial");
+        assert!(
+            partial.is_file(),
+            "the child should leave a partial artifact"
+        );
+        assert!(
+            fs::write(directory.path().join("model.ggml"), b"published").is_ok(),
+            "published fixture is writable"
+        );
+        assert_eq!(
+            recover_interrupted_model_downloads(directory.path()).expect("recover partials"),
+            1
+        );
+        assert!(!partial.exists());
+        assert_eq!(
+            fs::read(directory.path().join("model.ggml")).expect("published artifact remains"),
+            b"published"
+        );
     }
 
     #[test]
