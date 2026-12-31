@@ -1,0 +1,48 @@
+LECTURETRON RUST RELEASE ARTIFACT CHECKLIST
+===========================================
+
+Use this checklist against a clean staging directory after building the
+release profile. It is a packaging gate, not a hardware-qualification result.
+
+CPU bundle
+----------
+
+* `lecturetron.exe` exists and `lecturetron.exe --version` exits successfully.
+* `lecturetron-gui.exe` exists when the desktop bundle is being shipped.
+* `LICENSE`, `NOTICE`, `README.txt`, and this checklist are included.
+* Native DLLs emitted by the enabled adapter features sit beside the
+  executables.
+* `lecturetron models --json` exits successfully without network access.
+* `lecturetron models install <variant> <artifact>` can install a verified
+  artifact into an offline `--models-dir`.
+* A second install of the same verified artifact reuses the target and does
+  not overwrite it.
+
+Vulkan bundle
+-------------
+
+* The CPU checks pass.
+* The bundle documents whether the Vulkan loader/runtime is included or is an
+  external system prerequisite.
+* `lecturetron doctor --json` reports the resolved Vulkan API and adapter when
+  run on a supported machine.
+
+CUDA bundle
+-----------
+
+* The CPU checks pass.
+* The bundle documents the CUDA toolkit/driver/runtime prerequisite and native
+  DLL ownership.
+* `lecturetron doctor --json` reports the resolved CUDA API and device when run
+  on a supported NVIDIA machine.
+
+Evidence rules
+-------------
+
+* A successful build or `doctor` report does not qualify model quality,
+  cancellation during active decode, or 4 GB/8 GB memory fit.
+* Every model distributed with a bundle must have a catalog license, source
+  revision, and SHA-256 entry, or be clearly marked as a user-provided custom
+  artifact.
+* Keep generated binaries, model weights, and machine-specific reports out of
+  the Git tree; store them under ignored staging or qualification directories.
