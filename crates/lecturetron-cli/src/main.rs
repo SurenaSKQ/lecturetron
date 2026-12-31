@@ -117,6 +117,10 @@ enum EvalCommand {
 
 #[derive(Debug, Subcommand)]
 enum ModelsCommand {
+    /// Print repository, revision, digest, and declared-license records for
+    /// every catalog variant. A missing license remains an explicit
+    /// verification item for release packaging.
+    Licenses,
     Compatible {
         #[arg(long, value_enum, default_value_t)]
         device: ModelDeviceArg,
@@ -554,6 +558,7 @@ enum ConfigCommand {
 enum Output {
     Doctor(DoctorReport),
     Models(ModelCatalogReport),
+    ModelAttributions(Vec<ModelAttributionRecord>),
     CompatibleModels {
         device: ModelDeviceArg,
         language: Option<String>,
@@ -603,6 +608,18 @@ struct EvalRunReport {
     project_path: std::path::PathBuf,
     output_dir: std::path::PathBuf,
     items: Vec<EvalRunItem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ModelAttributionRecord {
+    id: String,
+    family: String,
+    maker: String,
+    declared_license: Option<String>,
+    repository: String,
+    source_revision: Option<String>,
+    source_sha256: Option<String>,
+    file_name: String,
 }
 
 #[derive(Serialize)]
@@ -745,6 +762,9 @@ fn run(cli: Cli) -> Result<(), CliError> {
             device: device_preference(cpu, cuda_device, vulkan, vulkan_adapter),
         })?),
         Command::Models { command: None } => Output::Models(model_catalog()),
+        Command::Models {
+            command: Some(ModelsCommand::Licenses),
+        } => Output::ModelAttributions(model_attribution_records()),
         Command::Models {
             command:
                 Some(ModelsCommand::Compatible {
@@ -1504,6 +1524,7 @@ fn print_text(output: Output) {
     match output {
         Output::Doctor(report) => print_doctor(report),
         Output::Models(report) => print_models(report),
+        Output::ModelAttributions(records) => print_model_attributions(records),
         Output::CompatibleModels {
             device,
             language,
@@ -2007,6 +2028,46 @@ fn print_models(report: ModelCatalogReport) {
             model.memory_measurements.len(),
         );
         println!("  Fetch: lecturetron models fetch {}", model.id);
+    }
+}
+
+fn model_attribution_records() -> Vec<ModelAttributionRecord> {
+    model_catalog()
+        .variants
+        .into_iter()
+        .map(|variant| ModelAttributionRecord {
+            id: variant.id,
+            family: variant.family,
+            maker: variant.maker,
+            declared_license: variant.license,
+            repository: variant.repository,
+            source_revision: variant.source_revision,
+            source_sha256: variant.source_sha256,
+            file_name: variant.file_name,
+        })
+        .collect()
+}
+
+fn print_model_attributions(records: Vec<ModelAttributionRecord>) {
+    println!("Model attribution records:");
+    for record in records {
+        let license = record
+            .declared_license
+            .as_deref()
+            .unwrap_or("UNKNOWN — VERIFY BEFORE DISTRIBUTION");
+        let revision = record.source_revision.as_deref().unwrap_or("unpinned");
+        let digest = record.source_sha256.as_deref().unwrap_or("unavailable");
+        println!(
+            "{} | {} | {} | license: {} | {}/{} | revision: {} | sha256: {}",
+            record.id,
+            record.family,
+            record.maker,
+            license,
+            record.repository,
+            record.file_name,
+            revision,
+            digest,
+        );
     }
 }
 
@@ -3209,6 +3270,15 @@ mod tests {
                 && models_dir.as_deref() == Some(std::path::Path::new("local-models"))
         ));
 
+        let licenses = Cli::try_parse_from(["lecturetron", "models", "licenses"])
+            .expect("model attribution command is valid");
+        assert!(matches!(
+            licenses.command,
+            Command::Models {
+                command: Some(ModelsCommand::Licenses)
+            }
+        ));
+
         let install = Cli::try_parse_from([
             "lecturetron",
             "models",
@@ -3262,6 +3332,27 @@ mod tests {
         assert_eq!(
             DevicePreference::from(ModelDeviceArg::Cuda),
             DevicePreference::Cuda { device_index: 0 }
+        );
+    }
+
+    #[test]
+    fn model_attribution_records_preserve_unknown_license_state() {
+        let records = model_attribution_records();
+        assert!(!records.is_empty());
+        assert!(
+            records
+                .iter()
+                .any(|record| record.declared_license.is_none())
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| !record.repository.is_empty() && !record.file_name.is_empty())
+        );
+        assert!(
+            records.iter().any(|record| {
+                record.source_revision.is_some() && record.source_sha256.is_some()
+            })
         );
     }
 }

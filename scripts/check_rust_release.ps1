@@ -66,6 +66,24 @@ if ($LASTEXITCODE -ne 0 -or $installHelp -notmatch 'ARTIFACT') {
     throw "The release CLI does not expose offline model installation."
 }
 
+$attributionsJsonPath = Join-Path $env:TEMP ("lecturetron-model-attributions-{0}.json" -f ([guid]::NewGuid()))
+try {
+    & $cli '--json' 'models' 'licenses' *> $attributionsJsonPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "The release CLI could not emit model attribution records offline."
+    }
+    $attributions = Get-Content -LiteralPath $attributionsJsonPath -Raw | ConvertFrom-Json
+    if ($attributions.schema_version -ne 1 -or $attributions.result.kind -ne 'model_attributions') {
+        throw "The release model attribution response has an unexpected schema."
+    }
+    if (-not $attributions.result.data -or $attributions.result.data.Count -eq 0) {
+        throw "The release model attribution inventory is empty."
+    }
+}
+finally {
+    Remove-Item -LiteralPath $attributionsJsonPath -Force -ErrorAction SilentlyContinue
+}
+
 [pscustomobject]@{
     bundle = $bundle
     version = $version
@@ -73,4 +91,5 @@ if ($LASTEXITCODE -ne 0 -or $installHelp -notmatch 'ARTIFACT') {
     native_dlls_checked = @($NativeDll)
     model_catalog = 'passed'
     offline_install_help = 'passed'
+    model_attributions = 'passed'
 } | ConvertTo-Json -Compress

@@ -439,6 +439,12 @@ rename, and reuses an already verified target without overwriting it. The CLI
 parser and install/reuse regression pass; ops tests passed 70 and CLI tests
 passed 42, with strict Clippy, formatting, and diff checks clean.
 
+2026-12-31 evidence: added `lecturetron models licenses` to emit repository,
+revision, SHA-256, artifact filename, maker, and declared-license records for
+every catalog variant. Unknown licenses are printed as an explicit verification
+item rather than treated as distributable. The CLI suite passes 43 tests and
+strict CLI Clippy is clean.
+
 The release transition now has a concrete artifact checklist in
 `docs/release-artifact-checklist.txt`. It covers CPU, Vulkan, and CUDA bundle
 contents, offline model installation, native runtime documentation, and the

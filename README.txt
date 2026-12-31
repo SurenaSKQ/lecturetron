@@ -217,16 +217,20 @@ Vulkan, and pinned Persian evaluation checks into a versioned report under
 ignored `tmp/rust-qualification`; use the same harness for NVIDIA CUDA and 4 GB
 qualification when those devices are available.
 
-Models Hub, `lecturetron models fetch`, and `lecturetron models install` use
+Models Hub, `lecturetron models fetch`, `lecturetron models install`, and
+`lecturetron models licenses` use
 the platform user-data directory `lecturetron/models` by default, matching the
 Python configuration contract. `models install` accepts an offline catalog
 artifact, verifies its format and pinned SHA-256, and publishes it atomically
-for later discovery. The GUI still searches the old working-directory `models`
-folder as a legacy fallback; pass `--models-dir` to the CLI when an explicit
-artifact root is needed.
+for later discovery. `models licenses --json` emits the repository, exact
+revision, SHA-256, and declared license for every catalog variant; missing
+licenses are marked for verification before distribution. The GUI still
+searches the old working-directory `models` folder as a legacy fallback; pass
+`--models-dir` to the CLI when an explicit artifact root is needed.
 
   cargo run -p lecturetron-cli -- doctor
   cargo run -p lecturetron-cli -- models
+  cargo run -p lecturetron-cli -- models licenses --json > model-attributions.json
   cargo run -p lecturetron-cli -- models install qwen3-asr-0.6b path/to/Qwen3-ASR-0.6B-Q8_0.gguf
   cargo run -p lecturetron-cli -- profiles
   cargo run -p lecturetron-cli -- config validate --profile tiny-vram
