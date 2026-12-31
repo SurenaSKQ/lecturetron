@@ -297,6 +297,26 @@ model recommendations honest, and checks the Rust-only planner improvements:
 short sources fitting the model window stay one chunk, long continuous sources
 split into bounded ordered chunks, and cancellation/resume remains covered.
 
+Milestone decision rules
+========================
+
+M1 is the release-blocking hardware gate. M2 consumes the pinned artifacts and
+device tuples qualified by M1; a model is not a recommendation because it only
+builds, downloads, or runs on an unqualified device. M3 may proceed in parallel
+with M1 and M2, but its final acceptance must use a build that reports the
+resolved model, backend, API, and device. M4 is required before the transition
+package is release-ready. M5 stays deferred until M1 and M2 close the required
+paths, so model expansion cannot mask an unresolved CPU, Vulkan, CUDA, 4 GB,
+or 8 GB gap.
+
+Every completion claim requires a reproducible test or a redacted physical
+device report containing the artifact digest, resolved API/device,
+configuration, and result. Compile-only feature checks, estimated VRAM, and
+upstream model claims are useful diagnostics but do not close runtime or
+quality gates. Rust additions beyond Python remain contractual: they need a
+compatibility-matrix entry, regression coverage, and an explicit decision
+before any later change may remove them.
+
 CURRENT GATE SUMMARY
 ====================
 

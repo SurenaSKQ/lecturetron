@@ -23,6 +23,28 @@ Current order
    runtime guidance, offline verified model installation, licenses, and
    Python-project import/rollback documentation.
 
+Milestone dependency rules
+--------------------------
+
+M1 is the release-blocking hardware gate. M2 must use the pinned artifacts and
+the device tuples that M1 qualifies; a model may not become a recommendation
+because it merely builds or downloads. M3 can proceed in parallel with M1 and
+M2, but its final acceptance must use a build whose resolved model, backend,
+and device are visible and auditable. M4 is required before packaging is
+called release-ready. M5 remains deferred until M1 and M2 have evidence for
+the required paths, so adding another model family cannot hide an unresolved
+CPU, Vulkan, CUDA, 4 GB, or 8 GB gap.
+
+Evidence rule
+-------------
+
+Every completion claim needs a reproducible test or a redacted physical-device
+report with the artifact digest, resolved API/device, configuration, and
+result. Compile-only feature checks, estimated VRAM, and an upstream model
+claim do not close a runtime or quality gate. When a Rust implementation adds
+behavior beyond Python, the addition must stay in the compatibility matrix,
+have regression coverage, and remain part of the acceptance contract.
+
 One-directional compatibility rule
 -----------------------------------
 
