@@ -643,6 +643,11 @@ Clippy attempt reached the native transcribe.cpp build and failed only because
 passed. This is an environment gate, not a Rust regression or CUDA runtime
 qualification result.
 
+2026-12-31 clean-environment gate hardening: the release checker now requires
+the smoke report to prove `clean_environment=true`, absent `VULKAN_SDK` and
+`CUDA_PATH`, and no Vulkan/CUDA toolkit path entries. The combined staged
+runtime check passed all four assertions.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence

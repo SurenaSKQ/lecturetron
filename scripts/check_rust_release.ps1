@@ -227,6 +227,14 @@ if (-not [string]::IsNullOrWhiteSpace($RuntimeSmokeAudio)) {
         if ($runtimeSmokeData.schema_version -ne 1 -or $runtimeSmokeData.state -ne 'complete') {
             throw 'The staged runtime smoke returned an unexpected report.'
         }
+        if ($RuntimeSmokeCleanEnvironment -and (
+                $runtimeSmokeData.clean_environment -ne $true -or
+                $runtimeSmokeData.vulkan_sdk_present -ne $false -or
+                $runtimeSmokeData.cuda_path_present -ne $false -or
+                $runtimeSmokeData.toolkit_path_present -ne $false
+            )) {
+            throw 'The staged runtime smoke did not prove a clean SDK environment.'
+        }
         $runtimeSmoke = 'passed'
     }
     finally {

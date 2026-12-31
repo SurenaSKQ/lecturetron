@@ -160,6 +160,9 @@ if ([string]::IsNullOrWhiteSpace([string]$run.output_revision_id)) {
     clean_environment = [bool]$CleanEnvironment
     vulkan_sdk_present = -not [string]::IsNullOrWhiteSpace($env:VULKAN_SDK)
     cuda_path_present = -not [string]::IsNullOrWhiteSpace($env:CUDA_PATH)
+    toolkit_path_present = @($env:Path -split ';' | Where-Object {
+            $_ -match '(?i)(VulkanSDK|NVIDIA GPU Computing Toolkit|CUDA)'
+        }).Count -gt 0
     adapter = $device.adapter_id
     run_id = $run.id
     state = $run.state
