@@ -556,6 +556,14 @@ The release checker now accepts `-RuntimeSmokeAudio` and
 catalog, offline install/reuse, attribution, and real CPU inference gates for
 the same staged bundle.
 
+2026-12-31 packaged import evidence: `scripts/smoke_python_import.ps1` now
+creates a minimal legacy Python project, imports it through the staged CLI,
+and verifies one source and one immutable engine segment are available in the
+Rust project. The original manifest and audio hashes remain unchanged, and
+the `legacy-python/` compatibility archive is present. This closes the local
+packaged-import path; rollback documentation and clean-machine packaging
+remain M6 release work.
+
 The same checker now has an optional artifact-backed offline-install gate. When
 `-OfflineArtifact` and `-OfflineVariant` are supplied, it performs two installs
 in a temporary model directory and requires the second result to report

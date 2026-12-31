@@ -47,6 +47,9 @@ CPU bundle
   -AudioPath <short-audio> -ModelArtifact <verified-model> -ComputeApi cpu`
   completes one real inference from the staged executable and native DLLs,
   including a persisted output revision.
+* `scripts/smoke_python_import.ps1 -BundlePath <staging-directory>
+  -AudioPath <short-audio>` imports a minimal Python project through the
+  staged CLI, preserves the source bytes, and archives the legacy files.
 
 Vulkan bundle
 -------------

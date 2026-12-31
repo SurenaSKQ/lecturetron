@@ -307,6 +307,15 @@ The smoke verifies model loading, the resolved API, chunk completion, and a
 published output revision. It is a packaging/runtime check, not a quality or
 hardware-fit benchmark.
 
+Exercise the packaged Python-project compatibility path with a synthetic
+legacy project:
+
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_python_import.ps1 -BundlePath tmp\release-stage -AudioPath path\to\short.wav
+
+The import smoke verifies that the original manifest and audio remain
+unchanged and that the Rust project archives the legacy files and engine
+transcript.
+
 To exercise native process-loss recovery on a real local adapter, run the
 manual restart smoke. It kills the CLI after the run is persisted, resumes the
 same run, and writes the complete evidence under ignored `tmp`:
