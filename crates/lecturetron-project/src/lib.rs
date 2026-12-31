@@ -3585,6 +3585,119 @@ mod tests {
     }
 
     #[test]
+    fn chunk_publication_rolls_back_when_engine_segment_persistence_fails() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Atomic chunk").expect("project");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fixture-model"),
+                model_artifact_path: None,
+                engine_id: Some("fixture-engine"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "atomic-chunk-plan",
+            })
+            .expect("run starts");
+        let segments = [
+            Segment {
+                id: SegmentId::new("first-segment").expect("segment ID"),
+                start_seconds: 0.0,
+                end_seconds: 1.0,
+                text: "first".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+            Segment {
+                id: SegmentId::new("overflowing-segment").expect("segment ID"),
+                start_seconds: 1.0e20,
+                end_seconds: 1.0e20,
+                text: "second".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+        ];
+
+        assert!(
+            store
+                .save_chunk(
+                    &run_id,
+                    ChunkSave {
+                        ordinal: 0,
+                        start_seconds: 0.0,
+                        end_seconds: 2.0,
+                        segments: &segments,
+                        elapsed_ms: 25,
+                        error: None,
+                        cache_key: "atomic-chunk-key",
+                    },
+                )
+                .is_err()
+        );
+
+        let run = store
+            .runs()
+            .expect("run history after rollback")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("run remains after rollback");
+        assert_eq!(run.state, "running");
+        assert_eq!(run.chunks_total, 0);
+        assert_eq!(run.chunks_done, 0);
+        assert_eq!(run.chunks_failed, 0);
+        assert!(
+            store
+                .chunks(&run_id)
+                .expect("chunks after rollback")
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .engine_segment_count(&run_id)
+                .expect("engine segments after rollback"),
+            0
+        );
+
+        let valid = [Segment {
+            id: SegmentId::new("valid-after-rollback").expect("segment ID"),
+            start_seconds: 0.0,
+            end_seconds: 2.0,
+            text: "valid retry".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        }];
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 2.0,
+                    segments: &valid,
+                    elapsed_ms: 25,
+                    error: None,
+                    cache_key: "atomic-chunk-key",
+                },
+            )
+            .expect("valid chunk retries after rollback");
+        assert_eq!(store.chunks(&run_id).expect("retried chunk").len(), 1);
+        assert_eq!(
+            store
+                .engine_segment_count(&run_id)
+                .expect("retried segment"),
+            1
+        );
+    }
+
+    #[test]
     fn resume_requires_matching_inputs_and_reuses_only_matching_chunks() {
         let root = tempfile::tempdir().expect("temporary root");
         let project = ProjectStore::create(root.path(), "Resume run").expect("project");
