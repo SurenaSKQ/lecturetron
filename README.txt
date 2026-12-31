@@ -286,6 +286,15 @@ Use `-DryRun` to inspect SDK discovery and the exact cargo command without
 compiling. Qualification reports must use the resulting feature-enabled
 executable rather than a cached artifact from another feature set.
 
+To exercise native process-loss recovery on a real local adapter, run the
+manual restart smoke. It kills the CLI after the run is persisted, resumes the
+same run, and writes the complete evidence under ignored `tmp`:
+
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_native_restart.ps1 -ComputeApi vulkan
+
+Use `-ComputeApi cpu` or `-ComputeApi cuda` for the corresponding adapter.
+This smoke is a recovery check, not a quality or hardware-fit benchmark.
+
 Python projects can be copied into a new Rust project with `project
 import-python`. Audio sources are copied, and the original manifest, transcript
 revisions, exports, and legacy state database are retained under

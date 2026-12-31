@@ -452,9 +452,9 @@ extensive unit/integration coverage.
 
 Still open: physical NVIDIA CUDA qualification, physical 4 GB qualification,
 repeating the quality matrix on those target devices, complete desktop
-runtime/accessibility QA, broader crash injection and live model-backed
-native-adapter restart coverage, deliberate expansion of unqualified model
-families, and final packaging/transition release work. Deterministic
+runtime/accessibility QA, live model-backed native-adapter restart coverage on
+NVIDIA CUDA, deliberate expansion of unqualified model families, and final
+packaging/transition release work. Deterministic
 in-flight cancellation and the transcribe.cpp Vulkan feature/token bridge are
 covered; this does not substitute for an abort during a real model-backed run
 on every qualified adapter. The current AMD clean/noisy matrix is recorded as
@@ -491,11 +491,11 @@ transcribe.cpp Vulkan feature bridge are implemented and covered. Project
 creation now removes unpublished staging on an interrupted pre-publication
 path and reclaims stale staging after a hard process loss. Export publication,
 model-download cleanup, chunk publication, and revision publication now also
-have subprocess
-regressions that terminate the child after partial work and verify recovery
-from the parent process. Persistence process-loss coverage is now complete for
-project migrations, revisions, chunks, exports, and model downloads. Live
-model-backed native-adapter restart behavior remains open.
+have subprocess regressions that terminate the child after partial work and
+verify recovery from the parent process. Persistence process-loss coverage is
+now complete for project migrations, revisions, chunks, exports, and model
+downloads. Live model-backed restart is evidenced on CPU and the AMD Vulkan
+transcribe.cpp adapter; NVIDIA CUDA still needs a physical run.
 
 Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
 that forcibly terminating a real transcribe.cpp process leaves the same run
@@ -512,6 +512,16 @@ decode cancellation and the corresponding NVIDIA/4 GB matrix remain open.
 M4 is complete only when interruption leaves an old valid state or a new
 complete state, never a partial publication, and restart reuses matching
 completed chunks.
+
+2026-12-31 native restart evidence: `scripts/smoke_native_restart.ps1` now
+creates a real project, starts transcribe.cpp, terminates the owning process
+after the run is persisted as `running`, and resumes the same run. The CPU
+run in `tmp/native-restart-smoke/20261231-075836` completed with the original
+run ID, two of two chunks, zero failures, and one final history row. The AMD
+Radeon RX 5700 XT Vulkan run in
+`tmp/native-restart-smoke/20261231-075923` produced the same result and
+reported the adapter explicitly. This closes the live restart case for the
+qualified CPU and AMD Vulkan paths; physical NVIDIA CUDA restart remains open.
 
 2026-12-31 evidence: `lecturetron-project` now forces a persistence failure
 after the first engine segment write by using an out-of-range timestamp in a
