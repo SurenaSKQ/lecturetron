@@ -4,6 +4,12 @@ LECTURETRON RUST RELEASE ARTIFACT CHECKLIST
 Use this checklist against a clean staging directory after building the
 release profile. It is a packaging gate, not a hardware-qualification result.
 
+The executable checks can be automated with
+`scripts/check_rust_release.ps1 -BundlePath <staging-directory>`. Add
+`-RequireGui` for a desktop bundle and `-NativeDll transcribe.dll` (repeat the
+parameter for additional files) when a feature build requires specific native
+libraries.
+
 CPU bundle
 ----------
 

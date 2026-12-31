@@ -420,3 +420,8 @@ contents, offline model installation, native runtime documentation, and the
 separate evidence rules that prevent a packaging check from being mistaken for
 hardware or quality qualification.
 
+The checklist has an executable CPU-bundle audit at
+`scripts/check_rust_release.ps1`; it verifies release metadata, the CLI version,
+the offline model catalog, and the offline-install command without contacting
+the network.
+
