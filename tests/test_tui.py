@@ -481,6 +481,9 @@ def test_the_run_form_remembers_the_profile(lecture) -> None:
         screen = app.screen
         assert isinstance(screen, FormScreen)
         screen.query_one("#field-profile", Input).value = "fast"
+        # This test verifies profile propagation, not model execution. Keep it
+        # deterministic and independent of an installed/downloaded backend.
+        screen.query_one("#field-plan_only").value = True  # type: ignore[attr-defined]
         values = screen._collect()
         assert values is not None
         app._run_submitted(values)
