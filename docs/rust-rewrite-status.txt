@@ -377,6 +377,11 @@ exit code zero with a persisted `cancelled` state, the same model digest and
 CPU device, three completed chunks, and one retryable failed chunk. Coverage
 for active cancellation on every qualified adapter and GPU remains open.
 
+The post-fix workspace validation passed 283 unit tests and all doc-test
+targets. The affected ops suite passed 68 tests, the project persistence suite
+passed 24 tests, strict Clippy passed for both affected crates, and formatting
+plus `git diff --check` were clean.
+
 M5 model/backend expansion: intentionally deferred. New families must pass
 language, timing, quality, artifact, and device evidence before entering the
 catalog as supported recommendations.
