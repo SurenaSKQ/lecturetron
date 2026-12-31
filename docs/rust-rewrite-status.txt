@@ -325,6 +325,14 @@ journal-based export restart recovery, run reopen/cache reuse, deterministic
 in-flight cancellation persistence, and the transcribe.cpp Vulkan feature
 bridge are implemented and covered; broader crash injection and live
 model-backed native-adapter restart coverage remain open.
+
+Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
+that forcibly terminating a real transcribe.cpp process leaves the same run
+record persisted as `running` and resumable with its model digest and resolved
+device. The resumed run reached its first chunk, then the driver reported
+`ErrorDeviceLost` after the forced termination; LectureTron persisted that
+active chunk as failed without creating a replacement run. This is recovery
+evidence, not a clean cancellation or device qualification result.
 M4 is complete only when interruption leaves an old valid state or a new
 complete state, never a partial publication, and restart reuses matching
 completed chunks.
