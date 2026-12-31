@@ -178,6 +178,8 @@ Work:
   reliable per-run signal; do not infer OOM from global log text.
 * Validate model-download cancellation, partial-file cleanup, checksum failure,
   and retry behavior.
+* Keep project creation's temporary directory guarded so an interruption before
+  publication cannot leave a partial project visible to discovery.
 
 Acceptance criteria:
 
@@ -363,8 +365,10 @@ M4 recovery/cancellation: durable-boundary behavior, atomic engine-revision
 publication rollback, model-download partial cleanup, export failure cleanup,
 journal-based export restart recovery, run reopen/cache reuse, deterministic
 in-flight cancellation persistence, atomic chunk publication rollback, and the
-transcribe.cpp Vulkan feature bridge are implemented and covered; broader crash
-injection and live model-backed native-adapter restart coverage remain open.
+transcribe.cpp Vulkan feature bridge are implemented and covered. Project
+creation now also removes unpublished staging on an interrupted pre-publication
+path. Broader crash injection and live model-backed native-adapter restart
+coverage remain open.
 
 Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
 that forcibly terminating a real transcribe.cpp process leaves the same run

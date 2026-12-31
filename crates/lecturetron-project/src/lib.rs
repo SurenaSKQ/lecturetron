@@ -411,6 +411,17 @@ pub struct ProjectStore {
 impl ProjectStore {
     /// Creates a complete project in a temporary sibling directory, then publishes it by rename.
     pub fn create(root: impl AsRef<Path>, name: &str) -> Result<ProjectSummary, ProjectError> {
+        Self::create_with_staging_hook(root, name, |_| Ok(()))
+    }
+
+    fn create_with_staging_hook<F>(
+        root: impl AsRef<Path>,
+        name: &str,
+        before_publish: F,
+    ) -> Result<ProjectSummary, ProjectError>
+    where
+        F: FnOnce(&Path) -> Result<(), ProjectError>,
+    {
         let name = name.trim();
         if name.is_empty() {
             return Err(ProjectError::EmptyName);
@@ -422,6 +433,7 @@ impl ProjectStore {
         let staging = root.join(format!(".creating-{id}"));
         let destination = root.join(format!("project-{id}"));
         fs::create_dir(&staging)?;
+        let mut staging_guard = StagingDirGuard::new(staging.clone());
         for folder in ["audio", "transcripts", "exports", "logs"] {
             fs::create_dir(staging.join(folder))?;
         }
@@ -438,10 +450,11 @@ impl ProjectStore {
         connection
             .close()
             .map_err(|(_, error)| ProjectError::Database(error))?;
+        before_publish(&staging)?;
         if let Err(error) = fs::rename(&staging, &destination) {
-            let _ = fs::remove_dir_all(&staging);
             return Err(ProjectError::Io(error));
         }
+        staging_guard.commit();
 
         Self::open(&destination)?.summary()
     }
@@ -2380,6 +2393,32 @@ impl ProjectStore {
     }
 }
 
+struct StagingDirGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl StagingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 fn open_connection(path: &Path) -> Result<Connection, ProjectError> {
     let connection = Connection::open(path)?;
     connection.pragma_update(None, "foreign_keys", true)?;
@@ -2751,6 +2790,25 @@ mod tests {
         assert_eq!(
             fs::read_dir(root.path()).expect("root is readable").count(),
             0
+        );
+    }
+
+    #[test]
+    fn interrupted_project_creation_removes_unpublished_staging() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ProjectStore::create_with_staging_hook(root.path(), "Interrupted", |_| {
+                panic!("simulated interruption before project publication");
+            });
+        }));
+
+        assert!(result.is_err(), "the interruption hook should panic");
+        assert_eq!(
+            fs::read_dir(root.path())
+                .expect("root remains readable")
+                .count(),
+            0,
+            "an interrupted create must not leave a visible staging directory"
         );
     }
 
