@@ -17,6 +17,8 @@ param(
 
     [string[]]$Features = @(),
 
+    [string]$BuildLogPath,
+
     [switch]$DryRun
 )
 
@@ -24,35 +26,8 @@ $ErrorActionPreference = 'Stop'
 $root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $targetDirectory = Join-Path $root 'target\release'
 
-function Test-VulkanSdk([string]$Path) {
-    return (
-        (Test-Path -LiteralPath (Join-Path $Path 'Include\vulkan\vulkan.h') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $Path 'Lib\vulkan-1.lib') -PathType Leaf) -and
-        (Test-Path -LiteralPath (Join-Path $Path 'Bin\glslc.exe') -PathType Leaf)
-    )
-}
-
 function Resolve-VulkanSdk {
-    if (-not [string]::IsNullOrWhiteSpace($env:VULKAN_SDK)) {
-        $configured = [System.IO.Path]::GetFullPath($env:VULKAN_SDK)
-        if (Test-VulkanSdk $configured) {
-            return $configured
-        }
-        throw "VULKAN_SDK is set but is not a complete Vulkan SDK: $configured"
-    }
-
-    $candidates = @()
-    $rootPath = 'C:\VulkanSDK'
-    if (Test-Path -LiteralPath $rootPath -PathType Container) {
-        $candidates = @(Get-ChildItem -LiteralPath $rootPath -Directory | Where-Object {
-            Test-VulkanSdk $_.FullName
-        })
-    }
-    if ($candidates.Count -eq 0) {
-        throw 'Vulkan SDK was not found. Set VULKAN_SDK to an installed SDK root.'
-    }
-    $selected = $candidates | Sort-Object -Property Name -Descending | Select-Object -First 1
-    return $selected.FullName
+    return ((& (Join-Path $PSScriptRoot 'resolve_vulkan_sdk.ps1')) -join '').Trim()
 }
 
 function Test-CudaToolkit([string]$Path) {
@@ -83,6 +58,46 @@ function Resolve-CudaToolkit {
     }
     $selected = $candidates | Sort-Object -Property Name -Descending | Select-Object -First 1
     return $selected.FullName
+}
+
+function Stage-TranscribeRuntime {
+    param([Parameter(Mandatory)] [string[]]$RequestedFeatures)
+
+    $requiresVulkan = @($RequestedFeatures | Where-Object { $_ -eq 'transcribe-vulkan' }).Count -gt 0
+    $requiresCuda = @($RequestedFeatures | Where-Object { $_ -eq 'transcribe-cuda' }).Count -gt 0
+    $buildDirectories = @(Get-ChildItem -LiteralPath (Join-Path $root 'target\release\build\transcribe-cpp-sys') -Directory -ErrorAction SilentlyContinue)
+    $candidates = foreach ($directory in $buildDirectories) {
+        $out = Join-Path $directory.FullName 'out'
+        $cache = Join-Path $out 'build\CMakeCache.txt'
+        $bin = Join-Path $out 'bin'
+        if (-not (Test-Path -LiteralPath $cache -PathType Leaf) -or
+            -not (Test-Path -LiteralPath (Join-Path $bin 'transcribe.dll') -PathType Leaf)) {
+            continue
+        }
+        $cacheText = Get-Content -LiteralPath $cache -Raw
+        $vulkanEnabled = $cacheText -match '(?m)^TRANSCRIBE_VULKAN:BOOL=ON\s*$'
+        $cudaEnabled = $cacheText -match '(?m)^TRANSCRIBE_CUDA:BOOL=ON\s*$'
+        if (($requiresVulkan -ne $vulkanEnabled) -or ($requiresCuda -ne $cudaEnabled)) {
+            continue
+        }
+        [pscustomobject]@{ Bin = $bin; LastWriteTime = $directory.LastWriteTime }
+    }
+    $selected = $candidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($null -eq $selected) {
+        throw "No transcribe.cpp runtime matching features [$($RequestedFeatures -join ',')] was produced."
+    }
+
+    New-Item -ItemType Directory -Force -Path $targetDirectory | Out-Null
+    $staged = @()
+    foreach ($runtime in Get-ChildItem -LiteralPath $selected.Bin -Filter '*.dll' -File) {
+        $target = Join-Path $targetDirectory $runtime.Name
+        Copy-Item -LiteralPath $runtime.FullName -Destination $target -Force
+        $staged += [ordered]@{
+            path = $target
+            sha256 = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+    return $staged
 }
 
 if ($Features.Count -eq 0) {
@@ -129,11 +144,29 @@ $metadata = [ordered]@{
 }
 
 if (-not $DryRun) {
+    if ([string]::IsNullOrWhiteSpace($BuildLogPath)) {
+        $buildLogDirectory = Join-Path $root 'tmp\rust-native-build'
+        New-Item -ItemType Directory -Force -Path $buildLogDirectory | Out-Null
+        $BuildLogPath = Join-Path $buildLogDirectory ((Get-Date -Format 'yyyyMMdd-HHmmss') + '.log')
+    }
+    else {
+        $BuildLogPath = [System.IO.Path]::GetFullPath($BuildLogPath)
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BuildLogPath) | Out-Null
+    }
     Push-Location $root
     try {
-        & cargo @cargoArguments
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build failed with exit code $LASTEXITCODE"
+        $previousErrorActionPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & cargo @cargoArguments *> $BuildLogPath
+            $cargoExitCode = $LASTEXITCODE
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorActionPreference
+        }
+        if ($cargoExitCode -ne 0) {
+            Get-Content -LiteralPath $BuildLogPath
+            throw "cargo build failed with exit code $cargoExitCode; inspect $BuildLogPath"
         }
     }
     finally {
@@ -154,6 +187,10 @@ if (-not $DryRun) {
         throw "The build completed without a release executable under $targetDirectory"
     }
     $metadata.executables = $executables
+    $metadata.build_log = $BuildLogPath
+    if ($Features -contains 'transcribe-vulkan' -or $Features -contains 'transcribe-cuda' -or $Features -contains 'transcribe-cpp') {
+        $metadata.staged_transcribe_runtime = @(Stage-TranscribeRuntime -RequestedFeatures $Features)
+    }
 }
 
 $metadata | ConvertTo-Json -Depth 5 -Compress

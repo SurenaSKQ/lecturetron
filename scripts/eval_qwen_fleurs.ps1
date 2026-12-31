@@ -17,6 +17,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($ComputeApi -eq 'vulkan') {
+    $vulkanSdk = ((& (Join-Path $PSScriptRoot 'resolve_vulkan_sdk.ps1')) -join '').Trim()
+    $env:VULKAN_SDK = $vulkanSdk
+    $env:Path = "$(Join-Path $vulkanSdk 'Bin');$env:Path"
+}
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $corpusRoot = Join-Path $repoRoot 'eval\corpora\fleurs-fa-smoke'
 $outputRoot = Join-Path $repoRoot 'tmp\qwen-fleurs-eval'

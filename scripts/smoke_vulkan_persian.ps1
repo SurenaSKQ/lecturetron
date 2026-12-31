@@ -16,6 +16,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$vulkanSdk = ((& (Join-Path $PSScriptRoot 'resolve_vulkan_sdk.ps1')) -join '').Trim()
+$env:VULKAN_SDK = $vulkanSdk
+$env:Path = "$(Join-Path $vulkanSdk 'Bin');$env:Path"
+
 if (-not (Test-Path -LiteralPath $LectureTronExe -PathType Leaf)) {
     throw "LectureTron CLI executable not found: $LectureTronExe"
 }

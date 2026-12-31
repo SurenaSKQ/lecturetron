@@ -365,8 +365,9 @@ failed because transcribe.cpp reported that no Vulkan adapter was found; the
 Qwen Vulkan evaluations therefore did not produce usable results. A subsequent
 clean transcribe.cpp feature build also showed that this shell did not export
 `VULKAN_SDK`. These results do not revoke the earlier successful AMD Vulkan
-smokes, but they do leave a reproducible native-build/adapter-discovery
-preflight open before the next qualification report is counted.
+smokes. They identified a stale non-Vulkan runtime DLL beside the release
+executable; the qualification wrapper now stages the matching feature-built
+runtime before a report is accepted.
 
 2026-12-31 build-wrapper evidence: `scripts/build_rust_native.ps1 -ComputeApi
 vulkan` discovered `C:\VulkanSDK\1.4.370.0`, selected the transcribe.cpp
@@ -376,6 +377,17 @@ builds the adapter used by qualification; combined whisper.cpp/transcribe.cpp
 artifacts remain explicit through `-Features`. This closes the local SDK
 discovery/build provenance gap, but it does not provide physical NVIDIA CUDA,
 4 GB, or transcribe.cpp runtime qualification by itself.
+
+2026-12-31 qualification rerun: after staging the Vulkan-enabled transcribe.cpp
+runtime and exporting the resolved SDK to child scripts, the qualification
+harness passed its audio tests, cancellation/resume test, dynamic chunk planner,
+CPU smoke, Wavo Vulkan smoke, and transcribe.cpp Vulkan smoke. The transcribe
+path reported the physical AMD Radeon RX 5700 XT and completed two bounded
+chunks with zero failures. The report is
+`tmp/rust-qualification/20261231-070806/qualification-report.json`. This closes
+the local AMD Vulkan execution and build-provenance gate; it remains 8 GB/AMD
+evidence and does not close NVIDIA CUDA, physical 4 GB, or cross-device quality
+acceptance.
 
 Milestone decision rules
 ========================

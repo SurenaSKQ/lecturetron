@@ -19,6 +19,7 @@ param(
     [int]$CudaDevice = 0,
     [ValidateSet('vulkan', 'cuda')]
     [string]$EvaluationApi = 'vulkan',
+    [string]$BuildMetadataPath,
     [switch]$SkipCpu,
     [switch]$SkipVulkan,
     [switch]$SkipCuda,
@@ -28,6 +29,34 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $scriptVersion = '1.2.0'
+$LectureTronExe = [System.IO.Path]::GetFullPath($LectureTronExe)
+$buildMetadata = $null
+if (-not [string]::IsNullOrWhiteSpace($BuildMetadataPath)) {
+    $BuildMetadataPath = [System.IO.Path]::GetFullPath($BuildMetadataPath)
+    if (-not (Test-Path -LiteralPath $BuildMetadataPath -PathType Leaf)) {
+        throw "Build metadata file does not exist: $BuildMetadataPath"
+    }
+    $buildMetadata = Get-Content -LiteralPath $BuildMetadataPath -Raw | ConvertFrom-Json
+    if ($buildMetadata.schema_version -ne 1 -or -not $buildMetadata.executables) {
+        throw "Build metadata has an unexpected schema: $BuildMetadataPath"
+    }
+    $metadataExecutable = @($buildMetadata.executables) | Where-Object {
+        [System.IO.Path]::GetFullPath([string]$_.path) -eq $LectureTronExe
+    } | Select-Object -First 1
+    if ($null -eq $metadataExecutable) {
+        throw "Build metadata does not describe the qualification executable: $LectureTronExe"
+    }
+    $actualExecutableHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $LectureTronExe).Hash.ToLowerInvariant()
+    if ($actualExecutableHash -ne [string]$metadataExecutable.sha256) {
+        throw "Qualification executable hash does not match build metadata."
+    }
+}
+
+if (-not $SkipVulkan -or (-not $SkipEvaluation -and $EvaluationApi -eq 'vulkan')) {
+    $vulkanSdk = ((& (Join-Path $PSScriptRoot 'resolve_vulkan_sdk.ps1')) -join '').Trim()
+    $env:VULKAN_SDK = $vulkanSdk
+    $env:Path = "$(Join-Path $vulkanSdk 'Bin');$env:Path"
+}
 
 function Get-FullPath {
     param([Parameter(Mandatory)] [string]$Path)
@@ -329,6 +358,13 @@ $report = [pscustomobject]@{
     executable = [pscustomobject]@{
         path = $LectureTronExe
         sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $LectureTronExe).Hash.ToLowerInvariant()
+        features = if ($null -ne $buildMetadata) { @($buildMetadata.features) } else { $null }
+        vulkan_sdk = if ($null -ne $buildMetadata) { $buildMetadata.vulkan_sdk } else { $env:VULKAN_SDK }
+        cuda_toolkit = if ($null -ne $buildMetadata) { $buildMetadata.cuda_toolkit } else { $env:CUDA_PATH }
+        build_log = if ($null -ne $buildMetadata) { $buildMetadata.build_log } else { $null }
+        staged_transcribe_runtime = if ($null -ne $buildMetadata) {
+            @($buildMetadata.staged_transcribe_runtime)
+        } else { @() }
     }
     scope = [pscustomobject]@{
         cpu = -not $SkipCpu

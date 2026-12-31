@@ -272,8 +272,10 @@ discovers a complete installed Vulkan SDK or CUDA toolkit when the environment
 variable is not exported, sets it for the child cargo process, and prints the
 feature set and executable digests used by qualification:
 
-  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build_rust_native.ps1 -ComputeApi vulkan
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build_rust_native.ps1 -ComputeApi vulkan > tmp\rust-native-build.json
   powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build_rust_native.ps1 -ComputeApi cuda -Gui
+
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/qualify_rust.ps1 -BuildMetadataPath tmp\rust-native-build.json
 
 Those defaults build the transcribe.cpp adapter used by the qualification
 harness. To produce a combined whisper.cpp/transcribe.cpp artifact, pass the
