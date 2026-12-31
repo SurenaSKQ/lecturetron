@@ -42,6 +42,11 @@ tests for revision/export publication, migrations, model downloads, and native
 cancellation. This work must preserve atomic publication and never silently
 change a run's model, quantization, device, profile, or plan fingerprint.
 
+The next-task execution card, required inputs, report artifacts, and pass
+condition are maintained in the `BEST NEXT TASK` section of
+`docs/rust-rewrite-status.txt`. Treat that section as the handoff for the next
+implementation or qualification session.
+
 Historical research and the detailed implementation sequence remain in
 `docs/implementation-plan.txt` and the dated working ledger in
 `tmp/rust-rewrite-plan.md`.

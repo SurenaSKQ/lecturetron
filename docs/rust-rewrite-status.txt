@@ -253,6 +253,26 @@ the current machine; the highest-value evidence now comes from closing the
 external M1 qualification cells rather than adding another unmeasured model
 family.
 
+Next-task execution card:
+
+* Inputs: a clean checkout, the pinned Qwen3-ASR 0.6B and 1.7B artifacts, the
+  qualification script, one physical NVIDIA CUDA device, and one physical 4 GB
+  device. If one machine satisfies both hardware descriptions, run both device
+  profiles separately and retain the actual adapter identity for each report.
+* Procedure: run the harness without changing model revisions or profile
+  defaults; capture the machine-readable report, resolved API/device, driver,
+  peak-memory sample, realtime factor, chunk counts, failure counts, and clean
+  versus noisy evaluation scores; then repeat only the tuples that pass the
+  smoke gate.
+* Deliverables: one redacted report per device, a compatibility-matrix update
+  for every required cell, and a catalog recommendation change only where the
+  evidence supports it. A compile-only feature build or an extrapolated VRAM
+  number does not close this task.
+* Pass condition: CPU, AMD Vulkan/VkCompute, NVIDIA CUDA, 4 GB, and 8 GB each
+  have a passing or explicitly unsupported result, with no recommendation that
+  lacks a matching artifact digest, backend, language, quality, and memory
+  record.
+
 Best repository task while those devices are unavailable: add crash-injection
 and restart tests for revision publication, export publication, migration,
 model download, and native cancellation. Keep this work behind the existing
@@ -333,6 +353,11 @@ device. The resumed run reached its first chunk, then the driver reported
 `ErrorDeviceLost` after the forced termination; LectureTron persisted that
 active chunk as failed without creating a replacement run. This is recovery
 evidence, not a clean cancellation or device qualification result.
+A separate real TTY smoke sent Ctrl+C during transcribe.cpp model loading and
+returned a persisted `cancelled` run with the same model digest and AMD
+Vulkan device, zero failed chunks, and no output revision. This closes the
+graceful startup/model-loading cancellation boundary on that adapter; active
+decode cancellation and the corresponding NVIDIA/4 GB matrix remain open.
 M4 is complete only when interruption leaves an old valid state or a new
 complete state, never a partial publication, and restart reuses matching
 completed chunks.
