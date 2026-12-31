@@ -38,6 +38,10 @@ CPU bundle
   artifact into an offline `--models-dir`.
 * A second install of the same verified artifact reuses the target and does
   not overwrite it.
+* `scripts/smoke_release_bundle.ps1 -BundlePath <staging-directory>
+  -AudioPath <short-audio> -ModelArtifact <verified-model> -ComputeApi cpu`
+  completes one real inference from the staged executable and native DLLs,
+  including a persisted output revision.
 
 Vulkan bundle
 -------------

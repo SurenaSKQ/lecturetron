@@ -24,7 +24,8 @@ Current order
    artifact, and device evidence passes the catalog gate.
 6. Build the transition release with
    `scripts/stage_rust_release.ps1` and validate it with
-   `scripts/check_rust_release.ps1`; finish clean-machine CPU packaging,
+   `scripts/check_rust_release.ps1` plus
+   `scripts/smoke_release_bundle.ps1`; finish clean-machine CPU packaging,
    Vulkan/CUDA runtime guidance, offline verified model installation, model
    attribution, and Python-project import/rollback documentation.
 

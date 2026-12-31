@@ -540,6 +540,16 @@ passed the checker with the GUI executable, `transcribe.dll`,
 offline install help. This validates the local artifact gate; clean-machine
 installation and runtime packaging remain open M6 work.
 
+2026-12-31 staged runtime evidence: `scripts/smoke_release_bundle.ps1` now
+reproduces the clean-bundle CPU gate. Against the staged CPU/Vulkan bundle,
+the script created a project, imported a short FLEURS clip, loaded the pinned
+Qwen3-ASR 0.6B artifact through the bundled transcribe.cpp runtime, completed
+one bounded chunk, and published an output revision. The executable and model
+SHA-256 values are recorded in the generated report under ignored
+`tmp/release-runtime-smoke-script`. This validates local staged CPU runtime
+execution; clean-machine installation and external GPU runtime prerequisites
+remain open.
+
 The same checker now has an optional artifact-backed offline-install gate. When
 `-OfflineArtifact` and `-OfflineVariant` are supplied, it performs two installs
 in a temporary model directory and requires the second result to report
