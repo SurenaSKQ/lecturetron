@@ -320,6 +320,15 @@ present in the catalog to a human-readable name, including Kyrgyz, and a GUI
 regression fails if a future catalog tag falls through to an unknown label. The
 GUI suite passes 49 tests.
 
+2026-12-31 recovery evidence: a transformed draft now has a regression that
+forces a UNIQUE constraint failure after the draft row and first segment have
+been inserted. The project transaction rolls back the partial revision, keeps
+the engine revision readable, and accepts a later valid retry. The project
+suite passes 28 tests; full workspace tests, strict Clippy, formatting, and
+`git diff --check` are clean. This strengthens M4 publication recovery
+coverage but does not close process-level crash injection or live native
+adapter restart coverage.
+
 Milestone decision rules
 ========================
 

@@ -3726,6 +3726,91 @@ mod tests {
     }
 
     #[test]
+    fn transformed_draft_constraint_failure_rolls_back_after_partial_segment_insert() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project =
+            ProjectStore::create(root.path(), "Atomic transform constraint").expect("project");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("fixture-model"),
+                model_artifact_path: None,
+                engine_id: Some("fixture-engine"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "atomic-transform-constraint-plan",
+            })
+            .expect("run starts");
+        let source_segment = Segment {
+            id: SegmentId::new("constraint-segment").expect("segment ID"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "hello".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        };
+        store
+            .finish_run_with_segments(
+                &run_id,
+                "complete",
+                10,
+                None,
+                Some(std::slice::from_ref(&source_segment)),
+            )
+            .expect("engine revision materializes");
+        let source_id = store.runs().expect("runs")[0]
+            .output_revision_id
+            .clone()
+            .expect("source revision exists");
+        let mut changed_segment = source_segment.clone();
+        changed_segment.text = "changed".to_owned();
+
+        let result = store.create_draft_revision_from_segments(
+            &source_id,
+            "Partially written draft",
+            "test",
+            &[source_segment, changed_segment],
+        );
+        assert!(matches!(result, Err(ProjectError::Database(_))));
+        assert_eq!(
+            store.revisions().expect("revisions after rollback").len(),
+            1
+        );
+        assert!(store.revision_snapshot(&source_id).is_ok());
+
+        let retry_segment = Segment {
+            id: SegmentId::new("constraint-retry-segment").expect("segment ID"),
+            start_seconds: 1.0,
+            end_seconds: 2.0,
+            text: "retry".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        };
+        let draft_id = store
+            .create_draft_revision_from_segments(
+                &source_id,
+                "Retry after rollback",
+                "test",
+                &[retry_segment],
+            )
+            .expect("retry publishes a complete draft");
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("retry snapshot")
+                .segments
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn invalid_engine_output_rolls_back_run_completion_and_revision_materialization() {
         let root = tempfile::tempdir().expect("temporary root");
         let project =
