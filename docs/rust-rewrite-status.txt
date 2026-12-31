@@ -711,3 +711,10 @@ starting a real backend despite asserting only profile state; it now uses the
 existing plan-only path so the test remains deterministic and backend-neutral.
 The full Rust workspace suite also remains green.
 
+2026-12-31 release-gate regression evidence: after the native-runtime manifest
+change, `cargo test --workspace --all-targets` passed 308 unit tests, including
+50 GPUI, 76 ops, and 35 project persistence tests; `cargo fmt --all -- --check`
+passed. The PowerShell staging/checker scripts parsed successfully, a staged
+transcribe.cpp Vulkan bundle passed with `-RequireNativeRuntime`, and a
+deliberately missing runtime declaration failed as expected.
+
