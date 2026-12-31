@@ -823,12 +823,18 @@ fn terminal_run_state<T>(
 ) -> (&'static str, Option<String>, Option<T>) {
     match result {
         Ok(value) => ("complete", None, Some(value)),
-        Err(AudioError::Consumer(detail)) if detail == RUN_CANCELLED_MARKER => {
+        Err(AudioError::Consumer(detail)) if has_control_marker(&detail, RUN_CANCELLED_MARKER) => {
             ("cancelled", None, None)
         }
-        Err(AudioError::Consumer(detail)) if detail == RUN_PAUSED_MARKER => ("paused", None, None),
+        Err(AudioError::Consumer(detail)) if has_control_marker(&detail, RUN_PAUSED_MARKER) => {
+            ("paused", None, None)
+        }
         Err(error) => ("failed", Some(error.to_string()), None),
     }
+}
+
+fn has_control_marker(detail: &str, marker: &str) -> bool {
+    detail == marker || detail.trim_end().ends_with(marker)
 }
 
 fn decode_options(config: &EffectiveConfig) -> DecodeOptions {
@@ -1615,6 +1621,12 @@ mod tests {
         );
         assert_eq!(
             terminal_run_state::<()>(Err(AudioError::Consumer(RUN_CANCELLED_MARKER.to_owned()))),
+            ("cancelled", None, None)
+        );
+        assert_eq!(
+            terminal_run_state::<()>(Err(AudioError::Consumer(format!(
+                "audio stream consumer failed: {RUN_CANCELLED_MARKER}"
+            )))),
             ("cancelled", None, None)
         );
         assert_eq!(
