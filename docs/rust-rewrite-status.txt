@@ -389,6 +389,20 @@ the local AMD Vulkan execution and build-provenance gate; it remains 8 GB/AMD
 evidence and does not close NVIDIA CUDA, physical 4 GB, or cross-device quality
 acceptance.
 
+2026-12-31 full AMD quality rerun: the same provenance-checked executable
+completed both pinned Qwen3-ASR matrices over the eight-item Persian clean and
+deterministic 10 dB subsets. Qwen 0.6B weighted CER/WER were 43.30%/70.71%
+(Wavo clean), 42.43%/69.70% (transcribe.cpp clean), 47.18%/73.74% (Wavo
+synthetic noise), and 47.06%/72.22% (transcribe.cpp synthetic noise). Qwen
+1.7B weighted CER/WER were 37.30%/61.62%, 36.92%/60.61%, 38.17%/59.60%, and
+37.92%/59.09% in the same order. All 32 item/backend/condition runs completed
+with one segment per item and zero skips on the AMD Radeon RX 5700 XT. These
+values match the tracked corpus rerun tables and are diagnostic AMD/8 GB
+evidence, not a Persian recommendation or a cross-device quality gate. An
+earlier ignored report contained materially lower scores with incomplete
+settings provenance; it remains historical discrepancy evidence and is not
+combined with this reproducible matrix.
+
 Milestone decision rules
 ========================
 
