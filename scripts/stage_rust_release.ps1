@@ -108,6 +108,15 @@ $manifest = [ordered]@{
     version = $version
     compute_api = $ComputeApi
     features = if ($null -ne $metadata) { @($metadata.features) } else { @() }
+    native_runtime = if ($nativeDllNames.Count -gt 0) {
+        [ordered]@{
+            kind = 'transcribe.cpp'
+            compute_api = $ComputeApi
+            files = @($nativeDllNames | Select-Object -Unique)
+        }
+    } else {
+        $null
+    }
     files = @($files)
 }
 $manifestPath = Join-Path $output 'release-manifest.json'

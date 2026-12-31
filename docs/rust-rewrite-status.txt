@@ -611,6 +611,14 @@ offline-install evidence. This closes the local reproducible staging gate;
 clean-machine runtime installation and external Vulkan/CUDA prerequisites
 remain release documentation work.
 
+2026-12-31 native-runtime packaging evidence: the staging manifest now records
+the complete `native_runtime.files` list and its compute API. The release
+checker validates every declared runtime file, requires each one to appear in
+the SHA-256 manifest, and offers `-RequireNativeRuntime` for native adapter
+bundles. A staged transcribe.cpp Vulkan bundle passed with all five DLLs; a
+regression audit that added a missing DLL to the declaration failed before the
+bundle could pass. CPU/Wavo-only bundles remain valid without this declaration.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence

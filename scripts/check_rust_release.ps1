@@ -6,6 +6,8 @@ param(
 
     [switch]$RequireGui,
 
+    [switch]$RequireNativeRuntime,
+
     [string[]]$NativeDll = @(),
 
     [string]$OfflineArtifact,
@@ -37,6 +39,13 @@ function Require-File([string]$RelativePath) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Release bundle is missing: $RelativePath"
     }
+}
+
+function Expand-StringList($Value) {
+    @($Value) |
+        ForEach-Object { ([string]$_) -split ',' } |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 }
 
 $nativeDllNames = @(
@@ -78,6 +87,33 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
 $manifest = Get-Content -LiteralPath (Join-Path $bundle 'release-manifest.json') -Raw | ConvertFrom-Json
 if ($manifest.schema_version -ne 1 -or [string]::IsNullOrWhiteSpace($manifest.version)) {
     throw 'The release manifest has an unexpected schema.'
+}
+
+$manifestFeatures = @(Expand-StringList $manifest.features)
+$manifestFilePaths = @($manifest.files | ForEach-Object { [string]$_.path })
+$nativeRuntimeFiles = @()
+if ($null -ne $manifest.native_runtime) {
+    if ([string]::IsNullOrWhiteSpace([string]$manifest.native_runtime.kind) -or
+        -not $manifest.native_runtime.files) {
+        throw 'The release manifest contains an incomplete native_runtime declaration.'
+    }
+    $nativeRuntimeFiles = @(Expand-StringList $manifest.native_runtime.files | Select-Object -Unique)
+    foreach ($runtimeFile in $nativeRuntimeFiles) {
+        Require-File $runtimeFile
+        if (-not @($manifestFilePaths | Where-Object { $_ -ieq $runtimeFile }).Count) {
+            throw "The native runtime file is not covered by the release manifest: $runtimeFile"
+        }
+    }
+}
+
+$declaresTranscribeRuntime = @($manifestFeatures | Where-Object {
+        $_ -match '^transcribe(?:-|$)'
+    }).Count -gt 0
+if ($declaresTranscribeRuntime -and $nativeRuntimeFiles.Count -eq 0) {
+    throw 'The release manifest declares a transcribe feature but no native_runtime files.'
+}
+if ($RequireNativeRuntime -and $nativeRuntimeFiles.Count -eq 0) {
+    throw 'This release check requires native runtime files, but the manifest declares none.'
 }
 
 $bundledAttributions = Get-Content -LiteralPath (Join-Path $bundle 'model-attributions.json') -Raw | ConvertFrom-Json
@@ -241,7 +277,9 @@ finally {
     bundle = $bundle
     version = $version
     gui_required = [bool]$RequireGui
+    native_runtime_required = [bool]$RequireNativeRuntime
     native_dlls_checked = @($nativeDllNames)
+    native_runtime = @($nativeRuntimeFiles)
     manifest = 'passed'
     model_catalog = 'passed'
     offline_install_help = 'passed'
