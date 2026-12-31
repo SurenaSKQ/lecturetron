@@ -23,17 +23,20 @@ full scorecard and acceptance criteria.
 3. Complete manual desktop runtime, RTL, keyboard, accessibility, and
    responsive-layout acceptance for the GPUI workspace using
    `docs/gpui-acceptance-checklist.txt`.
-4. Add crash-injection, restart, atomic-publication, and native in-flight
-   cancellation coverage; use `scripts/qualify_rust.ps1 -IncludeNativeRestart`
-   to retain real process-loss evidence beside the other qualification steps.
+4. Complete the external adapter-specific native in-flight cancellation and
+   restart evidence; local crash-injection, restart, and atomic-publication
+   coverage is already complete. Use
+   `scripts/qualify_rust.ps1 -IncludeNativeRestart` to retain real process-loss
+   evidence beside the other qualification steps.
 5. Expand model/backend families only when their language, timing, quality,
    artifact, and device evidence passes the catalog gate.
-6. Build the transition release with
+6. Publish the transition release with
    `scripts/stage_rust_release.ps1` and validate it with
    `scripts/check_rust_release.ps1` plus
-   `scripts/smoke_release_bundle.ps1`; finish clean-machine CPU packaging,
-   Vulkan/CUDA runtime guidance, offline verified model installation, model
-   attribution, and Python-project import/rollback documentation.
+   `scripts/smoke_release_bundle.ps1`. Local staging, clean-environment,
+   relocation, offline verified model installation, model attribution, and
+   Python-project import/rollback checks pass; finish the separate clean-machine
+   install and external backend/device validation.
 
 Milestone dependency rules
 --------------------------
@@ -71,10 +74,11 @@ open behavior ledger.
 While hardware is unavailable
 ------------------------------
 
-The best repository task is M4 recovery hardening: crash-injection and restart
-tests for revision/export publication, migrations, model downloads, and native
-cancellation. This work must preserve atomic publication and never silently
-change a run's model, quantization, device, profile, or plan fingerprint.
+The local M4 recovery implementation is complete. While hardware is
+unavailable, use `docs/gpui-acceptance-checklist.txt` for the remaining manual
+desktop review and keep the external qualification handoff ready. Recovery
+work must preserve atomic publication and never silently change a run's model,
+quantization, device, profile, or plan fingerprint.
 
 The qualification preflight is part of M1: a clean native build must not depend
 on an accidental cached artifact or an unexported Windows `VULKAN_SDK`. Keep

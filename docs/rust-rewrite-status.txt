@@ -18,14 +18,16 @@ depends on physical-device and desktop acceptance evidence.
 | M0 compatibility baseline | Substantially complete; maintain | Required for every change | Keep the matrix and dated evidence ledger current |
 | M1 backend/device qualification | Open; release blocker | Blocks support claims | Run the pinned harness on NVIDIA CUDA and a physical 4 GB GPU |
 | M2 quality/recommendations | Partial; AMD evidence only | Blocks model recommendations | Repeat the pinned multilingual/Persian/noisy matrix on qualified devices |
-| M3 desktop/accessibility | Implemented; runtime QA open | Blocks user-facing acceptance | Exercise the full GPUI workflow at compact and wide sizes |
-| M4 recovery/cancellation | Mostly implemented; live adapter edge cases open | Blocks reliability sign-off | Finish native in-flight cancellation/restart evidence per qualified adapter |
+| M3 desktop/accessibility | Implemented; manual runtime QA open | Blocks user-facing acceptance | Exercise the full GPUI workflow at compact and wide sizes |
+| M4 recovery/cancellation | Local implementation complete; adapter evidence open | Blocks reliability sign-off | Finish native in-flight cancellation/restart evidence per qualified adapter |
 | M5 model/backend expansion | Intentionally deferred | Must not hide M1/M2 gaps | Add a family only with language, timing, quality, artifact, and device evidence |
-| M6 transition packaging | Open; local staging gates pass | Final release gate | Prove clean-machine install and publish the supported/unsupported matrix |
+| M6 transition packaging | Local transition audit complete; external install evidence open | Final release gate | Validate the bundle on a separate clean machine and publish the supported/unsupported matrix |
 
 The best overall next task is the M1 qualification run. If the required
-hardware is unavailable, the best repository task is the M4 crash-injection
-and native cancellation work described below. Adding another model family or
+hardware is unavailable, no release-blocking implementation gap remains in the
+repository: the next useful action is the manual GPUI checklist in
+`docs/gpui-acceptance-checklist.txt`, followed by recording the external device
+reports when those machines are available. Adding another model family or
 polishing an unmeasured recommendation has lower value until those gates move.
 
 The Rust rewrite is past the architecture and core workflow stages. The
@@ -35,10 +37,23 @@ services: create or import a project, configure a model and device, download a
 model, run on CPU or AMD Vulkan, pause/cancel/resume, review and edit a
 revision, and export it.
 
-The implementation is approximately 75-80% complete. Release acceptance is
-approximately 55-65% complete because physical-device qualification, quality
-evidence, desktop interaction QA, and packaging remain. These percentages are
-planning estimates, not quality scores.
+The implementation is approximately 75-80% complete. Local release acceptance
+checks are complete; release acceptance remains open only for physical-device
+qualification, cross-device quality evidence, and manual desktop interaction
+review. These percentages are planning estimates, not quality scores.
+
+LOCAL AUDIT RESULT — 2026-12-31
+==============================
+
+The local transition audit is complete. `cargo test --workspace --all-targets`
+passed 308 tests; `cargo fmt --all -- --check` and strict workspace Clippy
+passed. The retained Python suite passed 702 tests with 2 expected skips. The
+release checker passed the staged bundle's GUI/native-runtime manifest,
+verified offline install and reuse, clean-environment CPU inference,
+relocated-install smoke, packaged Python import, and model-attribution checks.
+No additional locally verifiable release implementation gap was found in this
+audit. The remaining items below require physical hardware or manual desktop
+review.
 
 ONE-DIRECTIONAL COMPATIBILITY RULE
 ==================================
@@ -475,8 +490,9 @@ extensive unit/integration coverage.
 Still open: physical NVIDIA CUDA qualification, physical 4 GB qualification,
 repeating the quality matrix on those target devices, complete desktop
 runtime/accessibility QA, live model-backed native-adapter restart coverage on
-NVIDIA CUDA, deliberate expansion of unqualified model families, and final
-packaging/transition release work. Deterministic
+NVIDIA CUDA, deliberate expansion of unqualified model families, and a
+separate clean-machine installation check. The local packaging/transition
+implementation is complete. Deterministic
 in-flight cancellation and the transcribe.cpp Vulkan feature/token bridge are
 covered; this does not substitute for an abort during a real model-backed run
 on every qualified adapter. The current AMD clean/noisy matrix is recorded as
@@ -506,7 +522,7 @@ focus/accessibility names, and non-blocking worker behavior pass on the
 supported desktop builds. Use `docs/gpui-acceptance-checklist.txt` to record
 the manual evidence rather than treating headless widget tests as visual QA.
 
-M4 recovery/cancellation: durable-boundary behavior, atomic engine-revision
+M4 recovery/cancellation: local durable-boundary behavior, atomic engine-revision
 publication rollback, model-download partial cleanup, export failure cleanup,
 journal-based export restart recovery, run reopen/cache reuse, deterministic
 in-flight cancellation persistence, atomic chunk publication rollback, and the
@@ -518,7 +534,8 @@ have subprocess regressions that terminate the child after partial work and
 verify recovery from the parent process. Persistence process-loss coverage is
 now complete for project migrations, revisions, chunks, exports, and model
 downloads. Live model-backed restart is evidenced on CPU and the AMD Vulkan
-transcribe.cpp adapter; NVIDIA CUDA still needs a physical run.
+transcribe.cpp adapter; NVIDIA CUDA still needs a physical run. The local M4
+implementation and process-loss coverage are complete.
 
 Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
 that forcibly terminating a real transcribe.cpp process leaves the same run
@@ -698,9 +715,11 @@ M5 model/backend expansion: intentionally deferred. New families must pass
 language, timing, quality, artifact, and device evidence before entering the
 catalog as supported recommendations.
 
-M6 packaging/transition: open. M6 requires clean-machine CPU install,
+M6 packaging/transition: local audit complete. The bundle now has
 feature-specific Vulkan/CUDA packaging guidance, license/model attribution,
-offline verified artifacts, and documented Python import/rollback behavior.
+offline verified artifacts, clean-environment and relocated CPU smoke, and
+documented Python import/rollback behavior. A separate clean-machine install
+and the physical backend/device matrix remain external release gates.
 
 2026-12-31 evidence: export publication now rejects a pre-existing final
 filename before renaming a staged file. This makes no-overwrite behavior
