@@ -660,6 +660,13 @@ one bounded-chunk revision, and passed the clean-environment assertions. This
 proves relocation independence from the original staging path; installer UX
 and a separate machine remain final M6 checks.
 
+2026-12-31 final local transition audit: one `check_rust_release.ps1` run
+passed every available local gate together: GUI and native runtime manifest,
+offline install plus verified reuse, clean-environment CPU inference, relocated
+install smoke, packaged Python import with preserved source hashes, and model
+attributions. The remaining M6 evidence is external clean-machine installation
+and the physical backend/device matrix.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence
