@@ -380,7 +380,8 @@ for active cancellation on every qualified adapter and GPU remains open.
 The post-fix workspace validation passed 283 unit tests and all doc-test
 targets. The affected ops suite passed 68 tests, the project persistence suite
 passed 24 tests, strict Clippy passed for both affected crates, and formatting
-plus `git diff --check` were clean.
+plus `git diff --check` were clean. A clean native rebuild followed by the
+`transcribe-cpp` feature-enabled ops suite also passed all 68 tests.
 
 M5 model/backend expansion: intentionally deferred. New families must pass
 language, timing, quality, artifact, and device evidence before entering the
