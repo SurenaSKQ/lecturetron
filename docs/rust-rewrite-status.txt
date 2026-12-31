@@ -299,6 +299,15 @@ The harness converts the scattered smoke evidence into M1/M2 inputs, keeps
 model recommendations honest, and checks the Rust-only planner improvements:
 short sources fitting the model window stay one chunk, long continuous sources
 split into bounded ordered chunks, and cancellation/resume remains covered.
+It now has explicit CPU, Vulkan/VkCompute, and transcribe.cpp CUDA smoke paths;
+CUDA remains an evidence-producing path only when the release executable is
+built with the CUDA feature and run on a physical NVIDIA device.
+
+2026-12-31 tooling evidence: `scripts/smoke_cuda_persian.ps1` and the
+`qualify_rust.ps1 -CudaDevice/-SkipCuda` options parse successfully and assert
+`api: cuda` plus the resolved adapter. The local release executable is not a
+CUDA feature build, so this adds qualification plumbing only; it does not close
+the physical NVIDIA gate.
 
 Milestone decision rules
 ========================

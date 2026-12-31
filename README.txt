@@ -213,7 +213,7 @@ assessment rather than maintaining a second, stale task list.
 
 The current release-qualification harness is
 `scripts/qualify_rust.ps1`. It combines planner, cancellation/resume, CPU,
-Vulkan, and pinned Persian evaluation checks into a versioned report under
+Vulkan, CUDA smoke, and pinned Persian evaluation checks into a versioned report under
 ignored `tmp/rust-qualification`; use the same harness for NVIDIA CUDA and 4 GB
 qualification when those devices are available.
 

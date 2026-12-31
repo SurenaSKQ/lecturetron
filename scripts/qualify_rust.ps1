@@ -15,14 +15,17 @@ param(
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\tmp\rust-qualification'),
     [ValidateSet('0.6b', '1.7b')]
     [string[]]$ModelSizes = @('0.6b', '1.7b'),
+    [ValidateRange(0, 16)]
+    [int]$CudaDevice = 0,
     [switch]$SkipCpu,
     [switch]$SkipVulkan,
+    [switch]$SkipCuda,
     [switch]$SkipEvaluation,
     [switch]$SkipContractTests
 )
 
 $ErrorActionPreference = 'Stop'
-$scriptVersion = '1.0.0'
+$scriptVersion = '1.1.0'
 
 function Get-FullPath {
     param([Parameter(Mandatory)] [string]$Path)
@@ -299,6 +302,13 @@ if (-not $SkipVulkan) {
     ) -OutputPath (Join-Path $scriptOutputDirectory 'vulkan.json') -LogPath (Join-Path $logDirectory 'vulkan.log')))
 }
 
+if (-not $SkipCuda) {
+    $steps.Add((Invoke-QualificationScript -Name 'transcribe.cpp CUDA smoke' -ScriptPath (Join-Path $PSScriptRoot 'smoke_cuda_persian.ps1') -Arguments @(
+        '-LectureTronExe', $LectureTronExe, '-TestDataDirectory', $TestDataDirectory,
+        '-OutputDirectory', (Join-Path $scriptOutputDirectory 'cuda'), '-CudaDevice', $CudaDevice
+    ) -OutputPath (Join-Path $scriptOutputDirectory 'cuda.json') -LogPath (Join-Path $logDirectory 'cuda.log')))
+}
+
 if (-not $SkipEvaluation) {
     foreach ($size in $ModelSizes) {
         $steps.Add((Invoke-QualificationScript -Name "Qwen $size Vulkan evaluation" -ScriptPath (Join-Path $PSScriptRoot 'eval_qwen_fleurs.ps1') -Arguments @(
@@ -320,6 +330,7 @@ $report = [pscustomobject]@{
     scope = [pscustomobject]@{
         cpu = -not $SkipCpu
         vulkan = -not $SkipVulkan
+        cuda = -not $SkipCuda
         evaluation = -not $SkipEvaluation
         contract_tests = -not $SkipContractTests
         model_sizes = @($ModelSizes)

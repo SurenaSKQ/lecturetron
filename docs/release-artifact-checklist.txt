@@ -44,6 +44,11 @@ CUDA bundle
   DLL ownership.
 * `lecturetron doctor --json` reports the resolved CUDA API and device when run
   on a supported NVIDIA machine.
+* `scripts/qualify_rust.ps1 -SkipCpu -SkipVulkan -SkipEvaluation` can run the
+  CUDA smoke path with `-CudaDevice <index>` against a release binary built
+  with the transcribe.cpp CUDA feature.
+* The CUDA smoke report records `api: cuda`, the selected adapter, model digest,
+  chunk counts, and elapsed time. A compile-only build does not qualify CUDA.
 
 Evidence rules
 -------------
