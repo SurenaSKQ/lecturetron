@@ -9,6 +9,7 @@ use lecturetron_project::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
+use uuid::Uuid;
 
 /// How one stable segment changed between two transcript revisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -176,19 +177,15 @@ pub fn create_normalized_revision(
     let source_revision_id =
         RevisionId::new(source_revision_id).ok_or(OpsError::EmptyIdentifier)?;
     let mut project = ProjectStore::open(project_path)?;
-    let revision_id = project.create_draft_revision(&source_revision_id, name, author_label)?;
     let config = project_effective_config(project.path(), None)?;
     let sentence_split = config.postprocess.sentence_split;
     let sentence_max_chars = config.postprocess.sentence_max_chars as usize;
     let normalizer = PersianNormalizer::with_settings(config.postprocess);
-    let snapshot = project.revision_snapshot(&revision_id)?;
-    let mut delete_segments = Vec::new();
-    let mut sentence_splits = Vec::new();
-    let mut text_edits = Vec::new();
+    let snapshot = project.revision_snapshot(&source_revision_id)?;
+    let mut normalized_segments = Vec::with_capacity(snapshot.segments.len());
     for segment in snapshot.segments {
         let normalized = normalizer.normalize(&segment.text);
         if normalizer.should_drop(&normalized) {
-            delete_segments.push(segment.id);
             continue;
         }
         let pieces = if sentence_split && normalized.chars().count() > sentence_max_chars {
@@ -197,37 +194,39 @@ pub fn create_normalized_revision(
             vec![normalized.clone()]
         };
         if pieces.len() > 1 {
-            sentence_splits.push((
-                segment.id,
-                segment.start_seconds,
-                segment.end_seconds,
-                pieces,
-            ));
-        } else if normalized != segment.text {
-            text_edits.push((segment.id, normalized));
+            let span = segment.end_seconds - segment.start_seconds;
+            for (index, piece) in pieces.iter().enumerate() {
+                let mut transformed = segment.clone();
+                transformed.id = if index == 0 {
+                    segment.id.clone()
+                } else {
+                    SegmentId::new(Uuid::new_v4().to_string()).ok_or(OpsError::EmptyIdentifier)?
+                };
+                transformed.start_seconds =
+                    segment.start_seconds + span * index as f64 / pieces.len() as f64;
+                transformed.end_seconds =
+                    segment.start_seconds + span * (index + 1) as f64 / pieces.len() as f64;
+                transformed.text = piece.trim().to_owned();
+                transformed.words.clear();
+                transformed.confidence = None;
+                normalized_segments.push(transformed);
+            }
+        } else {
+            let mut transformed = segment;
+            if normalized != transformed.text {
+                transformed.text = normalized;
+                transformed.words.clear();
+                transformed.confidence = None;
+            }
+            normalized_segments.push(transformed);
         }
     }
-    for segment_id in delete_segments {
-        project.delete_segment(&revision_id, &segment_id)?;
-    }
-    for (segment_id, start_seconds, end_seconds, pieces) in sentence_splits {
-        let span = end_seconds - start_seconds;
-        let mut current_id = segment_id;
-        for (index, piece) in pieces.iter().enumerate().take(pieces.len() - 1) {
-            let split_seconds = start_seconds + span * (index + 1) as f64 / pieces.len() as f64;
-            let right_text = pieces[index + 1..].join(" ");
-            current_id = project.split_segment(
-                &revision_id,
-                &current_id,
-                split_seconds,
-                piece,
-                &right_text,
-            )?;
-        }
-    }
-    for (segment_id, text) in text_edits {
-        project.edit_segment_text(&revision_id, &segment_id, &text)?;
-    }
+    let revision_id = project.create_draft_revision_from_segments(
+        &source_revision_id,
+        name,
+        author_label,
+        &normalized_segments,
+    )?;
     publish_workspace_event(
         project_path,
         WorkspaceEventKind::Revision,

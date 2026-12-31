@@ -1579,6 +1579,131 @@ impl ProjectStore {
         Ok(id)
     }
 
+    /// Creates a draft from a fully transformed segment snapshot in one
+    /// transaction. Review items attached to removed segments are omitted,
+    /// while text-only changes with unchanged timing receive durable undo
+    /// commands. This keeps normalization and other batch transforms from
+    /// exposing a partially written draft after an interruption.
+    pub fn create_draft_revision_from_segments(
+        &mut self,
+        source_revision_id: &RevisionId,
+        name: &str,
+        author_label: &str,
+        segments: &[Segment],
+    ) -> Result<RevisionId, ProjectError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(ProjectError::InvalidRunData(
+                "revision name cannot be empty".to_owned(),
+            ));
+        }
+        for segment in segments {
+            segment
+                .validate()
+                .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+        }
+        let project_id = self.summary()?.id;
+        let id =
+            RevisionId::new(Uuid::new_v4().to_string()).ok_or(ProjectError::InvalidIdentifier)?;
+        let now = unix_time()?;
+        let transaction = self.connection.transaction()?;
+        let source_revision_root: Option<String> = transaction
+            .query_row(
+                "SELECT COALESCE(source_revision_id, id) FROM revisions \
+                 WHERE id=?1 AND project_id=?2",
+                params![source_revision_id.as_str(), project_id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(source_revision_root) = source_revision_root else {
+            return Err(ProjectError::InvalidRunData(
+                "source revision does not belong to this project".to_owned(),
+            ));
+        };
+        transaction.execute(
+            "INSERT INTO revisions(id, project_id, parent_revision_id, source_revision_id, \
+             name, author_label, status, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'draft', ?7)",
+            params![
+                id.as_str(),
+                project_id.as_str(),
+                source_revision_id.as_str(),
+                source_revision_root,
+                name,
+                author_label,
+                now
+            ],
+        )?;
+        for (ordinal, segment) in segments.iter().enumerate() {
+            let payload = serde_json::to_string(segment)
+                .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+            transaction.execute(
+                "INSERT INTO revision_segments(revision_id, segment_id, ordinal, payload_json) \
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    id.as_str(),
+                    segment.id.as_str(),
+                    i64::try_from(ordinal).map_err(|_| ProjectError::SourceTooLarge)?,
+                    payload
+                ],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO review_items(id, revision_id, segment_id, kind, body, resolved, created_at, updated_at) \
+             SELECT lower(hex(randomblob(16))), ?1, source.segment_id, source.kind, source.body, \
+                    source.resolved, ?2, ?2 FROM review_items AS source \
+             WHERE source.revision_id=?3 AND EXISTS(SELECT 1 FROM revision_segments AS target \
+             WHERE target.revision_id=?1 AND target.segment_id=source.segment_id)",
+            params![id.as_str(), now, source_revision_id.as_str()],
+        )?;
+        {
+            let mut source_segments = transaction.prepare(
+                "SELECT segment_id, payload_json FROM revision_segments \
+                 WHERE revision_id=?1 ORDER BY ordinal",
+            )?;
+            let source_rows = source_segments.query_map([source_revision_id.as_str()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in source_rows {
+                let (segment_id, before_payload) = row?;
+                let after_payload: Option<String> = transaction
+                    .query_row(
+                        "SELECT payload_json FROM revision_segments WHERE revision_id=?1 AND segment_id=?2",
+                        params![id.as_str(), segment_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(after_payload) = after_payload else {
+                    continue;
+                };
+                if before_payload == after_payload {
+                    continue;
+                }
+                let before: Segment = serde_json::from_str(&before_payload)
+                    .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+                let after: Segment = serde_json::from_str(&after_payload)
+                    .map_err(|error| ProjectError::InvalidRunData(error.to_string()))?;
+                if before.start_seconds != after.start_seconds
+                    || before.end_seconds != after.end_seconds
+                {
+                    continue;
+                }
+                transaction.execute(
+                    "INSERT INTO revision_edit_commands(revision_id, segment_id, before_json, after_json, created_at) \
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        id.as_str(),
+                        segment_id,
+                        before_payload,
+                        after_payload,
+                        now
+                    ],
+                )?;
+            }
+        }
+        transaction.commit()?;
+        Ok(id)
+    }
+
     /// Edits draft text while preserving segment timing and marking word alignment stale.
     pub fn edit_segment_text(
         &mut self,
@@ -3400,6 +3525,85 @@ mod tests {
             store
                 .review_items(&imported_id)
                 .expect("review items")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn transformed_draft_validation_does_not_publish_a_partial_revision() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Atomic transform").expect("project");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: None,
+                model_id: Some("fixture-model"),
+                model_artifact_path: None,
+                engine_id: Some("fixture-engine"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "source-digest",
+                plan_fingerprint: "atomic-transform-plan",
+            })
+            .expect("run starts");
+        let valid = Segment {
+            id: SegmentId::new("transform-segment").expect("segment ID"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "hello".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        };
+        store
+            .finish_run_with_segments(
+                &run_id,
+                "complete",
+                10,
+                None,
+                Some(std::slice::from_ref(&valid)),
+            )
+            .expect("engine revision materializes");
+        let source_id = store.runs().expect("runs")[0]
+            .output_revision_id
+            .clone()
+            .expect("source revision exists");
+        let invalid = Segment {
+            end_seconds: 0.25,
+            start_seconds: 0.75,
+            ..valid.clone()
+        };
+
+        assert!(matches!(
+            store.create_draft_revision_from_segments(
+                &source_id,
+                "Invalid transformed draft",
+                "test",
+                &[invalid],
+            ),
+            Err(ProjectError::InvalidRunData(_))
+        ));
+        assert_eq!(
+            store.revisions().expect("revisions after rollback").len(),
+            1
+        );
+        assert!(store.revision_snapshot(&source_id).is_ok());
+
+        let draft_id = store
+            .create_draft_revision_from_segments(
+                &source_id,
+                "Valid transformed draft",
+                "test",
+                &[valid],
+            )
+            .expect("valid transformed draft publishes");
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("draft snapshot")
+                .segments
                 .len(),
             1
         );

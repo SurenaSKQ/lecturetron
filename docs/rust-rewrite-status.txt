@@ -398,3 +398,12 @@ format collides. The new regression also proves files written by earlier
 formats in the same export are rolled back. The ops suite passed 69 tests and
 strict ops Clippy plus formatting remained clean.
 
+2026-12-31 evidence: normalized transcript revisions now compute their full
+transformed segment snapshot in memory and publish the draft, filtered review
+metadata, and text-edit undo history in one project-store transaction. Stable
+IDs are retained for ordinary edits and the first side of a split; generated
+right-side IDs remain stable after publication. Existing normalization and
+sentence-splitting tests pass, and an invalid transformed snapshot proves no
+extra draft revision is published. Project tests passed 25 and ops tests
+passed 69, with strict Clippy and formatting clean.
+
