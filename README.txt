@@ -286,6 +286,11 @@ Use `-DryRun` to inspect SDK discovery and the exact cargo command without
 compiling. Qualification reports must use the resulting feature-enabled
 executable rather than a cached artifact from another feature set.
 
+Stage a release bundle with a hash manifest after building:
+
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/stage_rust_release.ps1 -OutputDirectory tmp\release-stage -IncludeGui -ComputeApi vulkan -BuildMetadataPath tmp\rust-native-build.json
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/check_rust_release.ps1 -BundlePath tmp\release-stage -RequireGui -OfflineArtifact path\to\model.gguf -OfflineVariant transcribe-qwen3-asr-0.6b-q8_0
+
 To exercise native process-loss recovery on a real local adapter, run the
 manual restart smoke. It kills the CLI after the run is persisted, resumes the
 same run, and writes the complete evidence under ignored `tmp`:

@@ -13,12 +13,19 @@ specific native libraries. Add `-OfflineArtifact <path> -OfflineVariant
 install it into a temporary model directory and require a verified second
 install to reuse the published target.
 
+Use `scripts/stage_rust_release.ps1 -OutputDirectory <staging-directory>` to
+assemble the bundle and write `release-manifest.json`. Add `-IncludeGui`,
+`-ComputeApi vulkan|cuda`, `-BuildMetadataPath <json>`, and a comma-separated
+`-NativeDll` list as appropriate for the build.
+
 CPU bundle
 ----------
 
 * `lecturetron.exe` exists and `lecturetron.exe --version` exits successfully.
 * `lecturetron-gui.exe` exists when the desktop bundle is being shipped.
 * `LICENSE`, `NOTICE`, `README.txt`, and this checklist are included.
+* `release-manifest.json` records the bundle version, feature set, and SHA-256
+  for every staged file.
 * Native DLLs emitted by the enabled adapter features sit beside the
   executables.
 * `lecturetron models --json` exits successfully without network access.

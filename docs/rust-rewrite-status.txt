@@ -543,6 +543,15 @@ and `transcribe-qwen3-asr-0.6b-q8_0`. The first offline install verified and
 published the artifact; the second reported verified reuse. The generated
 report marked `offline_install: passed`.
 
+2026-12-31 staging evidence: added `scripts/stage_rust_release.ps1`, which
+assembles the CLI, optional GPUI executable, documentation, feature-matched
+native DLLs, and `release-manifest.json` with per-file SHA-256 values. A
+metadata-driven Vulkan staging run copied all five transcribe.cpp/ggml runtime
+DLLs, and `scripts/check_rust_release.ps1` accepted the resulting manifest and
+offline-install evidence. This closes the local reproducible staging gate;
+clean-machine runtime installation and external Vulkan/CUDA prerequisites
+remain release documentation work.
+
 2026-12-31 evidence: `lecturetron-project` now forces a persistence failure
 after the first engine segment write by using an out-of-range timestamp in a
 later segment. The transaction leaves no chunk row, engine segment, or updated

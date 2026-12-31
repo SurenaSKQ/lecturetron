@@ -43,6 +43,7 @@ Require-File 'LICENSE'
 Require-File 'NOTICE'
 Require-File 'README.txt'
 Require-File 'docs/release-artifact-checklist.txt'
+Require-File 'release-manifest.json'
 
 if ($RequireGui) {
     Require-File 'lecturetron-gui.exe'
@@ -56,6 +57,31 @@ $cli = Join-Path $bundle 'lecturetron.exe'
 $version = (& $cli '--version' 2>&1 | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
     throw "The release CLI did not respond to --version."
+}
+
+$manifest = Get-Content -LiteralPath (Join-Path $bundle 'release-manifest.json') -Raw | ConvertFrom-Json
+if ($manifest.schema_version -ne 1 -or [string]::IsNullOrWhiteSpace($manifest.version)) {
+    throw 'The release manifest has an unexpected schema.'
+}
+if ($manifest.version -ne $version) {
+    throw "The release manifest version '$($manifest.version)' does not match '$version'."
+}
+$bundleRootWithSeparator = $bundle.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+foreach ($entry in @($manifest.files)) {
+    if ([string]::IsNullOrWhiteSpace($entry.path) -or [string]::IsNullOrWhiteSpace($entry.sha256)) {
+        throw 'The release manifest contains an incomplete file entry.'
+    }
+    $manifestPath = [System.IO.Path]::GetFullPath((Join-Path $bundle $entry.path))
+    if (-not $manifestPath.StartsWith($bundleRootWithSeparator, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "The release manifest contains a path outside the bundle: $($entry.path)"
+    }
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "The release manifest references a missing file: $($entry.path)"
+    }
+    $actualHash = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $entry.sha256.ToLowerInvariant()) {
+        throw "The release manifest hash does not match: $($entry.path)"
+    }
 }
 
 $modelsJsonPath = Join-Path $env:TEMP ("lecturetron-models-{0}.json" -f ([guid]::NewGuid()))
@@ -138,6 +164,7 @@ finally {
     version = $version
     gui_required = [bool]$RequireGui
     native_dlls_checked = @($nativeDllNames)
+    manifest = 'passed'
     model_catalog = 'passed'
     offline_install_help = 'passed'
     offline_install = $offlineInstall
