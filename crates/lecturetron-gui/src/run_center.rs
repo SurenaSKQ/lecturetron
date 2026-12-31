@@ -1,6 +1,10 @@
 use super::models_page::{language_labels, local_model_artifact};
 use super::*;
 
+fn persisted_run_is_recoverable(state: &str, local_run_active: bool) -> bool {
+    matches!(state, "failed" | "paused" | "cancelled") || (state == "running" && !local_run_active)
+}
+
 impl Workspace {
     pub(super) fn runs_page(&self, c: Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(project_path) = self.selected.as_ref() else {
@@ -65,7 +69,7 @@ impl Workspace {
         let resumable_run = self
             .runs
             .iter()
-            .find(|run| matches!(run.state.as_str(), "failed" | "paused" | "cancelled"))
+            .find(|run| persisted_run_is_recoverable(&run.state, self.run_active))
             .map(|run| {
                 (
                     run.id.as_str().to_owned(),
@@ -612,7 +616,13 @@ impl Workspace {
                 let click_run_id = run_id.clone();
                 let keyboard_run_id = run_id.clone();
                 let remote = run_uses_http_asr(Runtime::Auto, engine_id.as_deref());
-                let action_label = if remote && failed > 0 {
+                let action_label = if state == "running" {
+                    if remote {
+                        "Recover interrupted run · remote"
+                    } else {
+                        "Recover interrupted run · choose model"
+                    }
+                } else if remote && failed > 0 {
                     "Retry failed chunks for this file · remote"
                 } else if remote {
                     "Resume this file run · remote"
@@ -630,7 +640,11 @@ impl Workspace {
                         .child(
                             div()
                                 .text_color(rgb(c.muted))
-                                .child(format!("Latest resumable run: {state}")),
+                                .child(if state == "running" {
+                                    "A persisted run is available to recover after an interruption."
+                                } else {
+                                    "Latest resumable run:"
+                                }),
                         )
                         .child(
                             div()
@@ -857,5 +871,20 @@ impl Workspace {
                     )
             }))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::persisted_run_is_recoverable;
+
+    #[test]
+    fn persisted_running_run_is_recoverable_only_after_local_worker_stops() {
+        assert!(persisted_run_is_recoverable("running", false));
+        assert!(!persisted_run_is_recoverable("running", true));
+        assert!(persisted_run_is_recoverable("failed", true));
+        assert!(persisted_run_is_recoverable("paused", true));
+        assert!(persisted_run_is_recoverable("cancelled", true));
+        assert!(!persisted_run_is_recoverable("complete", false));
     }
 }

@@ -335,6 +335,13 @@ final migration column so the upgrade fails only after earlier steps would
 have run; reopening the database confirms it remains at schema version 1 with
 none of those earlier changes committed. The project suite passes 29 tests.
 
+2026-12-31 GUI recovery evidence: the Run Center now offers an explicit
+“Recover interrupted run” action for a persisted `running` run after the local
+worker has stopped, while suppressing that action during the current process's
+active worker. The GUI suite passes 50 tests, including the recovery-state
+decision test. This improves restart usability but does not prove live native
+adapter restart behavior on every qualified device.
+
 Milestone decision rules
 ========================
 
