@@ -349,10 +349,13 @@ records the pending export as failed. Model-download recovery has the same
 subprocess coverage: a child dies after the first streamed block, and the
 parent removes the orphaned `.partial` file while preserving a published
 artifact. These tests close the export and model-download process-loss cases;
-migration and revision process loss, and live native-adapter restart, remain
-open. Chunk publication now has the same child-process coverage: a child dies
+migration process loss and live native-adapter restart remain open. Chunk
+publication now has the same child-process coverage: a child dies
 after the first engine segment insert, the parent sees no chunk or segment
 published, and the same run retries successfully at ordinal zero.
+Revision publication now has the same coverage: a child dies after the first
+draft segment insert, the parent sees only the immutable engine revision, and
+the same project accepts a later draft retry.
 
 2026-12-31 migration evidence: schema upgrades now run the entire version
 chain inside one immediate SQLite transaction. A regression pre-creates the
@@ -484,11 +487,11 @@ in-flight cancellation persistence, atomic chunk publication rollback, and the
 transcribe.cpp Vulkan feature bridge are implemented and covered. Project
 creation now removes unpublished staging on an interrupted pre-publication
 path and reclaims stale staging after a hard process loss. Export publication,
-model-download cleanup, and chunk publication now also have subprocess
+model-download cleanup, chunk publication, and revision publication now also
+have subprocess
 regressions that terminate the child after partial work and verify recovery
 from the parent process. Process-level crash coverage for migrations and
-revision publication, plus live model-backed native-adapter restart behavior,
-remain open.
+live model-backed native-adapter restart behavior, remain open.
 
 Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
 that forcibly terminating a real transcribe.cpp process leaves the same run

@@ -1621,6 +1621,26 @@ impl ProjectStore {
         author_label: &str,
         segments: &[Segment],
     ) -> Result<RevisionId, ProjectError> {
+        self.create_draft_revision_from_segments_with_hook(
+            source_revision_id,
+            name,
+            author_label,
+            segments,
+            || Ok(()),
+        )
+    }
+
+    fn create_draft_revision_from_segments_with_hook<F>(
+        &mut self,
+        source_revision_id: &RevisionId,
+        name: &str,
+        author_label: &str,
+        segments: &[Segment],
+        mut after_segment_insert: F,
+    ) -> Result<RevisionId, ProjectError>
+    where
+        F: FnMut() -> Result<(), ProjectError>,
+    {
         let name = name.trim();
         if name.is_empty() {
             return Err(ProjectError::InvalidRunData(
@@ -1676,6 +1696,7 @@ impl ProjectStore {
                     payload
                 ],
             )?;
+            after_segment_insert()?;
         }
         transaction.execute(
             "INSERT INTO review_items(id, revision_id, segment_id, kind, body, resolved, created_at, updated_at) \
@@ -3010,6 +3031,143 @@ mod tests {
         assert_eq!(
             store.engine_segment_count(&run_id).expect("retry segments"),
             1
+        );
+    }
+
+    #[test]
+    fn process_crash_helper_revision_publication() {
+        let Ok(project_path) = std::env::var("LECTURETRON_REVISION_CRASH_PROJECT") else {
+            return;
+        };
+        let source_id = RevisionId::new(
+            std::env::var("LECTURETRON_REVISION_CRASH_SOURCE").expect("crash helper source ID"),
+        )
+        .expect("source revision ID");
+        let mut store = ProjectStore::open(Path::new(&project_path)).expect("project opens");
+        let segments = [
+            Segment {
+                id: SegmentId::new("revision-child-segment-1").expect("segment ID"),
+                start_seconds: 0.0,
+                end_seconds: 1.0,
+                text: "first changed".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+            Segment {
+                id: SegmentId::new("revision-child-segment-2").expect("segment ID"),
+                start_seconds: 1.0,
+                end_seconds: 2.0,
+                text: "second changed".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+        ];
+
+        let _ = store.create_draft_revision_from_segments_with_hook(
+            &source_id,
+            "Child crash draft",
+            "test",
+            &segments,
+            || panic!("simulated process loss during revision publication"),
+        );
+    }
+
+    #[test]
+    fn revision_publication_recovery_survives_a_child_process_termination() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Revision child crash").expect("project");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fixture-model"),
+                model_artifact_path: None,
+                engine_id: Some("fixture-engine"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "revision-child-source",
+                plan_fingerprint: "revision-child-plan",
+            })
+            .expect("run starts");
+        let source_segment = Segment {
+            id: SegmentId::new("revision-source-segment").expect("segment ID"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "original".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        };
+        store
+            .finish_run_with_segments(
+                &run_id,
+                "complete",
+                10,
+                None,
+                Some(std::slice::from_ref(&source_segment)),
+            )
+            .expect("engine revision materializes");
+        let source_id = store
+            .runs()
+            .expect("runs load")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .and_then(|run| run.output_revision_id)
+            .expect("source revision exists");
+        drop(store);
+
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "tests::process_crash_helper_revision_publication",
+                "--nocapture",
+            ])
+            .env("LECTURETRON_REVISION_CRASH_PROJECT", &project.path)
+            .env("LECTURETRON_REVISION_CRASH_SOURCE", source_id.as_str())
+            .output()
+            .expect("spawn revision crash helper");
+        assert!(
+            !child.status.success(),
+            "the child must terminate at the simulated process loss: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        let mut store = ProjectStore::open(&project.path).expect("project reopens");
+        let revisions = store.revisions().expect("revisions load");
+        assert_eq!(revisions.len(), 1);
+        assert_eq!(revisions[0].id, source_id);
+        assert!(store.revision_snapshot(&source_id).is_ok());
+
+        let retry_segment = Segment {
+            id: SegmentId::new("revision-retry-segment").expect("segment ID"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "retry draft".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        };
+        let draft_id = store
+            .create_draft_revision_from_segments(
+                &source_id,
+                "Retry after child crash",
+                "test",
+                std::slice::from_ref(&retry_segment),
+            )
+            .expect("same project retries after process loss");
+        assert_eq!(store.revisions().expect("revisions after retry").len(), 2);
+        assert_eq!(
+            store
+                .revision_snapshot(&draft_id)
+                .expect("retry draft loads")
+                .segments,
+            vec![retry_segment]
         );
     }
 
