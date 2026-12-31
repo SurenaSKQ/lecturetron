@@ -49,6 +49,9 @@ CUDA bundle
   with the transcribe.cpp CUDA feature.
 * The CUDA smoke report records `api: cuda`, the selected adapter, model digest,
   chunk counts, and elapsed time. A compile-only build does not qualify CUDA.
+* `scripts/qualify_rust.ps1 -EvaluationApi cuda -CudaDevice <index>` runs the
+  pinned clean/noisy corpus through transcribe.cpp CUDA; Wavo is intentionally
+  excluded because it is not a CUDA adapter in this workspace.
 
 Evidence rules
 -------------

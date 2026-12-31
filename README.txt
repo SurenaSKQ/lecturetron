@@ -216,6 +216,8 @@ The current release-qualification harness is
 Vulkan, CUDA smoke, and pinned Persian evaluation checks into a versioned report under
 ignored `tmp/rust-qualification`; use the same harness for NVIDIA CUDA and 4 GB
 qualification when those devices are available.
+For CUDA quality runs, pass `-EvaluationApi cuda -CudaDevice <index>`; the
+evaluator selects transcribe.cpp for that API and keeps the same pinned corpus.
 
 Models Hub, `lecturetron models fetch`, `lecturetron models install`, and
 `lecturetron models licenses` use

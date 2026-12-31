@@ -309,6 +309,12 @@ built with the CUDA feature and run on a physical NVIDIA device.
 CUDA feature build, so this adds qualification plumbing only; it does not close
 the physical NVIDIA gate.
 
+The corpus evaluator now accepts `-ComputeApi cuda` and automatically restricts
+CUDA evaluation to transcribe.cpp, while Vulkan keeps the Wavo and transcribe.cpp
+comparison. `qualify_rust.ps1 -EvaluationApi cuda` passes the same pinned corpus
+and CUDA device index through the harness; no CUDA quality result is claimed
+until that path runs on physical NVIDIA hardware.
+
 Milestone decision rules
 ========================
 

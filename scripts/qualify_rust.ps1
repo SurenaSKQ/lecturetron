@@ -17,6 +17,8 @@ param(
     [string[]]$ModelSizes = @('0.6b', '1.7b'),
     [ValidateRange(0, 16)]
     [int]$CudaDevice = 0,
+    [ValidateSet('vulkan', 'cuda')]
+    [string]$EvaluationApi = 'vulkan',
     [switch]$SkipCpu,
     [switch]$SkipVulkan,
     [switch]$SkipCuda,
@@ -25,7 +27,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$scriptVersion = '1.1.0'
+$scriptVersion = '1.2.0'
 
 function Get-FullPath {
     param([Parameter(Mandatory)] [string]$Path)
@@ -311,8 +313,9 @@ if (-not $SkipCuda) {
 
 if (-not $SkipEvaluation) {
     foreach ($size in $ModelSizes) {
-        $steps.Add((Invoke-QualificationScript -Name "Qwen $size Vulkan evaluation" -ScriptPath (Join-Path $PSScriptRoot 'eval_qwen_fleurs.ps1') -Arguments @(
-            '-LectureTronExe', $LectureTronExe, '-ModelSize', $size
+        $steps.Add((Invoke-QualificationScript -Name "Qwen $size $EvaluationApi evaluation" -ScriptPath (Join-Path $PSScriptRoot 'eval_qwen_fleurs.ps1') -Arguments @(
+            '-LectureTronExe', $LectureTronExe, '-ModelSize', $size,
+            '-ComputeApi', $EvaluationApi, '-CudaDevice', $CudaDevice
         ) -OutputPath (Join-Path $scriptOutputDirectory "eval-$size.json") -LogPath (Join-Path $logDirectory "eval-$size.log")))
     }
 }
@@ -331,6 +334,7 @@ $report = [pscustomobject]@{
         cpu = -not $SkipCpu
         vulkan = -not $SkipVulkan
         cuda = -not $SkipCuda
+        evaluation_api = $EvaluationApi
         evaluation = -not $SkipEvaluation
         contract_tests = -not $SkipContractTests
         model_sizes = @($ModelSizes)
