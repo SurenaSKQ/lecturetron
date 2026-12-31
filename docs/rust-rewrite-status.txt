@@ -523,6 +523,15 @@ Radeon RX 5700 XT Vulkan run in
 reported the adapter explicitly. This closes the live restart case for the
 qualified CPU and AMD Vulkan paths; physical NVIDIA CUDA restart remains open.
 
+2026-12-31 qualification harness evidence: `scripts/qualify_rust.ps1` now has
+an explicit `-IncludeNativeRestart` gate with
+`-NativeRestartComputeApi cpu|vulkan|cuda`. The opt-in CPU run completed the
+dynamic planner checks and a real transcribe.cpp process-loss restart, and its
+single report recorded the same run identity, one completed chunk, zero failed
+chunks, and the pinned model digest. Native restart remains opt-in because it
+terminates a real worker process; CUDA and additional device runs remain open
+until their physical adapters are available.
+
 2026-12-31 packaging evidence: `scripts/check_rust_release.ps1` now accepts
 comma-separated native DLL lists, matching the Windows PowerShell invocation
 that the release checklist documents. A temporary staged CPU/Vulkan bundle

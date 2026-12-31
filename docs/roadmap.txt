@@ -18,7 +18,8 @@ Current order
 3. Complete manual desktop runtime, RTL, keyboard, accessibility, and
    responsive-layout acceptance for the GPUI workspace.
 4. Add crash-injection, restart, atomic-publication, and native in-flight
-   cancellation coverage.
+   cancellation coverage; use `scripts/qualify_rust.ps1 -IncludeNativeRestart`
+   to retain real process-loss evidence beside the other qualification steps.
 5. Expand model/backend families only when their language, timing, quality,
    artifact, and device evidence passes the catalog gate.
 6. Build the transition release with

@@ -64,6 +64,10 @@ CUDA bundle
 * `scripts/qualify_rust.ps1 -EvaluationApi cuda -CudaDevice <index>` runs the
   pinned clean/noisy corpus through transcribe.cpp CUDA; Wavo is intentionally
   excluded because it is not a CUDA adapter in this workspace.
+* `scripts/qualify_rust.ps1 -IncludeNativeRestart -NativeRestartComputeApi
+  <cpu|vulkan|cuda>` records real process-loss restart evidence in the same
+  versioned report. This is an opt-in recovery check and must be run separately
+  for each physical adapter that needs restart evidence.
 
 Evidence rules
 -------------

@@ -19,16 +19,19 @@ param(
     [int]$CudaDevice = 0,
     [ValidateSet('vulkan', 'cuda')]
     [string]$EvaluationApi = 'vulkan',
+    [ValidateSet('cpu', 'vulkan', 'cuda')]
+    [string]$NativeRestartComputeApi = 'vulkan',
     [string]$BuildMetadataPath,
     [switch]$SkipCpu,
     [switch]$SkipVulkan,
     [switch]$SkipCuda,
     [switch]$SkipEvaluation,
-    [switch]$SkipContractTests
+    [switch]$SkipContractTests,
+    [switch]$IncludeNativeRestart
 )
 
 $ErrorActionPreference = 'Stop'
-$scriptVersion = '1.2.0'
+$scriptVersion = '1.3.0'
 $LectureTronExe = [System.IO.Path]::GetFullPath($LectureTronExe)
 $buildMetadata = $null
 if (-not [string]::IsNullOrWhiteSpace($BuildMetadataPath)) {
@@ -340,6 +343,14 @@ if (-not $SkipCuda) {
     ) -OutputPath (Join-Path $scriptOutputDirectory 'cuda.json') -LogPath (Join-Path $logDirectory 'cuda.log')))
 }
 
+if ($IncludeNativeRestart) {
+    $steps.Add((Invoke-QualificationScript -Name "native restart $NativeRestartComputeApi smoke" -ScriptPath (Join-Path $PSScriptRoot 'smoke_native_restart.ps1') -Arguments @(
+        '-LectureTronExe', $LectureTronExe, '-TestDataDirectory', $TestDataDirectory,
+        '-OutputDirectory', (Join-Path $scriptOutputDirectory "native-restart-$NativeRestartComputeApi"),
+        '-ComputeApi', $NativeRestartComputeApi
+    ) -OutputPath (Join-Path $scriptOutputDirectory "native-restart-$NativeRestartComputeApi.json") -LogPath (Join-Path $logDirectory "native-restart-$NativeRestartComputeApi.log")))
+}
+
 if (-not $SkipEvaluation) {
     foreach ($size in $ModelSizes) {
         $steps.Add((Invoke-QualificationScript -Name "Qwen $size $EvaluationApi evaluation" -ScriptPath (Join-Path $PSScriptRoot 'eval_qwen_fleurs.ps1') -Arguments @(
@@ -370,6 +381,8 @@ $report = [pscustomobject]@{
         cpu = -not $SkipCpu
         vulkan = -not $SkipVulkan
         cuda = -not $SkipCuda
+        native_restart = [bool]$IncludeNativeRestart
+        native_restart_compute_api = if ($IncludeNativeRestart) { $NativeRestartComputeApi } else { $null }
         evaluation_api = $EvaluationApi
         evaluation = -not $SkipEvaluation
         contract_tests = -not $SkipContractTests
@@ -383,7 +396,8 @@ $report = [pscustomobject]@{
         'model-window-aware chunking is checked against effective max_seconds',
         'short sources fitting the model window remain one chunk',
         'long sources split into ordered bounded chunks',
-        'cancellation and resume behavior remains covered by a focused regression'
+        'cancellation and resume behavior remains covered by a focused regression',
+        'native process-loss restart is opt-in and records the same run identity'
     )
 }
 $reportPath = Join-Path $runDirectory 'qualification-report.json'

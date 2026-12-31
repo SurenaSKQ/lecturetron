@@ -216,6 +216,9 @@ The current release-qualification harness is
 Vulkan, CUDA smoke, and pinned Persian evaluation checks into a versioned report under
 ignored `tmp/rust-qualification`; use the same harness for NVIDIA CUDA and 4 GB
 qualification when those devices are available.
+Pass `-IncludeNativeRestart -NativeRestartComputeApi cpu|vulkan|cuda` to add
+the real process-loss restart smoke to that report. This option deliberately
+terminates a worker process and is therefore opt-in.
 For CUDA quality runs, pass `-EvaluationApi cuda -CudaDevice <index>`; the
 evaluator selects transcribe.cpp for that API and keeps the same pinned corpus.
 
@@ -299,6 +302,8 @@ same run, and writes the complete evidence under ignored `tmp`:
 
 Use `-ComputeApi cpu` or `-ComputeApi cuda` for the corresponding adapter.
 This smoke is a recovery check, not a quality or hardware-fit benchmark.
+The same check can be included in the versioned qualification report with
+`scripts/qualify_rust.ps1 -IncludeNativeRestart -NativeRestartComputeApi cpu`.
 
 Python projects can be copied into a new Rust project with `project
 import-python`. Audio sources are copied, and the original manifest, transcript
