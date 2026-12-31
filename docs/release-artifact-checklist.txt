@@ -8,7 +8,10 @@ The executable checks can be automated with
 `scripts/check_rust_release.ps1 -BundlePath <staging-directory>`. Add
 `-RequireGui` for a desktop bundle and pass a comma-separated list such as
 `-NativeDll transcribe.dll,ggml-vulkan.dll` when a feature build requires
-specific native libraries.
+specific native libraries. Add `-OfflineArtifact <path> -OfflineVariant
+<catalog-id>` when a pinned local artifact is available; the checker will
+install it into a temporary model directory and require a verified second
+install to reuse the published target.
 
 CPU bundle
 ----------

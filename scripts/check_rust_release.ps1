@@ -6,7 +6,11 @@ param(
 
     [switch]$RequireGui,
 
-    [string[]]$NativeDll = @()
+    [string[]]$NativeDll = @(),
+
+    [string]$OfflineArtifact,
+
+    [string]$OfflineVariant
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +33,10 @@ $nativeDllNames = @(
         ForEach-Object { $_.Trim() } |
         Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
 )
+
+if ([string]::IsNullOrWhiteSpace($OfflineArtifact) -xor [string]::IsNullOrWhiteSpace($OfflineVariant)) {
+    throw 'OfflineArtifact and OfflineVariant must be supplied together.'
+}
 
 Require-File 'lecturetron.exe'
 Require-File 'LICENSE'
@@ -73,6 +81,40 @@ if ($LASTEXITCODE -ne 0 -or $installHelp -notmatch 'ARTIFACT') {
     throw "The release CLI does not expose offline model installation."
 }
 
+$offlineInstall = 'not_requested'
+if (-not [string]::IsNullOrWhiteSpace($OfflineArtifact)) {
+    $artifact = [System.IO.Path]::GetFullPath($OfflineArtifact)
+    if (-not (Test-Path -LiteralPath $artifact -PathType Leaf)) {
+        throw "Offline model artifact does not exist: $artifact"
+    }
+    $modelsDirectory = Join-Path $env:TEMP ("lecturetron-release-models-{0}" -f ([guid]::NewGuid()))
+    $firstJsonPath = Join-Path $env:TEMP ("lecturetron-model-install-first-{0}.json" -f ([guid]::NewGuid()))
+    $secondJsonPath = Join-Path $env:TEMP ("lecturetron-model-install-second-{0}.json" -f ([guid]::NewGuid()))
+    try {
+        New-Item -ItemType Directory -Force -Path $modelsDirectory | Out-Null
+        & $cli '--json' 'models' 'install' $OfflineVariant $artifact '--models-dir' $modelsDirectory *> $firstJsonPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "The release CLI could not install the offline artifact for $OfflineVariant."
+        }
+        $firstInstall = Get-Content -LiteralPath $firstJsonPath -Raw | ConvertFrom-Json
+        if ($firstInstall.schema_version -ne 1 -or $firstInstall.result.kind -ne 'model_artifact') {
+            throw 'The first offline model installation response has an unexpected schema.'
+        }
+        & $cli '--json' 'models' 'install' $OfflineVariant $artifact '--models-dir' $modelsDirectory *> $secondJsonPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "The release CLI could not reuse the offline artifact for $OfflineVariant."
+        }
+        $secondInstall = Get-Content -LiteralPath $secondJsonPath -Raw | ConvertFrom-Json
+        if ($secondInstall.result.data.reused_existing -ne $true) {
+            throw 'The second offline model installation did not report verified reuse.'
+        }
+        $offlineInstall = 'passed'
+    }
+    finally {
+        Remove-Item -LiteralPath $modelsDirectory, $firstJsonPath, $secondJsonPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $attributionsJsonPath = Join-Path $env:TEMP ("lecturetron-model-attributions-{0}.json" -f ([guid]::NewGuid()))
 try {
     & $cli '--json' 'models' 'licenses' *> $attributionsJsonPath
@@ -98,5 +140,6 @@ finally {
     native_dlls_checked = @($nativeDllNames)
     model_catalog = 'passed'
     offline_install_help = 'passed'
+    offline_install = $offlineInstall
     model_attributions = 'passed'
 } | ConvertTo-Json -Compress

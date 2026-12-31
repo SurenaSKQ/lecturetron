@@ -531,6 +531,18 @@ passed the checker with the GUI executable, `transcribe.dll`,
 offline install help. This validates the local artifact gate; clean-machine
 installation and runtime packaging remain open M6 work.
 
+The same checker now has an optional artifact-backed offline-install gate. When
+`-OfflineArtifact` and `-OfflineVariant` are supplied, it performs two installs
+in a temporary model directory and requires the second result to report
+verified reuse. This keeps the default bundle check network-free and cheap
+while making the release checklist able to prove the actual install path.
+
+2026-12-31 artifact-backed packaging evidence: the staged CPU/Vulkan bundle
+passed `scripts/check_rust_release.ps1` with the pinned Qwen3-ASR 0.6B artifact
+and `transcribe-qwen3-asr-0.6b-q8_0`. The first offline install verified and
+published the artifact; the second reported verified reuse. The generated
+report marked `offline_install: passed`.
+
 2026-12-31 evidence: `lecturetron-project` now forces a persistence failure
 after the first engine segment write by using an out-of-range timestamp in a
 later segment. The transaction leaves no chunk row, engine segment, or updated
