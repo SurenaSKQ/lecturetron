@@ -552,6 +552,11 @@ offline-install evidence. This closes the local reproducible staging gate;
 clean-machine runtime installation and external Vulkan/CUDA prerequisites
 remain release documentation work.
 
+The staging command now also generates `model-attributions.json` from the
+staged CLI, includes it in the manifest, and requires the checker to validate
+its catalog schema. This keeps the release bundle's model attribution evidence
+beside the binaries rather than leaving it as an untracked manual artifact.
+
 2026-12-31 evidence: `lecturetron-project` now forces a persistence failure
 after the first engine segment write by using an out-of-range timestamp in a
 later segment. The transaction leaves no chunk row, engine segment, or updated

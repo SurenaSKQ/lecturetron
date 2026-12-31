@@ -44,6 +44,7 @@ Require-File 'NOTICE'
 Require-File 'README.txt'
 Require-File 'docs/release-artifact-checklist.txt'
 Require-File 'release-manifest.json'
+Require-File 'model-attributions.json'
 
 if ($RequireGui) {
     Require-File 'lecturetron-gui.exe'
@@ -62,6 +63,11 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
 $manifest = Get-Content -LiteralPath (Join-Path $bundle 'release-manifest.json') -Raw | ConvertFrom-Json
 if ($manifest.schema_version -ne 1 -or [string]::IsNullOrWhiteSpace($manifest.version)) {
     throw 'The release manifest has an unexpected schema.'
+}
+
+$bundledAttributions = Get-Content -LiteralPath (Join-Path $bundle 'model-attributions.json') -Raw | ConvertFrom-Json
+if ($bundledAttributions.schema_version -ne 1 -or $bundledAttributions.result.kind -ne 'model_attributions') {
+    throw 'The bundled model attribution inventory has an unexpected schema.'
 }
 if ($manifest.version -ne $version) {
     throw "The release manifest version '$($manifest.version)' does not match '$version'."

@@ -86,6 +86,22 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($version)) {
     throw 'The staged CLI did not respond to --version.'
 }
 
+$attributionTemp = Join-Path $env:TEMP ("lecturetron-stage-attributions-{0}.json" -f ([guid]::NewGuid()))
+try {
+    & (Join-Path $output 'lecturetron.exe') '--json' 'models' 'licenses' *> $attributionTemp
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The staged CLI could not emit model attributions.'
+    }
+    $attributions = Get-Content -LiteralPath $attributionTemp -Raw | ConvertFrom-Json
+    if ($attributions.schema_version -ne 1 -or $attributions.result.kind -ne 'model_attributions') {
+        throw 'The staged model attribution response has an unexpected schema.'
+    }
+    $files.Add((Copy-BundleFile $attributionTemp 'model-attributions.json'))
+}
+finally {
+    Remove-Item -LiteralPath $attributionTemp -Force -ErrorAction SilentlyContinue
+}
+
 $manifest = [ordered]@{
     schema_version = 1
     generated_at = (Get-Date).ToUniversalTime().ToString('o')

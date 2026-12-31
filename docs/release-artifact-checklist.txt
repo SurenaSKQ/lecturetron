@@ -26,6 +26,8 @@ CPU bundle
 * `LICENSE`, `NOTICE`, `README.txt`, and this checklist are included.
 * `release-manifest.json` records the bundle version, feature set, and SHA-256
   for every staged file.
+* `model-attributions.json` is archived with the bundle and matches the
+  catalog schema emitted by the staged CLI.
 * Native DLLs emitted by the enabled adapter features sit beside the
   executables.
 * `lecturetron models --json` exits successfully without network access.
