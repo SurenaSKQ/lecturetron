@@ -22,6 +22,9 @@ when the corresponding external runtime is available. Add
 `-RuntimeSmokeCleanEnvironment` to clear Vulkan/CUDA SDK variables and remove
 toolkit paths while the staged process runs, proving that the bundle does not
 depend on a developer build environment.
+Add `-InstallSmokeAudio <short-audio> -InstallSmokeModel <verified-model>` to
+copy the bundle to a fresh install directory and run the same clean-environment
+smoke from the relocated files.
 Add `-PythonImportSmokeAudio <short-audio>` to run the packaged Python import
 smoke in the same report and require a preserved source plus compatibility
 archive.
@@ -57,6 +60,8 @@ CPU bundle
   including a persisted output revision.
 * The same smoke with `-CleanEnvironment` completes without `VULKAN_SDK`,
   `CUDA_PATH`, or toolkit entries in the child process environment.
+* The relocated install smoke completes from a copied bundle without referring
+  to the original staging directory.
 * `scripts/smoke_python_import.ps1 -BundlePath <staging-directory>
   -AudioPath <short-audio>` imports a minimal Python project through the
   staged CLI, preserves the source bytes, and archives the legacy files.

@@ -653,6 +653,13 @@ the first offline installation to report a fresh publication, a SHA-256 digest,
 and an existing target file before it tests verified reuse on the second
 installation. The transition-bundle audit passes both phases.
 
+2026-12-31 relocated-install evidence: added `smoke_release_install.ps1` and
+the optional checker inputs `-InstallSmokeAudio`/`-InstallSmokeModel`. A copied
+13-file transition bundle ran the CPU smoke from its new directory, published
+one bounded-chunk revision, and passed the clean-environment assertions. This
+proves relocation independence from the original staging path; installer UX
+and a separate machine remain final M6 checks.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence

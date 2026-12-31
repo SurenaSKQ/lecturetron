@@ -20,6 +20,16 @@ param(
 
     [switch]$RuntimeSmokeCleanEnvironment,
 
+    [string]$InstallSmokeAudio,
+
+    [string]$InstallSmokeModel,
+
+    [ValidateSet('cpu', 'vulkan', 'cuda')]
+    [string]$InstallSmokeComputeApi = 'cpu',
+
+    [ValidateRange(0, 16)]
+    [int]$InstallSmokeCudaDevice = 0,
+
     [ValidateSet('cpu', 'vulkan', 'cuda')]
     [string]$RuntimeSmokeComputeApi = 'cpu',
 
@@ -62,6 +72,9 @@ if ([string]::IsNullOrWhiteSpace($OfflineArtifact) -xor [string]::IsNullOrWhiteS
 }
 if ([string]::IsNullOrWhiteSpace($RuntimeSmokeAudio) -xor [string]::IsNullOrWhiteSpace($RuntimeSmokeModel)) {
     throw 'RuntimeSmokeAudio and RuntimeSmokeModel must be supplied together.'
+}
+if ([string]::IsNullOrWhiteSpace($InstallSmokeAudio) -xor [string]::IsNullOrWhiteSpace($InstallSmokeModel)) {
+    throw 'InstallSmokeAudio and InstallSmokeModel must be supplied together.'
 }
 
 Require-File 'lecturetron.exe'
@@ -273,6 +286,40 @@ if (-not [string]::IsNullOrWhiteSpace($PythonImportSmokeAudio)) {
     }
 }
 
+$installSmoke = 'not_requested'
+$installSmokeData = $null
+if (-not [string]::IsNullOrWhiteSpace($InstallSmokeAudio)) {
+    $smokeScript = Join-Path $PSScriptRoot 'smoke_release_install.ps1'
+    $smokeOutputPath = Join-Path $env:TEMP ("lecturetron-install-smoke-{0}.json" -f ([guid]::NewGuid()))
+    $smokeErrorPath = Join-Path $env:TEMP ("lecturetron-install-smoke-{0}.log" -f ([guid]::NewGuid()))
+    try {
+        $smokeArguments = @(
+            '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $smokeScript,
+            '-BundlePath', $bundle,
+            '-AudioPath', ([System.IO.Path]::GetFullPath($InstallSmokeAudio)),
+            '-ModelArtifact', ([System.IO.Path]::GetFullPath($InstallSmokeModel)),
+            '-ComputeApi', $InstallSmokeComputeApi
+        )
+        if ($InstallSmokeComputeApi -eq 'cuda') {
+            $smokeArguments += @('-CudaDevice', [string]$InstallSmokeCudaDevice)
+        }
+        & powershell @smokeArguments 1> $smokeOutputPath 2> $smokeErrorPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "The relocated install smoke failed; inspect $smokeErrorPath."
+        }
+        $installSmokeData = Get-Content -LiteralPath $smokeOutputPath -Raw | ConvertFrom-Json
+        if ($installSmokeData.schema_version -ne 1 -or
+            $installSmokeData.runtime_smoke.state -ne 'complete' -or
+            $installSmokeData.runtime_smoke.clean_environment -ne $true) {
+            throw 'The relocated install smoke returned an unexpected report.'
+        }
+        $installSmoke = 'passed'
+    }
+    finally {
+        Remove-Item -LiteralPath $smokeOutputPath, $smokeErrorPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $attributionsJsonPath = Join-Path $env:TEMP ("lecturetron-model-attributions-{0}.json" -f ([guid]::NewGuid()))
 try {
     & $cli '--json' 'models' 'licenses' *> $attributionsJsonPath
@@ -306,6 +353,8 @@ finally {
     runtime_smoke = $runtimeSmoke
     runtime_smoke_clean_environment = [bool]$RuntimeSmokeCleanEnvironment
     runtime_smoke_data = $runtimeSmokeData
+    install_smoke = $installSmoke
+    install_smoke_data = $installSmokeData
     python_import_smoke = $pythonImportSmoke
     python_import_smoke_data = $pythonImportSmokeData
 } | ConvertTo-Json -Compress

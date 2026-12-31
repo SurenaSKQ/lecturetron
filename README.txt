@@ -300,6 +300,9 @@ same report. The default runtime smoke API is CPU; select Vulkan or CUDA with
 `-RuntimeSmokeComputeApi` when that runtime is available. Add
 `-RuntimeSmokeCleanEnvironment` to clear developer Vulkan/CUDA SDK variables
 and toolkit PATH entries during the smoke.
+Add `-InstallSmokeAudio path\to\short.wav -InstallSmokeModel path\to\model.gguf`
+to copy the bundle to a fresh install directory and run the clean-environment
+smoke from the relocated files.
 Add `-PythonImportSmokeAudio path\to\short.wav` to include the packaged
 Python-project import compatibility check in the same report.
 
