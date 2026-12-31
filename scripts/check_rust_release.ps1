@@ -23,6 +23,13 @@ function Require-File([string]$RelativePath) {
     }
 }
 
+$nativeDllNames = @(
+    $NativeDll |
+        ForEach-Object { $_ -split ',' } |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+)
+
 Require-File 'lecturetron.exe'
 Require-File 'LICENSE'
 Require-File 'NOTICE'
@@ -33,7 +40,7 @@ if ($RequireGui) {
     Require-File 'lecturetron-gui.exe'
 }
 
-foreach ($dll in $NativeDll) {
+foreach ($dll in $nativeDllNames) {
     Require-File $dll
 }
 
@@ -88,7 +95,7 @@ finally {
     bundle = $bundle
     version = $version
     gui_required = [bool]$RequireGui
-    native_dlls_checked = @($NativeDll)
+    native_dlls_checked = @($nativeDllNames)
     model_catalog = 'passed'
     offline_install_help = 'passed'
     model_attributions = 'passed'

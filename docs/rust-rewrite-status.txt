@@ -523,6 +523,14 @@ Radeon RX 5700 XT Vulkan run in
 reported the adapter explicitly. This closes the live restart case for the
 qualified CPU and AMD Vulkan paths; physical NVIDIA CUDA restart remains open.
 
+2026-12-31 packaging evidence: `scripts/check_rust_release.ps1` now accepts
+comma-separated native DLL lists, matching the Windows PowerShell invocation
+that the release checklist documents. A temporary staged CPU/Vulkan bundle
+passed the checker with the GUI executable, `transcribe.dll`,
+`ggml-vulkan.dll`, offline model catalog, model attribution inventory, and
+offline install help. This validates the local artifact gate; clean-machine
+installation and runtime packaging remain open M6 work.
+
 2026-12-31 evidence: `lecturetron-project` now forces a persistence failure
 after the first engine segment write by using an out-of-range timestamp in a
 later segment. The transaction leaves no chunk row, engine segment, or updated
