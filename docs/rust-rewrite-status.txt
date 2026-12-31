@@ -628,6 +628,14 @@ release checker passed the manifest, native-runtime, catalog, attribution, and
 clean-environment runtime gates. This is local staged evidence; a separate
 clean-machine installation remains an M6 release gate.
 
+2026-12-31 transition-bundle audit: a freshly staged Vulkan bundle passed one
+combined `check_rust_release.ps1` invocation with GUI, required native runtime,
+offline model installation and verified reuse, clean-environment CPU inference,
+packaged Python import, and attribution checks. The import smoke preserved the
+legacy manifest/audio hashes and archived the legacy project files. This closes
+the local transition-bundle audit; external clean-machine installation and
+physical GPU qualification remain separate release gates.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence
