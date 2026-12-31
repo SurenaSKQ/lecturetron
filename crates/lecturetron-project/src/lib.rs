@@ -2474,24 +2474,20 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
             supported: CURRENT_SCHEMA_VERSION,
         });
     }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if version == 0 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(SCHEMA_V1)?;
         transaction.pragma_update(None, "user_version", 1)?;
-        transaction.commit()?;
         version = 1;
     }
     if version == 1 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
             "ALTER TABLE projects ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}';",
         )?;
         transaction.pragma_update(None, "user_version", 2)?;
-        transaction.commit()?;
         version = 2;
     }
     if version == 2 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
             "CREATE TABLE revision_edit_commands (\
                 id INTEGER PRIMARY KEY AUTOINCREMENT,\
@@ -2506,39 +2502,31 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
                 ON revision_edit_commands(revision_id, id);",
         )?;
         transaction.pragma_update(None, "user_version", 3)?;
-        transaction.commit()?;
         version = 3;
     }
     if version == 3 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
             "ALTER TABLE runs ADD COLUMN range_start_ms INTEGER;\
             ALTER TABLE runs ADD COLUMN range_end_ms INTEGER;",
         )?;
         transaction.pragma_update(None, "user_version", 4)?;
-        transaction.commit()?;
         version = 4;
     }
     if version == 4 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_path TEXT;")?;
         transaction.pragma_update(None, "user_version", 5)?;
-        transaction.commit()?;
         version = 5;
     }
     if version == 5 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_digest TEXT;")?;
         transaction.pragma_update(None, "user_version", 6)?;
-        transaction.commit()?;
         version = 6;
     }
     if version == 6 {
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN engine_capabilities_json TEXT;")?;
         transaction.pragma_update(None, "user_version", 7)?;
-        transaction.commit()?;
     }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -2965,6 +2953,96 @@ mod tests {
             .expect("project row remains readable");
         assert_eq!(version, 1);
         assert_eq!(name, "Migration fixture");
+    }
+
+    #[test]
+    fn failed_late_schema_migration_rolls_back_all_prior_upgrade_steps() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let path = root.path().join("late-migration-failure-project");
+        fs::create_dir_all(&path).expect("project directory");
+        let db_path = path.join(DATABASE_NAME);
+        let connection = Connection::open(&db_path).expect("database opens");
+        connection
+            .execute_batch(SCHEMA_V1)
+            .expect("schema-one schema is created");
+        connection
+            .execute(
+                "INSERT INTO projects(id, name, title, language, state, created_at, updated_at) \
+                 VALUES('project-late-failure', 'Late migration fixture', 'Late migration fixture', 'fa', 'ready', 10, 10)",
+                [],
+            )
+            .expect("project row is inserted");
+        connection
+            .execute(
+                "ALTER TABLE runs ADD COLUMN engine_capabilities_json TEXT",
+                [],
+            )
+            .expect("late migration column is pre-created");
+        connection
+            .pragma_update(None, "user_version", 1)
+            .expect("schema-one version is recorded");
+        drop(connection);
+
+        assert!(matches!(
+            ProjectStore::open(&path),
+            Err(ProjectError::Database(_))
+        ));
+
+        let connection = Connection::open(&db_path).expect("database remains readable");
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version remains readable");
+        let name: String = connection
+            .query_row(
+                "SELECT name FROM projects WHERE id='project-late-failure'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("project row remains readable");
+        let columns = {
+            let mut statement = connection
+                .prepare("PRAGMA table_info(runs)")
+                .expect("runs columns are readable");
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("runs columns query succeeds")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("runs columns collect")
+        };
+        let tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='revision_edit_commands'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("migration table lookup succeeds");
+
+        assert_eq!(version, 1);
+        assert_eq!(name, "Late migration fixture");
+        assert!(!columns.iter().any(|column| column == "range_start_ms"));
+        assert!(!columns.iter().any(|column| column == "range_end_ms"));
+        assert!(!columns.iter().any(|column| column == "model_artifact_path"));
+        assert!(
+            !columns
+                .iter()
+                .any(|column| column == "model_artifact_digest")
+        );
+        assert!(
+            columns
+                .iter()
+                .any(|column| column == "engine_capabilities_json")
+        );
+        assert_eq!(tables, 0);
+        assert!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='config_json'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("project columns lookup succeeds")
+                == 0
+        );
     }
 
     #[test]

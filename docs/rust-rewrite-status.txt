@@ -329,6 +329,12 @@ suite passes 28 tests; full workspace tests, strict Clippy, formatting, and
 coverage but does not close process-level crash injection or live native
 adapter restart coverage.
 
+2026-12-31 migration evidence: schema upgrades now run the entire version
+chain inside one immediate SQLite transaction. A regression pre-creates the
+final migration column so the upgrade fails only after earlier steps would
+have run; reopening the database confirms it remains at schema version 1 with
+none of those earlier changes committed. The project suite passes 29 tests.
+
 Milestone decision rules
 ========================
 
