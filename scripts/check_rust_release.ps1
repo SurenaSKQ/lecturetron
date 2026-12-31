@@ -10,7 +10,17 @@ param(
 
     [string]$OfflineArtifact,
 
-    [string]$OfflineVariant
+    [string]$OfflineVariant,
+
+    [string]$RuntimeSmokeAudio,
+
+    [string]$RuntimeSmokeModel,
+
+    [ValidateSet('cpu', 'vulkan', 'cuda')]
+    [string]$RuntimeSmokeComputeApi = 'cpu',
+
+    [ValidateRange(0, 16)]
+    [int]$RuntimeSmokeCudaDevice = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,6 +46,9 @@ $nativeDllNames = @(
 
 if ([string]::IsNullOrWhiteSpace($OfflineArtifact) -xor [string]::IsNullOrWhiteSpace($OfflineVariant)) {
     throw 'OfflineArtifact and OfflineVariant must be supplied together.'
+}
+if ([string]::IsNullOrWhiteSpace($RuntimeSmokeAudio) -xor [string]::IsNullOrWhiteSpace($RuntimeSmokeModel)) {
+    throw 'RuntimeSmokeAudio and RuntimeSmokeModel must be supplied together.'
 }
 
 Require-File 'lecturetron.exe'
@@ -147,6 +160,37 @@ if (-not [string]::IsNullOrWhiteSpace($OfflineArtifact)) {
     }
 }
 
+$runtimeSmoke = 'not_requested'
+$runtimeSmokeData = $null
+if (-not [string]::IsNullOrWhiteSpace($RuntimeSmokeAudio)) {
+    $smokeScript = Join-Path $PSScriptRoot 'smoke_release_bundle.ps1'
+    $smokeOutputPath = Join-Path $env:TEMP ("lecturetron-runtime-smoke-{0}.json" -f ([guid]::NewGuid()))
+    $smokeErrorPath = Join-Path $env:TEMP ("lecturetron-runtime-smoke-{0}.log" -f ([guid]::NewGuid()))
+    try {
+        $smokeArguments = @(
+            '-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $smokeScript,
+            '-BundlePath', $bundle, '-AudioPath', ([System.IO.Path]::GetFullPath($RuntimeSmokeAudio)),
+            '-ModelArtifact', ([System.IO.Path]::GetFullPath($RuntimeSmokeModel)),
+            '-ComputeApi', $RuntimeSmokeComputeApi
+        )
+        if ($RuntimeSmokeComputeApi -eq 'cuda') {
+            $smokeArguments += @('-CudaDevice', [string]$RuntimeSmokeCudaDevice)
+        }
+        & powershell @smokeArguments 1> $smokeOutputPath 2> $smokeErrorPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "The staged runtime smoke failed; inspect $smokeErrorPath."
+        }
+        $runtimeSmokeData = Get-Content -LiteralPath $smokeOutputPath -Raw | ConvertFrom-Json
+        if ($runtimeSmokeData.schema_version -ne 1 -or $runtimeSmokeData.state -ne 'complete') {
+            throw 'The staged runtime smoke returned an unexpected report.'
+        }
+        $runtimeSmoke = 'passed'
+    }
+    finally {
+        Remove-Item -LiteralPath $smokeOutputPath, $smokeErrorPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $attributionsJsonPath = Join-Path $env:TEMP ("lecturetron-model-attributions-{0}.json" -f ([guid]::NewGuid()))
 try {
     & $cli '--json' 'models' 'licenses' *> $attributionsJsonPath
@@ -175,4 +219,6 @@ finally {
     offline_install_help = 'passed'
     offline_install = $offlineInstall
     model_attributions = 'passed'
+    runtime_smoke = $runtimeSmoke
+    runtime_smoke_data = $runtimeSmokeData
 } | ConvertTo-Json -Compress

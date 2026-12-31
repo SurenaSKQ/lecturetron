@@ -550,6 +550,12 @@ SHA-256 values are recorded in the generated report under ignored
 execution; clean-machine installation and external GPU runtime prerequisites
 remain open.
 
+The release checker now accepts `-RuntimeSmokeAudio` and
+`-RuntimeSmokeModel` and embeds the staged-runtime report as
+`runtime_smoke_data`. A single checker invocation passed the manifest,
+catalog, offline install/reuse, attribution, and real CPU inference gates for
+the same staged bundle.
+
 The same checker now has an optional artifact-backed offline-install gate. When
 `-OfflineArtifact` and `-OfflineVariant` are supplied, it performs two installs
 in a temporary model directory and requires the second result to report

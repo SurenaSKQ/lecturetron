@@ -294,6 +294,11 @@ Stage a release bundle with a hash manifest after building:
   powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/stage_rust_release.ps1 -OutputDirectory tmp\release-stage -IncludeGui -ComputeApi vulkan -BuildMetadataPath tmp\rust-native-build.json
   powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/check_rust_release.ps1 -BundlePath tmp\release-stage -RequireGui -OfflineArtifact path\to\model.gguf -OfflineVariant transcribe-qwen3-asr-0.6b-q8_0
 
+Add `-RuntimeSmokeAudio path\to\short.wav -RuntimeSmokeModel
+path\to\model.gguf` to the checker to require a real staged inference in the
+same report. The default runtime smoke API is CPU; select Vulkan or CUDA with
+`-RuntimeSmokeComputeApi` when that runtime is available.
+
 Run one real artifact-backed CPU inference directly from the staged bundle:
 
   powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/smoke_release_bundle.ps1 -BundlePath tmp\release-stage -AudioPath path\to\short.wav -ModelArtifact path\to\model.gguf -ComputeApi cpu

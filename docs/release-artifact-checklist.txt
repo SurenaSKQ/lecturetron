@@ -12,6 +12,11 @@ specific native libraries. Add `-OfflineArtifact <path> -OfflineVariant
 <catalog-id>` when a pinned local artifact is available; the checker will
 install it into a temporary model directory and require a verified second
 install to reuse the published target.
+Add `-RuntimeSmokeAudio <short-audio> -RuntimeSmokeModel <verified-model>` to
+run `scripts/smoke_release_bundle.ps1` from the checker and require a real
+completed inference through the staged executable and native runtime. The
+default runtime smoke API is CPU; use `-RuntimeSmokeComputeApi vulkan|cuda`
+when the corresponding external runtime is available.
 
 Use `scripts/stage_rust_release.ps1 -OutputDirectory <staging-directory>` to
 assemble the bundle and write `release-manifest.json`. Add `-IncludeGui`,
