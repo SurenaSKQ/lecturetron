@@ -1125,6 +1125,19 @@ impl ProjectStore {
         chunk: ChunkSave<'_>,
         oom_retry_count: u32,
     ) -> Result<(), ProjectError> {
+        self.save_chunk_with_oom_retries_and_hook(run_id, chunk, oom_retry_count, || Ok(()))
+    }
+
+    fn save_chunk_with_oom_retries_and_hook<F>(
+        &mut self,
+        run_id: &RunId,
+        chunk: ChunkSave<'_>,
+        oom_retry_count: u32,
+        mut after_segment_insert: F,
+    ) -> Result<(), ProjectError>
+    where
+        F: FnMut() -> Result<(), ProjectError>,
+    {
         if !chunk.start_seconds.is_finite()
             || !chunk.end_seconds.is_finite()
             || chunk.start_seconds < 0.0
@@ -1222,6 +1235,7 @@ impl ProjectStore {
                     payload
                 ],
             )?;
+            after_segment_insert()?;
         }
         transaction.execute(
             "UPDATE runs SET chunks_total = MAX(chunks_total, ?1), \
@@ -2787,6 +2801,7 @@ fn hash_reader(reader: &mut impl Read) -> Result<(String, u64), ProjectError> {
 mod tests {
     use super::*;
     use lecturetron_domain::{SegmentId, Word};
+    use std::process::Command;
 
     #[test]
     fn creation_publishes_a_complete_versioned_project() {
@@ -2856,6 +2871,146 @@ mod tests {
 
         assert_eq!(removed, 1);
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn process_crash_helper_chunk_publication() {
+        let Ok(project_path) = std::env::var("LECTURETRON_CHUNK_CRASH_PROJECT") else {
+            return;
+        };
+        let run_id =
+            RunId::new(std::env::var("LECTURETRON_CHUNK_CRASH_RUN").expect("crash helper run ID"))
+                .expect("run ID");
+        let mut store = ProjectStore::open(Path::new(&project_path)).expect("project opens");
+        let segments = [
+            Segment {
+                id: SegmentId::new("child-crash-segment-1").expect("segment ID"),
+                start_seconds: 0.0,
+                end_seconds: 1.0,
+                text: "first".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+            Segment {
+                id: SegmentId::new("child-crash-segment-2").expect("segment ID"),
+                start_seconds: 1.0,
+                end_seconds: 2.0,
+                text: "second".to_owned(),
+                language_tag: Some("en".to_owned()),
+                speaker: None,
+                confidence: None,
+                words: Vec::new(),
+            },
+        ];
+
+        let _ = store.save_chunk_with_oom_retries_and_hook(
+            &run_id,
+            ChunkSave {
+                ordinal: 0,
+                start_seconds: 0.0,
+                end_seconds: 2.0,
+                segments: &segments,
+                elapsed_ms: 10,
+                error: None,
+                cache_key: "child-crash-key",
+            },
+            0,
+            || panic!("simulated process loss during chunk publication"),
+        );
+    }
+
+    #[test]
+    fn chunk_publication_recovery_survives_a_child_process_termination() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let project = ProjectStore::create(root.path(), "Chunk child crash").expect("project");
+        let mut store = ProjectStore::open(&project.path).expect("project opens");
+        let run_id = store
+            .start_run(RunStart {
+                profile: Some("balanced"),
+                model_id: Some("fixture-model"),
+                model_artifact_path: None,
+                engine_id: Some("fixture-engine"),
+                actual_device_json: Some("{\"api\":\"cpu\"}"),
+                effective_config_json: "{}",
+                source_digest: "child-crash-source",
+                plan_fingerprint: "child-crash-plan",
+            })
+            .expect("run starts");
+        drop(store);
+
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "tests::process_crash_helper_chunk_publication",
+                "--nocapture",
+            ])
+            .env("LECTURETRON_CHUNK_CRASH_PROJECT", &project.path)
+            .env("LECTURETRON_CHUNK_CRASH_RUN", run_id.as_str())
+            .output()
+            .expect("spawn chunk crash helper");
+        assert!(
+            !child.status.success(),
+            "the child must terminate at the simulated process loss: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        let mut store = ProjectStore::open(&project.path).expect("project reopens");
+        assert!(
+            store
+                .chunk_transcripts(&run_id)
+                .expect("chunk transcripts")
+                .is_empty()
+        );
+        assert_eq!(
+            store.engine_segment_count(&run_id).expect("segment count"),
+            0
+        );
+        let persisted_run = store
+            .runs()
+            .expect("runs load")
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .expect("run remains");
+        assert_eq!(persisted_run.state, "running");
+        assert_eq!(persisted_run.chunks_done, 0);
+
+        let retry_segment = Segment {
+            id: SegmentId::new("retry-after-child-crash").expect("segment ID"),
+            start_seconds: 0.0,
+            end_seconds: 1.0,
+            text: "retry".to_owned(),
+            language_tag: Some("en".to_owned()),
+            speaker: None,
+            confidence: None,
+            words: Vec::new(),
+        };
+        store
+            .save_chunk(
+                &run_id,
+                ChunkSave {
+                    ordinal: 0,
+                    start_seconds: 0.0,
+                    end_seconds: 1.0,
+                    segments: std::slice::from_ref(&retry_segment),
+                    elapsed_ms: 20,
+                    error: None,
+                    cache_key: "retry-after-child-crash",
+                },
+            )
+            .expect("same run retries after process loss");
+        assert_eq!(
+            store
+                .chunk_transcripts(&run_id)
+                .expect("retry transcript")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.engine_segment_count(&run_id).expect("retry segments"),
+            1
+        );
     }
 
     #[test]
