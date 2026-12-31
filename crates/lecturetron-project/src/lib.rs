@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lecturetron_domain::{ExportId, ProjectId, RevisionId, RunId, Segment, SegmentId, SourceId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 const DATABASE_NAME: &str = "project.sqlite3";
 const CURRENT_SCHEMA_VERSION: u32 = 7;
+const STAGING_RECOVERY_AGE: Duration = Duration::from_secs(60 * 60);
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE projects (
@@ -428,6 +429,7 @@ impl ProjectStore {
         }
         let root = root.as_ref();
         fs::create_dir_all(root)?;
+        recover_stale_project_staging(root)?;
         let id = Uuid::new_v4().to_string();
         let project_id = ProjectId::new(id.clone()).ok_or(ProjectError::InvalidIdentifier)?;
         let staging = root.join(format!(".creating-{id}"));
@@ -483,6 +485,7 @@ impl ProjectStore {
         if !root.is_dir() {
             return Ok(Vec::new());
         }
+        recover_stale_project_staging(root)?;
         let mut projects = Vec::new();
         for entry in fs::read_dir(root)? {
             let path = entry?.path();
@@ -2419,6 +2422,42 @@ impl Drop for StagingDirGuard {
     }
 }
 
+fn recover_stale_project_staging(root: &Path) -> Result<usize, ProjectError> {
+    recover_stale_project_staging_at(root, SystemTime::now(), STAGING_RECOVERY_AGE)
+}
+
+fn recover_stale_project_staging_at(
+    root: &Path,
+    now: SystemTime,
+    max_age: Duration,
+) -> Result<usize, ProjectError> {
+    let mut removed = 0usize;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_dir()
+            || !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".creating-")
+        {
+            continue;
+        }
+        let Ok(modified) = entry.metadata()?.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .ok()
+            .is_some_and(|age| age >= max_age)
+        {
+            fs::remove_dir_all(path)?;
+            removed = removed.saturating_add(1);
+        }
+    }
+    Ok(removed)
+}
+
 fn open_connection(path: &Path) -> Result<Connection, ProjectError> {
     let connection = Connection::open(path)?;
     connection.pragma_update(None, "foreign_keys", true)?;
@@ -2810,6 +2849,25 @@ mod tests {
             0,
             "an interrupted create must not leave a visible staging directory"
         );
+    }
+
+    #[test]
+    fn project_discovery_reclaims_stale_staging_after_process_loss() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let staging = root.path().join(".creating-lost-process");
+        fs::create_dir_all(staging.join("audio")).expect("create stale staging");
+        fs::write(staging.join("audio").join("partial.bin"), b"partial")
+            .expect("write stale payload");
+
+        let removed = recover_stale_project_staging_at(
+            root.path(),
+            SystemTime::now() + Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .expect("recover stale staging");
+
+        assert_eq!(removed, 1);
+        assert!(!staging.exists());
     }
 
     #[test]
