@@ -2502,6 +2502,16 @@ fn open_connection(path: &Path) -> Result<Connection, ProjectError> {
 }
 
 fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
+    migrate_with_hook(connection, |_| Ok(()))
+}
+
+fn migrate_with_hook<F>(
+    connection: &mut Connection,
+    mut after_version: F,
+) -> Result<(), ProjectError>
+where
+    F: FnMut(u32) -> Result<(), ProjectError>,
+{
     let mut version: u32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > CURRENT_SCHEMA_VERSION {
         return Err(ProjectError::NewerSchema {
@@ -2514,6 +2524,7 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         transaction.execute_batch(SCHEMA_V1)?;
         transaction.pragma_update(None, "user_version", 1)?;
         version = 1;
+        after_version(version)?;
     }
     if version == 1 {
         transaction.execute_batch(
@@ -2521,6 +2532,7 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         )?;
         transaction.pragma_update(None, "user_version", 2)?;
         version = 2;
+        after_version(version)?;
     }
     if version == 2 {
         transaction.execute_batch(
@@ -2538,6 +2550,7 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         )?;
         transaction.pragma_update(None, "user_version", 3)?;
         version = 3;
+        after_version(version)?;
     }
     if version == 3 {
         transaction.execute_batch(
@@ -2546,20 +2559,24 @@ fn migrate(connection: &mut Connection) -> Result<(), ProjectError> {
         )?;
         transaction.pragma_update(None, "user_version", 4)?;
         version = 4;
+        after_version(version)?;
     }
     if version == 4 {
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_path TEXT;")?;
         transaction.pragma_update(None, "user_version", 5)?;
         version = 5;
+        after_version(version)?;
     }
     if version == 5 {
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN model_artifact_digest TEXT;")?;
         transaction.pragma_update(None, "user_version", 6)?;
         version = 6;
+        after_version(version)?;
     }
     if version == 6 {
         transaction.execute_batch("ALTER TABLE runs ADD COLUMN engine_capabilities_json TEXT;")?;
         transaction.pragma_update(None, "user_version", 7)?;
+        after_version(7)?;
     }
     transaction.commit()?;
     Ok(())
@@ -3168,6 +3185,91 @@ mod tests {
                 .expect("retry draft loads")
                 .segments,
             vec![retry_segment]
+        );
+    }
+
+    #[test]
+    fn process_crash_helper_migration() {
+        let Ok(database_path) = std::env::var("LECTURETRON_MIGRATION_CRASH_DATABASE") else {
+            return;
+        };
+        let mut connection = open_connection(Path::new(&database_path)).expect("database opens");
+        let _ = migrate_with_hook(&mut connection, |version| {
+            if version == 3 {
+                panic!("simulated process loss during schema migration");
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn migration_recovery_survives_a_child_process_termination() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let database_path = root.path().join(DATABASE_NAME);
+        let connection = Connection::open(&database_path).expect("database opens");
+        connection
+            .execute_batch(SCHEMA_V1)
+            .expect("schema-one schema is created");
+        connection
+            .execute(
+                "INSERT INTO projects(id, name, title, language, state, created_at, updated_at) \
+                 VALUES('migration-child-project', 'Migration child', 'Migration child', 'fa', 'ready', 10, 10)",
+                [],
+            )
+            .expect("project row is inserted");
+        connection
+            .pragma_update(None, "user_version", 1)
+            .expect("schema-one version is recorded");
+        drop(connection);
+
+        let child = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "tests::process_crash_helper_migration",
+                "--nocapture",
+            ])
+            .env("LECTURETRON_MIGRATION_CRASH_DATABASE", &database_path)
+            .output()
+            .expect("spawn migration crash helper");
+        assert!(
+            !child.status.success(),
+            "the child must terminate at the simulated process loss: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+
+        let connection = Connection::open(&database_path).expect("database reopens");
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version remains readable");
+        let project_name: String = connection
+            .query_row(
+                "SELECT name FROM projects WHERE id='migration-child-project'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("project row remains readable");
+        assert_eq!(version, 1);
+        assert_eq!(project_name, "Migration child");
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('projects') WHERE name='config_json'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .expect("migration column lookup"),
+            0
+        );
+        drop(connection);
+
+        let project_path = root.path().join("project");
+        fs::create_dir_all(&project_path).expect("project directory");
+        fs::rename(&database_path, project_path.join(DATABASE_NAME)).expect("move database");
+        let store = ProjectStore::open(&project_path).expect("migration retries");
+        assert_eq!(store.schema_version().expect("schema version"), 7);
+        assert_eq!(
+            store.summary().expect("project summary").name,
+            "Migration child"
         );
     }
 

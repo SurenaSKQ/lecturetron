@@ -349,13 +349,16 @@ records the pending export as failed. Model-download recovery has the same
 subprocess coverage: a child dies after the first streamed block, and the
 parent removes the orphaned `.partial` file while preserving a published
 artifact. These tests close the export and model-download process-loss cases;
-migration process loss and live native-adapter restart remain open. Chunk
+live native-adapter restart remains open. Chunk
 publication now has the same child-process coverage: a child dies
 after the first engine segment insert, the parent sees no chunk or segment
 published, and the same run retries successfully at ordinal zero.
 Revision publication now has the same coverage: a child dies after the first
 draft segment insert, the parent sees only the immutable engine revision, and
 the same project accepts a later draft retry.
+Migration recovery now has the same coverage: a child dies after a version-3
+upgrade step, the parent sees the original schema version and project row, and
+a later open completes the migration.
 
 2026-12-31 migration evidence: schema upgrades now run the entire version
 chain inside one immediate SQLite transaction. A regression pre-creates the
@@ -490,8 +493,9 @@ path and reclaims stale staging after a hard process loss. Export publication,
 model-download cleanup, chunk publication, and revision publication now also
 have subprocess
 regressions that terminate the child after partial work and verify recovery
-from the parent process. Process-level crash coverage for migrations and
-live model-backed native-adapter restart behavior, remain open.
+from the parent process. Persistence process-loss coverage is now complete for
+project migrations, revisions, chunks, exports, and model downloads. Live
+model-backed native-adapter restart behavior remains open.
 
 Diagnostic process-interruption smoke on the AMD Vulkan machine also proved
 that forcibly terminating a real transcribe.cpp process leaves the same run
