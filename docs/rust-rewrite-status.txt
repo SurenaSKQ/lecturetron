@@ -6,6 +6,28 @@ Assessment date: 2026-12-31
 Source of truth: tmp/rust-rewrite-plan.md (working plan and dated evidence)
 Compatibility matrix: docs/rust-compatibility-matrix.txt
 
+DECISION SNAPSHOT
+=================
+
+The remaining work is ordered by release risk, not feature novelty. The core
+vertical slice is implemented and locally evidenced; the next release decision
+depends on physical-device and desktop acceptance evidence.
+
+| Milestone | Current state | Release impact | Next deliverable |
+|-----------|---------------|----------------|------------------|
+| M0 compatibility baseline | Substantially complete; maintain | Required for every change | Keep the matrix and dated evidence ledger current |
+| M1 backend/device qualification | Open; release blocker | Blocks support claims | Run the pinned harness on NVIDIA CUDA and a physical 4 GB GPU |
+| M2 quality/recommendations | Partial; AMD evidence only | Blocks model recommendations | Repeat the pinned multilingual/Persian/noisy matrix on qualified devices |
+| M3 desktop/accessibility | Implemented; runtime QA open | Blocks user-facing acceptance | Exercise the full GPUI workflow at compact and wide sizes |
+| M4 recovery/cancellation | Mostly implemented; live adapter edge cases open | Blocks reliability sign-off | Finish native in-flight cancellation/restart evidence per qualified adapter |
+| M5 model/backend expansion | Intentionally deferred | Must not hide M1/M2 gaps | Add a family only with language, timing, quality, artifact, and device evidence |
+| M6 transition packaging | Open; local staging gates pass | Final release gate | Prove clean-machine install and publish the supported/unsupported matrix |
+
+The best overall next task is the M1 qualification run. If the required
+hardware is unavailable, the best repository task is the M4 crash-injection
+and native cancellation work described below. Adding another model family or
+polishing an unmeasured recommendation has lower value until those gates move.
+
 The Rust rewrite is past the architecture and core workflow stages. The
 repository has a shared domain/audio/language/model/project/ops core, a CLI,
 and a GPUI workspace. The main local vertical slice works through the shared

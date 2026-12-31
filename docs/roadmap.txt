@@ -8,6 +8,11 @@ task are maintained in `docs/rust-rewrite-status.txt`.
 Current order
 -------------
 
+Decision date: 2026-12-31. M1 is the active release blocker; M2 consumes its
+device results; M3 can proceed in parallel; M5 is deliberately deferred until
+the required paths have evidence. See `docs/rust-rewrite-status.txt` for the
+full scorecard and acceptance criteria.
+
 1. Close physical backend/device qualification with
    `scripts/qualify_rust.ps1` on NVIDIA CUDA and a physical 4 GB GPU, after
    proving that the feature-enabled executable was built with the required
