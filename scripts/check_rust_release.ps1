@@ -18,6 +18,8 @@ param(
 
     [string]$RuntimeSmokeModel,
 
+    [switch]$RuntimeSmokeCleanEnvironment,
+
     [ValidateSet('cpu', 'vulkan', 'cuda')]
     [string]$RuntimeSmokeComputeApi = 'cpu',
 
@@ -214,6 +216,9 @@ if (-not [string]::IsNullOrWhiteSpace($RuntimeSmokeAudio)) {
         if ($RuntimeSmokeComputeApi -eq 'cuda') {
             $smokeArguments += @('-CudaDevice', [string]$RuntimeSmokeCudaDevice)
         }
+        if ($RuntimeSmokeCleanEnvironment) {
+            $smokeArguments += '-CleanEnvironment'
+        }
         & powershell @smokeArguments 1> $smokeOutputPath 2> $smokeErrorPath
         if ($LASTEXITCODE -ne 0) {
             throw "The staged runtime smoke failed; inspect $smokeErrorPath."
@@ -286,6 +291,7 @@ finally {
     offline_install = $offlineInstall
     model_attributions = 'passed'
     runtime_smoke = $runtimeSmoke
+    runtime_smoke_clean_environment = [bool]$RuntimeSmokeCleanEnvironment
     runtime_smoke_data = $runtimeSmokeData
     python_import_smoke = $pythonImportSmoke
     python_import_smoke_data = $pythonImportSmokeData

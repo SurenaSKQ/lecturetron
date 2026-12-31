@@ -22,6 +22,8 @@ param(
 
     [string]$OutputDirectory,
 
+    [switch]$CleanEnvironment,
+
     [ValidateRange(1, 16)]
     [int]$CudaDevice = 0
 )
@@ -91,6 +93,22 @@ if (-not (Test-Path -LiteralPath $script:LectureTronExe -PathType Leaf)) {
     throw "Release bundle is missing lecturetron.exe: $bundle"
 }
 
+if ($CleanEnvironment) {
+    # A staged executable must load its adjacent runtime DLLs without relying
+    # on a developer SDK or a cached build-tree path. Keep ordinary system
+    # search paths while removing Vulkan/CUDA toolkit entries.
+    $systemPath = @(
+        [Environment]::GetEnvironmentVariable('Path', 'Machine'),
+        [Environment]::GetEnvironmentVariable('Path', 'User')
+    ) -join ';'
+    $env:Path = (($systemPath -split ';') | Where-Object {
+            -not [string]::IsNullOrWhiteSpace($_) -and
+            $_ -notmatch '(?i)(VulkanSDK|NVIDIA GPU Computing Toolkit|CUDA)'
+        }) -join ';'
+    $env:VULKAN_SDK = $null
+    $env:CUDA_PATH = $null
+}
+
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runDirectory = Join-Path $outputRoot $stamp
 $projectsDirectory = Join-Path $runDirectory 'projects'
@@ -139,6 +157,9 @@ if ([string]::IsNullOrWhiteSpace([string]$run.output_revision_id)) {
     model = $model
     model_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $model).Hash.ToLowerInvariant()
     compute_api = $ComputeApi
+    clean_environment = [bool]$CleanEnvironment
+    vulkan_sdk_present = -not [string]::IsNullOrWhiteSpace($env:VULKAN_SDK)
+    cuda_path_present = -not [string]::IsNullOrWhiteSpace($env:CUDA_PATH)
     adapter = $device.adapter_id
     run_id = $run.id
     state = $run.state

@@ -619,6 +619,15 @@ bundles. A staged transcribe.cpp Vulkan bundle passed with all five DLLs; a
 regression audit that added a missing DLL to the declaration failed before the
 bundle could pass. CPU/Wavo-only bundles remain valid without this declaration.
 
+2026-12-31 clean-machine packaging evidence: `smoke_release_bundle.ps1` now
+has a `-CleanEnvironment` mode, and the release checker exposes it as
+`-RuntimeSmokeCleanEnvironment`. The staged transcribe.cpp bundle completed a
+real CPU run with one bounded chunk and a persisted output revision after
+removing `VULKAN_SDK`, `CUDA_PATH`, and toolkit PATH entries. The combined
+release checker passed the manifest, native-runtime, catalog, attribution, and
+clean-environment runtime gates. This is local staged evidence; a separate
+clean-machine installation remains an M6 release gate.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence
