@@ -369,6 +369,14 @@ run counters, and a valid retry succeeds with the same run identity. This
 closes the local chunk-publication rollback case; process-level crash
 injection and active native decode cancellation remain separate gates.
 
+2026-12-31 evidence: a real long-form CPU run through transcribe.cpp was
+cancelled with Ctrl+C during an active decode. Nested audio-consumer error
+wrapping previously misclassified the run as `failed`; the workflow now
+recognizes the cancellation marker through those wrappers. The rerun returned
+exit code zero with a persisted `cancelled` state, the same model digest and
+CPU device, three completed chunks, and one retryable failed chunk. Coverage
+for active cancellation on every qualified adapter and GPU remains open.
+
 M5 model/backend expansion: intentionally deferred. New families must pass
 language, timing, quality, artifact, and device evidence before entering the
 catalog as supported recommendations.
