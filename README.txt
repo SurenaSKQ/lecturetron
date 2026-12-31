@@ -298,6 +298,8 @@ Add `-RuntimeSmokeAudio path\to\short.wav -RuntimeSmokeModel
 path\to\model.gguf` to the checker to require a real staged inference in the
 same report. The default runtime smoke API is CPU; select Vulkan or CUDA with
 `-RuntimeSmokeComputeApi` when that runtime is available.
+Add `-PythonImportSmokeAudio path\to\short.wav` to include the packaged
+Python-project import compatibility check in the same report.
 
 Run one real artifact-backed CPU inference directly from the staged bundle:
 

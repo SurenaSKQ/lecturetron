@@ -556,6 +556,10 @@ The release checker now accepts `-RuntimeSmokeAudio` and
 catalog, offline install/reuse, attribution, and real CPU inference gates for
 the same staged bundle.
 
+The checker also accepts `-PythonImportSmokeAudio` and embeds the packaged
+import report as `python_import_smoke_data`; a combined staged audit passed
+both runtime and Python compatibility smokes.
+
 2026-12-31 packaged import evidence: `scripts/smoke_python_import.ps1` now
 creates a minimal legacy Python project, imports it through the staged CLI,
 and verifies one source and one immutable engine segment are available in the

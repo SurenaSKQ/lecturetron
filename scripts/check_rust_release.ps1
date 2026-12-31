@@ -20,7 +20,9 @@ param(
     [string]$RuntimeSmokeComputeApi = 'cpu',
 
     [ValidateRange(0, 16)]
-    [int]$RuntimeSmokeCudaDevice = 0
+    [int]$RuntimeSmokeCudaDevice = 0,
+
+    [string]$PythonImportSmokeAudio
 )
 
 $ErrorActionPreference = 'Stop'
@@ -191,6 +193,32 @@ if (-not [string]::IsNullOrWhiteSpace($RuntimeSmokeAudio)) {
     }
 }
 
+$pythonImportSmoke = 'not_requested'
+$pythonImportSmokeData = $null
+if (-not [string]::IsNullOrWhiteSpace($PythonImportSmokeAudio)) {
+    $smokeScript = Join-Path $PSScriptRoot 'smoke_python_import.ps1'
+    $smokeOutputPath = Join-Path $env:TEMP ("lecturetron-python-import-smoke-{0}.json" -f ([guid]::NewGuid()))
+    $smokeErrorPath = Join-Path $env:TEMP ("lecturetron-python-import-smoke-{0}.log" -f ([guid]::NewGuid()))
+    try {
+        & powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $smokeScript `
+            -BundlePath $bundle -AudioPath ([System.IO.Path]::GetFullPath($PythonImportSmokeAudio)) `
+            1> $smokeOutputPath 2> $smokeErrorPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "The packaged Python import smoke failed; inspect $smokeErrorPath."
+        }
+        $pythonImportSmokeData = Get-Content -LiteralPath $smokeOutputPath -Raw | ConvertFrom-Json
+        if ($pythonImportSmokeData.schema_version -ne 1 -or
+            $pythonImportSmokeData.imported_sources -ne 1 -or
+            $pythonImportSmokeData.imported_engine_segments -ne 1) {
+            throw 'The packaged Python import smoke returned an unexpected report.'
+        }
+        $pythonImportSmoke = 'passed'
+    }
+    finally {
+        Remove-Item -LiteralPath $smokeOutputPath, $smokeErrorPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $attributionsJsonPath = Join-Path $env:TEMP ("lecturetron-model-attributions-{0}.json" -f ([guid]::NewGuid()))
 try {
     & $cli '--json' 'models' 'licenses' *> $attributionsJsonPath
@@ -221,4 +249,6 @@ finally {
     model_attributions = 'passed'
     runtime_smoke = $runtimeSmoke
     runtime_smoke_data = $runtimeSmokeData
+    python_import_smoke = $pythonImportSmoke
+    python_import_smoke_data = $pythonImportSmokeData
 } | ConvertTo-Json -Compress
