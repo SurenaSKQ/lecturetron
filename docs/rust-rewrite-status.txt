@@ -662,3 +662,10 @@ The checklist has an executable CPU-bundle audit at
 the offline model catalog, and the offline-install command without contacting
 the network.
 
+2026-12-31 transition regression evidence: the retained Python suite now
+passes 702 tests with 2 expected environment-dependent skips when run with a
+workspace-local pytest base directory. One TUI profile propagation test was
+starting a real backend despite asserting only profile state; it now uses the
+existing plan-only path so the test remains deterministic and backend-neutral.
+The full Rust workspace suite also remains green.
+
