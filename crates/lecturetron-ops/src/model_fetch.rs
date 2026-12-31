@@ -159,6 +159,7 @@ pub fn install_model_variant(
     source: impl AsRef<Path>,
     models_dir: impl AsRef<Path>,
 ) -> Result<ModelFetchSummary, ModelFetchError> {
+    recover_interrupted_model_downloads(models_dir.as_ref())?;
     let variant = super::model_catalog()
         .variants
         .into_iter()
@@ -673,6 +674,25 @@ mod tests {
             .expect("verified artifact is reused");
         assert_eq!(reused.reused_existing, Some(true));
         assert_eq!(reused.path, installed.path);
+    }
+
+    #[test]
+    fn offline_install_reclaims_stale_download_partials_before_verifying() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let stale_dir = directory.path().join("stale-variant");
+        fs::create_dir_all(&stale_dir).expect("stale variant directory");
+        let stale = stale_dir.join(".model.gguf.download.partial");
+        fs::write(&stale, b"interrupted download").expect("write stale partial");
+        let source = directory.path().join("bad.ggml");
+        fs::write(&source, b"lmggnot the pinned artifact").expect("write bad artifact");
+
+        let result = install_model_variant("whisper-cpp-tiny-q8_0", &source, directory.path());
+
+        assert!(matches!(
+            result,
+            Err(ModelFetchError::Model(ModelError::DigestMismatch { .. }))
+        ));
+        assert!(!stale.exists());
     }
 
     #[test]
