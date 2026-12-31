@@ -568,6 +568,7 @@ fn language_label(tag: &str) -> String {
         "jw" => "Javanese".to_owned(),
         "ka" => "Georgian".to_owned(),
         "kk" => "Kazakh".to_owned(),
+        "ky" => "Kyrgyz".to_owned(),
         "km" => "Khmer".to_owned(),
         "kn" => "Kannada".to_owned(),
         "la" => "Latin".to_owned(),
@@ -635,5 +636,21 @@ mod tests {
         assert!(labels.contains(&"English".to_owned()));
         assert!(labels.last().is_some_and(|label| label.ends_with("more")));
         assert_eq!(labels.len(), 9);
+    }
+
+    #[test]
+    fn every_catalog_language_tag_has_a_human_readable_label() {
+        let unknown = model_catalog()
+            .variants
+            .into_iter()
+            .flat_map(|variant| variant.language_tags)
+            .filter(|tag| tag != "multilingual")
+            .filter(|tag| language_label(tag).starts_with("Unknown language"))
+            .collect::<Vec<_>>();
+
+        assert!(
+            unknown.is_empty(),
+            "unmapped catalog languages: {unknown:?}"
+        );
     }
 }

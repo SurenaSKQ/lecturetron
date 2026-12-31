@@ -315,6 +315,11 @@ comparison. `qualify_rust.ps1 -EvaluationApi cuda` passes the same pinned corpus
 and CUDA device index through the harness; no CUDA quality result is claimed
 until that path runs on physical NVIDIA hardware.
 
+2026-12-31 GUI evidence: Models Hub now maps every language tag currently
+present in the catalog to a human-readable name, including Kyrgyz, and a GUI
+regression fails if a future catalog tag falls through to an unknown label. The
+GUI suite passes 49 tests.
+
 Milestone decision rules
 ========================
 
