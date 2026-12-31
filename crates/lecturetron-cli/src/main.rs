@@ -12,9 +12,9 @@ use lecturetron_ops::{
     create_normalized_revision, create_project, default_models_directory, delete_revision_segment,
     discover_http_asr_models, doctor_report, edit_revision_segment, effective_config,
     export_history, export_revision, fetch_model_variant_with_control, import_python_project,
-    list_projects, list_runs, merge_revision_segments, model_catalog, model_id_for_artifact_path,
-    model_variants_for_request, preview_source_plan, profile_catalog, project_effective_config,
-    publish_revision, redo_revision_edit, reexport, relink_audio_source,
+    install_model_variant, list_projects, list_runs, merge_revision_segments, model_catalog,
+    model_id_for_artifact_path, model_variants_for_request, preview_source_plan, profile_catalog,
+    project_effective_config, publish_revision, redo_revision_edit, reexport, relink_audio_source,
     resolve_revision_review_item, restore_engine_segment, revision_catalog,
     revision_edit_history_state, revision_review_items, revision_snapshot, run_detail_snapshot,
     set_project_config, split_revision_segment, transcribe_range_with_control,
@@ -130,6 +130,12 @@ enum ModelsCommand {
     },
     Fetch {
         variant_id: String,
+        #[arg(long)]
+        models_dir: Option<std::path::PathBuf>,
+    },
+    Install {
+        variant_id: String,
+        artifact: std::path::PathBuf,
         #[arg(long)]
         models_dir: Option<std::path::PathBuf>,
     },
@@ -796,6 +802,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
             })?;
             eprintln!();
             Output::ModelArtifact(artifact)
+        }
+        Command::Models {
+            command:
+                Some(ModelsCommand::Install {
+                    variant_id,
+                    artifact,
+                    models_dir,
+                }),
+        } => {
+            let models_dir = models_dir.unwrap_or_else(default_models_directory);
+            Output::ModelArtifact(install_model_variant(&variant_id, artifact, models_dir)?)
         }
         Command::Profiles => Output::Profiles(profile_catalog()),
         Command::Project {
@@ -3189,6 +3206,29 @@ mod tests {
             Command::Models {
                 command: Some(ModelsCommand::Fetch { variant_id, models_dir })
             } if variant_id == "whisper-cpp-small-q5_1"
+                && models_dir.as_deref() == Some(std::path::Path::new("local-models"))
+        ));
+
+        let install = Cli::try_parse_from([
+            "lecturetron",
+            "models",
+            "install",
+            "whisper-cpp-small-q5_1",
+            "offline.ggml",
+            "--models-dir",
+            "local-models",
+        ])
+        .expect("model install command is valid");
+        assert!(matches!(
+            install.command,
+            Command::Models {
+                command: Some(ModelsCommand::Install {
+                    variant_id,
+                    artifact,
+                    models_dir
+                })
+            } if variant_id == "whisper-cpp-small-q5_1"
+                && artifact == std::path::Path::new("offline.ggml")
                 && models_dir.as_deref() == Some(std::path::Path::new("local-models"))
         ));
     }

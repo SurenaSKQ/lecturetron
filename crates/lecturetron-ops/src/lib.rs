@@ -24,7 +24,7 @@ pub use legacy_import::{LegacyImportSummary, import_python_project};
 pub use model_fetch::{
     ModelFetchError, ModelFetchPhase, ModelFetchProgress, ModelFetchSummary,
     default_models_directory, fetch_model_variant, fetch_model_variant_with_control,
-    fetch_model_variant_with_progress, find_local_model_artifact,
+    fetch_model_variant_with_progress, find_local_model_artifact, install_model_variant,
     recover_interrupted_model_downloads,
 };
 pub use revisions::{

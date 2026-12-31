@@ -4,7 +4,9 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use lecturetron_models::{ModelAdapter, ModelError, ModelVariant, verify_variant_artifact};
+use lecturetron_models::{
+    ModelAdapter, ModelError, ModelVariant, inspect_artifact, verify_variant_artifact,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -147,6 +149,76 @@ pub fn fetch_model_variant(
     models_dir: impl AsRef<Path>,
 ) -> Result<ModelFetchSummary, ModelFetchError> {
     fetch_model_variant_with_progress(variant_id, models_dir, |_| {})
+}
+
+/// Installs a catalog model from an offline local artifact into the shared
+/// model directory. The artifact is checked for its catalog format and pinned
+/// digest before it becomes visible at the final path.
+pub fn install_model_variant(
+    variant_id: &str,
+    source: impl AsRef<Path>,
+    models_dir: impl AsRef<Path>,
+) -> Result<ModelFetchSummary, ModelFetchError> {
+    let variant = super::model_catalog()
+        .variants
+        .into_iter()
+        .find(|variant| variant.id == variant_id)
+        .ok_or_else(|| ModelFetchError::UnknownVariant(variant_id.to_owned()))?;
+    install_variant(&variant, source.as_ref(), models_dir.as_ref())
+}
+
+fn install_variant(
+    variant: &ModelVariant,
+    source: &Path,
+    models_dir: &Path,
+) -> Result<ModelFetchSummary, ModelFetchError> {
+    let artifact = inspect_artifact(source)?;
+    if artifact.format != variant.artifact_format {
+        return Err(ModelError::UnsupportedFormat {
+            adapter: variant.adapter.as_str(),
+            format: artifact.format,
+        }
+        .into());
+    }
+    verify_variant_artifact(source, variant)?;
+
+    let variant_dir = models_dir.join(&variant.id);
+    fs::create_dir_all(&variant_dir)?;
+    let target = variant_dir.join(&variant.file_name);
+    if target.is_file() {
+        let existing = inspect_artifact(&target)?;
+        if existing.format != variant.artifact_format {
+            return Err(ModelError::UnsupportedFormat {
+                adapter: variant.adapter.as_str(),
+                format: existing.format,
+            }
+            .into());
+        }
+        verify_variant_artifact(&target, variant)?;
+        return summary(variant, target.clone(), Some(true), file_sha256(&target)?);
+    }
+    if source == target {
+        return summary(variant, target, Some(true), file_sha256(source)?);
+    }
+
+    let partial = variant_dir.join(format!(".{}.{}.partial", variant.file_name, Uuid::new_v4()));
+    let _partial_guard = PartialDownloadGuard::register(&partial);
+    let result = (|| {
+        let mut input = fs::File::open(source)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?;
+        io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        verify_variant_artifact(&partial, variant)?;
+        fs::rename(&partial, &target)?;
+        summary(variant, target.clone(), Some(false), file_sha256(&target)?)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
 }
 
 /// Fetches a model and emits byte-level snapshots during transfer and verify.
@@ -573,6 +645,34 @@ mod tests {
 
         assert_eq!(fetched.reused_existing, Some(true));
         assert_eq!(phases, vec![ModelFetchPhase::Verifying]);
+    }
+
+    #[test]
+    fn installs_and_reuses_a_verified_offline_artifact_atomically() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let source = directory.path().join("offline.ggml");
+        let bytes = b"lmggoffline model";
+        fs::write(&source, bytes).expect("write offline artifact");
+        let mut variant = whisper_cpp_variants()
+            .into_iter()
+            .find(|variant| variant.id == "whisper-cpp-tiny-q8_0")
+            .expect("tiny variant");
+        variant.id = "offline-fixture".to_owned();
+        variant.file_name = "model.ggml".to_owned();
+        variant.source_sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
+
+        let installed = install_variant(&variant, &source, directory.path())
+            .expect("offline artifact installs");
+        assert_eq!(installed.reused_existing, Some(false));
+        assert_eq!(
+            fs::read(&installed.path).expect("installed artifact reads"),
+            bytes
+        );
+
+        let reused = install_variant(&variant, &source, directory.path())
+            .expect("verified artifact is reused");
+        assert_eq!(reused.reused_existing, Some(true));
+        assert_eq!(reused.path, installed.path);
     }
 
     #[test]

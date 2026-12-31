@@ -407,3 +407,10 @@ sentence-splitting tests pass, and an invalid transformed snapshot proves no
 extra draft revision is published. Project tests passed 25 and ops tests
 passed 69, with strict Clippy and formatting clean.
 
+2026-12-31 evidence: added `lecturetron models install VARIANT ARTIFACT` for
+offline model installation. The shared ops service checks the catalog format
+and pinned SHA-256, copies through a process-owned partial file, publishes by
+rename, and reuses an already verified target without overwriting it. The CLI
+parser and install/reuse regression pass; ops tests passed 70 and CLI tests
+passed 42, with strict Clippy, formatting, and diff checks clean.
+
