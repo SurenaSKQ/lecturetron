@@ -636,6 +636,13 @@ legacy manifest/audio hashes and archived the legacy project files. This closes
 the local transition-bundle audit; external clean-machine installation and
 physical GPU qualification remain separate release gates.
 
+2026-12-31 CUDA environment audit: `build_rust_native.ps1 -ComputeApi cuda
+-DryRun` still reports that no CUDA toolkit is installed. An all-features
+Clippy attempt reached the native transcribe.cpp build and failed only because
+`nvcc`/the CUDA Toolkit was unavailable; the default workspace Clippy run
+passed. This is an environment gate, not a Rust regression or CUDA runtime
+qualification result.
+
 The staging command now also generates `model-attributions.json` from the
 staged CLI, includes it in the manifest, and requires the checker to validate
 its catalog schema. This keeps the release bundle's model attribution evidence
