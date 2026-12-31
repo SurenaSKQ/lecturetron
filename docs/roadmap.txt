@@ -9,7 +9,9 @@ Current order
 -------------
 
 1. Close physical backend/device qualification with
-   `scripts/qualify_rust.ps1` on NVIDIA CUDA and a physical 4 GB GPU.
+   `scripts/qualify_rust.ps1` on NVIDIA CUDA and a physical 4 GB GPU, after
+   proving that the feature-enabled executable was built with the required
+   SDK/runtime discovery and reports its resolved adapter.
 2. Repeat the pinned multilingual/Persian/noisy/long-form quality matrix on
    every required device tuple and publish only evidence-backed model
    recommendations.
@@ -63,6 +65,11 @@ The best repository task is M4 recovery hardening: crash-injection and restart
 tests for revision/export publication, migrations, model downloads, and native
 cancellation. This work must preserve atomic publication and never silently
 change a run's model, quantization, device, profile, or plan fingerprint.
+
+The qualification preflight is part of M1: a clean native build must not depend
+on an accidental cached artifact or an unexported Windows `VULKAN_SDK`. Keep
+that check in the build/qualification handoff, but do not count it as physical
+GPU evidence.
 
 The next-task execution card, required inputs, report artifacts, and pass
 condition are maintained in the `BEST NEXT TASK` section of

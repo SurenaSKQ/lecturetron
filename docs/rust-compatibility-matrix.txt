@@ -46,7 +46,10 @@ The matrix describes behavior and local evidence; it does not claim release
 qualification. Physical NVIDIA CUDA execution, physical 4 GB measurements,
 cross-device quality replication, complete desktop accessibility QA, crash
 injection around native operations, and final packaging remain open gates in
-`docs/rust-rewrite-status.txt`.
+`docs/rust-rewrite-status.txt`. Native feature-build reproducibility is also a
+gate: a qualification result must come from an executable built with the
+declared Vulkan/CUDA feature set and SDK/runtime discovery, rather than an
+uncertain cached artifact.
 
 Change rule
 -----------

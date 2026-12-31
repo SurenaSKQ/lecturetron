@@ -262,11 +262,14 @@ Next-task execution card:
   qualification script, one physical NVIDIA CUDA device, and one physical 4 GB
   device. If one machine satisfies both hardware descriptions, run both device
   profiles separately and retain the actual adapter identity for each report.
+  Before the harness, build the release executable with the declared native
+  features and record the resolved Vulkan/CUDA SDK or runtime locations.
 * Procedure: run the harness without changing model revisions or profile
-  defaults; capture the machine-readable report, resolved API/device, driver,
+  defaults; first verify that the executable reports the requested feature set
+  and resolved adapter, then capture the machine-readable report, driver,
   peak-memory sample, realtime factor, chunk counts, failure counts, and clean
-  versus noisy evaluation scores; then repeat only the tuples that pass the
-  smoke gate.
+  versus noisy evaluation scores; repeat only the tuples that pass the smoke
+  gate.
 * Deliverables: one redacted report per device, a compatibility-matrix update
   for every required cell, and a catalog recommendation change only where the
   evidence supports it. A compile-only feature build or an extrapolated VRAM
@@ -302,6 +305,16 @@ split into bounded ordered chunks, and cancellation/resume remains covered.
 It now has explicit CPU, Vulkan/VkCompute, and transcribe.cpp CUDA smoke paths;
 CUDA remains an evidence-producing path only when the release executable is
 built with the CUDA feature and run on a physical NVIDIA device.
+
+Qualification preflight: every native Vulkan/CUDA qualification run must record
+the feature-enabled executable build command and the SDK/runtime discovery used
+to produce it. On Windows, the transcribe.cpp Vulkan build requires
+`VULKAN_SDK` during compilation even when the runtime loader can discover the
+AMD adapter independently. If that variable is absent, a clean rebuild can
+silently fall back to a previously cached non-Vulkan artifact or fail before
+qualification. This is a reproducibility gate, not device evidence: the
+qualification report must identify the executable feature set, artifact digest,
+resolved API, and adapter before any result is counted.
 
 2026-12-31 tooling evidence: `scripts/smoke_cuda_persian.ps1` and the
 `qualify_rust.ps1 -CudaDevice/-SkipCuda` options parse successfully and assert
@@ -341,6 +354,19 @@ worker has stopped, while suppressing that action during the current process's
 active worker. The GUI suite passes 50 tests, including the recovery-state
 decision test. This improves restart usability but does not prove live native
 adapter restart behavior on every qualified device.
+
+2026-12-31 qualification audit: a release executable built with
+`transcribe-cpp,transcribe-vulkan` passed the CPU Qwen3-ASR 0.6B smoke on the
+47.94-second Persian fixture (one bounded chunk, zero failures, 1,153 ms) and
+the Wavo AMD Vulkan path remained independently evidenced. The combined
+Wavo/transcribe.cpp Vulkan step in report
+`tmp/rust-qualification/20261231-063519/qualification-report.json` was marked
+failed because transcribe.cpp reported that no Vulkan adapter was found; the
+Qwen Vulkan evaluations therefore did not produce usable results. A subsequent
+clean transcribe.cpp feature build also showed that this shell did not export
+`VULKAN_SDK`. These results do not revoke the earlier successful AMD Vulkan
+smokes, but they do leave a reproducible native-build/adapter-discovery
+preflight open before the next qualification report is counted.
 
 Milestone decision rules
 ========================
