@@ -368,6 +368,15 @@ clean transcribe.cpp feature build also showed that this shell did not export
 smokes, but they do leave a reproducible native-build/adapter-discovery
 preflight open before the next qualification report is counted.
 
+2026-12-31 build-wrapper evidence: `scripts/build_rust_native.ps1 -ComputeApi
+vulkan` discovered `C:\VulkanSDK\1.4.370.0`, selected the transcribe.cpp
+Vulkan feature, built the release CLI successfully, and emitted SHA-256
+digests for the resulting executable(s). The default mapping intentionally
+builds the adapter used by qualification; combined whisper.cpp/transcribe.cpp
+artifacts remain explicit through `-Features`. This closes the local SDK
+discovery/build provenance gap, but it does not provide physical NVIDIA CUDA,
+4 GB, or transcribe.cpp runtime qualification by itself.
+
 Milestone decision rules
 ========================
 

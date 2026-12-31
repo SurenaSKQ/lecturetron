@@ -267,6 +267,23 @@ does not change the wavo Vulkan route; use --backend wavo for Vulkan inference.
 For HTTP ASR, GPU and model settings belong to the server process; local device
 flags do not choose the server's compute backend.
 
+For a reproducible native release build on Windows, use the build helper. It
+discovers a complete installed Vulkan SDK or CUDA toolkit when the environment
+variable is not exported, sets it for the child cargo process, and prints the
+feature set and executable digests used by qualification:
+
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build_rust_native.ps1 -ComputeApi vulkan
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/build_rust_native.ps1 -ComputeApi cuda -Gui
+
+Those defaults build the transcribe.cpp adapter used by the qualification
+harness. To produce a combined whisper.cpp/transcribe.cpp artifact, pass the
+feature list explicitly, for example
+`-Features transcribe-vulkan,whisper-vulkan`.
+
+Use `-DryRun` to inspect SDK discovery and the exact cargo command without
+compiling. Qualification reports must use the resulting feature-enabled
+executable rather than a cached artifact from another feature set.
+
 Python projects can be copied into a new Rust project with `project
 import-python`. Audio sources are copied, and the original manifest, transcript
 revisions, exports, and legacy state database are retained under

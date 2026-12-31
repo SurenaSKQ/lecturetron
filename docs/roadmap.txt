@@ -68,8 +68,9 @@ change a run's model, quantization, device, profile, or plan fingerprint.
 
 The qualification preflight is part of M1: a clean native build must not depend
 on an accidental cached artifact or an unexported Windows `VULKAN_SDK`. Keep
-that check in the build/qualification handoff, but do not count it as physical
-GPU evidence.
+that check in the build/qualification handoff; use
+`scripts/build_rust_native.ps1` to resolve the SDK and emit executable digests.
+This is a reproducibility check and does not count as physical GPU evidence.
 
 The next-task execution card, required inputs, report artifacts, and pass
 condition are maintained in the `BEST NEXT TASK` section of
