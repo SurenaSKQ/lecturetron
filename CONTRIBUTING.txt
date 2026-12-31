@@ -2,85 +2,125 @@
 | CONTRIBUTING TO LECTURETRON                                      |
 +==================================================================+
 
+LectureTron is a Rust workspace. The Python application remains for compatibility
+coverage and legacy project import, so changes that affect the transition must
+keep both paths understandable.
+
 SETUP
 =====
 
-  git clone <your-fork> lecturetron && cd lecturetron
-  python -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\activate
-  make dev                                            # pip install -e ".[all,dev]"
+  git clone <your-fork> lecturetron
+  cd lecturetron
+  rustup toolchain install stable
+  cargo fetch
 
-BEFORE YOU COMMIT
+Run the core checks from the repository root:
+
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace --all-targets
+
+The retained Python compatibility suite uses the repository virtual environment:
+
+  .venv\Scripts\python.exe -m pytest --basetemp=tmp\pytest-audit
+
+Do not use real recordings or model weights for ordinary tests. Put temporary
+artifacts under tmp/ and keep them ignored.
+
+CODE ORGANIZATION
 =================
 
-  make test-fast      # pytest, skipping gpu/slow/network
-  make lint           # ruff check + format --check
-  make typecheck      # mypy
+  * lecturetron-domain contains stable records, IDs and shared errors.
+  * lecturetron-audio owns bounded decode, preparation, VAD and chunk planning.
+  * lecturetron-models owns catalog metadata, artifacts and digest verification.
+  * lecturetron-project owns SQLite migrations and atomic project persistence.
+  * lecturetron-ops owns workflow commands and read models.
+  * lecturetron-cli and lecturetron-gui render shared operations.
+  * adapter crates implement the inference contract behind explicit features.
 
-All three pass on main. make test runs everything including the slow end-to-end
-tests; they take under a minute without a GPU.
+Keep dependency arrows downward. The GUI and CLI must call lecturetron-ops rather
+than opening storage or constructing inference adapters directly.
 
-ADDING A MODEL BACKEND
-======================
+ADDING A MODEL OR BACKEND
+=========================
 
-1. Answer the questions in docs/research/<engine>.txt.
-2. Fill in the ModelSpec in src/lecturetron/types/model.py: repo, license,
-   params, languages, requirements. Set repo_verified=True.
-3. Create src/lecturetron/backends/<name>.py:
+1. Record the upstream repository, revision, artifact format, license, language
+   support, timing capabilities and device paths in the model catalog.
+2. Add or extend an adapter crate behind a feature when native dependencies are
+   required. Keep default CPU and Wavo builds free of CUDA SDK requirements.
+3. Resolve the model and adapter before creating a run. Persist the artifact
+   digest, API, device, profile and plan fingerprint in the run record.
+4. Add catalog, capability, preflight and persistence tests. Add a qualification
+   script or report when the adapter needs a physical device.
+5. Update README.txt, docs/rust-compatibility-matrix.txt and the release evidence
+   document when the model becomes a supported recommendation.
 
-  @register
-  class MyBackend(ASRBackend):
-      model_id = "my-model"
-      capabilities = BackendCapabilities(...)
+A model that downloads or builds successfully is not a quality or hardware
+recommendation. Record negative and unsupported results too.
 
-      def _load(self) -> Any: ...
-      def _transcribe(self, request: TranscribeRequest) -> TranscribeResult: ...
+ADDING A WORKFLOW COMMAND
+=========================
 
-   Import heavy dependencies inside the methods, never at module level.
-4. Add the module name to _MODULES in backends/registry.py.
-5. Add tests and update the README table.
+Put the behavior in lecturetron-ops first. Add a CLI command and a GPUI action
+that call the same operation. Update snapshots and typed events when a command
+changes project state. Add tests for the operation, persistence, CLI parsing and
+GUI model state where applicable.
 
-The base class already handles device resolution, OOM detection and retry,
-attempt backoff, and segment normalisation, so do not reimplement them. Return
-timestamps relative to the start of the request audio.
+ADDING GUI WORK
+===============
+
+Keep page state derived from immutable workspace snapshots and events. Keep
+waveform, model download, transcription, export and other long work off the UI
+thread. Preserve selection when unrelated events arrive. Add accessible names,
+keyboard activation, focus-visible styling and Persian or mixed-script coverage
+for new controls. Use docs/gpui-acceptance-checklist.txt for manual desktop
+review; headless tests cannot prove visual layout or screen-reader behavior.
 
 ADDING AN EXPORT FORMAT
 =======================
 
-  def write_epub(segments, path, ctx) -> Path: ...
-  EXPORTERS["epub"] = write_epub
-  SUFFIXES["epub"] = ".epub"
+Add the writer in lecturetron-ops, register the format and add an export history
+regression. Verify revision selection, source selection, range handling, staged
+publication and failure cleanup. Update README.txt and
+docs/release-artifact-checklist.txt when the format is distributable.
 
-Then add it to ExportConfig.default_formats if it should be on by default, and
-add a case to tests/test_export.py::test_all_formats_are_written.
+PERSISTENCE AND RECOVERY
+========================
 
-ADDING A POST-PROCESSING STEP
-=============================
+Use project transactions for revisions, chunks, runs, downloads and exports.
+Stable source and segment IDs must survive reloads. A failed publication leaves
+either the previous valid state or a recoverable failed record. Add a subprocess
+regression when a process-loss boundary changes.
 
-Add a toggle to PostprocessConfig, do the work in a small function in
-postprocess/persian.py, and call it from PersianNormalizer. Keep the step
-idempotent: tests/test_persian.py asserts it, and the property matters because
-users re-run export on the same transcript.
+NATIVE BUILDS AND QUALIFICATION
+===============================
+
+Use scripts/build_rust_native.ps1 on Windows to discover the SDK or toolkit and
+record the exact feature build. Use scripts/qualify_rust.ps1 for runtime,
+planner, cancellation/resume and evaluation reports. Never count a cached binary
+or compile-only feature check as physical backend evidence.
+
+  transcribe-cpp       transcribe.cpp CPU adapter
+  transcribe-vulkan    transcribe.cpp Vulkan adapter
+  transcribe-cuda      transcribe.cpp CUDA adapter
+  whisper-cpp          whisper.cpp CPU adapter
+  whisper-vulkan       whisper.cpp Vulkan adapter
+  whisper-cuda         whisper.cpp CUDA adapter
 
 STYLE
 =====
 
-* ruff and a mypy --strict setup: no untyped defs, disallow_untyped_defs is on.
-* No new runtime dependencies in the base install. Anything ML-heavy goes in
-  an optional extra in pyproject.toml.
-* Comments explain why. Docstrings explain the contract.
-* Persian text in source is fine (RUF001 and RUF002 are disabled on purpose).
+Repository prose is plain text in .txt files. Use the existing banner and
+underline style, indented command blocks and box tables. Use active voice and
+explain why a comment exists. Keep Persian text intact and add tests beside
+English cases.
 
-WHAT NEVER GOES IN THE REPO
-===========================
+Use one focused conventional commit per logical change. Describe the model,
+profile, feature flags, device and tests used in the commit or pull request.
 
-Audio, transcripts of real lectures, model weights, API keys. .gitignore covers
-the common cases. Run git check-ignore before you commit anything large.
+WHAT NEVER GOES IN THE REPOSITORY
+=================================
 
-PULL REQUESTS
-=============
-
-* One topic per PR.
-* Say which model, profile and settings you tested on, and on what hardware.
-* If you changed chunking or merging, include the effect on timings. The
-  existing tests assert chunk ordering and seam de-duplication, and those
-  assertions are the contract.
+Audio, transcripts of real lectures, model weights, API keys, generated release
+bundles, native DLLs and machine-specific qualification reports. Run git
+check-ignore before adding a large or generated file.

@@ -2,204 +2,153 @@
 | AGENTS                                                           |
 +==================================================================+
 
-Guidance for coding agents working in this repository.
+Guidance for coding agents working in the LectureTron repository.
 
 WHAT THIS PROJECT IS
 ====================
 
-LECTURETRON transcribes lectures that run for hours. It targets a 4 GB NVIDIA card
-and Persian audio. Read README.txt and docs/architecture.txt before you change
-anything structural.
+LectureTron is a Rust workspace for long-form, multilingual lecture
+transcription. The active application consists of a shared workflow core, the
+lecturetron command-line binary and the lecturetron-gui GPUI desktop binary.
+The retained Python application under src/ remains a compatibility surface and
+provides the legacy project importer and regression suite.
+
+Read README.txt, docs/architecture.txt and docs/rust-rewrite-status.txt before
+making structural changes. The current release gates and acceptance criteria
+live in docs/rust-rewrite-status.txt. The compatibility contract lives in
+docs/rust-compatibility-matrix.txt.
 
 GROUND RULES
 ============
 
-1. Verify before claiming. Run make test-fast, make lint and make typecheck before
-   you report work as finished. Do not describe behaviour you have not run.
-2. No fabricated identifiers. Never invent a model repo id, a class name or a
-   library API. When the code and docs/research/ do not name something, say it is
-   unknown and write the question into the relevant research doc.
-3. Keep the dependency arrows downward. types/ imports no ML library. cli/,
-   tui/ and gui/ call ops/ and nothing below it; ops/ calls pipeline/ and the
-   layers below that.
-4. Heavy imports stay lazy. torch, numpy, soundfile, transformers, textual and
-   PyQt6 load inside functions, so lecturetron doctor starts with none of them
-   installed.
-5. Persian text is first-class. Add Persian tests beside the English ones.
-6. One command lives in ops/ and in one place. A CLI flag, a TUI palette entry
-   and a GUI menu item are renderers of that one function. Never let a surface
-   reimplement behaviour that ops/ already owns.
-
-DOCUMENTATION
-=============
-
-Markdown is banned in this repository. Every document is plain text in a .txt file,
-and ASCII art carries the structure.
-
-- No heading marks, no backticks around code, no emphasis markers, no bracket
-  links, no pipe tables, no ">" quotes, no thematic breaks, no HTML.
-- Document title: a banner box drawn with + and =.
-- Section: the name on its own line, then a line of = the same length.
-- Subsection: the name, then a line of -. One level deeper: the name, then a line
-  of ..
-- Tables: box art. Pad every row to one width.
-- Code, shell, config and command output: indent two spaces, with a blank line
-  above and below. Keep the contents of those blocks byte for byte.
-- Links: a bare path, as in "See docs/architecture.txt". An anchor does not exist,
-  so name the section in words.
-- Persian text stays as it is. Do not transliterate it.
-- Diagram and table art may use box drawing characters.
-
-The md export format still writes Markdown transcripts. That file belongs to the
-user of the tool, not to this repository's prose, so the ban does not touch it.
-
-PROSE
-=====
-
-These rules cover documentation, docstrings, comments and every string the CLI
-prints.
-
-- Active voice. Name the actor. Inanimate things do not decide, emerge or shift.
-- No adverbs, no hedges, no softeners.
-- Cut the throat-clearing openers: "Here's what", "It turns out", "At its core",
-  "It's worth noting", "Let me be clear".
-- Cut "not X, it's Y" contrasts, and cut lists of what something is not that build
-  up to a reveal.
-- No rhetorical questions, no staccato fragments, no quotable one-liners.
-- No sentence starting with What, When, Where, Which, Who, Why or How.
-- No em dashes anywhere in this repository's prose.
-- Name the specific consequence instead of announcing that something matters.
-- Vary the sentence length. Two items beat three.
-
-Backticks stay in user-visible strings and in catalog data, where they quote a
-command or a key for someone reading a terminal. That quoting is a terminal
-convention, not markup, and it renders the same in any viewer. Backticks are
-banned in documentation, comments and docstrings.
+1. Verify before claiming. Run cargo fmt --all -- --check, strict workspace
+   Clippy and cargo test --workspace --all-targets before reporting Rust work as
+   finished. Run the retained Python suite when Python compatibility changes.
+2. Preserve the one-directional rewrite. Python behavior is a compatibility
+   baseline, not a ceiling. Do not remove Rust improvements such as
+   model-window-aware chunking, silence-aware boundaries, bounded decoding,
+   range planning or durable per-chunk resume merely to match the old code.
+3. Keep dependency arrows downward. Domain types do not import storage, GUI or
+   inference crates. The GUI and CLI call lecturetron-ops. Operations call the
+   project, audio, model and inference crates. Storage objects do not leak into
+   presentation code.
+4. Keep model and backend selection explicit. A run must persist the model
+   artifact digest, adapter, API, device, profile and plan fingerprint. Reject
+   unsupported catalog combinations before useful work begins.
+5. Persian text is first-class. Add Persian and mixed-script tests beside Latin
+   cases. Preserve Unicode direction, timing, normalization and review metadata.
+6. Keep heavy native work behind feature flags. CPU and default Wavo builds must
+   not require a CUDA toolkit. Vulkan and CUDA builds must record their feature
+   set and SDK or toolkit discovery for qualification.
+7. Keep user data out of Git. Real audio, transcripts, model weights, generated
+   bundles, machine reports and temporary qualification output belong under
+   ignored directories such as tmp/.
+8. One command lives in lecturetron-ops. CLI and GUI actions are renderers of
+   shared operations. Do not duplicate project, run, revision, model, download
+   or export behavior in a surface.
 
 WHERE THINGS GO
 ===============
 
-  +--------------------+----------------------------------------------------+
-  | change             | file                                               |
-  +--------------------+----------------------------------------------------+
-  | new config option  | config/settings.py and docs/configuration.txt      |
-  +--------------------+----------------------------------------------------+
-  | new model          | types/model.py, backends/<name>.py, docs/research/ |
-  +--------------------+----------------------------------------------------+
-  | chunking behaviour | audio/plan.py and tests/test_chunking.py           |
-  +--------------------+----------------------------------------------------+
-  | seam handling      | transcribe/merge.py and tests/test_merge.py        |
-  +--------------------+----------------------------------------------------+
-  | Persian text rules | postprocess/persian.py and tests/test_persian.py   |
-  +--------------------+----------------------------------------------------+
-  | output formats     | export/__init__.py                                 |
-  +--------------------+----------------------------------------------------+
-  | cache and state    | pipeline/store.py and tests/test_pipeline.py       |
-  +--------------------+----------------------------------------------------+
-  | orchestration      | pipeline/runner.py                                 |
-  +--------------------+----------------------------------------------------+
-  | new command        | ops/, then cli/, tui/ and gui/ to expose it        |
-  +--------------------+----------------------------------------------------+
-  | a shared command   | ops/, and the surface renders it                   |
-  +--------------------+----------------------------------------------------+
-  | the quality metric | eval/, and scripts/eval_cer.py                     |
-  +--------------------+----------------------------------------------------+
+  +-------------------------+----------------------------------------------+
+  | change                  | crate or file                                |
+  +-------------------------+----------------------------------------------+
+  | stable domain record    | crates/lecturetron-domain                    |
+  | audio decode and VAD    | crates/lecturetron-audio                      |
+  | chunk planning          | crates/lecturetron-audio/src/plan.rs         |
+  | language rules          | crates/lecturetron-language                   |
+  | model catalog           | crates/lecturetron-models                     |
+  | adapter contract        | crates/lecturetron-inference                  |
+  | Wavo adapter            | crates/lecturetron-infer-wavo                |
+  | transcribe.cpp adapter  | crates/lecturetron-infer-transcribe          |
+  | whisper.cpp adapter     | crates/lecturetron-infer-whisper              |
+  | HTTP ASR adapter        | crates/lecturetron-infer-http                 |
+  | project persistence     | crates/lecturetron-project                    |
+  | workflow operations     | crates/lecturetron-ops                        |
+  | CLI commands            | crates/lecturetron-cli                        |
+  | GPUI presentation       | crates/lecturetron-gui                        |
+  | evaluation              | crates/lecturetron-eval                       |
+  | release checks          | scripts/ and docs/release-artifact-checklist  |
+  +-------------------------+----------------------------------------------+
 
-INVARIANTS THE TESTS PROTECT
-============================
+PERSISTENCE AND RECOVERY
+========================
 
-* Chunk cores are ordered and do not overlap. Chunk audio spans do overlap.
-* ChunkPlan.fingerprint matches for the same input and the same config.
-* Merging neither duplicates a word at a seam nor loses one.
-* PersianNormalizer.normalize is idempotent.
-* chunk_key responds to each of its five inputs.
-* A second run over unchanged inputs reports every chunk as cached.
-* The CLI exits 0 for --version, --help, models, doctor, config show, config path
-  and config init. A bare config prints help and exits 2, which is Typer's
-  no_args_is_help convention.
-* Segment.text and Segment.words never disagree. Whatever trims a word list
-  rebuilds the text from the survivors.
-* A seam overlap is matched suffix against prefix, so a chunk boundary neither
-  duplicates a word nor loses one.
-* realtime_factor is set for a run that transcribed something and stays None for a
-  fully cached one.
-* Every CLI command has an entry point in the TUI palette and in the GUI menu,
-  and all three call the same ops/ function. tests/test_tui.py and
-  tests/test_gui.py read the command list off the Typer app, so a new command
-  without a surface entry fails there.
-* Importing lecturetron.tui or lecturetron.gui does not import textual or PyQt6.
-  tests/test_tui.py and tests/test_gui.py assert it in a subprocess.
-* config set writes a nested section as its own table, so chunking.vad survives
-  a rewrite on a machine without tomli-w.
-* A Ctrl+C that no RunControl asked for reaches the caller, so lecturetron exits
-  130 on an interrupt.
-* The chunk plan a surface shows comes from the same settings resolution a run
-  uses, under the profile in effect. ops.plan_for owns that resolution, and
-  the TUI and the window call it.
-* A blank device means "keep the profile's device". The tiny-vram profile asks
-  for CUDA, the cpu-only profile asks for the CPU, and a surface that always
-  sent a device discarded both.
-* A message that names a command names one that exists. tests/test_cli.py
-  reads every message string in src/ and checks the name against the Typer
-  app.
-* Prepared audio whose duration does not match the sources is prepared again.
-  A truncated file keeps a valid wav header, so the mtime alone accepts it.
-* A corrupt state file names the file to delete, because the chunks in it are
-  recomputable.
-* The letter map folds the Arabic letter forms into the Persian ones and
-  nothing else. The Persian gaf and the Persian keheh are two letters, and
-  the map must not touch either.
-* The character error rate is the optimal edit distance, split into
-  substitutions, deletions and insertions. tests/test_eval.py compares it
-  against the plain matrix over random inputs.
-* The window never closes while a worker thread runs. A QThread that is
-  destroyed while it runs aborts the process.
-* The prepared audio is written to a scratch file and renamed into place, so
-  a reader never sees a half-written wav.
-* The window draws what the pipeline computed. The word probabilities, the
-  confidences and the chunk spans are on disk, so the views show them rather
-  than printing the text.
-* A row of the transcript follows the script it is written in. A Persian line
-  has its timestamp on the right and a Latin one on the left.
-* A failed chunk reaches the reporter. A surface that draws the progress of a
-  run cannot mark a chunk it was never told about.
-* The status bar of the window holds the state. A message that comes and goes
-  must not overwrite it.
-* A report that is tabular is shown as a table. Fixed width text means the
-  reader keeps the columns aligned by eye.
-* The waveform is read in blocks on a worker thread. The envelope of a three
-  hour lecture must never sit in memory, and the pass over the file must not
-  happen on the thread that draws the window.
-* The project root comes from the settings. Every command resolves it the
-  same way, so the environment, the config file and a flag all reach every
-  surface.
+Project writes must remain atomic and recoverable. Preserve the immutable engine
+revision when creating or editing a user revision. Stable source and segment IDs
+must survive reloads. A failed migration, download, revision, chunk publication
+or export must leave either the prior valid state or a recoverable failed state.
+A resumed run may reuse a completed chunk only when its fingerprint still matches
+its source, model artifact, settings, plan and resolved device.
 
-COMMANDS
+GUI RULES
+=========
+
+The GPUI app consumes immutable workspace snapshots and typed events. It must
+not open SQLite directly or call an inference adapter. Long waveform, model,
+run, download and export work must run off the UI thread. Keep the workspace
+usable while data loads, and preserve selection when an unrelated event updates
+another panel.
+
+The Audio and transcript workspace is Persian-first. Keep RTL and mixed-script
+rows correct, expose keyboard focus and accessible names, and use the manual
+checklist in docs/gpui-acceptance-checklist.txt for visual, responsive and
+screen-reader review. Headless GUI tests prove state transitions; they do not
+replace desktop review.
+
+NATIVE FEATURES
+===============
+
+Feature names are part of the build contract:
+
+  transcribe-cpp       transcribe.cpp CPU adapter
+  transcribe-vulkan    transcribe.cpp Vulkan adapter
+  transcribe-cuda      transcribe.cpp CUDA adapter
+  whisper-cpp          whisper.cpp CPU adapter
+  whisper-vulkan       whisper.cpp Vulkan adapter
+  whisper-cuda         whisper.cpp CUDA adapter
+
+Use scripts/build_rust_native.ps1 to resolve SDKs and build a reproducible
+feature set. Never treat a cached binary as evidence for a different adapter.
+Native DLLs beside a release executable must be declared in release-manifest.json
+and covered by manifest hashes.
+
+TESTING
 ========
 
-  make dev          # install all extras
-  make test-fast    # skip gpu, slow and network tests
-  make lint         # ruff check plus ruff format --check
-  make typecheck    # mypy
-  make doctor       # environment report
-  make bench ARGS=--project my-lecture
+The default Rust checks are:
 
-ENVIRONMENT NOTES
-=================
+  cargo fmt --all -- --check
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace --all-targets
 
-* Python 3.10 or newer. ffmpeg on PATH for input that is not already wav or flac.
-* Tests never write to the real user config or data directories. The autouse
-  isolated_config fixture in tests/conftest.py handles that. Respect it when you
-  add a fixture that touches config.
-* Windows consoles default to cp1252, and Persian output crashes on them.
-  cli/common.py::ensure_utf8_console forces UTF-8.
+The retained Python compatibility suite is:
 
-STYLE
-=====
+  .venv\Scripts\python.exe -m pytest --basetemp=tmp\pytest-audit
 
-* Type annotations everywhere. disallow_untyped_defs is on.
-* No comment that restates the code. A comment explains why. A docstring states
-  the contract.
-* Errors inherit from LectureTronError, and the CLI renders them without a
-  traceback.
-* ruff format is authoritative for formatting.
+The release transition audit is:
+
+  powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/check_rust_release.ps1
+
+Run scripts/qualify_rust.ps1 for planner, runtime, cancellation/resume and
+model-evaluation reports. Physical NVIDIA CUDA, physical 4 GB fit, cross-device
+quality and manual GPUI acceptance remain external gates.
+
+DOCUMENTATION STYLE
+===================
+
+Repository prose is plain text in .txt files. Use a banner title, section names
+with underlines, indented command blocks and box tables. Avoid Markdown syntax
+in repository prose. Markdown transcript export is user output and is exempt.
+
+Write active, concrete sentences. Explain why a comment exists. Keep commands
+copyable and record exact feature flags, model artifacts, device APIs and
+hardware when documenting a result.
+
+CONTRIBUTIONS
+=============
+
+Use one focused change per commit with a conventional commit message. Include
+regression coverage for behavior changes and update the relevant compatibility
+or release evidence document. Never commit files from tmp/, model weights, real
+recordings, API keys or generated release bundles.

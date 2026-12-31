@@ -2,18 +2,20 @@
 | IMPLEMENTATION PLAN                                              |
 +==================================================================+
 
-Status: active. Written after reviewing the upstream model cards in
-docs/research/models_and_usage_guides/ and the Hugging Face Hub.
+Status: historical research and implementation record. The active product is
+the Rust workspace described in README.txt and docs/architecture.txt. The
+current milestones and release gates are maintained in
+docs/rust-rewrite-status.txt.
 
 Rust rewrite status
 -------------------
 
 This document preserves the historical Python implementation plan and model
 research. The active Rust milestone assessment, concrete acceptance criteria,
-current release gates, milestone scorecard, and best-next-task decision are in
-`docs/rust-rewrite-status.txt`, with dated implementation evidence in
-`tmp/rust-rewrite-plan.md`. `docs/roadmap.txt` is the short index to that
-assessment; it must not be used as a separate Python-era work queue.
+current release gates, milestone scorecard and best-next-task decision are in
+docs/rust-rewrite-status.txt, with dated implementation evidence in the ignored
+working file tmp/rust-rewrite-plan.md. docs/roadmap.txt is the short index to
+that assessment; it is not a separate Python-era work queue.
 
 The Rust port is one-directional and additive. Python behavior is a
 compatibility baseline, not a ceiling: Rust improvements such as

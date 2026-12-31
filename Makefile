@@ -1,43 +1,46 @@
-.PHONY: help install dev test lint fmt typecheck clean doctor bench run docs
+.PHONY: help build cli gui test test-rust test-python lint fmt doctor models qualify release-check clean
 
+CARGO ?= cargo
 PY ?= python
 PYTEST_ARGS ?=
 
 help:
-	@$(PY) -c "print('LECTURETRON dev targets: install, dev, test, lint, fmt, typecheck, doctor, bench, run, clean')"
+	@$(PY) -c "print('LECTURETRON targets: build, cli, gui, test, test-rust, test-python, lint, fmt, doctor, models, qualify, release-check, clean')"
 
-install:
-	$(PY) -m pip install -e ".[audio]"
+build:
+	$(CARGO) build --workspace
 
-dev:
-	$(PY) -m pip install -e ".[all,dev]"
+cli:
+	$(CARGO) run -p lecturetron-cli -- $(ARGS)
 
-test:
-	$(PY) -m pytest $(PYTEST_ARGS)
+gui:
+	$(CARGO) run -p lecturetron-gui
 
-test-fast:
-	$(PY) -m pytest -m "not gpu and not slow and not network" $(PYTEST_ARGS)
+test: test-rust
+
+test-rust:
+	$(CARGO) test --workspace --all-targets
+
+test-python:
+	$(PY) -m pytest --basetemp=tmp/pytest-make $(PYTEST_ARGS)
 
 lint:
-	$(PY) -m ruff check src tests
-	$(PY) -m ruff format --check src tests
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
 fmt:
-	$(PY) -m ruff format src tests
-	$(PY) -m ruff check --fix src tests
-
-typecheck:
-	$(PY) -m mypy src/lecturetron
+	$(CARGO) fmt --all -- --check
 
 doctor:
-	$(PY) -m lecturetron doctor --json
+	$(CARGO) run -p lecturetron-cli -- doctor --json
 
-run:
-	$(PY) -m lecturetron run $(ARGS)
+models:
+	$(CARGO) run -p lecturetron-cli -- models --json
 
-bench:
-	$(PY) scripts/bench.py $(ARGS)
+qualify:
+	powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/qualify_rust.ps1 $(ARGS)
+
+release-check:
+	powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/check_rust_release.ps1 $(ARGS)
 
 clean:
-	rm -rf build dist .pytest_cache .mypy_cache .ruff_cache htmlcov .coverage
-	find . -type d -name __pycache__ -prune -exec rm -rf {} +
+	$(CARGO) clean

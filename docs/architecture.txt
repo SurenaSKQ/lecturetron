@@ -2,206 +2,187 @@
 | ARCHITECTURE                                                     |
 +==================================================================+
 
-              +--------------------------------------------------+
-sources ----->| prepare: decode -> 16 kHz mono -> join -> denoise|
-(m4a, mp3,   +--------------------------------------------------+
- wav, flac)  | prepared.wav                                     |
-              +--------------------------------------------------+
-              | VAD (energy or silero)                           |
-              | -> speech regions                                |
-              | chunk planner (silence-aligned, padded)          |
-              +--------------------------------------------------+
-              | ChunkPlan                                        |
-              +--------------------------------------------------+
-              | for each chunk:                                  |
-              | cache hit? -> reuse                              |
-              | else transcribe -> commit to state.sqlite3       |
-              +--------------------------------------------------+
-              | dict[chunk_id, list[Segment]]                    |
-              +--------------------------------------------------+
-              | merge: clip to core, rebase, de-duplicate        |
-              | the seam, blend split sentences                  |
-              +--------------------------------------------------+
-              | list[Segment]                                    |
-              +--------------------------------------------------+
-              | post-process: normalize -> filter -> reflow      |
-              | -> (optional) LLM correction                     |
-              +--------------------------------------------------+
-              | export: txt srt vtt md json csv docx             |
-              +--------------------------------------------------+
+LectureTron uses one Rust workflow core for the CLI and GPUI desktop app. The
+legacy Python application remains outside the active dependency graph and is
+used for compatibility tests and project import.
 
-LAYERS
-======
+WORKFLOW
+========
 
-  +--------------+-------------------------------------------+---------------------+
-  | module       | responsibility                            | knows about         |
-  +--------------+-------------------------------------------+---------------------+
-  | types/       | Segment, Word, ChunkPlan, ModelSpec       | nothing             |
-  +--------------+-------------------------------------------+---------------------+
-  | config/      | settings tree, profiles, TOML/env loading | types, platformdirs |
-  +--------------+-------------------------------------------+---------------------+
-  | device.py    | CUDA detection, VRAM, dtype choice        | types               |
-  +--------------+-------------------------------------------+---------------------+
-  | audio/       | decode, resample, denoise, VAD, chunking  | config, types       |
-  +--------------+-------------------------------------------+---------------------+
-  | transcribe/  | build requests, merge chunk outputs       | types, config       |
-  +--------------+-------------------------------------------+---------------------+
-  | backends/    | one class per engine + registry           | everything above    |
-  +--------------+-------------------------------------------+---------------------+
-  | postprocess/ | Persian normalization, cleanup, LLM       | types, config       |
-  +--------------+-------------------------------------------+---------------------+
-  | export/      | output formats                            | types, config       |
-  +--------------+-------------------------------------------+---------------------+
-  | pipeline/    | projects, SQLite state, the runner        | everything          |
-  +--------------+-------------------------------------------+---------------------+
-  | ops/         | one function per command, shared by all   | pipeline and below  |
-  |              | three surfaces                            |                     |
-  +--------------+-------------------------------------------+---------------------+
-  | cli/, tui/,  | presentation: parse input, render output  | ops/                |
-  | gui/         |                                           |                     |
-  +--------------+-------------------------------------------+---------------------+
+  +-------------------+
+  | source recordings |
+  +---------+---------+
+            |
+            v
+  +-------------------------------+
+  | lecturetron-audio             |
+  | decode, resample, denoise,    |
+  | VAD, waveform and chunk plan  |
+  +---------------+---------------+
+                  |
+                  v
+  +-------------------------------+
+  | lecturetron-ops               |
+  | project, model, run, revision |
+  | download and export services  |
+  +------+----------------+-------+
+         |                |
+         v                v
+  +--------------+  +----------------------+
+  | adapters     |  | lecturetron-project  |
+  | Wavo         |  | SQLite records,      |
+  | whisper.cpp  |  | chunks, revisions,   |
+  | transcribe   |  | events and recovery  |
+  | HTTP ASR     |  +----------+-----------+
+  +------+-------+             |
+         |                     v
+         +------------> +------+------+
+                        | revisions  |
+                        | exports    |
+                        +------+------+
+                               |
+                +--------------+--------------+
+                |                             |
+                v                             v
+       +----------------+             +---------------+
+       | lecturetron    |             | lecturetron-gui|
+       | CLI            |             | GPUI workspace |
+       +----------------+             +---------------+
 
-The dependency arrows only point downward, and types/ imports no ML library.
-That is why lecturetron doctor and lecturetron models start in milliseconds with
-no torch installed.
+CRATE LAYERS
+============
 
-ONE COMMAND, THREE SURFACES
-===========================
+  +--------------------------+-----------------------------------------------+
+  | crate                    | responsibility                               |
+  +--------------------------+-----------------------------------------------+
+  | lecturetron-domain      | stable records, IDs, timestamps and errors   |
+  | lecturetron-audio       | bounded decoding, preparation, VAD, plans   |
+  | lecturetron-language    | Persian normalization and text utilities   |
+  | lecturetron-inference  | adapter traits, requests and results        |
+  | lecturetron-infer-wavo  | Wavo CPU and Vulkan adapter                 |
+  | lecturetron-infer-whisper| whisper.cpp feature-gated adapter           |
+  | lecturetron-infer-transcribe | transcribe.cpp adapter                 |
+  | lecturetron-infer-http  | OpenAI-compatible remote ASR                |
+  | lecturetron-models      | catalog, artifacts, hashes and capabilities |
+  | lecturetron-config      | profiles, project overrides and resolution  |
+  | lecturetron-project     | SQLite schema, migrations and transactions  |
+  | lecturetron-ops         | shared workflow commands and read models   |
+  | lecturetron-eval        | corpus manifests and CER/WER evaluation    |
+  | lecturetron-cli         | command parsing and terminal rendering     |
+  | lecturetron-gui         | GPUI pages, focus, events and controls      |
+  +--------------------------+-----------------------------------------------+
 
-ops/ holds every command LECTURETRON can perform: create_project,
-run_project, export_transcript, clean_project, doctor_report, config_set and
-the rest. Each takes plain values, works through pipeline/ and its neighbours,
-and returns a plain record. Each raises LectureTronError, and nothing else,
-for a user-facing failure.
+Dependency direction points downward. Domain records do not import storage,
+models, adapters or presentation. CLI and GUI call lecturetron-ops. Operations
+coordinate lower crates but do not know which surface called them.
 
-  +-------------------+-----------------------------+------------------------+
-  | surface           | what it owns                | how it calls ops      |
-  +-------------------+-----------------------------+------------------------+
-  | cli/ (typer)      | flags, tables, confirm      | ops.X(...) then rich  |
-  +-------------------+-----------------------------+------------------------+
-  | tui/ (textual)    | keys, forms, palette        | ops.X(...) on a thread|
-  +-------------------+-----------------------------+------------------------+
-  | gui/ (PyQt6)      | menus, dialogs, QThread     | ops.X(...) on a thread|
-  +-------------------+-----------------------------+------------------------+
+ONE WORKFLOW, TWO ACTIVE SURFACES
+=================================
 
-A command that works in ops works in all three surfaces, and a surface that
-omits one is a bug in that surface. Adding a command means writing one function
-in ops/ and three thin renderers.
+A command belongs in lecturetron-ops first. The CLI and GUI call that operation
+and render its result. A surface must not open the project database, construct an
+adapter directly or duplicate persistence logic.
 
-Progress arrives through ProgressReporter, which each surface implements, and
-runs stop through RunControl. Setting cancel_requested makes the pipeline
-unwind the way Ctrl+C does: committed chunks stay committed and the project
-reads interrupted. A Ctrl+C the surface did not ask for re-raises instead, so
-a CLI still exits 130 and the TUI still has nothing to catch.
+The GUI receives immutable workspace snapshots and typed events. A source,
+run, revision, download or export event refreshes the affected read model while
+preserving unrelated selection. The project store remains authoritative after a
+restart.
 
-tui/ imports neither textual nor PyQt6 at module level, which is why lecturetron
-doctor starts with neither extra installed. tests/test_tui.py and
-tests/test_gui.py assert that in a subprocess, and both pass
-log_to_console=False so pipeline log lines land in the surface's own log view
-rather than behind a full-screen interface.
+PROJECT PERSISTENCE
+===================
 
+A project stores:
 
-KEY DECISIONS
+  * source files, stable source IDs, source hashes and availability state;
+  * project configuration, profile overlays and effective run configuration;
+  * run identity, model artifact digest, adapter, API, device and plan;
+  * per-source chunks, diagnostics, retries, errors and completion state;
+  * immutable engine revisions and user revisions with parent links;
+  * stable segment IDs, timing, review notes, flags and resolved state;
+  * export records, output ranges, generated files and failure details.
+
+Publication uses SQLite transactions and process-owned temporary paths. Recovery
+logic removes stale partial files, rolls back incomplete rows and preserves the
+last valid state. Resuming a run reuses only chunks whose source, artifact,
+settings, plan and resolved device still match.
+
+AUDIO AND CHUNKING
+==================
+
+lecturetron-audio streams supported containers into bounded canonical mono
+blocks. The planner receives the effective adapter window and configuration. It
+keeps a short source in one chunk when the model permits, splits long sources
+into ordered bounded chunks, prefers silence boundaries, preserves bounded
+context and records a deterministic plan fingerprint.
+
+The engine receives padded audio while the merger clips output to the core
+interval, rebases timestamps and removes overlap duplicates. Waveform summaries
+are produced block by block on worker threads so multi-hour recordings do not
+become one large UI allocation.
+
+ADAPTERS AND FEATURE FLAGS
+==========================
+
+The model catalog separates checkpoint, artifact, runtime, quantization,
+language support and device capability. The resolved tuple is persisted in each
+run and exposed through the CLI and GUI.
+
+  transcribe-cpp       transcribe.cpp CPU adapter
+  transcribe-vulkan    transcribe.cpp Vulkan adapter
+  transcribe-cuda      transcribe.cpp CUDA adapter
+  whisper-cpp          whisper.cpp CPU adapter
+  whisper-vulkan       whisper.cpp Vulkan adapter
+  whisper-cuda         whisper.cpp CUDA adapter
+
+Wavo provides CPU and Vulkan through wgpu. HTTP ASR sends work to a configured
+remote server, so that server owns its model and device. Vulkan/VkCompute is
+kept explicit for AMD support. CUDA feature builds require the CUDA toolkit and
+physical NVIDIA runtime for qualification.
+
+REVISION AND EXPORT FLOW
+========================
+
+Engine output is immutable. A draft revision records user edits, split and merge
+commands, review metadata and undo history. Ordinary text edits preserve timing;
+changes that invalidate token alignment mark word confidence and timing stale.
+The user can publish, cancel, revert to engine output or compare revisions.
+
+Exports select a revision and an optional source or time range. One export can
+write one source, multiple sources or an aggregate. Writers publish through
+staged paths and retain export history even when publication fails.
+
+MODEL DOWNLOADS
+===============
+
+The shared model service discovers catalog entries, queues downloads, streams to
+partial files, verifies the pinned digest, publishes atomically and reports
+progress and cancellation. A verified local artifact is reused without being
+replaced. Models Hub is a global discovery and download surface; Run Center owns
+project-specific model selection.
+
+GUI WORKSPACE
 =============
 
-WHY CHUNK CORES AND PADDED AUDIO SPANS
---------------------------------------
+The GPUI workspace exposes project creation, overview, Audio and transcript
+review, Runs, Exports, Settings, Models Hub, Downloads and Doctor. Project-only
+navigation stays hidden until a project is active. The Audio page combines
+waveform, playback, transcript selection and revision controls. The Run Center
+selects any project sources for a run and shows per-file diagnostics.
 
-Each PlannedChunk carries two intervals.
-
-* core is the part of the recording we want text for.
-* audio is core padded by context_before and context_after, reaching into the
-  neighbouring core up to half its length.
-
-The model reads audio and writes timestamps relative to it. The merger clips
-back to core and de-duplicates the overlap. Without the padding, the first and
-last words of each chunk lose their acoustic context and the decoder clips or
-invents them. The padding costs about 8 % extra compute.
-
-WHY THE PLAN IS DETERMINISTIC
------------------------------
-
-ChunkPlan.fingerprint is a digest of (source digest, planning config, backend
-window, chunk boundaries), and chunk ids embed the boundary times. The same
-audio and the same planning config produce the same ids, which buys cache hits
-across runs, machines and re-exports. parallel_chunks drives execution and
-overlap_dedup_tokens drives merging. Neither changes the audio sent to the
-model, so neither enters the digest.
-
-WHY THE CACHE KEY HAS FIVE PARTS
---------------------------------
-
-  chunk_key = digest(audio_digest, chunk_id, plan_fingerprint,
-                     settings_fingerprint, model_id)
-
-* audio_digest covers the source files changing.
-* chunk_id and plan_fingerprint cover the audio slice changing.
-* settings_fingerprint covers audio preparation and model decoding settings
-  changing. The plan_fingerprint already accounts for planning settings.
-* model_id covers a different engine producing different output.
-
-Project.sources_digest() reads each source's name, size and mtime. The manifest
-does not cache it, on purpose: a cached value drifts from the filesystem and the
-run then reuses stale work. The first implementation hashed the stored digest
-instead, so the cache never hit during development.
-
-WHY SQLITE RATHER THAN A JSON SIDECAR
--------------------------------------
-
-A 3-hour lecture transcript is a few MB of JSON. Two hundred chunk results and a
-run journal need atomic appends, keyed lookups and crash safety. WAL mode with
-synchronous=NORMAL lets us commit after every chunk without an fsync storm.
-Payloads are zlib-compressed JSON, so a full project cache lands near 1 % of the
-raw size.
-
-WHY CTRL+C IS A FIRST-CLASS OUTCOME
------------------------------------
-
-run() catches KeyboardInterrupt, marks the project interrupted, writes the run
-journal and exits 130 with a message telling you to rerun. Committed chunk
-results stay committed. A stop costs the chunk in flight and nothing else.
-
-WHY BACKENDS RAISE INSTEAD OF GUESSING
---------------------------------------
-
-ModelSpec.repo is None for every engine whose checkpoint id nobody has
-confirmed, so ModelSpec.usable is False. create_backend refuses and points at
-the research doc, and lecturetron models shows the state as skeleton or no repo
-id. Pointing a transcription tool at a plausible but wrong repository produces
-garbage without complaint, so refusing costs less than guessing.
-
-WHY THE LLM PASS REFUSES ITS OWN OUTPUT
-----------------------------------------
-
-realign_segments() re-attaches word timings to LLM-corrected text with a
-two-pointer match on normalised keys. When fewer than 55 % of the tokens align,
-the pass discards the correction and keeps the ASR draft. Corrupted subtitle
-timestamps cost more than unpolished text.
-
-EXTENSION POINTS
-================
-
-* New engine: subclass ASRBackend, implement _load and _transcribe, add a
-  ModelSpec, decorate with @register.
-* New export format: write
-  Callable[[Sequence[Segment], Path, ExportContext], Path] and add it to
-  EXPORTERS and SUFFIXES.
-* New post-process stage: add a toggle to PostprocessConfig and call it from
-  PostProcessor.run.
-* New command: write one function in ops/, then add a flag in cli/main.py, a
-  palette entry and an action in tui/main.py, and a menu action in
-  gui/main_window.py. The behaviour lives in the one function.
-* New surface: import from ops/ only, and take progress through a
-  ProgressReporter. Nothing in ops/ knows which surface called it.
-* Streaming: no engine needs it yet. BackendCapabilities.streaming is the flag,
-  and the runner needs a resumable streaming path (one row per block in the
-  SQLite cache) before a streaming backend earns its place.
+Long operations run away from the UI thread. Loading, empty, failure and recovery
+states remain visible. Persian-first rows use direction-aware rendering while
+keyboard focus, names and shortcut behavior are tested in headless models and
+reviewed on a desktop with docs/gpui-acceptance-checklist.txt.
 
 RELATED DOCUMENTS
 =================
 
-* docs/chunking.txt covers the chunking algorithm in detail.
-* docs/persian.txt covers the text normalization rules and the reasons for them.
-* docs/configuration.txt lists every setting.
-* docs/roadmap.txt covers what comes next.
-* docs/adr/ holds the decisions worth remembering.
+  README.txt                         build and user workflow
+  docs/rust-rewrite-status.txt       milestones and release gates
+  docs/rust-compatibility-matrix.txt Python baseline and Rust additions
+  docs/roadmap.txt                   short milestone index
+  docs/gpui-acceptance-checklist.txt manual desktop acceptance
+  docs/release-artifact-checklist.txt release bundle audit
+  docs/chunking.txt                  planner details
+  docs/persian.txt                   normalization details
+  docs/configuration.txt             settings and profile details
