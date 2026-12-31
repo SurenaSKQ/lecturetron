@@ -1,0 +1,82 @@
+LECTURETRON GPUI ACCEPTANCE CHECKLIST
+====================================
+
+Purpose
+-------
+
+Run this checklist against a feature-enabled desktop build after the automated
+Rust and GUI suites pass. Record the commit, OS, window size, build features,
+resolved inference API/device, and a screenshot or log for each failed item.
+This is a runtime acceptance checklist; headless widget tests do not replace
+the visual and keyboard checks below.
+
+Preflight
+---------
+
+* Record the executable SHA-256, Git revision, enabled model adapters, OS,
+  display scale, and window size.
+* Open the application with no project selected and confirm that global pages
+  remain usable: Projects, Settings, Models Hub, Downloads, and Doctor.
+* Confirm project-specific pages remain hidden or disabled until a project is
+  selected.
+
+Workspace flow
+-------------
+
+* Create a project with the project page controls and browse for one or more
+  audio files. The controls remain visible while the audio list scrolls.
+* Open the project and confirm the contextual sidebar shows source, run,
+  transcript, export, and settings information for the active page.
+* In Models Hub, filter by adapter, language, downloaded state, word timing,
+  and hardware fit. Expand a model's language row and verify every language is
+  shown by name.
+* Queue two model downloads, observe progress for each, cancel one, and verify
+  that the other completes and is checksum-verified.
+* In Run Center, select one, several, and all project audio files. Confirm the
+  run summary and inspector list exactly the files being processed.
+* Start, pause, cancel, resume, and complete a run. Confirm the visible state,
+  selected files, resolved model, backend, device, chunk counts, and history
+  agree after reopening the project.
+* Open Audio & Transcript. Confirm waveform loading shows a skeleton or status
+  message, then becomes interactive without blocking the window. Select a
+  segment, seek from the waveform, and verify shared playhead synchronization.
+* Edit a segment, split or merge it, undo and redo, add a review note, mark it
+  resolved, publish the revision, and cancel an unsaved draft. Confirm the raw
+  engine revision remains recoverable.
+* Export one file, several files, and an aggregate selection. Verify the chosen
+  revision, range, formats, generated files, and export history.
+
+Keyboard and accessibility
+--------------------------
+
+* Navigate every page and primary action with Tab, Shift+Tab, Enter, Space,
+  Escape, and the documented shortcuts.
+* Confirm focus is always visible and remains inside an open palette, download
+  panel, or picker until Escape closes it.
+* Verify every icon-only control has an accessible name and every status badge
+  communicates text or an equivalent accessible value.
+* Confirm progress, cancellation, download errors, missing audio, and export
+  failures are announced or visibly available without relying on color alone.
+
+RTL and responsive layout
+-------------------------
+
+* Review Persian-only, Latin-only, and mixed-script transcript rows. Confirm
+  alignment, caret movement, timestamps, selection, and punctuation remain
+  correct.
+* Repeat the workspace flow at approximately 1440x900, 1024x768, and 800x600.
+  The explorer and inspector may collapse, but the active context and controls
+  remain reachable.
+* Scroll long audio lists, model lists, transcript views, run history, and
+  export history. Background waveform/model work must leave the UI responsive.
+
+Acceptance
+----------
+
+The desktop gate passes when a user can complete import -> model selection or
+download -> multi-file run -> review -> edit -> export without a modal dead end,
+without losing project context, and with correct Persian/Latin rendering. Any
+failure must include the exact build, device/API, window size, reproduction
+steps, and an artifact or screenshot. Rust-only improvements such as
+model-window-aware chunking, silence-aware boundaries, bounded decoding, range
+planning, and durable per-chunk resume remain required during this review.

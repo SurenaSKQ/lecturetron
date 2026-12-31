@@ -21,7 +21,8 @@ full scorecard and acceptance criteria.
    every required device tuple and publish only evidence-backed model
    recommendations.
 3. Complete manual desktop runtime, RTL, keyboard, accessibility, and
-   responsive-layout acceptance for the GPUI workspace.
+   responsive-layout acceptance for the GPUI workspace using
+   `docs/gpui-acceptance-checklist.txt`.
 4. Add crash-injection, restart, atomic-publication, and native in-flight
    cancellation coverage; use `scripts/qualify_rust.ps1 -IncludeNativeRestart`
    to retain real process-loss evidence beside the other qualification steps.

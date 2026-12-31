@@ -503,7 +503,8 @@ M3 desktop/accessibility: implementation substantially complete; runtime QA
 open. M3 is complete only after the full import -> run -> review -> edit ->
 export flow, responsive layouts, RTL/mixed-script editing, keyboard coverage,
 focus/accessibility names, and non-blocking worker behavior pass on the
-supported desktop builds.
+supported desktop builds. Use `docs/gpui-acceptance-checklist.txt` to record
+the manual evidence rather than treating headless widget tests as visual QA.
 
 M4 recovery/cancellation: durable-boundary behavior, atomic engine-revision
 publication rollback, model-download partial cleanup, export failure cleanup,
