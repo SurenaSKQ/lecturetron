@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use lecturetron_models::{
-    ModelAdapter, ModelError, ModelVariant, inspect_artifact, verify_variant_artifact,
+    ModelAdapter, ModelError, ModelQualification, ModelVariant, inspect_artifact,
+    verify_variant_artifact,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -259,6 +260,11 @@ pub fn fetch_model_variant_with_control(
         ModelAdapter::WhisperCpp | ModelAdapter::TranscribeCpp => {
             fetch_variant(&variant, models_dir.as_ref(), &mut progress)?
         }
+        ModelAdapter::TinyAsr => {
+            let artifact = fetch_variant(&variant, models_dir.as_ref(), &mut progress)?;
+            ensure_tinyasr_vad(models_dir.as_ref(), &mut progress)?;
+            artifact
+        }
         ModelAdapter::Wavo
             if variant.source_revision.is_some() && variant.source_sha256.is_some() =>
         {
@@ -323,6 +329,35 @@ pub fn fetch_model_variant_with_control(
         Some(artifact.artifact_bytes),
     ));
     Ok(artifact)
+}
+
+fn ensure_tinyasr_vad(
+    models_dir: &Path,
+    progress: &mut impl FnMut(ModelFetchProgress) -> bool,
+) -> Result<ModelFetchSummary, ModelFetchError> {
+    let variant = ModelVariant {
+        id: "tinyasr-common".to_owned(),
+        family: "tinyasr".to_owned(),
+        maker: "TinyASR".to_owned(),
+        license: Some("Apache-2.0".to_owned()),
+        adapter: ModelAdapter::TinyAsr,
+        artifact_format: lecturetron_models::ModelArtifactFormat::TinyAsr,
+        file_name: "silero_vad.onnx.gz".to_owned(),
+        repository: "TelegramMessenger/TinyASR".to_owned(),
+        quantization: None,
+        source_revision: Some("0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239".to_owned()),
+        source_sha256: Some(
+            "281ab734f1e7a18636f401eb495d92d85d6fb535ea3b0799592f4a1063625d4b".to_owned(),
+        ),
+        language_tags: Vec::new(),
+        artifact_bytes: 1_936_861,
+        word_timing: false,
+        hotwords: false,
+        supports_translation: Some(false),
+        qualification: ModelQualification::Candidate,
+        memory_measurements: Vec::new(),
+    };
+    fetch_variant(&variant, models_dir, progress)
 }
 
 /// Finds an already downloaded artifact by catalog filename, including the
@@ -439,9 +474,14 @@ fn fetch_variant(
 }
 
 fn artifact_url(variant: &ModelVariant, revision: &str) -> String {
+    let file_name = if variant.adapter == ModelAdapter::TinyAsr {
+        format!("models/{}", variant.file_name)
+    } else {
+        variant.file_name.clone()
+    };
     format!(
-        "https://huggingface.co/{}/resolve/{revision}/{}",
-        variant.repository, variant.file_name
+        "https://huggingface.co/{}/resolve/{revision}/{file_name}",
+        variant.repository
     )
 }
 
@@ -582,6 +622,22 @@ mod tests {
                 .and_then(|name| name.to_str()),
             Some("lecturetron")
         );
+    }
+
+    #[test]
+    fn tinyasr_fetch_uses_the_repository_models_prefix() {
+        let variant = lecturetron_models::tinyasr_variants()
+            .into_iter()
+            .find(|variant| variant.id == "tinyasr-fa")
+            .expect("Persian TinyASR variant");
+        let url = artifact_url(
+            &variant,
+            variant
+                .source_revision
+                .as_deref()
+                .expect("pinned TinyASR revision"),
+        );
+        assert!(url.ends_with("/models/fa.tzf.gz"));
     }
 
     #[test]

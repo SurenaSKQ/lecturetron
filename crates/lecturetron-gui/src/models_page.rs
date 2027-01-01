@@ -20,7 +20,8 @@ impl Workspace {
             None => Some(ModelAdapter::Wavo),
             Some(ModelAdapter::Wavo) => Some(ModelAdapter::WhisperCpp),
             Some(ModelAdapter::WhisperCpp) => Some(ModelAdapter::TranscribeCpp),
-            Some(ModelAdapter::TranscribeCpp) => None,
+            Some(ModelAdapter::TranscribeCpp) => Some(ModelAdapter::TinyAsr),
+            Some(ModelAdapter::TinyAsr) => None,
         };
         cx.notify();
     }
@@ -507,6 +508,32 @@ fn language_summary(variant: &ModelVariant) -> String {
 
 fn language_label(tag: &str) -> String {
     match tag {
+        "ar-EG" => "Arabic (Egyptian)".to_owned(),
+        "ar-Levantine" => "Arabic (Levantine)".to_owned(),
+        "ar-Gulf" => "Arabic (Gulf)".to_owned(),
+        "ar-IQ" => "Arabic (Iraqi)".to_owned(),
+        "ar-MA" => "Arabic (Moroccan)".to_owned(),
+        "ar-DZ" => "Arabic (Algerian)".to_owned(),
+        "ar-TN" => "Arabic (Tunisian)".to_owned(),
+        "ar-LY" => "Arabic (Libyan)".to_owned(),
+        "ar-SD" => "Arabic (Sudanese)".to_owned(),
+        "ar-YE" => "Arabic (Yemeni)".to_owned(),
+        "ar-MR" => "Arabic (Mauritanian)".to_owned(),
+        "sr_latn" => "Serbian (Latin)".to_owned(),
+        "or" => "Odia".to_owned(),
+        "hi-Deva" => "Hindi (Devanagari)".to_owned(),
+        "mr-Deva" => "Marathi (Devanagari)".to_owned(),
+        "ja-Hira" => "Japanese (Hiragana)".to_owned(),
+        "ja-Kana" => "Japanese (Katakana)".to_owned(),
+        "ku-Kurmanji" => "Kurdish (Kurmanji)".to_owned(),
+        "ku-Sorani" => "Kurdish (Sorani)".to_owned(),
+        "no-Bokmål" => "Norwegian (Bokmål)".to_owned(),
+        "no-Nynorsk" => "Norwegian (Nynorsk)".to_owned(),
+        "uz-Latn" => "Uzbek (Latin)".to_owned(),
+        "uz-Latin-Russian" => "Uzbek (Latin/Russian)".to_owned(),
+        "uz-Cyrl" => "Uzbek (Cyrillic)".to_owned(),
+        "zh-Hans" => "Chinese (Simplified)".to_owned(),
+        "zh-Hant" => "Chinese (Traditional)".to_owned(),
         "af" => "Afrikaans".to_owned(),
         "am" => "Amharic".to_owned(),
         "as" => "Assamese".to_owned(),

@@ -85,6 +85,7 @@ enum InferenceEngineChoice {
     Wavo,
     WhisperCpp,
     TranscribeCpp,
+    TinyAsr,
     Http,
 }
 
@@ -95,6 +96,7 @@ impl InferenceEngineChoice {
             Self::Wavo => "WAVO",
             Self::WhisperCpp => "whisper.cpp",
             Self::TranscribeCpp => "transcribe.cpp",
+            Self::TinyAsr => "TinyASR",
             Self::Http => "HTTP ASR",
         }
     }
@@ -105,6 +107,7 @@ impl InferenceEngineChoice {
             Self::Wavo => Some(AsrBackend::Wavo),
             Self::WhisperCpp => Some(AsrBackend::WhisperCpp),
             Self::TranscribeCpp => Some(AsrBackend::TranscribeCpp),
+            Self::TinyAsr => Some(AsrBackend::TinyAsr),
             Self::Http => Some(AsrBackend::Http),
         }
     }
@@ -115,6 +118,7 @@ impl InferenceEngineChoice {
             Self::Wavo => adapter == ModelAdapter::Wavo,
             Self::WhisperCpp => adapter == ModelAdapter::WhisperCpp,
             Self::TranscribeCpp => adapter == ModelAdapter::TranscribeCpp,
+            Self::TinyAsr => adapter == ModelAdapter::TinyAsr,
             Self::Http => false,
         }
     }
@@ -124,6 +128,7 @@ impl InferenceEngineChoice {
             "wavo" => Self::Wavo,
             "whisper_cpp" => Self::WhisperCpp,
             "transcribe_cpp" => Self::TranscribeCpp,
+            "tinyasr" => Self::TinyAsr,
             "http" => Self::Http,
             _ => Self::Automatic,
         }
@@ -135,6 +140,7 @@ impl InferenceEngineChoice {
             Self::Wavo => "wavo",
             Self::WhisperCpp => "whisper_cpp",
             Self::TranscribeCpp => "transcribe_cpp",
+            Self::TinyAsr => "tinyasr",
             Self::Http => "http",
         }
     }
@@ -2127,6 +2133,7 @@ impl Workspace {
                         ModelAdapter::WhisperCpp => AsrBackend::WhisperCpp,
                         ModelAdapter::Wavo => AsrBackend::Wavo,
                         ModelAdapter::TranscribeCpp => AsrBackend::TranscribeCpp,
+                        ModelAdapter::TinyAsr => AsrBackend::TinyAsr,
                     })
                 })
                 .or_else(|| {
@@ -2135,6 +2142,7 @@ impl Workspace {
                         .and_then(|extension| match extension.to_str() {
                             Some("bin" | "ggml") => Some(AsrBackend::WhisperCpp),
                             Some("gguf") => Some(AsrBackend::Wavo),
+                            Some("gz") => Some(AsrBackend::TinyAsr),
                             _ => None,
                         })
                 })
@@ -2579,6 +2587,7 @@ impl Workspace {
                     ModelAdapter::TranscribeCpp,
                     InferenceEngineChoice::TranscribeCpp,
                 ),
+                (ModelAdapter::TinyAsr, InferenceEngineChoice::TinyAsr),
             ] {
                 if catalog
                     .runtimes
@@ -6235,6 +6244,7 @@ fn settings_support_preview(
         Some(ModelAdapter::WhisperCpp) => "Whisper.cpp controls: temperature, fallback temperatures, beam size, and best-of. It returns segment timings only; batch size, dtype, and VRAM limit are not exposed.".to_owned(),
         Some(ModelAdapter::Wavo) => format!("Wavo does not expose temperature, fallback temperatures, batch size, beam size, best-of, dtype, or a VRAM limit. {}", word_timing_support.map_or_else(|| "Word timing support is model-specific.".to_owned(), |supported| if supported { "This model supports word timestamps.".to_owned() } else { "This model does not support word timestamps.".to_owned() })),
         Some(ModelAdapter::TranscribeCpp) => "transcribe.cpp setting support depends on the loaded GGUF model. Whisper-family controls are detected at model load and recorded with the run.".to_owned(),
+        Some(ModelAdapter::TinyAsr) => "TinyASR is a CPU-only prototype. It supports beam size, hotwords, and word timestamps; translation and GPU controls are unavailable.".to_owned(),
         None => "Choose a catalog model to preview adapter controls. Exact model-level support is recorded when a run loads the model.".to_owned(),
     }
 }
@@ -6280,6 +6290,17 @@ fn unsupported_configured_settings(
             // transcribe.cpp capabilities depend on the loaded model. Unknown adapters
             // cannot be accurately checked before a model is loaded.
             Some(ModelAdapter::TranscribeCpp) | None => return Vec::new(),
+            Some(ModelAdapter::TinyAsr) => vec![
+                (model.temperature != 0.0, "temperature"),
+                (
+                    model.fallback_temperatures != [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                    "fallback temperatures",
+                ),
+                (model.batch_size != 1, "batch size"),
+                (model.best_of != 5, "best-of"),
+                (model.dtype != lecturetron_config::Dtype::Auto, "precision"),
+                (model.max_vram_gb.is_some(), "VRAM limit"),
+            ],
         },
     };
     unsupported
@@ -6779,6 +6800,7 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
         Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
         Some("wavo") => Some(AsrBackend::Wavo),
         Some("transcribe.cpp") => Some(AsrBackend::TranscribeCpp),
+        Some("tinyasr") => Some(AsrBackend::TinyAsr),
         Some("http-asr") => Some(AsrBackend::Http),
         _ => None,
     }

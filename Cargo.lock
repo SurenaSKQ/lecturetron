@@ -3310,6 +3310,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lecturetron-infer-tinyasr"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "flate2",
+ "hound",
+ "lecturetron-domain",
+ "lecturetron-inference",
+ "tempfile",
+ "tinyasr",
+]
+
+[[package]]
 name = "lecturetron-infer-transcribe"
 version = "0.1.0"
 dependencies = [
@@ -3388,6 +3401,7 @@ dependencies = [
  "lecturetron-config",
  "lecturetron-domain",
  "lecturetron-infer-http",
+ "lecturetron-infer-tinyasr",
  "lecturetron-infer-transcribe",
  "lecturetron-infer-wavo",
  "lecturetron-infer-whisper",
@@ -6565,6 +6579,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

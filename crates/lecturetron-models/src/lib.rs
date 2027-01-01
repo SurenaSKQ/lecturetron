@@ -16,6 +16,7 @@ pub enum ModelAdapter {
     Wavo,
     WhisperCpp,
     TranscribeCpp,
+    TinyAsr,
 }
 
 impl ModelAdapter {
@@ -25,6 +26,7 @@ impl ModelAdapter {
             Self::Wavo => "wavo",
             Self::WhisperCpp => "whisper_cpp",
             Self::TranscribeCpp => "transcribe_cpp",
+            Self::TinyAsr => "tinyasr",
         }
     }
 }
@@ -35,6 +37,7 @@ impl ModelAdapter {
 pub enum ModelArtifactFormat {
     Gguf,
     Ggml,
+    TinyAsr,
     Unknown,
 }
 
@@ -356,6 +359,280 @@ pub fn transcribe_cpp_variants() -> Vec<ModelVariant> {
     ]
 }
 
+/// TinyASR's small, multilingual language bundles. The compressed packages
+/// are served by the pinned TinyASR Hugging Face repository; the adapter also
+/// obtains the shared Silero VAD asset when the first bundle is fetched.
+pub fn tinyasr_variants() -> Vec<ModelVariant> {
+    const REVISION: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+    const REPOSITORY: &str = "TelegramMessenger/TinyASR";
+    const PACKAGES: &[(&str, u64, &str, &[&str])] = &[
+        (
+            "am",
+            36_730_123,
+            "f9bc172f13c15b81e76f3ebe4ac857ad91900f10cfaca8ce9bc3cc7ba6063a32",
+            &["am"],
+        ),
+        (
+            "ar",
+            31_288_180,
+            "d1ee335bab13ead7b886721c10b39e77509c83ab0580a76a35472f3dec14c8d5",
+            &[
+                "ar",
+                "ar-EG",
+                "ar-Levantine",
+                "ar-Gulf",
+                "ar-IQ",
+                "ar-MA",
+                "ar-DZ",
+                "ar-TN",
+                "ar-LY",
+                "ar-SD",
+                "ar-YE",
+                "ar-MR",
+            ],
+        ),
+        (
+            "be",
+            36_771_925,
+            "4d066d6ef6a58fc6193b48a014ede06364e1804896d930e60f9c4299a8803444",
+            &["be"],
+        ),
+        (
+            "bg-sr-hr-bs-sl-mk",
+            36_792_910,
+            "ae91148d465e46a81acb835973a46d7a6b3af23dfc06edb197ddbe48abffa7db",
+            &["bg", "sr", "sr_latn", "hr", "bs", "sl", "mk"],
+        ),
+        (
+            "bn",
+            35_834_382,
+            "52b1387230e96b2fe305a52aa8b8ebbcee24f686e3d23892cec8d318cca311c5",
+            &["bn"],
+        ),
+        (
+            "el",
+            35_845_004,
+            "0d8d070419d6bb99e4d693a6ea0cbbe2395a1018f8d3d10e4f7a475b1f240349",
+            &["el"],
+        ),
+        (
+            "en-es-it-pt",
+            32_201_841,
+            "441efbcefb20a037bc98d89b15e7b92ddd5dd9cdbd0ccdce1e3cf2b0513024a2",
+            &["en", "es", "it", "pt"],
+        ),
+        (
+            "en-fa",
+            30_111_631,
+            "472bb2beaad2d7bb9adcdb3b20a91aabb46fa320966119c8163689f2c2b1ef72",
+            &["en", "fa"],
+        ),
+        (
+            "en-km",
+            30_127_841,
+            "f5e9ebb8fa99cd550e14dba6276b636bca2e4c70551b502b3de89c6aed3fa122",
+            &["en", "km"],
+        ),
+        (
+            "en-ru-uk",
+            33_400_935,
+            "8583b58d14499fc5a6dca8f35ce3ddb623b55baccc5b269753e8b2f3a3c4a669",
+            &["en", "ru", "uk"],
+        ),
+        (
+            "fa",
+            35_815_690,
+            "cdc7a3ba30249110ad9bd5c43e5262708eb506e48806b09a539a1022de7983b9",
+            &["fa"],
+        ),
+        (
+            "fr-de",
+            32_274_593,
+            "0b17b6d634ac1a81a172ee4ad94296ade21a21ea41f0bf083fed176dc323f013",
+            &["fr", "de"],
+        ),
+        (
+            "gu-bn-pa-si-or-as",
+            38_290_793,
+            "41a72fbd7ad78c5afb7568d43c9279697a488617a0b0ccc8fe55b561d8e16d72",
+            &["gu", "bn", "pa", "si", "or", "as"],
+        ),
+        (
+            "he",
+            37_799_563,
+            "53b2255495c2691f0d087a63c449ee39342d73a65dadf51055d17220aad34c79",
+            &["he"],
+        ),
+        (
+            "hi-mr-ur",
+            31_845_582,
+            "3a06f72a0c3d10518445116a71c19d0d95ad38d5403476fac492a2c2f962cb02",
+            &["hi", "hi-Deva", "mr", "mr-Deva", "ur"],
+        ),
+        (
+            "hu-fi-et",
+            37_774_766,
+            "375a2ed3e2b44591fb70d5cf0e0d0039cd32a63e489d4c4ef30231564b1043c5",
+            &["hu", "fi", "et"],
+        ),
+        (
+            "id-ms",
+            31_307_736,
+            "52c4aaf94fbbd9c0cbc1b5ca2a866f0fdaf9032bd08e2bd6c0730ccf4456dfd3",
+            &["id", "ms"],
+        ),
+        (
+            "ja",
+            38_764_152,
+            "0fc5d1c5bbc7a975bae7054e2d7697e74e404a14be23cb5678a6f314743eee1c",
+            &["ja", "ja-Hira", "ja-Kana"],
+        ),
+        (
+            "ka-hy",
+            36_813_389,
+            "83c5b905660222ca019c8b06ffebd62eda1bc9343d3d5ab533815e9a4c5fd8f1",
+            &["ka", "hy"],
+        ),
+        (
+            "kk-ky",
+            37_766_858,
+            "49419c3e633436d9dbdc5c34168e73a43c83f3eddea0579e3d95dc9c279395b0",
+            &["kk", "ky"],
+        ),
+        (
+            "ko",
+            37_771_646,
+            "03b7036ca37a801d5d1d988bca807e5d52eafad050cd4c648c2610f76ff3e3a4",
+            &["ko"],
+        ),
+        (
+            "ku",
+            36_787_158,
+            "44fd12f09c6467180af4a394f712bd6422ff154b73e88622f2313989e1aa2fa1",
+            &["ku-Kurmanji", "ku-Sorani"],
+        ),
+        (
+            "lt-lv",
+            36_807_639,
+            "45e0f0aa584fd38190b1faf261a7db1c0c7314eb3a28ce6ebd6e33d05c6086f5",
+            &["lt", "lv"],
+        ),
+        (
+            "mn",
+            36_715_471,
+            "5c59cedd91b4e27d902fcf9b344e468a432154d72816e11f4344d35dcc96c7a2",
+            &["mn"],
+        ),
+        (
+            "my",
+            35_838_550,
+            "1b0095cf793848241d036b9ef9de63d119c5b345405bac0b181348e52fa4116f",
+            &["my"],
+        ),
+        (
+            "nl-sv-no-da-is-af",
+            38_278_216,
+            "33c76ff2817e382d92060666b729c0b052ffd5c5d3b2850b78435d999a58e3b1",
+            &["nl", "sv", "no-Bokmål", "no-Nynorsk", "da", "is", "af"],
+        ),
+        (
+            "pl-cs-sk",
+            31_813_763,
+            "d4f88163f76561794e9c9bd27d707440ab5eb1f4270752474a4ef4e02a123ded",
+            &["pl", "cs", "sk"],
+        ),
+        (
+            "ro-sq",
+            36_809_390,
+            "3c4ec93cd9ffd3ce6a61e82d7b46b71a4d3c0ec963dd9c57b128f0504c512e50",
+            &["ro", "sq"],
+        ),
+        (
+            "ta-te-kn-ml",
+            38_749_394,
+            "d93c0994d6a230a4441e7fbd57071cd57541f42743c2818797ea56f7a39356fb",
+            &["ta", "te", "kn", "ml"],
+        ),
+        (
+            "tg",
+            36_742_394,
+            "77390ea500f7ad18b7dd271f492928cb3d58352cc750ec61811e9b7f0391b3f0",
+            &["tg"],
+        ),
+        (
+            "th-lo",
+            36_804_870,
+            "32962aa7c508b77c3d37ef4daac2ad07a743eed3f39b05cc6a1f9163757741aa",
+            &["th", "lo"],
+        ),
+        (
+            "tk",
+            36_778_359,
+            "ec312ebf37fc7f3e97536fc80eeabf1bc7fd79ad54750796a05f4661ae2e3dba",
+            &["tk"],
+        ),
+        (
+            "tr-az",
+            31_313_496,
+            "0527980f5101a0b34a2c0a5c71fde9bcd7579795b7119f2aa62f8c2e150df54a",
+            &["tr", "az"],
+        ),
+        (
+            "tt-ba",
+            37_754_681,
+            "4103dc78fda7b1e7b92aea5ecba458de8d8222697bc97e91346f81e6434fec57",
+            &["tt", "ba"],
+        ),
+        (
+            "uz",
+            34_192_838,
+            "7a164ac94f58c86708c1ba0fd849aec11e7599de67e81993764cc5e5b5bcd1a8",
+            &["uz-Latn", "uz-Latin-Russian", "uz-Cyrl"],
+        ),
+        (
+            "vi",
+            36_794_068,
+            "68bce518d291eaee739d791068947effffc422ee32b956511009b734d41e7d45",
+            &["vi"],
+        ),
+        (
+            "yue",
+            39_728_127,
+            "d1da2a3539a86be42c97b74d9218fb95ade22a523571368e3591847060b93dc8",
+            &["yue"],
+        ),
+        (
+            "zh",
+            37_248_428,
+            "87a92276ab44577626e144665c61dcf3b3d750315ee6575c52ce40e12e4fb6ac",
+            &["zh-Hans", "zh-Hant"],
+        ),
+    ];
+    PACKAGES
+        .iter()
+        .map(|(name, bytes, digest, languages)| ModelVariant {
+            id: format!("tinyasr-{name}"),
+            family: "tinyasr".to_owned(),
+            maker: "TinyASR".to_owned(),
+            license: Some("Apache-2.0".to_owned()),
+            adapter: ModelAdapter::TinyAsr,
+            artifact_format: ModelArtifactFormat::TinyAsr,
+            file_name: format!("{name}.tzf.gz"),
+            repository: REPOSITORY.to_owned(),
+            quantization: Some("int4".to_owned()),
+            source_revision: Some(REVISION.to_owned()),
+            source_sha256: Some((*digest).to_owned()),
+            language_tags: languages.iter().map(|tag| (*tag).to_owned()).collect(),
+            artifact_bytes: *bytes,
+            word_timing: true,
+            hotwords: true,
+            supports_translation: Some(false),
+            qualification: ModelQualification::Candidate,
+            memory_measurements: Vec::new(),
+        })
+        .collect()
+}
+
 /// Compares measured model peak and current free VRAM without inferring usage
 /// from model file size. Callers choose a reserve that accounts for the display
 /// driver, context, and other processes.
@@ -526,6 +803,13 @@ pub fn runtime_capabilities_with_transcribe(
             build_enabled: transcribe_cpp_enabled,
             hardware_qualified: false,
         },
+        RuntimeCapability {
+            adapter: ModelAdapter::TinyAsr,
+            accepted_formats: vec![ModelArtifactFormat::TinyAsr],
+            compute_apis: vec!["cpu".to_owned()],
+            build_enabled: true,
+            hardware_qualified: false,
+        },
     ]
 }
 
@@ -642,6 +926,14 @@ pub fn inspect_artifact(path: impl AsRef<Path>) -> Result<ModelArtifactInfo, Mod
         b"GGUF" => ModelArtifactFormat::Gguf,
         // The little-endian GGML magic (0x67676d6c) appears as these bytes.
         b"lmgg" => ModelArtifactFormat::Ggml,
+        [0x1f, 0x8b, ..]
+            if path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("gz")) =>
+        {
+            ModelArtifactFormat::TinyAsr
+        }
         _ => ModelArtifactFormat::Unknown,
     };
     if format == ModelArtifactFormat::Unknown {
@@ -695,6 +987,7 @@ pub fn validate_selection_with_transcribe(
                 ModelArtifactFormat::Gguf | ModelArtifactFormat::Ggml
             )
         }
+        ModelAdapter::TinyAsr => artifact.format == ModelArtifactFormat::TinyAsr,
     };
     if !format_supported {
         return Err(ModelError::UnsupportedFormat {
@@ -747,6 +1040,18 @@ pub fn validate_selection_with_transcribe(
                 device: "CUDA (not enabled in this build)",
             });
         }
+        (ModelAdapter::TinyAsr, DevicePreference::Cuda { .. }) => {
+            return Err(ModelError::UnsupportedDevice {
+                adapter: "tinyasr",
+                device: "CUDA (CPU-only prototype)",
+            });
+        }
+        (ModelAdapter::TinyAsr, DevicePreference::Vulkan { .. }) => {
+            return Err(ModelError::UnsupportedDevice {
+                adapter: "tinyasr",
+                device: "Vulkan (CPU-only prototype)",
+            });
+        }
         _ => {}
     }
     Ok(artifact)
@@ -797,6 +1102,12 @@ mod tests {
         assert_eq!(
             inspect_artifact(ggml).expect("inspect GGML").format,
             ModelArtifactFormat::Ggml
+        );
+        let tiny = directory.path().join("fa.tzf.gz");
+        fs::write(&tiny, [0x1f, 0x8b, 0x08, 0x00, 0x00]).expect("write TinyASR fixture");
+        assert_eq!(
+            inspect_artifact(&tiny).expect("inspect TinyASR").format,
+            ModelArtifactFormat::TinyAsr
         );
     }
 
@@ -1230,6 +1541,57 @@ mod tests {
                     .as_ref()
                     .is_some_and(|revision| revision.len() == 40)
         }));
+    }
+
+    #[test]
+    fn tinyasr_catalog_exposes_verified_language_packages() {
+        let variants = tinyasr_variants();
+        let persian = variants
+            .iter()
+            .find(|variant| variant.id == "tinyasr-fa")
+            .expect("Persian TinyASR package");
+
+        assert_eq!(variants.len(), 38);
+        assert_eq!(persian.file_name, "fa.tzf.gz");
+        assert_eq!(persian.adapter, ModelAdapter::TinyAsr);
+        assert_eq!(persian.artifact_format, ModelArtifactFormat::TinyAsr);
+        assert!(persian.language_tags.iter().any(|tag| tag == "fa"));
+        assert_eq!(persian.license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(persian.source_sha256.as_deref().map(str::len), Some(64));
+        assert_eq!(persian.source_revision.as_deref().map(str::len), Some(40));
+        assert_eq!(persian.supports_translation, Some(false));
+        assert!(persian.word_timing);
+        assert!(variants.iter().all(|variant| {
+            variant
+                .source_sha256
+                .as_ref()
+                .is_some_and(|digest| digest.len() == 64)
+                && variant.source_revision.as_deref()
+                    == Some("0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239")
+        }));
+    }
+
+    #[test]
+    fn tinyasr_is_cpu_only_and_language_filtered() {
+        let variants = tinyasr_variants();
+        let runtimes =
+            runtime_capabilities_with_transcribe(false, false, false, false, false, false);
+
+        let cpu = compatible_variants_for_language(
+            &variants,
+            &runtimes,
+            &DevicePreference::Cpu,
+            Some("fa-IR"),
+        );
+        assert!(cpu.iter().any(|variant| variant.id == "tinyasr-fa"));
+
+        let vulkan = compatible_variants_for_language(
+            &variants,
+            &runtimes,
+            &DevicePreference::Vulkan { adapter_id: None },
+            Some("fa"),
+        );
+        assert!(vulkan.is_empty());
     }
 
     #[test]

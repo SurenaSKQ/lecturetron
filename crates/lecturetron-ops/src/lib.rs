@@ -53,6 +53,7 @@ use lecturetron_domain::{ComputeApi, ComputeDevice, DevicePreference, ModelId, S
 use lecturetron_infer_http::{
     HttpAsrConfig, HttpAsrEngine, discover_models as discover_http_models,
 };
+use lecturetron_infer_tinyasr::TinyAsrEngine;
 use lecturetron_infer_transcribe::TranscribeCppEngine;
 #[cfg(feature = "transcribe-cpp")]
 use lecturetron_infer_transcribe::available_devices as transcribe_available_devices;
@@ -160,6 +161,7 @@ pub enum AsrBackend {
     Wavo,
     WhisperCpp,
     TranscribeCpp,
+    TinyAsr,
     Http,
 }
 
@@ -478,6 +480,7 @@ pub fn model_catalog() -> ModelCatalogReport {
         .collect();
     variants.extend(whisper_cpp_variants());
     variants.extend(lecturetron_models::transcribe_cpp_variants());
+    variants.extend(lecturetron_models::tinyasr_variants());
     ModelCatalogReport {
         schema_version: 6,
         engine: "shared".to_owned(),
@@ -523,6 +526,7 @@ pub fn model_id_for_artifact_path(
         AsrBackend::Wavo => ModelAdapter::Wavo,
         AsrBackend::WhisperCpp => ModelAdapter::WhisperCpp,
         AsrBackend::TranscribeCpp => ModelAdapter::TranscribeCpp,
+        AsrBackend::TinyAsr => ModelAdapter::TinyAsr,
         AsrBackend::Http => return None,
     };
     model_catalog()
@@ -775,6 +779,7 @@ pub fn validate_model_selection(
         AsrBackend::Wavo => Some(ModelAdapter::Wavo),
         AsrBackend::WhisperCpp => Some(ModelAdapter::WhisperCpp),
         AsrBackend::TranscribeCpp => Some(ModelAdapter::TranscribeCpp),
+        AsrBackend::TinyAsr => Some(ModelAdapter::TinyAsr),
         AsrBackend::Http => None,
     };
     let Some(adapter) = adapter else {
@@ -901,6 +906,7 @@ fn build_engine(
         AsrBackend::Wavo => Box::new(WavoEngine::new(model_id, device)),
         AsrBackend::WhisperCpp => Box::new(WhisperCppEngine::new(model_id, device)),
         AsrBackend::TranscribeCpp => Box::new(TranscribeCppEngine::new(model_id, device)),
+        AsrBackend::TinyAsr => Box::new(TinyAsrEngine::new(model_id, device)),
         AsrBackend::Http => {
             return Err(OpsError::Run(
                 "HTTP engines require endpoint configuration".to_owned(),
@@ -915,6 +921,7 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<AsrBackend> {
         Some("whisper.cpp") => Some(AsrBackend::WhisperCpp),
         Some("wavo") => Some(AsrBackend::Wavo),
         Some("transcribe.cpp") => Some(AsrBackend::TranscribeCpp),
+        Some("tinyasr") => Some(AsrBackend::TinyAsr),
         Some("http-asr") => Some(AsrBackend::Http),
         _ => None,
     }

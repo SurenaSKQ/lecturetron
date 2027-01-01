@@ -1,0 +1,17 @@
+[package]
+name = "lecturetron-infer-tinyasr"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2.workspace = true
+lecturetron-domain = { path = "../lecturetron-domain" }
+lecturetron-inference = { path = "../lecturetron-inference" }
+tinyasr = { path = "../../vendor/tinyasr" }
+dirs.workspace = true
+
+[dev-dependencies]
+hound.workspace = true
+tempfile = "3.24"

@@ -447,6 +447,7 @@ enum BackendArg {
     Wavo,
     WhisperCpp,
     TranscribeCpp,
+    TinyAsr,
     Http,
 }
 
@@ -472,6 +473,7 @@ impl From<BackendArg> for AsrBackend {
             BackendArg::Wavo => Self::Wavo,
             BackendArg::WhisperCpp => Self::WhisperCpp,
             BackendArg::TranscribeCpp => Self::TranscribeCpp,
+            BackendArg::TinyAsr => Self::TinyAsr,
             BackendArg::Http => Self::Http,
         }
     }
@@ -511,6 +513,7 @@ fn saved_run_backend(engine_id: Option<&str>) -> Option<BackendArg> {
         Some("whisper.cpp") => Some(BackendArg::WhisperCpp),
         Some("wavo") => Some(BackendArg::Wavo),
         Some("transcribe.cpp") => Some(BackendArg::TranscribeCpp),
+        Some("tinyasr") => Some(BackendArg::TinyAsr),
         Some("http-asr") => Some(BackendArg::Http),
         _ => None,
     }
@@ -1463,6 +1466,7 @@ fn run_eval_corpus(request: EvalRunRequest<'_>) -> Result<EvalRunReport, CliErro
             AsrBackend::Wavo => "wavo",
             AsrBackend::WhisperCpp => "whisper_cpp",
             AsrBackend::TranscribeCpp => "transcribe_cpp",
+            AsrBackend::TinyAsr => "tinyasr",
             AsrBackend::Http => "http",
         }
         .to_owned(),

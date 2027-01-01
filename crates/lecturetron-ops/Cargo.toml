@@ -23,6 +23,7 @@ lecturetron-domain = { path = "../lecturetron-domain" }
 lecturetron-inference = { path = "../lecturetron-inference" }
 lecturetron-infer-wavo = { path = "../lecturetron-infer-wavo", features = ["hub"] }
 lecturetron-infer-transcribe = { path = "../lecturetron-infer-transcribe" }
+lecturetron-infer-tinyasr = { path = "../lecturetron-infer-tinyasr" }
 lecturetron-infer-http = { path = "../lecturetron-infer-http" }
 lecturetron-infer-whisper = { path = "../lecturetron-infer-whisper" }
 lecturetron-language = { path = "../lecturetron-language" }
