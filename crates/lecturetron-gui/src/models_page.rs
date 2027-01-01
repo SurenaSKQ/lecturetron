@@ -14,6 +14,67 @@ pub(super) fn local_model_artifact(variant_id: &str) -> Option<PathBuf> {
         })
 }
 
+/// Chooses the TinyASR package that best matches a project's language.
+///
+/// A previously selected package is treated as an explicit choice. When no
+/// package has been selected, exact language tags and smaller bundles win over
+/// broad multilingual packages. Persian remains the default for an automatic
+/// or unset language because it is LectureTron's default profile language.
+pub(super) fn preferred_tinyasr_variant_id(
+    variants: &[ModelVariant],
+    language: Option<&str>,
+    current: Option<&str>,
+) -> Option<String> {
+    if let Some(current) = current
+        && variants
+            .iter()
+            .any(|variant| variant.id == current && variant.adapter == ModelAdapter::TinyAsr)
+    {
+        return Some(current.to_owned());
+    }
+
+    let tinyasr = variants
+        .iter()
+        .filter(|variant| variant.adapter == ModelAdapter::TinyAsr)
+        .collect::<Vec<_>>();
+    if tinyasr.is_empty() {
+        return None;
+    }
+    let requested = language
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    let mut candidates = tinyasr
+        .iter()
+        .copied()
+        .filter(|variant| supports_language(variant, language))
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        candidates = tinyasr;
+    }
+    candidates.sort_by_key(|variant| {
+        let exact = requested.as_deref().is_some_and(|requested| {
+            let base = requested.split(['-', '_']).next().unwrap_or_default();
+            variant.language_tags.iter().any(|tag| {
+                tag.split(['-', '_'])
+                    .next()
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case(base))
+            })
+        });
+        let default_persian = requested
+            .as_deref()
+            .is_none_or(|value| value == "auto" || value == "multilingual")
+            && variant.id == "tinyasr-fa";
+        (
+            !default_persian,
+            !exact,
+            variant.language_tags.len(),
+            variant.artifact_bytes,
+        )
+    });
+    candidates.first().map(|variant| variant.id.clone())
+}
+
 impl Workspace {
     fn cycle_model_adapter_filter(&mut self, cx: &mut Context<Self>) {
         self.model_filter_adapter = match self.model_filter_adapter {
@@ -152,6 +213,26 @@ impl Workspace {
                 self.model_matches_hub_filters(variant, installed, runtime_ready, &memory_fit)
             })
             .collect();
+        let visible_tinyasr_variants: Vec<_> = visible_variants
+            .iter()
+            .filter(|variant| variant.adapter == ModelAdapter::TinyAsr)
+            .map(|variant| (*variant).clone())
+            .collect();
+        let visible_variants: Vec<_> = visible_variants
+            .into_iter()
+            .filter(|variant| variant.adapter != ModelAdapter::TinyAsr)
+            .collect();
+        let total_card_count = variants
+            .iter()
+            .filter(|variant| variant.adapter != ModelAdapter::TinyAsr)
+            .count()
+            + usize::from(
+                variants
+                    .iter()
+                    .any(|variant| variant.adapter == ModelAdapter::TinyAsr),
+            );
+        let visible_card_count =
+            visible_variants.len() + usize::from(!visible_tinyasr_variants.is_empty());
         let adapter_label = self
             .model_filter_adapter
             .map_or("All adapters", ModelAdapter::as_str);
@@ -200,7 +281,7 @@ impl Workspace {
                     .child(model_toggle_button("hub-filter-timing", "Word timing", self.model_filter_word_timing, c, cx, |this, cx| { this.model_filter_word_timing = !this.model_filter_word_timing; cx.notify(); }))
                     .child(model_filter_button("hub-filter-clear", "Clear filters", c, cx, |this, cx| this.clear_model_filters(cx)))
                     .child(model_filter_button("hub-queue-visible", "Queue visible models", c, cx, |this, cx| this.queue_visible_models(cx)))
-                    .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(format!("{} of {} models", visible_variants.len(), variants.len()))),
+                    .child(div().text_size(px(TYPE_MICRO)).text_color(rgb(c.muted)).child(format!("{} of {} models", visible_card_count, total_card_count))),
             )
             .children(visible_variants.iter().map(|variant| {
                 let variant_id = variant.id.clone();
@@ -388,7 +469,322 @@ impl Workspace {
                                 }),
                         )
             }))
+            .when(!visible_tinyasr_variants.is_empty(), |this| {
+                this.child(self.tinyasr_model_card(&visible_tinyasr_variants, c, cx))
+            })
             .into_any_element()
+    }
+
+    fn tinyasr_model_card(
+        &self,
+        visible_variants: &[ModelVariant],
+        c: Palette,
+        cx: &mut Context<Workspace>,
+    ) -> impl IntoElement {
+        let all_variants = self
+            .model_catalog
+            .as_ref()
+            .map(|catalog| {
+                catalog
+                    .variants
+                    .iter()
+                    .filter(|variant| variant.adapter == ModelAdapter::TinyAsr)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let language = self
+            .effective_config
+            .as_ref()
+            .and_then(|config| config.model.language.as_deref());
+        let current = self
+            .effective_config
+            .as_ref()
+            .and_then(|config| config.model.model_id.as_deref());
+        let preferred_id = preferred_tinyasr_variant_id(&all_variants, language, current)
+            .or_else(|| visible_variants.first().map(|variant| variant.id.clone()));
+        let preferred = preferred_id
+            .as_deref()
+            .and_then(|id| all_variants.iter().find(|variant| variant.id == id));
+        let installed_count = all_variants
+            .iter()
+            .filter(|variant| local_model_artifact(&variant.id).is_some_and(|path| path.is_file()))
+            .count();
+        let runtime_ready = self.model_catalog.as_ref().is_some_and(|catalog| {
+            catalog
+                .runtimes
+                .iter()
+                .any(|runtime| runtime.adapter == ModelAdapter::TinyAsr && runtime.build_enabled)
+        });
+        let memory_fit = preferred.map_or_else(
+            || "CPU backend; VRAM is not required".to_owned(),
+            |variant| {
+                self.diagnostics.as_ref().map_or_else(
+                    || "CPU backend; VRAM is not required".to_owned(),
+                    |diagnostics| model_memory_status(variant, &diagnostics.devices, None),
+                )
+            },
+        );
+        let mut all_languages = all_variants
+            .iter()
+            .flat_map(all_language_labels)
+            .collect::<Vec<_>>();
+        all_languages.sort();
+        all_languages.dedup();
+        let languages_expanded = self.expanded_model_languages.contains("tinyasr");
+        let languages = if languages_expanded {
+            all_languages.clone()
+        } else {
+            compact_language_labels(&all_languages)
+        };
+        let detected_language = language
+            .filter(|value| !value.trim().is_empty())
+            .map(language_label)
+            .unwrap_or_else(|| "Persian (default profile)".to_owned());
+        let preferred_id_for_download_click = preferred_id.clone();
+        let preferred_id_for_download_key = preferred_id.clone();
+        let package_rows = if languages_expanded {
+            visible_variants
+                .iter()
+                .map(|variant| {
+                    let variant_id = variant.id.clone();
+                    let keyboard_variant_id = variant_id.clone();
+                    let installed =
+                        local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
+                    let queue_state = self
+                        .model_download_queue
+                        .iter()
+                        .find(|item| item.variant_id == variant.id)
+                        .map(|item| item.state);
+                    div()
+                        .id(format!("hub-tinyasr-package-{}", variant.id))
+                        .mt(px(5.))
+                        .p(px(8.))
+                        .border_1()
+                        .border_color(rgb(c.line))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(variant.id.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TYPE_META))
+                                        .text_color(rgb(c.muted))
+                                        .child(format!(
+                                            "{} · {} MB",
+                                            language_summary(variant),
+                                            variant.artifact_bytes.div_ceil(1_000_000),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(format!("hub-tinyasr-download-{}", variant.id))
+                                .px(px(9.))
+                                .py(px(5.))
+                                .bg(rgb(c.blue))
+                                .text_color(rgb(c.on_accent))
+                                .cursor_pointer()
+                                .focusable()
+                                .aria_label(
+                                    if matches!(queue_state, Some(ModelQueueState::Active)) {
+                                        format!("Downloading TinyASR package {}", variant.id)
+                                    } else if matches!(queue_state, Some(ModelQueueState::Queued)) {
+                                        format!("TinyASR package {} is queued", variant.id)
+                                    } else if installed {
+                                        format!("Verify TinyASR package {}", variant.id)
+                                    } else {
+                                        format!("Download TinyASR package {}", variant.id)
+                                    },
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.fetch_model(variant_id.clone(), cx);
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &KeyDownEvent, _, cx| {
+                                        if is_activation_key(&event.keystroke.key) {
+                                            this.fetch_model(keyboard_variant_id.clone(), cx);
+                                        }
+                                    },
+                                ))
+                                .child(if matches!(queue_state, Some(ModelQueueState::Active)) {
+                                    "Downloading…"
+                                } else if matches!(queue_state, Some(ModelQueueState::Queued)) {
+                                    "Queued"
+                                } else if installed {
+                                    "Verify"
+                                } else {
+                                    "Download"
+                                }),
+                        )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        div()
+            .id("hub-model-tinyasr")
+            .p(px(14.))
+            .bg(rgb(c.white))
+            .border_1()
+            .border_color(rgb(c.line))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .text_size(px(TYPE_BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("TinyASR"),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .border_1()
+                            .border_color(rgb(if installed_count > 0 { c.teal } else { c.blue }))
+                            .text_color(rgb(if installed_count > 0 { c.teal } else { c.blue }))
+                            .text_size(px(TYPE_MICRO))
+                            .child(format!(
+                                "{installed_count}/{} packages downloaded",
+                                all_variants.len()
+                            )),
+                    ),
+            )
+            .child(div().mt(px(6.)).text_color(rgb(c.muted)).child(format!(
+                "CPU-only · {} language packages · word timing · {}",
+                all_variants.len(),
+                if runtime_ready {
+                    "runtime available"
+                } else {
+                    "runtime unavailable in this build"
+                },
+            )))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .text_size(px(TYPE_META))
+                    .text_color(rgb(c.muted))
+                    .child(memory_fit),
+            )
+            .child(
+                div()
+                    .mt(px(9.))
+                    .text_size(px(TYPE_META))
+                    .text_color(rgb(c.muted))
+                    .child(format!("Supported languages · {}", all_languages.len())),
+            )
+            .child(
+                div()
+                    .mt(px(4.))
+                    .id("hub-languages-tinyasr")
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .focusable()
+                    .focus_visible(|style| style.border_1().border_color(rgb(c.blue)))
+                    .aria_label(if languages_expanded {
+                        "Collapse TinyASR languages"
+                    } else {
+                        "Show all TinyASR languages"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_model_languages("tinyasr".to_owned(), cx);
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if is_activation_key(&event.keystroke.key) {
+                            this.toggle_model_languages("tinyasr".to_owned(), cx);
+                        }
+                    }))
+                    .children(languages.iter().map(|language| {
+                        div()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .bg(rgb(c.selected))
+                            .text_size(px(TYPE_MICRO))
+                            .child(language.clone())
+                    }))
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .text_size(px(TYPE_MICRO))
+                            .text_color(rgb(c.blue))
+                            .child(if languages_expanded {
+                                "Show fewer"
+                            } else if all_languages.len() > languages.len() {
+                                "Show all"
+                            } else {
+                                ""
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .text_size(px(TYPE_META))
+                    .text_color(rgb(c.muted))
+                    .child(format!("Detected project language: {detected_language}")),
+            )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("hub-tinyasr-download-recommended")
+                            .px(px(11.))
+                            .py(px(7.))
+                            .bg(rgb(c.blue))
+                            .text_color(rgb(c.on_accent))
+                            .cursor_pointer()
+                            .focusable()
+                            .aria_label("Download the recommended TinyASR language package")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(id) = preferred_id_for_download_click.clone() {
+                                    this.fetch_model(id, cx);
+                                }
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key)
+                                    && let Some(id) = preferred_id_for_download_key.clone()
+                                {
+                                    this.fetch_model(id, cx);
+                                }
+                            }))
+                            .child(preferred.as_ref().map_or_else(
+                                || "Download package".to_owned(),
+                                |variant| format!("Download {} package", variant.id),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TYPE_META))
+                            .text_color(rgb(c.muted))
+                            .child("Choose a different package in Run Center."),
+                    ),
+            )
+            .children(package_rows)
     }
 }
 
@@ -483,7 +879,7 @@ fn compact_language_labels(labels: &[String]) -> Vec<String> {
     compact
 }
 
-fn language_summary(variant: &ModelVariant) -> String {
+pub(super) fn language_summary(variant: &ModelVariant) -> String {
     if variant.language_tags.is_empty() {
         return "runtime detected".to_owned();
     }
@@ -506,7 +902,7 @@ fn language_summary(variant: &ModelVariant) -> String {
     format!("{} languages", variant.language_tags.len())
 }
 
-fn language_label(tag: &str) -> String {
+pub(super) fn language_label(tag: &str) -> String {
     match tag {
         "ar-EG" => "Arabic (Egyptian)".to_owned(),
         "ar-Levantine" => "Arabic (Levantine)".to_owned(),
@@ -642,7 +1038,14 @@ fn language_label(tag: &str) -> String {
         "uz" => "Uzbek".to_owned(),
         "yi" => "Yiddish".to_owned(),
         "yo" => "Yoruba".to_owned(),
-        code => format!("Unknown language ({})", code.to_uppercase()),
+        code => {
+            let base = code.split(['-', '_']).next().unwrap_or(code);
+            if base != code {
+                language_label(base)
+            } else {
+                format!("Unknown language ({})", code.to_uppercase())
+            }
+        }
     }
 }
 
@@ -679,5 +1082,33 @@ mod tests {
             unknown.is_empty(),
             "unmapped catalog languages: {unknown:?}"
         );
+    }
+
+    #[test]
+    fn tinyasr_language_detection_prefers_a_matching_package() {
+        let variants = model_catalog().variants;
+        assert_eq!(
+            preferred_tinyasr_variant_id(&variants, Some("fa-IR"), None).as_deref(),
+            Some("tinyasr-fa")
+        );
+        assert_eq!(
+            preferred_tinyasr_variant_id(&variants, Some("en-US"), None).as_deref(),
+            Some("tinyasr-en-fa")
+        );
+    }
+
+    #[test]
+    fn tinyasr_explicit_variant_selection_wins_over_language_detection() {
+        let variants = model_catalog().variants;
+        assert_eq!(
+            preferred_tinyasr_variant_id(&variants, Some("fa"), Some("tinyasr-en-fa")).as_deref(),
+            Some("tinyasr-en-fa")
+        );
+    }
+
+    #[test]
+    fn locale_language_labels_use_the_base_language_name() {
+        assert_eq!(language_label("fa-IR"), "Persian");
+        assert_eq!(language_label("en_US"), "English");
     }
 }

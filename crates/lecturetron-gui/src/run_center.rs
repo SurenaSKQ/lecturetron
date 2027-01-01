@@ -1,4 +1,7 @@
-use super::models_page::{language_labels, local_model_artifact};
+use super::models_page::{
+    language_label, language_labels, language_summary, local_model_artifact,
+    preferred_tinyasr_variant_id,
+};
 use super::*;
 
 fn persisted_run_is_recoverable(state: &str, local_run_active: bool) -> bool {
@@ -53,6 +56,21 @@ impl Workspace {
                     .cloned()
                     .collect()
             });
+        let tinyasr_variants: Vec<_> = catalog_variants
+            .iter()
+            .filter(|variant| variant.adapter == ModelAdapter::TinyAsr)
+            .cloned()
+            .collect();
+        let non_tinyasr_variants: Vec<_> = catalog_variants
+            .iter()
+            .filter(|variant| variant.adapter != ModelAdapter::TinyAsr)
+            .cloned()
+            .collect();
+        let preferred_tinyasr_id = preferred_tinyasr_variant_id(
+            &tinyasr_variants,
+            model_language.as_deref(),
+            selected_model_id.as_deref(),
+        );
         let catalog_runtimes = self
             .model_catalog
             .as_ref()
@@ -239,7 +257,7 @@ impl Workspace {
                             this.when(catalog_variants.is_empty(), |this| this.child(
                                 div().mt(px(8.)).text_color(rgb(c.muted)).child("No catalog models match this global engine. Check the engine build in Doctor or change the global engine in Settings."),
                             ))
-                            .children(catalog_variants.iter().map(|variant| {
+                            .children(non_tinyasr_variants.iter().map(|variant| {
                                 let model_id = variant.id.clone();
                                 let keyboard_model_id = model_id.clone();
                                 let selected = selected_model_id.as_deref() == Some(variant.id.as_str());
@@ -365,6 +383,19 @@ impl Workspace {
                                         )
                                     })
                             }))
+                            .when(!tinyasr_variants.is_empty(), |this| {
+                                this.child(self.render_tinyasr_model_picker(
+                                    &tinyasr_variants,
+                                    selected_model_id.as_deref(),
+                                    preferred_tinyasr_id.as_deref(),
+                                    model_language.as_deref(),
+                                    translate,
+                                    &device_compatible_model_ids,
+                                    &catalog_runtimes,
+                                    c,
+                                    cx,
+                                ))
+                            })
                         }),
                 )
             })
@@ -871,6 +902,211 @@ impl Workspace {
                     )
             }))
             .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_tinyasr_model_picker(
+        &self,
+        variants: &[ModelVariant],
+        selected_model_id: Option<&str>,
+        preferred_model_id: Option<&str>,
+        language: Option<&str>,
+        translate: bool,
+        device_compatible_model_ids: &HashSet<String>,
+        runtimes: &[lecturetron_models::RuntimeCapability],
+        c: Palette,
+        cx: &mut Context<Workspace>,
+    ) -> impl IntoElement {
+        let runtime_ready = runtimes
+            .iter()
+            .any(|runtime| runtime.adapter == ModelAdapter::TinyAsr && runtime.build_enabled);
+        let selected_variant = selected_model_id
+            .and_then(|id| variants.iter().find(|variant| variant.id == id))
+            .or_else(|| {
+                preferred_model_id.and_then(|id| variants.iter().find(|variant| variant.id == id))
+            });
+        let selected_label = selected_variant.map_or_else(
+            || "No TinyASR package selected".to_owned(),
+            |variant| format!("{} · {}", variant.id, language_summary(variant)),
+        );
+        let detected_language = language
+            .filter(|value| !value.trim().is_empty())
+            .map(language_label)
+            .unwrap_or_else(|| "Persian (default profile)".to_owned());
+        let use_detected_id = preferred_model_id.map(str::to_owned);
+        div()
+            .id("run-tinyasr-model-card")
+            .p(px(12.))
+            .mt(px(8.))
+            .border_1()
+            .border_color(rgb(
+                if selected_model_id
+                    .is_some_and(|id| variants.iter().any(|variant| variant.id == id))
+                {
+                    c.blue
+                } else {
+                    c.line
+                },
+            ))
+            .bg(rgb(c.paper))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("TinyASR"))
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(3.))
+                            .border_1()
+                            .border_color(rgb(c.teal))
+                            .text_color(rgb(c.teal))
+                            .text_size(px(TYPE_MICRO))
+                            .child("CPU only"),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(5.))
+                    .text_size(px(TYPE_META))
+                    .text_color(rgb(c.muted))
+                    .child(format!(
+                        "Detected project language: {detected_language} · package: {selected_label}"
+                    )),
+            )
+            .child(
+                div()
+                    .mt(px(7.))
+                    .text_size(px(TYPE_META))
+                    .text_color(rgb(c.muted))
+                    .child(if !runtime_ready {
+                        "TinyASR runtime is unavailable in this build."
+                    } else if translate {
+                        "TinyASR does not support translation to English."
+                    } else {
+                        "Choose a language package; the detected package is recommended."
+                    }),
+            )
+            .when_some(use_detected_id, |this, id| {
+                let click_id = id.clone();
+                let key_id = id.clone();
+                let already_selected = selected_model_id == Some(id.as_str());
+                this.child(
+                    div()
+                        .mt(px(8.))
+                        .id("run-tinyasr-use-detected")
+                        .px(px(10.))
+                        .py(px(6.))
+                        .bg(rgb(if already_selected { c.selected } else { c.blue }))
+                        .text_color(rgb(if already_selected { c.ink } else { c.on_accent }))
+                        .cursor_pointer()
+                        .focusable()
+                        .aria_label(if already_selected {
+                            "Detected TinyASR language package is selected"
+                        } else {
+                            "Use the detected TinyASR language package"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_project_model(&click_id, cx);
+                        }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                            if is_activation_key(&event.keystroke.key) {
+                                this.select_project_model(&key_id, cx);
+                            }
+                        }))
+                        .child(if already_selected {
+                            "Detected package selected"
+                        } else {
+                            "Use detected package"
+                        }),
+                )
+            })
+            .children(variants.iter().map(|variant| {
+                let variant_id = variant.id.clone();
+                let keyboard_variant_id = variant_id.clone();
+                let selected = selected_model_id == Some(variant.id.as_str());
+                let recommended = preferred_model_id == Some(variant.id.as_str());
+                let language_ok = supports_language(variant, language);
+                let selectable = runtime_ready
+                    && !translate
+                    && device_compatible_model_ids.contains(&variant.id)
+                    && language_ok;
+                div()
+                    .id(format!("run-tinyasr-variant-{}", variant.id))
+                    .mt(px(6.))
+                    .p(px(8.))
+                    .border_1()
+                    .border_color(rgb(if selected { c.blue } else { c.line }))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(variant.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TYPE_META))
+                                    .text_color(rgb(c.muted))
+                                    .child(format!(
+                                        "{} · {} MB{}",
+                                        language_labels(variant).join(", "),
+                                        variant.artifact_bytes.div_ceil(1_000_000),
+                                        if recommended { " · recommended" } else { "" },
+                                    )),
+                            ),
+                    )
+                    .child(if selectable {
+                        div()
+                            .id(format!("run-tinyasr-select-{}", variant.id))
+                            .px(px(9.))
+                            .py(px(5.))
+                            .bg(rgb(if selected { c.selected } else { c.blue }))
+                            .text_color(rgb(if selected { c.ink } else { c.on_accent }))
+                            .cursor_pointer()
+                            .focusable()
+                            .aria_label(if selected {
+                                format!("{} TinyASR package is selected", variant.id)
+                            } else {
+                                format!("Select TinyASR package {}", variant.id)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_project_model(&variant_id, cx);
+                            }))
+                            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                                if is_activation_key(&event.keystroke.key) {
+                                    this.select_project_model(&keyboard_variant_id, cx);
+                                }
+                            }))
+                            .child(if selected { "Selected" } else { "Use package" })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .text_size(px(TYPE_META))
+                            .text_color(rgb(c.muted))
+                            .child(if !runtime_ready {
+                                "Runtime unavailable"
+                            } else if translate {
+                                "Translation unsupported"
+                            } else if !language_ok {
+                                "Language mismatch"
+                            } else {
+                                "CPU required"
+                            })
+                            .into_any_element()
+                    })
+            }))
     }
 }
 

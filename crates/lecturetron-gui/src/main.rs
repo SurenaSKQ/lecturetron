@@ -1416,10 +1416,24 @@ impl Workspace {
 
     fn select_project_model(&mut self, model_id: &str, cx: &mut Context<Self>) {
         let active_profile = self.selected_profile.take();
+        let tinyasr_selected = self.model_catalog.as_ref().is_some_and(|catalog| {
+            catalog
+                .variants
+                .iter()
+                .any(|variant| variant.id == model_id && variant.adapter == ModelAdapter::TinyAsr)
+        });
         self.update_project_config(cx, |config| {
             config.model.model_id = Some(model_id.to_owned());
             config.model.runtime = Runtime::Auto;
         });
+        if tinyasr_selected {
+            self.global_engine = InferenceEngineChoice::TinyAsr;
+            self.global_device = DevicePreference::Cpu;
+            self.save_global_preferences(cx);
+            self.notice = Some(format!(
+                "Selected {model_id}. TinyASR uses the CPU backend automatically."
+            ));
+        }
         self.run_model_picker_open = false;
         if let Some(profile) = active_profile {
             self.notice = Some(format!(
@@ -1920,8 +1934,36 @@ impl Workspace {
                 self.effective_config
                     .as_ref()
                     .and_then(|config| config.model.model_id.as_deref())
+            })
+            .map(str::to_owned);
+        let auto_tinyasr_model_id = (self.global_engine == InferenceEngineChoice::TinyAsr)
+            .then(|| {
+                self.model_catalog.as_ref().and_then(|catalog| {
+                    let language = self
+                        .effective_config
+                        .as_ref()
+                        .and_then(|config| config.model.language.as_deref());
+                    models_page::preferred_tinyasr_variant_id(
+                        &catalog.variants,
+                        language,
+                        configured_model_id.as_deref(),
+                    )
+                })
+            })
+            .flatten();
+        if configured_model_id.is_none()
+            && let Some(model_id) = auto_tinyasr_model_id.as_deref()
+        {
+            self.update_project_config(cx, |config| {
+                config.model.model_id = Some(model_id.to_owned());
+                config.model.runtime = Runtime::Auto;
             });
-        if let Some(variant_id) = configured_model_id
+            self.notice = Some(format!(
+                "Selected {model_id} automatically for the project language. TinyASR uses CPU."
+            ));
+        }
+        let configured_model_id = configured_model_id.or(auto_tinyasr_model_id);
+        if let Some(variant_id) = configured_model_id.as_deref()
             && let Some(variant) = self.model_catalog.as_ref().and_then(|catalog| {
                 catalog
                     .variants
@@ -1941,7 +1983,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if let Some(variant_id) = configured_model_id
+        if let Some(variant_id) = configured_model_id.as_deref()
             && self.global_engine != InferenceEngineChoice::Http
             && catalog_contains_model(self.model_catalog.as_ref(), variant_id)
         {
@@ -2162,9 +2204,17 @@ impl Workspace {
                     .map(|name| name.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "local-model".to_owned());
-        let device = previous_run
-            .and_then(|run| saved_run_device_preference(run.actual_device_json.as_deref()))
-            .unwrap_or_else(|| self.global_device.clone());
+        let device = if backend == AsrBackend::TinyAsr {
+            if self.global_device != DevicePreference::Cpu {
+                self.global_device = DevicePreference::Cpu;
+                let _ = save_global_inference_preferences(self.global_engine, &self.global_device);
+            }
+            DevicePreference::Cpu
+        } else {
+            previous_run
+                .and_then(|run| saved_run_device_preference(run.actual_device_json.as_deref()))
+                .unwrap_or_else(|| self.global_device.clone())
+        };
         let profile = previous_run
             .and_then(|run| run.profile.clone())
             .or_else(|| self.selected_profile.clone());
@@ -2603,6 +2653,9 @@ impl Workspace {
     }
 
     fn available_global_devices(&self) -> Vec<DevicePreference> {
+        if self.global_engine == InferenceEngineChoice::TinyAsr {
+            return vec![DevicePreference::Cpu];
+        }
         let mut choices = vec![DevicePreference::Auto, DevicePreference::Cpu];
         let Some(catalog) = &self.model_catalog else {
             return choices;
@@ -2630,11 +2683,12 @@ impl Workspace {
 
     fn select_global_engine(&mut self, choice: InferenceEngineChoice, cx: &mut Context<Self>) {
         self.global_engine = choice;
+        self.global_device = normalized_device_for_engine(choice, &self.global_device);
         self.save_global_preferences(cx);
     }
 
     fn select_global_device(&mut self, choice: DevicePreference, cx: &mut Context<Self>) {
-        self.global_device = choice;
+        self.global_device = normalized_device_for_engine(self.global_engine, &choice);
         self.save_global_preferences(cx);
     }
 
@@ -3656,6 +3710,17 @@ fn device_preference_label(device: &DevicePreference) -> String {
     }
 }
 
+fn normalized_device_for_engine(
+    engine: InferenceEngineChoice,
+    device: &DevicePreference,
+) -> DevicePreference {
+    if engine == InferenceEngineChoice::TinyAsr {
+        DevicePreference::Cpu
+    } else {
+        device.clone()
+    }
+}
+
 fn load_global_inference_preferences() -> (InferenceEngineChoice, DevicePreference) {
     let defaults = (InferenceEngineChoice::Automatic, DevicePreference::Auto);
     let Some(path) = global_preferences_path() else {
@@ -3672,11 +3737,12 @@ fn load_global_inference_preferences() -> (InferenceEngineChoice, DevicePreferen
         .and_then(serde_json::Value::as_str)
         .map(InferenceEngineChoice::parse)
         .unwrap_or(defaults.0);
-    let device = value
+    let mut device = value
         .get("device")
         .cloned()
         .and_then(|value| serde_json::from_value::<DevicePreference>(value).ok())
         .unwrap_or(defaults.1);
+    device = normalized_device_for_engine(engine, &device);
     (engine, device)
 }
 
@@ -6893,6 +6959,24 @@ mod tests {
     use super::*;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, point};
     use lecturetron_domain::DeviceKind;
+
+    #[test]
+    fn tinyasr_global_engine_forces_cpu_device() {
+        assert_eq!(
+            normalized_device_for_engine(
+                InferenceEngineChoice::TinyAsr,
+                &DevicePreference::Vulkan { adapter_id: None }
+            ),
+            DevicePreference::Cpu
+        );
+        assert_eq!(
+            normalized_device_for_engine(
+                InferenceEngineChoice::Wavo,
+                &DevicePreference::Vulkan { adapter_id: None }
+            ),
+            DevicePreference::Vulkan { adapter_id: None }
+        );
+    }
 
     fn test_audio_snapshot(path: PathBuf) -> WorkspaceSnapshot {
         WorkspaceSnapshot {
