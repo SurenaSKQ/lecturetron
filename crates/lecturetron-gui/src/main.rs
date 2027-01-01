@@ -533,6 +533,10 @@ struct Workspace {
     model_filter_word_timing: bool,
     model_filter_fit: ModelFitFilter,
     expanded_model_languages: HashSet<String>,
+    models_search_input: Entity<InputState>,
+    models_search_query: String,
+    _models_search_observer: gpui::Subscription,
+    models_scroll_handle: gpui::ScrollHandle,
     downloaded_model: Option<(String, PathBuf)>,
     downloads_open: bool,
     project_creation_open: bool,
@@ -567,6 +571,22 @@ impl Workspace {
         let transcript_search_observer = cx.observe(&transcript_search_input, |this, input, cx| {
             this.transcript_search_query = input.read(cx).value().to_string();
             this.segment_offset = 0;
+            cx.notify();
+        });
+        let models_search_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder("Search models by name, language, adapter, or maker");
+            state.set_accessibility(
+                InputAccessibility::new(Some(gpui::Role::TextInput))
+                    .with_label(Some("Search model catalog".into()))
+                    .with_placeholder(Some(
+                        "Search models by name, language, adapter, or maker".into(),
+                    )),
+            );
+            state
+        });
+        let models_search_observer = cx.observe(&models_search_input, |this, input, cx| {
+            this.models_search_query = input.read(cx).value().to_string();
             cx.notify();
         });
         let dark = is_dark_appearance(cx.window_appearance());
@@ -664,6 +684,10 @@ impl Workspace {
             model_filter_word_timing: false,
             model_filter_fit: ModelFitFilter::Any,
             expanded_model_languages: HashSet::new(),
+            models_search_input,
+            models_search_query: String::new(),
+            _models_search_observer: models_search_observer,
+            models_scroll_handle: gpui::ScrollHandle::default(),
             downloaded_model: None,
             downloads_open: false,
             project_creation_open: false,
@@ -1175,6 +1199,18 @@ impl Workspace {
             _ => {}
         }
         cx.notify();
+    }
+
+    fn inspector_is_contextual_for_page(&self) -> bool {
+        matches!(self.page, Page::Audio | Page::Runs)
+    }
+
+    fn inspector_has_context(&self) -> bool {
+        match self.page {
+            Page::Audio => self.selected_segment_id.is_some(),
+            Page::Runs => self.selected_run.is_some(),
+            _ => false,
+        }
     }
 
     fn fetch_model(&mut self, variant_id: String, cx: &mut Context<Self>) {
@@ -4042,9 +4078,15 @@ impl Render for Workspace {
                         this.child(self.render_explorer(colors, cx))
                     })
                     .child(self.render_page(colors, layout, window, cx))
-                    .when(self.inspector_open && !layout.compact, |this| {
-                        this.child(self.render_inspector(colors, layout.inspector_width, cx))
-                    }),
+                    .when(
+                        self.inspector_open
+                            && !layout.compact
+                            && self.inspector_is_contextual_for_page()
+                            && self.inspector_has_context(),
+                        |this| {
+                            this.child(self.render_inspector(colors, layout.inspector_width, cx))
+                        },
+                    ),
             )
             .child(self.render_status(colors, cx))
             .when(self.command_palette_open, |this| {
@@ -4200,40 +4242,43 @@ impl Workspace {
                         }),
                 )
             })
-            .when(!layout.compact, |this| {
-                this.child(
-                    div()
-                        .id("toggle-inspector")
-                        .px(px(9.))
-                        .py(px(5.))
-                        .border_1()
-                        .border_color(rgb(c.line))
-                        .cursor_pointer()
-                        .focusable()
-                        .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
-                        .aria_label(if self.inspector_open {
-                            "Hide inspector"
-                        } else {
-                            "Show inspector"
-                        })
-                        .text_size(px(TYPE_MICRO))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.inspector_open = !this.inspector_open;
-                            cx.notify();
-                        }))
-                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+            .when(
+                !layout.compact && self.inspector_is_contextual_for_page(),
+                |this| {
+                    this.child(
+                        div()
+                            .id("toggle-inspector")
+                            .px(px(9.))
+                            .py(px(5.))
+                            .border_1()
+                            .border_color(rgb(c.line))
+                            .cursor_pointer()
+                            .focusable()
+                            .focus_visible(|style| style.border_2().border_color(rgb(c.blue)))
+                            .aria_label(if self.inspector_open {
+                                "Hide inspector"
+                            } else {
+                                "Show inspector"
+                            })
+                            .text_size(px(TYPE_MICRO))
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.inspector_open = !this.inspector_open;
                                 cx.notify();
-                            }
-                        }))
-                        .child(if self.inspector_open {
-                            "Hide inspector"
-                        } else {
-                            "Show inspector"
-                        }),
-                )
-            })
+                            }))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.inspector_open = !this.inspector_open;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(if self.inspector_open {
+                                "Hide inspector"
+                            } else {
+                                "Show inspector"
+                            }),
+                    )
+                },
+            )
     }
 
     fn render_rail(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4303,11 +4348,11 @@ impl Workspace {
             }))
             .child(
                 div()
-                    .w(px(20.))
-                    .h(px(20.))
+                    .w(px(24.))
+                    .h(px(24.))
                     .child(partow_icon(icon, if active { c.blue } else { c.muted })),
             )
-            .child(div().text_size(px(8.)).child(label))
+            .child(div().text_size(px(9.)).child(label))
     }
 
     fn downloads_nav_button(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4349,7 +4394,7 @@ impl Workspace {
                     cx.notify();
                 }
             }))
-            .child(div().w(px(20.)).h(px(20.)).child(partow_icon(
+            .child(div().w(px(24.)).h(px(24.)).child(partow_icon(
                 "download",
                 if self.downloads_open || self.model_fetch_active {
                     c.blue
@@ -4357,7 +4402,7 @@ impl Workspace {
                     c.muted
                 },
             )))
-            .child(div().text_size(px(8.)).child("Downloads"))
+            .child(div().text_size(px(9.)).child("Downloads"))
     }
 
     fn render_downloads_panel(&self, c: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7151,27 +7196,14 @@ mod tests {
                 .as_f32(),
             232.0
         );
-        assert_eq!(
-            visual
-                .debug_bounds("workspace-inspector")
-                .expect("inspector is visible above the compact breakpoint")
-                .size
-                .width
-                .as_f32(),
-            244.0
+        assert!(
+            visual.debug_bounds("workspace-inspector").is_none(),
+            "inspector stays hidden until the current page has a selection"
         );
 
         visual.simulate_resize(size(px(1440.), px(900.)));
         visual.run_until_parked();
-        assert_eq!(
-            visual
-                .debug_bounds("workspace-inspector")
-                .expect("wide inspector remains visible")
-                .size
-                .width
-                .as_f32(),
-            284.0
-        );
+        assert!(visual.debug_bounds("workspace-inspector").is_none());
     }
 
     #[gpui::test]

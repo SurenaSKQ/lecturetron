@@ -161,6 +161,31 @@ impl Workspace {
             && (runtime_ready || self.model_filter_fit == ModelFitFilter::Any)
     }
 
+    fn model_matches_search(&self, variant: &ModelVariant, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let query = query.to_ascii_lowercase();
+        variant.id.to_ascii_lowercase().contains(&query)
+            || variant.family.to_ascii_lowercase().contains(&query)
+            || variant.maker.to_ascii_lowercase().contains(&query)
+            || variant
+                .adapter
+                .as_str()
+                .to_ascii_lowercase()
+                .contains(&query)
+            || variant
+                .quantization
+                .as_deref()
+                .is_some_and(|value| value.to_ascii_lowercase().contains(&query))
+            || variant
+                .language_tags
+                .iter()
+                .any(|tag| tag.to_ascii_lowercase().contains(&query))
+            || all_language_labels(variant)
+                .iter()
+                .any(|label| label.to_ascii_lowercase().contains(&query))
+    }
     fn queue_visible_models(&mut self, cx: &mut Context<Self>) {
         let Some(catalog) = self.model_catalog.as_ref() else {
             return;
@@ -196,6 +221,7 @@ impl Workspace {
         };
         let variants = &catalog.variants;
         let runtimes = &catalog.runtimes;
+        let search_query = self.models_search_query.trim().to_ascii_lowercase();
         let visible_variants: Vec<_> = variants
             .iter()
             .filter(|variant| {
@@ -209,6 +235,7 @@ impl Workspace {
                     |diagnostics| model_memory_status(variant, &diagnostics.devices, None),
                 );
                 self.model_matches_hub_filters(variant, installed, runtime_ready, &memory_fit)
+                    && self.model_matches_search(variant, &search_query)
             })
             .collect();
         let visible_tinyasr_variants: Vec<_> = visible_variants
@@ -246,7 +273,7 @@ impl Workspace {
             ModelFitFilter::DoesNotFit => "Over VRAM",
             ModelFitFilter::Unknown => "VRAM unknown",
         };
-        div()
+        let content = div()
             .id("models-hub-scroll")
             .flex_1()
             .min_h_0()
@@ -255,7 +282,9 @@ impl Workspace {
             .flex_col()
             .gap(px(12.))
             .p(px(SPACE_PAGE))
+            .scrollbar_width(px(10.))
             .overflow_y_scroll()
+            .track_scroll(&self.models_scroll_handle)
             .child(
                 div()
                     .text_size(px(TYPE_SECTION))
@@ -265,6 +294,15 @@ impl Workspace {
             .child(div().text_color(rgb(c.muted)).child(
                 "Discover models and manage local downloads. Choose which model a project uses from its Run Center.",
             ))
+            .child(
+                div()
+                    .id("models-hub-search")
+                    .p(px(8.))
+                    .border_1()
+                    .border_color(rgb(c.line))
+                    .bg(rgb(c.white))
+                    .child(Input::new(&self.models_search_input)),
+            )
             .child(
                 div()
                     .flex()
@@ -470,6 +508,13 @@ impl Workspace {
             .when(!visible_tinyasr_variants.is_empty(), |this| {
                 this.child(self.tinyasr_model_card(&visible_tinyasr_variants, c, cx))
             })
+            .into_any_element();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(content)
             .into_any_element()
     }
 
