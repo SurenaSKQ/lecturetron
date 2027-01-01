@@ -1,6 +1,5 @@
 use super::models_page::{
-    language_label, language_labels, language_summary, local_model_artifact,
-    preferred_tinyasr_variant_id,
+    language_label, language_labels, language_summary, preferred_tinyasr_variant_id,
 };
 use super::*;
 
@@ -270,8 +269,7 @@ impl Workspace {
                                 let task_ok = supports_requested_task(variant, translate);
                                 let selectable = runtime_ready && device_ok && language_ok && task_ok;
                                 let languages = language_labels(variant);
-                                let downloaded = local_model_artifact(&variant.id)
-                                    .is_some_and(|path| path.is_file());
+                                let downloaded = self.model_is_installed(&variant.id);
                                 div()
                                     .mt(px(8.))
                                     .p(px(10.))

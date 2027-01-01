@@ -169,8 +169,7 @@ impl Workspace {
             .variants
             .iter()
             .filter_map(|variant| {
-                let installed =
-                    local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
+                let installed = self.model_is_installed(&variant.id);
                 let runtime_ready = catalog
                     .runtimes
                     .iter()
@@ -195,13 +194,12 @@ impl Workspace {
                 .placeholder_page(c, "Models Hub", "The model catalog is loading.")
                 .into_any_element();
         };
-        let variants = catalog.variants.clone();
-        let runtimes = catalog.runtimes.clone();
+        let variants = &catalog.variants;
+        let runtimes = &catalog.runtimes;
         let visible_variants: Vec<_> = variants
             .iter()
             .filter(|variant| {
-                let installed =
-                    local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
+                let installed = self.model_is_installed(&variant.id);
                 let runtime_ready = runtimes
                     .iter()
                     .find(|runtime| runtime.adapter == variant.adapter)
@@ -286,7 +284,7 @@ impl Workspace {
             .children(visible_variants.iter().map(|variant| {
                 let variant_id = variant.id.clone();
                 let keyboard_variant_id = variant.id.clone();
-                let installed = local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
+                let installed = self.model_is_installed(&variant.id);
                 let runtime_ready = runtimes
                     .iter()
                     .find(|runtime| runtime.adapter == variant.adapter)
@@ -508,7 +506,7 @@ impl Workspace {
             .and_then(|id| all_variants.iter().find(|variant| variant.id == id));
         let installed_count = all_variants
             .iter()
-            .filter(|variant| local_model_artifact(&variant.id).is_some_and(|path| path.is_file()))
+            .filter(|variant| self.model_is_installed(&variant.id))
             .count();
         let runtime_ready = self.model_catalog.as_ref().is_some_and(|catalog| {
             catalog
@@ -549,8 +547,7 @@ impl Workspace {
                 .map(|variant| {
                     let variant_id = variant.id.clone();
                     let keyboard_variant_id = variant_id.clone();
-                    let installed =
-                        local_model_artifact(&variant.id).is_some_and(|path| path.is_file());
+                    let installed = self.model_is_installed(&variant.id);
                     let queue_state = self
                         .model_download_queue
                         .iter()

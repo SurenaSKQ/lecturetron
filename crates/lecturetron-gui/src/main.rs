@@ -523,6 +523,10 @@ struct Workspace {
     model_fetch_cancel: Option<Arc<AtomicBool>>,
     model_fetch_run: Option<PendingModelRun>,
     model_download_queue: Vec<QueuedModelDownload>,
+    /// Cached model discovery results used by the Models Hub and Run Center.
+    /// Filesystem discovery is intentionally performed when the catalog is
+    /// loaded or a download completes, rather than while scrolling/rendering.
+    model_install_state: HashMap<String, bool>,
     model_filter_adapter: Option<ModelAdapter>,
     model_filter_language: Option<String>,
     model_filter_downloaded: bool,
@@ -566,7 +570,7 @@ impl Workspace {
             cx.notify();
         });
         let dark = is_dark_appearance(cx.window_appearance());
-        let workspace = Self {
+        let mut workspace = Self {
             workspace_events: subscribe_workspace_events(),
             page: Page::Projects,
             projects: Vec::new(),
@@ -653,6 +657,7 @@ impl Workspace {
             model_fetch_cancel: None,
             model_fetch_run: None,
             model_download_queue: Vec::new(),
+            model_install_state: HashMap::new(),
             model_filter_adapter: None,
             model_filter_language: None,
             model_filter_downloaded: false,
@@ -676,8 +681,34 @@ impl Workspace {
             project_audio_files: Vec::new(),
             project_import_active: false,
         };
+        workspace.refresh_model_install_state();
         workspace.poll_workspace_events(cx);
         workspace
+    }
+
+    fn refresh_model_install_state(&mut self) {
+        let Some(catalog) = self.model_catalog.as_ref() else {
+            self.model_install_state.clear();
+            return;
+        };
+        self.model_install_state = catalog
+            .variants
+            .iter()
+            .map(|variant| {
+                (
+                    variant.id.clone(),
+                    models_page::local_model_artifact(&variant.id)
+                        .is_some_and(|path| path.is_file()),
+                )
+            })
+            .collect();
+    }
+
+    fn model_is_installed(&self, variant_id: &str) -> bool {
+        self.model_install_state
+            .get(variant_id)
+            .copied()
+            .unwrap_or(false)
     }
 
     fn poll_workspace_events(&self, cx: &mut Context<Self>) {
@@ -1140,6 +1171,7 @@ impl Workspace {
             {
                 self.analyze_speech_ratio(cx);
             }
+            Page::Models => self.refresh_model_install_state(),
             _ => {}
         }
         cx.notify();
@@ -1312,6 +1344,9 @@ impl Workspace {
                             item.error = None;
                         }
                         workspace.model_fetch_error = None;
+                        workspace
+                            .model_install_state
+                            .insert(variant_id.clone(), true);
                         workspace.model_fetch_status =
                             Some(format!("Downloaded {} to {}", variant_id, path.display()));
                         workspace.downloaded_model = Some((variant_id, path));
@@ -2583,6 +2618,7 @@ impl Workspace {
                 }
             }
         }
+        self.refresh_model_install_state();
         if let (Some(path), Some(revision_id)) = (
             self.selected.clone(),
             self.transcript
