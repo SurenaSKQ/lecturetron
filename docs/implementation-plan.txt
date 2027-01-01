@@ -24,6 +24,19 @@ range planning, and durable resume must remain even when the Python version did
 not provide them. Compatibility work adds migration and fallback paths instead
 of removing those improvements.
 
+TinyASR prototype addition
+--------------------------
+
+TinyASR is an additive Rust backend. The vendored library is kept under
+vendor/tinyasr without model weights; `lecturetron-infer-tinyasr` loads the
+selected compressed language bundle and shared Silero VAD package. The model
+catalog pins the upstream revision, bundle digest and language tags, and the
+existing atomic model fetch path downloads the language package plus VAD on
+demand. The first prototype is CPU-only, preserves TinyASR word timings and
+hotword biasing, and rejects GPU or translation requests explicitly. Future
+work may add native compute support or language identification, but must not
+remove the stronger Rust chunking, recovery or review behavior already present.
+
 1. WHAT THE RESEARCH ESTABLISHED
 ================================
 

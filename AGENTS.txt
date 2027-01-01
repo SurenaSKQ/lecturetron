@@ -62,6 +62,7 @@ WHERE THINGS GO
   | Wavo adapter            | crates/lecturetron-infer-wavo                |
   | transcribe.cpp adapter  | crates/lecturetron-infer-transcribe          |
   | whisper.cpp adapter     | crates/lecturetron-infer-whisper              |
+  | TinyASR adapter         | crates/lecturetron-infer-tinyasr              |
   | HTTP ASR adapter        | crates/lecturetron-infer-http                 |
   | project persistence     | crates/lecturetron-project                    |
   | workflow operations     | crates/lecturetron-ops                        |
@@ -107,6 +108,12 @@ Feature names are part of the build contract:
   whisper-cpp          whisper.cpp CPU adapter
   whisper-vulkan       whisper.cpp Vulkan adapter
   whisper-cuda         whisper.cpp CUDA adapter
+  tinyasr              TinyASR CPU prototype (default build)
+
+TinyASR model variants are compressed language bundles. The shared model fetch
+operation downloads and verifies the selected `.tzf.gz` package plus its common
+Silero VAD dependency. Keep this path additive: do not remove model-window,
+silence-aware chunking, or other Rust behavior to mirror the Python baseline.
 
 Use scripts/build_rust_native.ps1 to resolve SDKs and build a reproducible
 feature set. Never treat a cached binary as evidence for a different adapter.

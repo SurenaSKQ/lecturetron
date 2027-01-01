@@ -59,6 +59,7 @@ ran.
   | Wavo            | CPU and Vulkan through wgpu                   |
   | whisper.cpp     | CPU; Vulkan and CUDA with feature builds      |
   | transcribe.cpp  | CPU and Vulkan; CUDA on Linux/NVIDIA upstream |
+  | TinyASR         | CPU prototype; on-demand 30–38 MiB language bundles |
   | HTTP ASR        | remote server selected by its own deployment  |
   +-----------------+-----------------------------------------------+
 
@@ -104,6 +105,14 @@ feature-gated so a CPU or Wavo build does not require a CUDA toolkit:
   cargo run -p lecturetron-cli --features whisper-cpp -- doctor
   cargo run -p lecturetron-cli --features whisper-vulkan -- doctor
   cargo run -p lecturetron-cli --features whisper-cuda -- doctor
+
+TinyASR is available in the default build. It is intentionally CPU-only in
+this prototype; selecting CUDA or Vulkan for a TinyASR model is rejected with
+an actionable device message. Each language package is a compressed `.tzf.gz`
+bundle, and the first fetch also installs the shared Silero VAD package under
+the same models directory. The adapter preserves TinyASR word timings and
+hotword biasing; translation to English and automatic language identification
+remain future work.
 
 Use scripts/build_rust_native.ps1 for a reproducible Windows native build. It
 discovers the installed Vulkan SDK or CUDA toolkit, records the feature set and

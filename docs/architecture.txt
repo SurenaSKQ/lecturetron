@@ -62,6 +62,7 @@ CRATE LAYERS
   | lecturetron-infer-wavo  | Wavo CPU and Vulkan adapter                 |
   | lecturetron-infer-whisper| whisper.cpp feature-gated adapter           |
   | lecturetron-infer-transcribe | transcribe.cpp adapter                 |
+  | lecturetron-infer-tinyasr | TinyASR CPU adapter and bundle loading   |
   | lecturetron-infer-http  | OpenAI-compatible remote ASR                |
   | lecturetron-models      | catalog, artifacts, hashes and capabilities |
   | lecturetron-config      | profiles, project overrides and resolution  |
@@ -133,6 +134,7 @@ run and exposed through the CLI and GUI.
   whisper-cpp          whisper.cpp CPU adapter
   whisper-vulkan       whisper.cpp Vulkan adapter
   whisper-cuda         whisper.cpp CUDA adapter
+  tinyasr              TinyASR CPU prototype; language bundles + shared VAD
 
 Wavo provides CPU and Vulkan through wgpu. HTTP ASR sends work to a configured
 remote server, so that server owns its model and device. Vulkan/VkCompute is
@@ -159,6 +161,13 @@ partial files, verifies the pinned digest, publishes atomically and reports
 progress and cancellation. A verified local artifact is reused without being
 replaced. Models Hub is a global discovery and download surface; Run Center owns
 project-specific model selection.
+
+TinyASR packages are compressed `.tzf.gz` artifacts from the pinned
+TelegramMessenger/TinyASR repository. Selecting one downloads that language
+bundle and the common `silero_vad.onnx.gz` dependency into the same model root;
+the adapter unpacks both in memory before loading. The prototype accepts
+Automatic or CPU preferences, exposes word timings and hotword biasing, and
+reports Vulkan/CUDA as unsupported until a native TinyASR compute path exists.
 
 GUI WORKSPACE
 =============
